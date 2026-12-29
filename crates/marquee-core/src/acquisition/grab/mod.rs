@@ -481,6 +481,7 @@ impl AcquisitionService {
                         fallback_triggered: Set(fallback_triggered),
                         files_checked: Set(false),
                         stalled_since: Set(None),
+                        fatal_tracker_error_since: Set(None),
                         grabbed_at: Set(now),
                         imported_at: Set(None),
                         updated_at: Set(now),

@@ -663,3 +663,99 @@ async fn fetch_queue_flags_forced_dl_as_stalled_only_when_incomplete_zero_speed_
     assert!(!items[2].is_stalled);
     assert!(!items[3].is_stalled);
 }
+
+#[tokio::test]
+async fn fetch_fatal_tracker_error_requires_all_active_trackers_fatal_and_flags_shared_root() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let mixed_hash = "cccccccccccccccccccccccccccccccccccccccc";
+    let trumped_hash = "dddddddddddddddddddddddddddddddddddddddd";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/trackers"))
+        .and(query_param("hash", mixed_hash))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "url": "https://dead.example/announce", "status": 4, "msg": "Unregistered torrent" },
+            { "url": "https://blip.example/announce", "status": 4, "msg": "502 Bad Gateway" }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/trackers"))
+        .and(query_param("hash", trumped_hash))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "url": "** [DHT] **", "status": 2, "msg": "" },
+            { "url": "https://disabled.example/announce", "status": 0, "msg": "" },
+            { "url": "https://tracker1.example/announce", "status": 4, "msg": "Torrent has been trumped" },
+            { "url": "https://tracker2.example/announce", "status": 4, "msg": "Unregistered torrent" }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": trumped_hash,
+                "name": "Flat.Release.mkv",
+                "state": "uploading",
+                "size": 1000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "content_path": "/downloads/",
+                "save_path": "/downloads"
+            },
+            {
+                "hash": mixed_hash,
+                "name": "Folder.Release",
+                "state": "uploading",
+                "size": 1000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "content_path": "/downloads/Folder.Release",
+                "save_path": "/downloads"
+            }
+        ])))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    assert_eq!(
+        fetch_fatal_tracker_error(&http, &factory, &conn, &HttpResilience::new(), mixed_hash)
+            .await
+            .unwrap(),
+        None,
+        "transient 502 on a second active tracker must prevent fatal tracker eviction"
+    );
+    assert_eq!(
+        fetch_fatal_tracker_error(&http, &factory, &conn, &HttpResilience::new(), trumped_hash)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Torrent has been trumped")
+    );
+
+    let items = fetch_queue(&http, &factory, &conn, &HttpResilience::new(), "1", "qBit")
+        .await
+        .unwrap();
+    assert!(items[0].output_path_is_shared_root);
+    assert!(!items[1].output_path_is_shared_root);
+}

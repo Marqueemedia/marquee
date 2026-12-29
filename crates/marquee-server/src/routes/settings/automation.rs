@@ -50,6 +50,10 @@ fn default_protocol_preference_dto() -> String {
     "none".to_string()
 }
 
+fn default_dead_tracker_grace_mins_dto() -> i32 {
+    30
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AutomationSettingsDto {
     pub rss_sync_interval_minutes: i32,
@@ -84,6 +88,10 @@ pub struct AutomationSettingsDto {
     pub default_seed_ratio_limit: Option<f64>,
     #[serde(default)]
     pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_true_dto")]
+    pub reap_dead_tracker_seeds: bool,
+    #[serde(default = "default_dead_tracker_grace_mins_dto")]
+    pub dead_tracker_grace_mins: i32,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
     #[serde(default)]
@@ -134,6 +142,10 @@ pub struct UpdateAutomationSettingsBody {
     pub default_seed_ratio_limit: Option<f64>,
     #[serde(default)]
     pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_true_dto")]
+    pub reap_dead_tracker_seeds: bool,
+    #[serde(default = "default_dead_tracker_grace_mins_dto")]
+    pub dead_tracker_grace_mins: i32,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
     #[serde(default)]
@@ -191,6 +203,8 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
             default_seed_ratio_limit: s.default_seed_ratio_limit,
             default_seed_time_limit_mins: s.default_seed_time_limit_mins,
+            reap_dead_tracker_seeds: s.reap_dead_tracker_seeds,
+            dead_tracker_grace_mins: s.dead_tracker_grace_mins,
             protocol_preference: s.protocol_preference,
             propers_repacks_policy: s.propers_repacks_policy,
             broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
@@ -227,6 +241,8 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
                 max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
                 default_seed_ratio_limit: s.default_seed_ratio_limit,
                 default_seed_time_limit_mins: s.default_seed_time_limit_mins,
+                reap_dead_tracker_seeds: s.reap_dead_tracker_seeds,
+                dead_tracker_grace_mins: s.dead_tracker_grace_mins,
                 protocol_preference: s.protocol_preference,
                 propers_repacks_policy: s.propers_repacks_policy,
                 broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,

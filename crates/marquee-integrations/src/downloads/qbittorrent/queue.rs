@@ -182,6 +182,7 @@ pub(super) async fn fetch_queue_paginated(
                     && t.num_seeds.unwrap_or(0) <= 0);
             let status = map_state(&t.state, safe_progress);
             let output_path = resolve_output_path(&t.content_path, &t.save_path, &t.name);
+            let output_path_is_shared_root = is_shared_root_path(&t.content_path, &t.save_path);
             let error_message = if status == "failed" {
                 Some(format!("qBittorrent state: {}", t.state))
             } else {
@@ -233,6 +234,8 @@ pub(super) async fn fetch_queue_paginated(
                 seeder_count,
                 remote_output_path: output_path,
                 mapped_output_path: None,
+                output_path_is_shared_root,
+                fatal_tracker_error: None,
                 error_message,
             });
         }
@@ -309,27 +312,62 @@ pub async fn fetch_fatal_tracker_error(
     let trackers: Vec<QbitTracker> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
         .context("Invalid qBittorrent trackers JSON")?;
-    let real_trackers: Vec<&QbitTracker> = trackers
+    let active_trackers: Vec<&QbitTracker> = trackers
         .iter()
         .filter(|t| {
             let u = t.url.trim();
-            !u.is_empty() && !u.starts_with("**")
+            !u.is_empty() && !u.starts_with("**") && t.status != 0
         })
         .collect();
-    // Do not fail while any real tracker is not yet contacted (1), working (2), or updating (3).
-    if real_trackers.is_empty()
-        || real_trackers
+    // Do not fail while any active tracker is not yet contacted (1), working (2), or updating (3),
+    // or if any active tracker is failing only transiently (require ALL active trackers to report
+    // a permanent fatal rejection).
+    if active_trackers.is_empty()
+        || active_trackers
             .iter()
             .any(|t| matches!(t.status, 1..=3))
     {
         return Ok(None);
     }
-    for t in real_trackers {
-        if t.status == 4 && is_fatal_tracker_error(&t.msg) {
-            return Ok(Some(truncate_redacted(&t.msg, 256)));
-        }
+    if active_trackers
+        .iter()
+        .all(|t| t.status == 4 && is_fatal_tracker_error(&t.msg))
+    {
+        return Ok(Some(truncate_redacted(&active_trackers[0].msg, 256)));
     }
     Ok(None)
+}
+
+fn norm_compare_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
+    }
+    let trimmed = replaced.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_windows_like_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || (p.starts_with("//") && p.len() > 2 && !p.starts_with("///"))
+}
+
+pub(super) fn is_shared_root_path(content_path: &str, save_path: &str) -> bool {
+    let cp = norm_compare_path(content_path);
+    let sp = norm_compare_path(save_path);
+    if cp.is_empty() || sp.is_empty() {
+        return false;
+    }
+    if is_windows_like_path(&cp) || is_windows_like_path(&sp) {
+        cp.eq_ignore_ascii_case(&sp)
+    } else {
+        cp == sp
+    }
 }
 
 pub(super) fn resolve_output_path(content_path: &str, save_path: &str, name: &str) -> Option<String> {

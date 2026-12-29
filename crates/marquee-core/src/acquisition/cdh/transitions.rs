@@ -120,12 +120,14 @@ impl AcquisitionService {
 
     /// Removes a failed download from the download client when `remove_failed` is enabled,
     /// Read-Only Safe Mode is off, and no other non-terminal tracked download shares `ext_id`.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::acquisition) async fn try_remove_failed_from_client(
         &self,
         td_id: i64,
         client_row: &download_clients::Model,
         ext_id: &str,
         live_ext_id: &str,
+        delete_files: bool,
         read_only_mode: bool,
         existing_adapter: Option<&dyn DownloadClient>,
     ) {
@@ -141,9 +143,9 @@ impl AcquisitionService {
             return;
         }
         if let Some(adapter) = existing_adapter {
-            let _ = adapter.remove(live_ext_id, true).await;
+            let _ = adapter.remove(live_ext_id, delete_files).await;
         } else if let Ok(adapter) = self.build_client_adapter(client_row) {
-            let _ = adapter.remove(live_ext_id, true).await;
+            let _ = adapter.remove(live_ext_id, delete_files).await;
         }
     }
 
@@ -257,6 +259,14 @@ impl AcquisitionService {
                         upd = upd.col_expr(
                             tracked_downloads::Column::ImportedAt,
                             sea_orm::sea_query::Expr::value(Some(imp.fixed_offset())),
+                        );
+                    }
+                    if release_claim && next_state != DownloadState::ImportedSeeding {
+                        upd = upd.col_expr(
+                            tracked_downloads::Column::FatalTrackerErrorSince,
+                            sea_orm::sea_query::Expr::value(
+                                Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                            ),
                         );
                     }
                     let res = upd
@@ -571,6 +581,34 @@ impl AcquisitionService {
                 .await?;
             Ok(false)
         }
+    }
+
+    pub(super) async fn set_fatal_tracker_error_since(
+        &self,
+        td_id: i64,
+        fatal_tracker_error_since: Option<chrono::DateTime<Utc>>,
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().fixed_offset();
+        let val = fatal_tracker_error_since.map(|dt| dt.fixed_offset());
+        self.db
+            .write_tx_retry(|tx| {
+                Box::pin(async move {
+                    tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::FatalTrackerErrorSince,
+                            sea_orm::sea_query::Expr::value(val),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
     }
 
     pub(super) async fn set_stalled_since(

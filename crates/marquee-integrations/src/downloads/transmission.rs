@@ -302,6 +302,98 @@ pub async fn add_download(
     Ok(hash)
 }
 
+fn truncate_redacted(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_secrets_in_text(raw.trim());
+    redacted.chars().take(max_chars).collect()
+}
+
+fn extract_transmission_fatal_tracker_error(t: &Value) -> Option<String> {
+    let fallback_err = t
+        .get("errorString")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let err_code = t.get("error").and_then(Value::as_i64).unwrap_or(0);
+
+    if let Some(stats) = t.get("trackerStats").and_then(Value::as_array) {
+        let relevant: Vec<&Value> = stats
+            .iter()
+            .filter(|s| {
+                s.get("lastAnnounceSucceeded").is_some()
+                    || s.get("lastAnnounceResult").is_some()
+                    || s.get("hasAnnounced").is_some()
+            })
+            .collect();
+        if !relevant.is_empty() {
+            // Keep torrent alive if any tracker succeeded, is actively announcing, or hasn't announced yet.
+            let any_healthy_or_pending = relevant.iter().any(|s| {
+                s.get("announceState").and_then(Value::as_i64) == Some(3)
+                    || s.get("hasAnnounced").and_then(Value::as_bool) == Some(false)
+                    || s.get("lastAnnounceSucceeded").and_then(Value::as_bool) == Some(true)
+            });
+            if any_healthy_or_pending {
+                return None;
+            }
+            let mut first_fatal: Option<&str> = None;
+            for s in &relevant {
+                let msg = s
+                    .get("lastAnnounceResult")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .or(fallback_err);
+                match msg {
+                    Some(m) if crate::downloads::is_fatal_tracker_error(m) => {
+                        if first_fatal.is_none() {
+                            first_fatal = Some(m);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            return first_fatal.map(|m| truncate_redacted(m, 256));
+        }
+    }
+
+    if err_code == 2
+        && let Some(msg) = fallback_err
+        && crate::downloads::is_fatal_tracker_error(msg)
+    {
+        return Some(truncate_redacted(msg, 256));
+    }
+    None
+}
+
+pub async fn fetch_fatal_tracker_error(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    resilience: &HttpResilience,
+    external_id: &str,
+) -> Result<Option<String>> {
+    let hash = validate_torrent_hash(external_id, true, false)?;
+    let args = rpc_call_inner(
+        http,
+        factory,
+        conn,
+        Some(resilience),
+        "torrent-get",
+        json!({
+            "ids": [hash],
+            "fields": ["error", "errorString", "trackerStats"]
+        }),
+    )
+    .await?;
+    let Some(torrent) = args
+        .get("torrents")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(None);
+    };
+    Ok(extract_transmission_fatal_tracker_error(torrent))
+}
+
 pub async fn fetch_queue(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
@@ -355,11 +447,8 @@ pub async fn fetch_queue(
             let status_num = t.get("status").and_then(Value::as_i64).unwrap_or(0);
             let raw_pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
             let pct = if raw_pct.is_finite() { raw_pct } else { 0.0 };
-            let is_fatal_tracker = err_code == 2
-                && pct < 1.0
-                && err_str
-                    .as_deref()
-                    .is_some_and(crate::downloads::is_fatal_tracker_error);
+            let fatal_tracker = extract_transmission_fatal_tracker_error(&t);
+            let is_fatal_tracker = pct < 1.0 && fatal_tracker.is_some();
             let status = if err_code >= 3 || is_fatal_tracker {
                 "failed"
             } else {
@@ -451,6 +540,8 @@ pub async fn fetch_queue(
                 seeder_count,
                 remote_output_path: download_dir,
                 mapped_output_path: None,
+                output_path_is_shared_root: false,
+                fatal_tracker_error: fatal_tracker,
                 error_message: if status == "failed" {
                     if is_fatal_tracker {
                         err_str.map(|m| format!("Tracker error: {m}"))
@@ -744,5 +835,107 @@ mod tests {
         h.insert(RPC_VERSION_HEADER, "17".parse().unwrap());
         assert_eq!(parse_rpc_version_header(&h), Some((17, 0)));
         assert!(!is_modern_rpc_version((17, 0)));
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_populates_seed_time_and_multi_tracker_fatal_error_preserving_seeding() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transmission/rpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "success",
+                "arguments": {
+                    "torrents": [
+                        {
+                            "id": 21,
+                            "hashString": "1111111111111111111111111111111111111111",
+                            "name": "Trumped.All.Trackers.2026",
+                            "status": 6,
+                            "totalSize": 4000,
+                            "leftUntilDone": 0,
+                            "percentDone": 1.0,
+                            "rateDownload": 0,
+                            "secondsSeeding": 7200,
+                            "eta": -1,
+                            "trackerStats": [
+                                {
+                                    "hasAnnounced": true,
+                                    "lastAnnounceSucceeded": false,
+                                    "lastAnnounceResult": "Torrent has been trumped"
+                                },
+                                {
+                                    "hasAnnounced": true,
+                                    "lastAnnounceSucceeded": false,
+                                    "lastAnnounceResult": "Unregistered torrent"
+                                }
+                            ],
+                            "downloadDir": "/downloads",
+                            "error": 2,
+                            "errorString": "Torrent has been trumped",
+                            "labels": ["movies"]
+                        },
+                        {
+                            "id": 22,
+                            "hashString": "2222222222222222222222222222222222222222",
+                            "name": "Mixed.Trackers.Healthy.2026",
+                            "status": 6,
+                            "totalSize": 4000,
+                            "leftUntilDone": 0,
+                            "percentDone": 1.0,
+                            "rateDownload": 0,
+                            "secondsSeeding": 3600,
+                            "eta": -1,
+                            "trackerStats": [
+                                {
+                                    "hasAnnounced": true,
+                                    "lastAnnounceSucceeded": false,
+                                    "lastAnnounceResult": "Unregistered torrent"
+                                },
+                                {
+                                    "hasAnnounced": true,
+                                    "lastAnnounceSucceeded": true,
+                                    "lastAnnounceResult": "Success"
+                                }
+                            ],
+                            "downloadDir": "/downloads",
+                            "error": 2,
+                            "errorString": "Unregistered torrent",
+                            "labels": ["movies"]
+                        }
+                    ]
+                }
+            })))
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Transmission,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resilience = HttpResilience::new();
+
+        let items = fetch_queue(&http, &factory, &conn, &resilience, "1", "Transmission")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].status, "seeding");
+        assert_eq!(items[0].error_message, None);
+        assert_eq!(items[0].seed_time_secs, Some(7200));
+        assert_eq!(
+            items[0].fatal_tracker_error.as_deref(),
+            Some("Torrent has been trumped")
+        );
+        assert_eq!(items[1].status, "seeding");
+        assert_eq!(items[1].seed_time_secs, Some(3600));
+        assert_eq!(items[1].fatal_tracker_error, None);
     }
 }

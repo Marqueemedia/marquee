@@ -194,6 +194,8 @@ fn scan_dir_entry(
         seeder_count: None,
         remote_output_path: Some(resolved.to_string_lossy().to_string()),
         mapped_output_path: None,
+        output_path_is_shared_root: false,
+        fatal_tracker_error: None,
         error_message: None,
     })
 }

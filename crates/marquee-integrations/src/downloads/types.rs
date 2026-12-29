@@ -100,7 +100,13 @@ pub fn client_capabilities(client_type: DownloadClientType) -> ClientCapabilitie
                 | DownloadClientType::Deluge
                 | DownloadClientType::Rtorrent
         ),
-        supports_tracker_error: matches!(client_type, DownloadClientType::Qbittorrent),
+        supports_tracker_error: matches!(
+            client_type,
+            DownloadClientType::Qbittorrent
+                | DownloadClientType::Transmission
+                | DownloadClientType::Deluge
+                | DownloadClientType::Rtorrent
+        ),
         supports_lookup_missing_ids: matches!(
             client_type,
             DownloadClientType::Sabnzbd | DownloadClientType::Nzbget
@@ -189,8 +195,15 @@ pub fn is_fatal_tracker_error(message: &str) -> bool {
         "torrent banned",
         "banned torrent",
         "torrent trumped",
+        "torrent has been trumped",
+        "torrent is trumped",
+        "trumped by",
         "release trumped",
         "torrent nuked",
+        "torrent has been nuked",
+        "torrent is nuked",
+        "torrent does not exist",
+        "torrent doesn't exist",
         "duplicate torrent",
     ];
     FATAL_PATTERNS.iter().any(|p| lower.contains(p))
@@ -333,6 +346,14 @@ pub struct QueueItem {
     pub seeder_count: Option<i32>,
     pub remote_output_path: Option<String>,
     pub mapped_output_path: Option<String>,
+    /// True when the client reports a shared root directory (e.g. qBittorrent `NoSubfolder` or
+    /// `metaDL` where `content_path == save_path`) rather than an isolated torrent leaf path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_path_is_shared_root: bool,
+    /// Permanent fatal tracker rejection reported by all active trackers (e.g. unregistered,
+    /// deleted, or trumped), independent of `status` so completed/seeding items keep `seeding`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatal_tracker_error: Option<String>,
     pub error_message: Option<String>,
 }
 

@@ -16,7 +16,9 @@ use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
     EpisodeId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{DownloadClient, QueueItem, supports_relocate};
+use marquee_integrations::downloads::{
+    DownloadClient, QueueItem, RemotePathMappingRule, supports_relocate,
+};
 use marquee_integrations::http::redact_urls_in_text;
 
 use crate::acquisition::AcquisitionService;
@@ -165,6 +167,8 @@ impl AcquisitionService {
         client_row: &download_clients::Model,
         client_type: Option<DownloadClientType>,
         existing_adapter: Option<&dyn DownloadClient>,
+        client_live_items: &[QueueItem],
+        mappings: &[RemotePathMappingRule],
         ext_id: &str,
         live: &QueueItem,
         protocol: DownloadProtocol,
@@ -363,6 +367,8 @@ impl AcquisitionService {
                     existing_adapter,
                     ext_id,
                     live,
+                    client_live_items,
+                    mappings,
                     td_eps,
                     media_cfg,
                     auto_cfg,
@@ -391,6 +397,8 @@ impl AcquisitionService {
                         existing_adapter,
                         ext_id,
                         live,
+                        client_live_items,
+                        mappings,
                         td_eps,
                         media_cfg,
                         auto_cfg,
@@ -442,11 +450,28 @@ impl AcquisitionService {
                 .await?
             {
                 summary.failed += 1;
+                let delete_files = if protocol == DownloadProtocol::Torrent {
+                    !self
+                        .client_queue_shares_payload_path(
+                            client_row,
+                            client_type,
+                            &live.external_id,
+                            Some(&output_path),
+                            live.output_path_is_shared_root,
+                            client_live_items,
+                            existing_adapter,
+                            mappings,
+                        )
+                        .await
+                } else {
+                    true
+                };
                 self.try_remove_failed_from_client(
                     td.id,
                     client_row,
                     ext_id,
                     &live.external_id,
+                    delete_files,
                     media_cfg.read_only_mode,
                     existing_adapter,
                 )
@@ -591,11 +616,28 @@ impl AcquisitionService {
                     .await?
                 {
                     summary.failed += 1;
+                    let delete_files = if protocol == DownloadProtocol::Torrent {
+                        !self
+                            .client_queue_shares_payload_path(
+                                client_row,
+                                client_type,
+                                &live.external_id,
+                                Some(&output_path),
+                                live.output_path_is_shared_root,
+                                client_live_items,
+                                existing_adapter,
+                                mappings,
+                            )
+                            .await
+                    } else {
+                        true
+                    };
                     self.try_remove_failed_from_client(
                         td.id,
                         client_row,
                         ext_id,
                         &live.external_id,
+                        delete_files,
                         media_cfg.read_only_mode,
                         existing_adapter,
                     )
@@ -630,6 +672,8 @@ impl AcquisitionService {
                 client_row: Some(client_row),
                 live_item: Some(live),
                 existing_adapter,
+                client_live_items: Some(client_live_items),
+                mappings,
                 seeding_eps: td_eps,
                 indexer_opt,
                 output_path: &output_path,

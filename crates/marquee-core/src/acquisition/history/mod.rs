@@ -427,6 +427,7 @@ impl AcquisitionService {
             let has_warning = entry.tracked_download.as_ref().is_some_and(|t| {
                 matches!(t.state, marquee_domain::DownloadState::NeedsManualImport)
                     || t.stalled_since.is_some()
+                    || t.fatal_tracker_error_since.is_some()
             }) || entry
                 .item
                 .error_message
@@ -640,13 +641,85 @@ impl AcquisitionService {
                 .one(self.db.read().conn())
                 .await
             {
+                let client_type = client_row
+                    .client_type
+                    .parse::<marquee_domain::DownloadClientType>()
+                    .ok();
+                let is_local_fs = client_type.is_some_and(|ct| {
+                    marquee_integrations::downloads::client_capabilities(ct).uses_local_filesystem
+                });
+                let adapter_opt = (!read_only_mode && client_row.remove_failed)
+                    .then(|| self.build_client_adapter(&client_row).ok())
+                    .flatten();
+                let delete_files = if !read_only_mode
+                    && client_row.remove_failed
+                    && client_row.protocol == "torrent"
+                    && !is_local_fs
+                {
+                    if let Some(ref adapter) = adapter_opt {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            adapter.list_queue(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(mut items)) => {
+                                let mappings =
+                                    self.load_remote_path_rules().await.unwrap_or_default();
+                                let cid_str = client_row.id.to_string();
+                                for it in &mut items {
+                                    super::cdh::apply_mapped_path(
+                                        &client_row.base_url,
+                                        &cid_str,
+                                        it,
+                                        &mappings,
+                                    );
+                                }
+                                let live_item = items.iter().find(|i| {
+                                    super::cdh::external_ids_match(
+                                        client_type,
+                                        &i.external_id,
+                                        ext,
+                                    )
+                                });
+                                let out_path = live_item
+                                    .and_then(|i| {
+                                        i.mapped_output_path
+                                            .as_deref()
+                                            .or(i.remote_output_path.as_deref())
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(std::path::Path::new);
+                                !self
+                                    .client_queue_shares_payload_path(
+                                        &client_row,
+                                        client_type,
+                                        ext,
+                                        out_path,
+                                        live_item.is_some_and(|i| i.output_path_is_shared_root),
+                                        &items,
+                                        Some(adapter.as_ref()),
+                                        &mappings,
+                                    )
+                                    .await
+                            }
+                            Ok(Err(_)) | Err(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
                 self.try_remove_failed_from_client(
                     id.as_i64(),
                     &client_row,
                     ext,
                     ext,
+                    delete_files,
                     read_only_mode,
-                    None,
+                    adapter_opt.as_deref(),
                 )
                 .await;
             }

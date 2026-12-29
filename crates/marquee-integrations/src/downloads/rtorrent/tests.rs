@@ -167,3 +167,81 @@ async fn fetch_queue_populates_seed_time_secs_and_uses_is_multi_file() {
     let seed_secs = items[0].seed_time_secs.expect("seed_time_secs populated");
     assert!((3595..=3610).contains(&seed_secs), "got {seed_secs}");
 }
+
+#[tokio::test]
+async fn rtorrent_seeding_surfaces_fatal_tracker_error_without_marking_failed() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let queue_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><array><data>
+  <value><array><data>
+    <value><string>BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</string></value>
+    <value><string>Trumped.rTorrent.2026</string></value>
+    <value><string>movies</string></value>
+    <value><i8>1000</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>500</i8></value>
+    <value><i8>1</i8></value>
+    <value><i8>1</i8></value>
+    <value><string>/downloads</string></value>
+    <value><string>/downloads/Trumped.rTorrent.2026</string></value>
+    <value><string>Tracker: [Torrent has been trumped]</string></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>1</i8></value>
+  </data></array></value>
+</data></array></value></param></params></methodResponse>"#;
+    let msg_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><string>Tracker: [Torrent has been trumped]</string></value></param></params></methodResponse>"#;
+
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("d.multicall2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(queue_xml))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("d.message"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(msg_xml))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Rtorrent,
+        base_url: format!("{}/RPC2", srv.uri()),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resilience = HttpResilience::new();
+    let items = fetch_queue(&http, &conn, &resilience, "1", "rTorrent")
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, "seeding");
+    assert_eq!(items[0].error_message, None);
+    assert_eq!(
+        items[0].fatal_tracker_error.as_deref(),
+        Some("Tracker: [Torrent has been trumped]")
+    );
+    assert_eq!(
+        fetch_fatal_tracker_error(
+            &http,
+            &conn,
+            &resilience,
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("Tracker: [Torrent has been trumped]")
+    );
+}

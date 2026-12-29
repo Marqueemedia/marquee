@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0"
+    "version": "2.1.0-rc.1"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -27674,6 +27674,10 @@
               "null"
             ]
           },
+          "dead_tracker_grace_mins": {
+            "type": "integer",
+            "format": "int32"
+          },
           "default_seed_ratio_limit": {
             "type": [
               "number",
@@ -27724,6 +27728,9 @@
           },
           "protocol_preference": {
             "type": "string"
+          },
+          "reap_dead_tracker_seeds": {
+            "type": "boolean"
           },
           "rss_sync_interval_minutes": {
             "type": "integer",
@@ -39999,6 +40006,13 @@
           "external_id": {
             "type": "string"
           },
+          "fatal_tracker_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Permanent fatal tracker rejection reported by all active trackers (e.g. unregistered,\ndeleted, or trumped), independent of `status` so completed/seeding items keep `seeding`."
+          },
           "is_metadata_stalled": {
             "type": "boolean"
           },
@@ -40017,6 +40031,10 @@
               "string",
               "null"
             ]
+          },
+          "output_path_is_shared_root": {
+            "type": "boolean",
+            "description": "True when the client reports a shared root directory (e.g. qBittorrent `NoSubfolder` or\n`metaDL` where `content_path == save_path`) rather than an isolated torrent leaf path."
           },
           "progress_pct": {
             "type": "number",
@@ -44176,6 +44194,13 @@
           "fallback_triggered": {
             "type": "boolean"
           },
+          "fatal_tracker_error_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
           "files_checked": {
             "type": "boolean"
           },
@@ -44905,6 +44930,10 @@
               "null"
             ]
           },
+          "dead_tracker_grace_mins": {
+            "type": "integer",
+            "format": "int32"
+          },
           "default_seed_ratio_limit": {
             "type": [
               "number",
@@ -44952,6 +44981,9 @@
           },
           "protocol_preference": {
             "type": "string"
+          },
+          "reap_dead_tracker_seeds": {
+            "type": "boolean"
           },
           "rss_sync_interval_minutes": {
             "type": "integer",

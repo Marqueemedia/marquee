@@ -113,7 +113,7 @@ impl AcquisitionService {
             None => None,
         };
 
-        let (safe_file_path, live_item) = self
+        let (safe_file_path, live_item, client_live_items, mappings) = self
             .resolve_manual_import_path(&td, client_row.as_ref(), &file_path)
             .await?;
 
@@ -416,6 +416,8 @@ impl AcquisitionService {
                             client_row: client_row.as_ref(),
                             live_item: live_item.as_ref(),
                             existing_adapter: None,
+                            client_live_items: client_live_items.as_deref(),
+                            mappings: &mappings,
                             seeding_eps,
                             indexer_opt: indexer_opt.as_ref(),
                             output_path: &finalize_output_path,
@@ -457,9 +459,18 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         client_row: Option<&download_clients::Model>,
         file_path: &Path,
-    ) -> Result<(PathBuf, Option<QueueItem>), CoreError> {
+    ) -> Result<
+        (
+            PathBuf,
+            Option<QueueItem>,
+            Option<Vec<QueueItem>>,
+            Vec<marquee_integrations::downloads::RemotePathMappingRule>,
+        ),
+        CoreError,
+    > {
         let mut allowed_roots: Vec<PathBuf> = Vec::new();
         let mut matched_live_item: Option<QueueItem> = None;
+        let mut mapped_queue_items: Option<Vec<QueueItem>> = None;
         let mappings = self.load_remote_path_rules().await?;
         if let Some(c) = client_row {
             let cid_str = c.id.to_string();
@@ -495,7 +506,12 @@ impl AcquisitionService {
                 let ext_trimmed = ext_id.trim().to_string();
                 let queue_items =
                     match tokio::time::timeout(CLIENT_LOOKUP_TIMEOUT, adapter.list_queue()).await {
-                        Ok(Ok(items)) => Some(items),
+                        Ok(Ok(mut items)) => {
+                            for it in &mut items {
+                                apply_mapped_path(&c.base_url, &cid_str, it, &mappings);
+                            }
+                            Some(items)
+                        }
                         Ok(Err(_)) | Err(_) => None,
                     };
                 let found_live = queue_items.as_ref().and_then(|items| {
@@ -506,6 +522,7 @@ impl AcquisitionService {
                         })
                         .cloned()
                 });
+                mapped_queue_items = queue_items.clone();
                 let found_live = match found_live {
                     Some(item) => Some(item),
                     None => tokio::time::timeout(
@@ -623,6 +640,6 @@ impl AcquisitionService {
             CoreError::Internal(anyhow::anyhow!("Manual import path check panicked: {e}"))
         })??;
 
-        Ok((safe_file_path, matched_live_item))
+        Ok((safe_file_path, matched_live_item, mapped_queue_items, mappings))
     }
 }

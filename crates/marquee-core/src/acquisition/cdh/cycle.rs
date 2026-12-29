@@ -6,6 +6,7 @@
 //! Invariant: never holds DB write transactions across download-client HTTP calls or file I/O.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, indexers, tracked_downloads};
@@ -13,7 +14,7 @@ use marquee_domain::hygiene::CompiledHygienePolicy;
 use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
 };
-use marquee_integrations::downloads::supports_relocate;
+use marquee_integrations::downloads::{QueueItem, client_capabilities, supports_relocate};
 use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
@@ -101,6 +102,13 @@ impl AcquisitionService {
         let polled = self
             .poll_enabled_download_clients(&clients, &active_rows, &mappings, &cancel, &mut summary)
             .await?;
+        let mut live_items_by_client: HashMap<i64, Vec<QueueItem>> = HashMap::new();
+        for ((cid, _), item) in &polled.live_items {
+            live_items_by_client
+                .entry(*cid)
+                .or_default()
+                .push(item.clone());
+        }
         let usenet_clients_with_active_speed: HashSet<i64> = polled
             .live_items
             .iter()
@@ -159,6 +167,10 @@ impl AcquisitionService {
 
             let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
             let adapter_opt = polled.adapters_by_client.get(&td_client_id).map(|b| b.as_ref());
+            let client_live_items = live_items_by_client
+                .get(&td_client_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             let Some(live) = find_live_item(&polled.live_items, td_client_id, &ext_id, client_type)
             else {
@@ -255,11 +267,35 @@ impl AcquisitionService {
                 {
                     any_changed = true;
                     summary.failed += 1;
+                    let delete_files = if protocol == DownloadProtocol::Torrent {
+                        let out_path = live
+                            .mapped_output_path
+                            .as_deref()
+                            .or(live.remote_output_path.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(Path::new);
+                        !self
+                            .client_queue_shares_payload_path(
+                                client_row,
+                                client_type,
+                                &live.external_id,
+                                out_path,
+                                live.output_path_is_shared_root,
+                                client_live_items,
+                                adapter_opt,
+                                &mappings,
+                            )
+                            .await
+                    } else {
+                        true
+                    };
                     self.try_remove_failed_from_client(
                         td.id,
                         client_row,
                         &ext_id,
                         &live.external_id,
+                        delete_files,
                         media_cfg.read_only_mode,
                         adapter_opt,
                     )
@@ -282,6 +318,15 @@ impl AcquisitionService {
                         adapter_opt,
                         &ext_id,
                         &live.external_id,
+                        live.mapped_output_path
+                            .as_deref()
+                            .or(live.remote_output_path.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(Path::new),
+                        live.output_path_is_shared_root,
+                        client_live_items,
+                        &mappings,
                         media_cfg.read_only_mode,
                         auto_cfg.auto_blocklist_on_failure,
                         &compiled_hygiene,
@@ -296,8 +341,15 @@ impl AcquisitionService {
                 continue;
             }
 
-            // ImportedSeeding -> completed when seeding goal is met
+            // ImportedSeeding -> completed when seeding goal is met or dead-tracker grace elapses
             if cur_state == DownloadState::ImportedSeeding {
+                let out_path_opt = live
+                    .mapped_output_path
+                    .as_deref()
+                    .or(live.remote_output_path.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
                 if is_seeding_finished(live, &td.release_title, td_eps, &auto_cfg, indexer_opt) {
                     if client_row.remove_completed && media_cfg.read_only_mode {
                         tracing::warn!(
@@ -325,7 +377,30 @@ impl AcquisitionService {
                                 "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
                             );
                         } else if let Some(adapter) = adapter_opt {
-                            if let Err(err) = adapter.remove(&live.external_id, true).await {
+                            let shares_payload = self
+                                .client_queue_shares_payload_path(
+                                    client_row,
+                                    client_type,
+                                    &live.external_id,
+                                    out_path_opt,
+                                    live.output_path_is_shared_root,
+                                    client_live_items,
+                                    Some(adapter),
+                                    &mappings,
+                                )
+                                .await;
+                            let delete_files = !shares_payload;
+                            if shares_payload {
+                                tracing::info!(
+                                    tracked_download_id = td.id,
+                                    client_id = client_row.id,
+                                    client_name = %client_row.name,
+                                    external_id = %live.external_id,
+                                    "CDH removing finished seeding torrent with delete_files=false to preserve shared cross-seed sibling payload"
+                                );
+                            }
+                            if let Err(err) = adapter.remove(&live.external_id, delete_files).await
+                            {
                                 tracing::warn!(
                                     tracked_download_id = td.id,
                                     client_name = %client_row.name,
@@ -334,21 +409,14 @@ impl AcquisitionService {
                                 );
                                 continue;
                             }
-                            if client_type.is_some_and(|ct| {
-                                !marquee_integrations::downloads::client_capabilities(ct)
-                                    .remove_deletes_completed_files
-                            }) && let Some(out_raw) = live
-                                .mapped_output_path
-                                .as_deref()
-                                .or(live.remote_output_path.as_deref())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
+                            if delete_files
+                                && client_type.is_some_and(|ct| {
+                                    !client_capabilities(ct).remove_deletes_completed_files
+                                })
+                                && let Some(out_path) = out_path_opt
                             {
-                                self.cleanup_completed_files_best_effort(
-                                    td.id,
-                                    std::path::Path::new(out_raw),
-                                )
-                                .await;
+                                self.cleanup_completed_files_best_effort(td.id, out_path)
+                                    .await;
                             }
                         }
                     }
@@ -366,6 +434,130 @@ impl AcquisitionService {
                         any_changed = true;
                         summary.seeding_completed += 1;
                     }
+                    continue;
+                }
+
+                // Path B: Dead-tracker reaper for unregistered / trumped ImportedSeeding torrents.
+                let reaper_active = protocol == DownloadProtocol::Torrent
+                    && auto_cfg.reap_dead_tracker_seeds
+                    && auto_cfg.dead_tracker_grace_mins >= 5
+                    && client_row.remove_completed
+                    && client_type.is_some_and(|ct| client_capabilities(ct).supports_tracker_error);
+                if !reaper_active {
+                    if td.fatal_tracker_error_since.is_some() {
+                        let _ = self.set_fatal_tracker_error_since(td.id, None).await;
+                    }
+                    continue;
+                }
+
+                let tracker_res = if live.fatal_tracker_error.is_some() {
+                    Ok(live.fatal_tracker_error.clone())
+                } else if client_type == Some(DownloadClientType::Qbittorrent)
+                    && let Some(adapter) = adapter_opt
+                {
+                    adapter.tracker_error(&live.external_id).await
+                } else {
+                    Ok(None)
+                };
+
+                let tracker_err = match tracker_res {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => {
+                        if td.fatal_tracker_error_since.is_some() {
+                            let _ = self.set_fatal_tracker_error_since(td.id, None).await;
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            tracked_download_id = td.id,
+                            client_name = %client_row.name,
+                            error = %redact_secrets_in_text(&err.to_string()),
+                            "CDH dead-tracker check failed transiently; preserving existing grace timer"
+                        );
+                        continue;
+                    }
+                };
+
+                let now_utc = Utc::now();
+                let Some(since) = td.fatal_tracker_error_since else {
+                    let _ = self
+                        .set_fatal_tracker_error_since(td.id, Some(now_utc))
+                        .await;
+                    continue;
+                };
+                let grace_secs = i64::from(auto_cfg.dead_tracker_grace_mins).saturating_mul(60);
+                if (now_utc - since.with_timezone(&Utc)).num_seconds() < grace_secs {
+                    continue;
+                }
+                if media_cfg.read_only_mode {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        client_name = %client_row.name,
+                        "CDH skipping dead-tracker reaping because Read-Only Safe Mode is active"
+                    );
+                    continue;
+                }
+                if !self
+                    .has_non_terminal_sibling_for_external_id(
+                        td.id,
+                        client_row.id,
+                        client_type,
+                        &ext_id,
+                    )
+                    .await?
+                    && let Some(adapter) = adapter_opt
+                {
+                    let shares_payload = self
+                        .client_queue_shares_payload_path(
+                            client_row,
+                            client_type,
+                            &live.external_id,
+                            out_path_opt,
+                            live.output_path_is_shared_root,
+                            client_live_items,
+                            Some(adapter),
+                            &mappings,
+                        )
+                        .await;
+                    let delete_files = !shares_payload;
+                    if shares_payload {
+                        tracing::info!(
+                            tracked_download_id = td.id,
+                            client_id = client_row.id,
+                            client_name = %client_row.name,
+                            external_id = %live.external_id,
+                            "CDH reaping dead-tracker torrent with delete_files=false to preserve shared cross-seed sibling payload"
+                        );
+                    }
+                    if let Err(err) = adapter.remove(&live.external_id, delete_files).await {
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            client_name = %client_row.name,
+                            error = %redact_secrets_in_text(&err.to_string()),
+                            "CDH failed to reap dead-tracker torrent; will retry next cycle"
+                        );
+                        continue;
+                    }
+                    if delete_files
+                        && client_type.is_some_and(|ct| {
+                            !client_capabilities(ct).remove_deletes_completed_files
+                        })
+                        && let Some(out_path) = out_path_opt
+                    {
+                        self.cleanup_completed_files_best_effort(td.id, out_path)
+                            .await;
+                    }
+                }
+                let safe_err = redact_secrets_in_text(&tracker_err);
+                let msg = format!("Removed: unregistered/trumped on tracker ({safe_err})");
+                if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
+                    && self
+                        .transition_simple(td.id, cur_state, next_state, Some(&msg), None)
+                        .await?
+                {
+                    any_changed = true;
+                    summary.seeding_completed += 1;
                 }
                 continue;
             }
@@ -498,11 +690,33 @@ impl AcquisitionService {
                     {
                         any_changed = true;
                         summary.failed += 1;
+                        let delete_files = {
+                            let out_path = live
+                                .mapped_output_path
+                                .as_deref()
+                                .or(live.remote_output_path.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(Path::new);
+                            !self
+                                .client_queue_shares_payload_path(
+                                    client_row,
+                                    client_type,
+                                    &live.external_id,
+                                    out_path,
+                                    live.output_path_is_shared_root,
+                                    client_live_items,
+                                    Some(adapter),
+                                    &mappings,
+                                )
+                                .await
+                        };
                         self.try_remove_failed_from_client(
                             td.id,
                             client_row,
                             &ext_id,
                             &live.external_id,
+                            delete_files,
                             media_cfg.read_only_mode,
                             Some(adapter),
                         )
@@ -584,11 +798,35 @@ impl AcquisitionService {
                                 {
                                     any_changed = true;
                                     summary.failed += 1;
+                                    let delete_files = if protocol == DownloadProtocol::Torrent {
+                                        let out_path = live
+                                            .mapped_output_path
+                                            .as_deref()
+                                            .or(live.remote_output_path.as_deref())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(Path::new);
+                                        !self
+                                            .client_queue_shares_payload_path(
+                                                client_row,
+                                                client_type,
+                                                &live.external_id,
+                                                out_path,
+                                                live.output_path_is_shared_root,
+                                                client_live_items,
+                                                adapter_opt,
+                                                &mappings,
+                                            )
+                                            .await
+                                    } else {
+                                        true
+                                    };
                                     self.try_remove_failed_from_client(
                                         td.id,
                                         client_row,
                                         &ext_id,
                                         &live.external_id,
+                                        delete_files,
                                         media_cfg.read_only_mode,
                                         adapter_opt,
                                     )
@@ -628,6 +866,8 @@ impl AcquisitionService {
                     client_row,
                     client_type,
                     adapter_opt,
+                    client_live_items,
+                    &mappings,
                     &ext_id,
                     live,
                     protocol,

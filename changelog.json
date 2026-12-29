@@ -1,5 +1,21 @@
 [
   {
+    "version": "2.1.0-rc.1",
+    "date": "2026-12-29",
+    "title": "Seeding Reaper, Cross-Seed Payload Safety & Storage Hygiene",
+    "new": [
+      "Added cross-client dead-tracker reaping for ImportedSeeding torrents across qBittorrent, Transmission, Deluge, and rTorrent with configurable grace period (dead_tracker_grace_mins)"
+    ],
+    "improved": [
+      "Protected untracked cross-seed sibling torrents by comparing leaf payload paths (and file lists on shared NoSubfolder roots) before removing torrent data, passing delete_files = false and skipping local cleanup when shared",
+      "Extended fatal tracker error detection to Transmission, Deluge, and rTorrent alongside qBittorrent while keeping multi-tracker torrents alive whenever any active tracker is healthy",
+      "Added dead-tracker reaper controls and grace-period validation under Settings → Downloads → Download Handling"
+    ],
+    "fixed": [
+      "Expanded fatal tracker rejection patterns to catch 'torrent has been trumped', 'torrent has been nuked', and 'torrent does not exist' messages"
+    ]
+  },
+  {
     "version": "2.0.0",
     "date": "2026-12-29",
     "title": "Marquee v2.0.0 General Availability",

@@ -3,7 +3,7 @@
 //! Owns CDH shared helpers (`external_ids_match`, `apply_mapped_path`, seeding-completion checks,
 //! `resolve_relocate_target_for_tracked`), `QueueEntryView`, `CdhCycleSummary`, job constants, and
 //! submodule wiring (`cycle`, `discovery`, `finalize`, `hygiene`, `import_exec`, `jobs`,
-//! `manual_import`, `path_scan`, `polling`, `queue`, `transitions`). Does *not* own poll-cycle
+//! `manual_import`, `path_scan`, `payload_safety`, `polling`, `queue`, `transitions`). Does *not* own poll-cycle
 //! control flow (`cycle`), manual import (`manual_import`), or queue mutations (`queue`).
 //! Invariant: delegates client-specific external-ID matching to `marquee-integrations::downloads`.
 
@@ -17,6 +17,7 @@ mod import_exec;
 mod jobs;
 mod manual_import;
 mod path_scan;
+mod payload_safety;
 mod polling;
 mod queue;
 #[cfg(test)]
@@ -84,7 +85,7 @@ pub struct CdhCycleSummary {
     pub fallback_searches: Vec<CdhFallbackSearchSpec>,
 }
 
-pub(super) fn external_ids_match(
+pub(in crate::acquisition) fn external_ids_match(
     client_type: Option<DownloadClientType>,
     client_ext_id: &str,
     tracked_ext_id: &str,
@@ -94,7 +95,7 @@ pub(super) fn external_ids_match(
     client_external_ids_match(effective_type, client_ext_id, tracked_ext_id)
 }
 
-pub(super) fn apply_mapped_path(
+pub(in crate::acquisition) fn apply_mapped_path(
     base_url: &str,
     client_id: &str,
     item: &mut QueueItem,

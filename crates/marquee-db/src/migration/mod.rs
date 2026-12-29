@@ -33,6 +33,7 @@ mod m20270101_000030_indexers_base_url_text;
 mod m20270101_000031_media_artwork_evicted_state;
 mod m20270102_000032_pipeline_and_metadata_parity;
 mod m20270102_000033_library_daily_quality_profile;
+mod m20270103_000034_tracked_downloads_dead_tracker;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -74,6 +75,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000031_media_artwork_evicted_state::Migration),
             Box::new(m20270102_000032_pipeline_and_metadata_parity::Migration),
             Box::new(m20270102_000033_library_daily_quality_profile::Migration),
+            Box::new(m20270103_000034_tracked_downloads_dead_tracker::Migration),
         ]
     }
 }

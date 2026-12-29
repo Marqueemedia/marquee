@@ -204,6 +204,8 @@ impl AcquisitionService {
                     seeder_count: None,
                     remote_output_path: None,
                     mapped_output_path: None,
+                    output_path_is_shared_root: false,
+                    fatal_tracker_error: None,
                     error_message: td.status_message,
                 },
                 tracked_download: Some(view),

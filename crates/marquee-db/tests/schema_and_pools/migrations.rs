@@ -2883,6 +2883,127 @@ async fn m0033_library_daily_quality_profile_down_up_preserves_tables() {
     }
 }
 
+#[tokio::test]
+async fn migration_000034_down_up_preserves_tracked_downloads_and_children() {
+    use marquee_db::entities::{
+        active_download_claims, download_clients, episodes, seasons, tracked_download_episodes,
+        tracked_downloads,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0034_test.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    let td_id = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let dc = download_clients::ActiveModel {
+                    name: Set("qBit m0034".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    remove_completed: Set(true),
+                    remove_failed: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Dead Tracker Show".to_string()),
+                    sort_title: Set("dead tracker show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep = episodes::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    title: Set(Some("Pilot".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Dead.Tracker.Show.S01E01.1080p".to_string()),
+                    media_item_id: Set(Some(item.id)),
+                    state: Set("imported_seeding".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    fatal_tracker_error_since: Set(Some(now)),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                tracked_download_episodes::ActiveModel {
+                    tracked_download_id: Set(td.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                active_download_claims::ActiveModel {
+                    claim_key: Set(format!("item:{}:ep:{}", item.id, ep.id)),
+                    tracked_download_id: Set(td.id),
+                    created_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(td.id)
+            })
+        })
+        .await
+        .expect("seed m0034 FK rows");
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("download_clients", 1),
+            ("seasons", 1),
+            ("episodes", 1),
+            ("tracked_downloads", 1),
+            ("tracked_download_episodes", 1),
+            ("active_download_claims", 1),
+        ],
+    )
+    .await;
+
+    let reopened = DbPools::connect_and_migrate(&url).await.unwrap();
+    let td_after = tracked_downloads::Entity::find_by_id(td_id)
+        .one(reopened.read().conn())
+        .await
+        .unwrap()
+        .expect("tracked_downloads row preserved across m0034 down/up");
+    assert_eq!(td_after.state, "imported_seeding");
+    assert_eq!(td_after.fatal_tracker_error_since, None);
+    reopened.close_gracefully().await;
+}
+
 
 
 

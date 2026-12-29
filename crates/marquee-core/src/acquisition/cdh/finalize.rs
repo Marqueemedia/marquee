@@ -14,7 +14,9 @@ use std::path::Path;
 use chrono::Utc;
 use marquee_db::entities::{download_clients, indexers, remote_path_mappings, root_folders, tracked_downloads};
 use marquee_domain::{DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState, EpisodeId};
-use marquee_integrations::downloads::{DownloadClient, QueueItem, client_capabilities};
+use marquee_integrations::downloads::{
+    DownloadClient, QueueItem, RemotePathMappingRule, client_capabilities,
+};
 use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::EntityTrait;
 
@@ -31,6 +33,8 @@ pub(super) struct FinalizeImportedRequest<'a> {
     pub(super) client_row: Option<&'a download_clients::Model>,
     pub(super) live_item: Option<&'a QueueItem>,
     pub(super) existing_adapter: Option<&'a dyn DownloadClient>,
+    pub(super) client_live_items: Option<&'a [QueueItem]>,
+    pub(super) mappings: &'a [RemotePathMappingRule],
     pub(super) seeding_eps: &'a [EpisodeId],
     pub(super) indexer_opt: Option<&'a indexers::Model>,
     pub(super) output_path: &'a Path,
@@ -41,7 +45,7 @@ pub(super) struct FinalizeImportedRequest<'a> {
     pub(super) status_prefix: &'a str,
 }
 
-fn is_equal_or_ancestor_norm(candidate: &Path, target: &Path) -> bool {
+pub(super) fn is_equal_or_ancestor_norm(candidate: &Path, target: &Path) -> bool {
     let c_s = candidate.to_string_lossy().replace('\\', "/");
     let t_s = target.to_string_lossy().replace('\\', "/");
     let c_trim = c_s.trim_end_matches('/');
@@ -348,11 +352,55 @@ impl AcquisitionService {
             return Ok(true);
         }
 
+        let (shares_payload, delete_files) =
+            if protocol == DownloadProtocol::Torrent && !is_local_fs {
+                match req.client_live_items {
+                    Some(items) => {
+                        let shared = self
+                            .client_queue_shares_payload_path(
+                                client_row,
+                                client_type,
+                                ext_id,
+                                Some(req.output_path),
+                                req.live_item.is_some_and(|i| i.output_path_is_shared_root),
+                                items,
+                                req.existing_adapter,
+                                req.mappings,
+                            )
+                            .await;
+                        (shared, !shared)
+                    }
+                    None => (false, false),
+                }
+            } else {
+                (false, true)
+            };
+        if shares_payload {
+            tracing::info!(
+                tracked_download_id = req.td.id,
+                client_id = client_row.id,
+                client_name = %client_row.name,
+                external_id = %ext_id,
+                "CDH removing torrent entry with delete_files=false to preserve shared cross-seed sibling payload"
+            );
+        } else if protocol == DownloadProtocol::Torrent
+            && !is_local_fs
+            && req.client_live_items.is_none()
+        {
+            tracing::info!(
+                tracked_download_id = req.td.id,
+                client_id = client_row.id,
+                client_name = %client_row.name,
+                external_id = %ext_id,
+                "CDH removing torrent entry with delete_files=false because live client queue snapshot is unavailable"
+            );
+        }
+
         let rem_res = if let Some(adapter) = req.existing_adapter {
-            adapter.remove(ext_id, true).await
+            adapter.remove(ext_id, delete_files).await
         } else {
             match self.build_client_adapter(client_row) {
-                Ok(adapter) => adapter.remove(ext_id, true).await,
+                Ok(adapter) => adapter.remove(ext_id, delete_files).await,
                 Err(err) => Err(anyhow::anyhow!("{err}")),
             }
         };
@@ -375,7 +423,8 @@ impl AcquisitionService {
                     .await;
             }
         } else {
-            if req.allow_local_cleanup
+            if delete_files
+                && req.allow_local_cleanup
                 && !req.read_only_mode
                 && !req.any_already_in_place
                 && client_type.is_some_and(|ct| !client_capabilities(ct).remove_deletes_completed_files)

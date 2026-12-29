@@ -10,8 +10,10 @@ use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, tracked_downloads};
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::{ActivityEventType, DownloadEvent, DownloadState, EpisodeId};
-use marquee_integrations::downloads::{DownloadClient, QueueItem};
+use marquee_domain::{
+    ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId,
+};
+use marquee_integrations::downloads::{DownloadClient, QueueItem, RemotePathMappingRule};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::acquisition::AcquisitionService;
@@ -154,6 +156,10 @@ impl AcquisitionService {
         existing_adapter: Option<&dyn DownloadClient>,
         ext_id: &str,
         live_ext_id: &str,
+        target_path: Option<&std::path::Path>,
+        target_is_shared_root: bool,
+        client_live_items: &[QueueItem],
+        mappings: &[RemotePathMappingRule],
         read_only_mode: bool,
         auto_blocklist_on_failure: bool,
         compiled_hygiene: &CompiledHygienePolicy,
@@ -214,11 +220,25 @@ impl AcquisitionService {
             {
                 *any_changed = true;
                 summary.failed += 1;
+                let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
+                let delete_files = !self
+                    .client_queue_shares_payload_path(
+                        client_row,
+                        client_type,
+                        live_ext_id,
+                        target_path,
+                        target_is_shared_root,
+                        client_live_items,
+                        Some(adapter),
+                        mappings,
+                    )
+                    .await;
                 self.try_remove_failed_from_client(
                     td.id,
                     client_row,
                     ext_id,
                     live_ext_id,
+                    delete_files,
                     read_only_mode,
                     Some(adapter),
                 )
@@ -258,6 +278,8 @@ impl AcquisitionService {
         existing_adapter: Option<&dyn DownloadClient>,
         ext_id: &str,
         live: &QueueItem,
+        client_live_items: &[QueueItem],
+        mappings: &[RemotePathMappingRule],
         td_eps: &[EpisodeId],
         media_cfg: &MediaManagementConfig,
         auto_cfg: &AutomationSettings,
@@ -331,11 +353,40 @@ impl AcquisitionService {
                 .await?;
             if transitioned {
                 summary.failed += 1;
+                let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
+                let protocol = td
+                    .protocol
+                    .parse::<marquee_domain::DownloadProtocol>()
+                    .unwrap_or(marquee_domain::DownloadProtocol::Torrent);
+                let delete_files = if protocol == marquee_domain::DownloadProtocol::Torrent {
+                    let out_path = live
+                        .mapped_output_path
+                        .as_deref()
+                        .or(live.remote_output_path.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::Path::new);
+                    !self
+                        .client_queue_shares_payload_path(
+                            client_row,
+                            client_type,
+                            &live.external_id,
+                            out_path,
+                            live.output_path_is_shared_root,
+                            client_live_items,
+                            existing_adapter,
+                            mappings,
+                        )
+                        .await
+                } else {
+                    true
+                };
                 self.try_remove_failed_from_client(
                     td.id,
                     client_row,
                     ext_id,
                     &live.external_id,
+                    delete_files,
                     media_cfg.read_only_mode,
                     existing_adapter,
                 )

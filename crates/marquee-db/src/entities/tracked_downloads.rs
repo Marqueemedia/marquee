@@ -24,6 +24,7 @@ pub struct Model {
     pub fallback_triggered: bool,
     pub files_checked: bool,
     pub stalled_since: Option<DateTimeWithTimeZone>,
+    pub fatal_tracker_error_since: Option<DateTimeWithTimeZone>,
     pub grabbed_at: DateTimeWithTimeZone,
     pub imported_at: Option<DateTimeWithTimeZone>,
     pub updated_at: DateTimeWithTimeZone,

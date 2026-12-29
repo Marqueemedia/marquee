@@ -320,6 +320,8 @@ fn parse_nzbget_history_entry(
         seeder_count: None,
         remote_output_path,
         mapped_output_path: None,
+        output_path_is_shared_root: false,
+        fatal_tracker_error: None,
         error_message,
     };
     Some((h.nzb_id, item))
@@ -474,6 +476,8 @@ pub async fn fetch_queue(
             seeder_count: None,
             remote_output_path: (!g.dest_dir.is_empty()).then_some(g.dest_dir),
             mapped_output_path: None,
+            output_path_is_shared_root: false,
+            fatal_tracker_error: None,
             error_message: None,
         });
     }

@@ -104,6 +104,8 @@ fn sample_torrent_item(
         seeder_count: Some(5),
         remote_output_path: Some("/downloads/Movie.2025.2160p".to_string()),
         mapped_output_path: None,
+        output_path_is_shared_root: false,
+        fatal_tracker_error: None,
         error_message: None,
     }
 }

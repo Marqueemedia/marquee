@@ -94,6 +94,8 @@ const handling = reactive<DownloadHandlingForm>({
   max_concurrent_downloads: 0,
   default_seed_ratio_limit: null,
   default_seed_time_limit_mins: null,
+  reap_dead_tracker_seeds: true,
+  dead_tracker_grace_mins: 30,
   auto_blocklist_on_failure: true,
   stalled_cleanup_enabled: false,
   max_stalled_mins: 180,
@@ -142,6 +144,8 @@ async function loadAll(): Promise<void> {
       handling.max_concurrent_downloads = auto.max_concurrent_downloads;
       handling.default_seed_ratio_limit = auto.default_seed_ratio_limit ?? null;
       handling.default_seed_time_limit_mins = auto.default_seed_time_limit_mins ?? null;
+      handling.reap_dead_tracker_seeds = auto.reap_dead_tracker_seeds ?? true;
+      handling.dead_tracker_grace_mins = auto.dead_tracker_grace_mins ?? 30;
       handling.auto_blocklist_on_failure = auto.auto_blocklist_on_failure;
       handling.stalled_cleanup_enabled = auto.stalled_cleanup_enabled ?? false;
       handling.max_stalled_mins = auto.max_stalled_mins ?? 180;
@@ -281,6 +285,11 @@ async function saveHandling(): Promise<void> {
           ? Math.trunc(Number(handling.default_seed_time_limit_mins))
           : null,
       auto_blocklist_on_failure: handling.auto_blocklist_on_failure,
+      reap_dead_tracker_seeds: handling.reap_dead_tracker_seeds,
+      dead_tracker_grace_mins: (() => {
+        const raw = toFiniteInt(handling.dead_tracker_grace_mins, 30, { min: 0, max: 1440 });
+        return raw > 0 && raw < 5 ? 5 : raw;
+      })(),
       stalled_cleanup_enabled: handling.stalled_cleanup_enabled,
       max_stalled_mins: toFiniteInt(handling.max_stalled_mins, 180, { min: 1, max: 43200 }),
       max_metadata_mins: toFiniteInt(handling.max_metadata_mins, 60, { min: 1, max: 10080 }),

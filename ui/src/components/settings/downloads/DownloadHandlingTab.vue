@@ -14,6 +14,8 @@ export interface DownloadHandlingForm {
   max_concurrent_downloads: number;
   default_seed_ratio_limit: number | null;
   default_seed_time_limit_mins: number | null;
+  reap_dead_tracker_seeds: boolean;
+  dead_tracker_grace_mins: number;
   auto_blocklist_on_failure: boolean;
   stalled_cleanup_enabled: boolean;
   max_stalled_mins: number;
@@ -79,7 +81,7 @@ const emit = defineEmits<{
           </label>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">Max Stalled Time (min)</span>
             <input v-model.number="handling.max_stalled_mins" type="number" min="1" max="43200" class="field font-mono text-base sm:text-sm" />
@@ -100,12 +102,16 @@ const emit = defineEmits<{
             <span class="micro-label">H&amp;R Progress Guard (%)</span>
             <input v-model.number="handling.stalled_max_progress_pct" type="number" min="0" max="100" class="field font-mono text-base sm:text-sm" />
           </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Dead-Tracker Grace (min)</span>
+            <input v-model.number="handling.dead_tracker_grace_mins" type="number" min="0" max="1440" class="field font-mono text-base sm:text-sm" placeholder="0 = off" />
+          </label>
         </div>
         <p class="text-[11px] text-muted">
-          Stalled &amp; slow eviction skips downloads at or above the H&amp;R Progress Guard (100% disables the cap) and requires sustained speed recovery before resetting timers. Fatal tracker errors (unregistered/deleted/banned) fail fast automatically.
+          Stalled &amp; slow eviction skips downloads at or above the H&amp;R Progress Guard (100% disables the cap) and requires sustained speed recovery before resetting timers. Fatal tracker errors (unregistered/deleted/banned/trumped) fail fast automatically and reap ImportedSeeding torrents after the grace period (0 disables reaping; min 5m when enabled) while preserving shared cross-seed payloads.
         </p>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-border">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border">
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="handling.auto_blocklist_on_failure" type="checkbox" class="accent-[var(--accent)]" />
             <span>Auto-blocklist failed downloads</span>
@@ -113,6 +119,10 @@ const emit = defineEmits<{
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="handling.stalled_cleanup_enabled" type="checkbox" class="accent-[var(--accent)]" />
             <span>Auto-remove stalled &amp; metadata-stuck torrents</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="handling.reap_dead_tracker_seeds" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Auto-reap unregistered &amp; trumped seeding torrents</span>
           </label>
         </div>
       </div>

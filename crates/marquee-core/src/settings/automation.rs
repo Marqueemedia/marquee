@@ -124,6 +124,12 @@ pub fn validate_and_normalize_automation(input: &mut AutomationSettings) -> Resu
             Some("default_seed_time_limit_mins"),
         ));
     }
+    if input.dead_tracker_grace_mins != 0 && !(5..=1440).contains(&input.dead_tracker_grace_mins) {
+        return Err(CoreError::validation(
+            "dead_tracker_grace_mins must be 0 (disabled) or between 5 and 1440",
+            Some("dead_tracker_grace_mins"),
+        ));
+    }
     let normalized_proto = input.protocol_preference.trim().to_ascii_lowercase();
     input.protocol_preference = match normalized_proto.as_str() {
         "" | "none" => "none".to_string(),
@@ -392,6 +398,18 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_and_normalize_automation(&mut bad_proto).is_err());
+
+        let mut bad_grace_low = AutomationSettings {
+            dead_tracker_grace_mins: 3,
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_automation(&mut bad_grace_low).is_err());
+
+        let mut grace_disabled = AutomationSettings {
+            dead_tracker_grace_mins: 0,
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_automation(&mut grace_disabled).is_ok());
 
         let mut alias_proto = AutomationSettings {
             protocol_preference: "USENET".to_string(),

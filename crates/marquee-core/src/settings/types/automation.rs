@@ -61,6 +61,10 @@ pub struct AutomationSettings {
     pub default_seed_ratio_limit: Option<f64>,
     #[serde(default)]
     pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_true")]
+    pub reap_dead_tracker_seeds: bool,
+    #[serde(default = "default_dead_tracker_grace_mins")]
+    pub dead_tracker_grace_mins: i32,
     #[serde(default)]
     pub propers_repacks_policy: PropersRepacksPolicy,
     #[serde(default = "default_protocol_preference")]
@@ -111,6 +115,9 @@ fn default_sweep_cooldown_hours() -> i32 {
 fn default_max_auto_grabs_per_hour() -> i32 {
     10
 }
+fn default_dead_tracker_grace_mins() -> i32 {
+    30
+}
 fn default_protocol_preference() -> String {
     "none".to_string()
 }
@@ -139,6 +146,8 @@ impl Default for AutomationSettings {
             max_auto_grabs_per_hour: default_max_auto_grabs_per_hour(),
             default_seed_ratio_limit: None,
             default_seed_time_limit_mins: None,
+            reap_dead_tracker_seeds: true,
+            dead_tracker_grace_mins: default_dead_tracker_grace_mins(),
             protocol_preference: default_protocol_preference(),
             propers_repacks_policy: PropersRepacksPolicy::default(),
             broadcast_pre_air_guard_enabled: true,

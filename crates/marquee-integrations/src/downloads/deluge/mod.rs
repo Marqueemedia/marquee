@@ -184,6 +184,48 @@ pub async fn add_download(
     Ok(hash)
 }
 
+fn truncate_redacted(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_secrets_in_text(raw.trim());
+    redacted.chars().take(max_chars).collect()
+}
+
+fn extract_deluge_fatal_tracker_error(t: &Value) -> Option<String> {
+    let tracker_status = t
+        .get("tracker_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let msg = t
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    tracker_status
+        .filter(|m| crate::downloads::is_fatal_tracker_error(m))
+        .or_else(|| msg.filter(|m| crate::downloads::is_fatal_tracker_error(m)))
+        .map(|m| truncate_redacted(m, 256))
+}
+
+pub async fn fetch_fatal_tracker_error(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    resilience: &HttpResilience,
+    external_id: &str,
+) -> Result<Option<String>> {
+    let hash = validate_torrent_hash(external_id, true, false)?;
+    let val = rpc_call_read(
+        http,
+        factory,
+        conn,
+        resilience,
+        "core.get_torrent_status",
+        &json!([hash, ["tracker_status", "message"]]),
+    )
+    .await?;
+    Ok(extract_deluge_fatal_tracker_error(&val))
+}
+
 pub async fn fetch_queue(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
@@ -253,15 +295,9 @@ pub async fn fetch_queue(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let raw_tracker_status = t
-                .get("tracker_status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let fatal_tracker = extract_deluge_fatal_tracker_error(t);
             let fatal_tracker_msg = if progress < 100.0 {
-                raw_tracker_status
-                    .filter(|m| crate::downloads::is_fatal_tracker_error(m))
-                    .or_else(|| raw_msg.filter(|m| crate::downloads::is_fatal_tracker_error(m)))
+                fatal_tracker.as_deref()
             } else {
                 None
             };
@@ -351,6 +387,8 @@ pub async fn fetch_queue(
                 seeder_count,
                 remote_output_path: save_path,
                 mapped_output_path: None,
+                output_path_is_shared_root: false,
+                fatal_tracker_error: fatal_tracker,
                 error_message,
             }
         })

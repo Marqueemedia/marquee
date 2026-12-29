@@ -117,6 +117,33 @@ pub async fn add_download(
     Ok(external_id)
 }
 
+fn truncate_redacted(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_secrets_in_text(raw.trim());
+    redacted.chars().take(max_chars).collect()
+}
+
+fn extract_rtorrent_fatal_tracker_error(message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    if trimmed.to_ascii_lowercase().starts_with("tracker:")
+        && crate::downloads::is_fatal_tracker_error(trimmed)
+    {
+        Some(truncate_redacted(trimmed, 256))
+    } else {
+        None
+    }
+}
+
+pub async fn fetch_fatal_tracker_error(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    resilience: &HttpResilience,
+    external_id: &str,
+) -> Result<Option<String>> {
+    let hash = validate_rtorrent_hash(external_id)?;
+    let val = xmlrpc_call_read(http, conn, resilience, "d.message", &[hash.as_str()]).await?;
+    Ok(extract_rtorrent_fatal_tracker_error(&val.as_str()))
+}
+
 pub async fn fetch_queue(
     http: &reqwest::Client,
     conn: &ClientConnection,
@@ -251,6 +278,8 @@ pub async fn fetch_queue(
             seeder_count,
             remote_output_path: output_path,
             mapped_output_path: None,
+            output_path_is_shared_root: false,
+            fatal_tracker_error: extract_rtorrent_fatal_tracker_error(&message),
             error_message: (status == "failed").then(|| redact_secrets_in_text(&message)),
         });
     }

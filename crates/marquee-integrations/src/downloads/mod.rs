@@ -574,6 +574,38 @@ impl DownloadClient for HttpDownloadClient {
                 )
                 .await
             }
+            DownloadClientType::Transmission => {
+                let http = self.client().await?;
+                transmission::fetch_fatal_tracker_error(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    &self.resilience,
+                    external_id,
+                )
+                .await
+            }
+            DownloadClientType::Deluge => {
+                let http = self.client().await?;
+                deluge::fetch_fatal_tracker_error(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    &self.resilience,
+                    external_id,
+                )
+                .await
+            }
+            DownloadClientType::Rtorrent => {
+                let http = self.client().await?;
+                rtorrent::fetch_fatal_tracker_error(
+                    &http,
+                    &self.conn,
+                    &self.resilience,
+                    external_id,
+                )
+                .await
+            }
             _ => Ok(None),
         }
     }

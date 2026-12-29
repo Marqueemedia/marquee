@@ -4780,6 +4780,8 @@ export interface components {
             cdh_interval_seconds: number;
             cross_seed_allow_insecure_tls?: boolean;
             cross_seed_webhook_url?: string | null;
+            /** Format: int32 */
+            dead_tracker_grace_mins?: number;
             /** Format: double */
             default_seed_ratio_limit?: number | null;
             /** Format: int32 */
@@ -4801,6 +4803,7 @@ export interface components {
             missing_upgrade_sweep_interval_minutes: number;
             propers_repacks_policy?: components["schemas"]["PropersRepacksPolicy"];
             protocol_preference?: string;
+            reap_dead_tracker_seeds?: boolean;
             /** Format: int32 */
             rss_sync_interval_minutes: number;
             /** Format: int32 */
@@ -7889,11 +7892,21 @@ export interface components {
             /** Format: int64 */
             eta_seconds?: number | null;
             external_id: string;
+            /**
+             * @description Permanent fatal tracker rejection reported by all active trackers (e.g. unregistered,
+             *     deleted, or trumped), independent of `status` so completed/seeding items keep `seeding`.
+             */
+            fatal_tracker_error?: string | null;
             is_metadata_stalled: boolean;
             is_stalled: boolean;
             /** @description Multi-value labels/tags reported by clients that store category and tags together (e.g. Transmission). */
             labels?: string[];
             mapped_output_path?: string | null;
+            /**
+             * @description True when the client reports a shared root directory (e.g. qBittorrent `NoSubfolder` or
+             *     `metaDL` where `content_path == save_path`) rather than an isolated torrent leaf path.
+             */
+            output_path_is_shared_root?: boolean;
             /** Format: double */
             progress_pct: number;
             protocol: components["schemas"]["DownloadProtocol"];
@@ -8973,6 +8986,8 @@ export interface components {
             episode_ids: components["schemas"]["EpisodeId"][];
             external_id?: string | null;
             fallback_triggered: boolean;
+            /** Format: date-time */
+            fatal_tracker_error_since?: string | null;
             files_checked: boolean;
             /** Format: date-time */
             grabbed_at: string;
@@ -9161,6 +9176,8 @@ export interface components {
             /** @description Optional secret update on PUT (`None` preserves existing, `Some("")` clears). */
             cross_seed_api_key?: string | null;
             cross_seed_webhook_url?: string | null;
+            /** Format: int32 */
+            dead_tracker_grace_mins?: number;
             /** Format: double */
             default_seed_ratio_limit?: number | null;
             /** Format: int32 */
@@ -9181,6 +9198,7 @@ export interface components {
             missing_upgrade_sweep_interval_minutes: number;
             propers_repacks_policy?: components["schemas"]["PropersRepacksPolicy"];
             protocol_preference?: string;
+            reap_dead_tracker_seeds?: boolean;
             /** Format: int32 */
             rss_sync_interval_minutes: number;
             /** Format: int32 */

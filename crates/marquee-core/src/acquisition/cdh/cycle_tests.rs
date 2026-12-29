@@ -73,6 +73,8 @@ mod tests {
             seeder_count: Some(0),
             remote_output_path: None,
             mapped_output_path: None,
+            output_path_is_shared_root: false,
+            fatal_tracker_error: None,
             error_message: None,
         }
     }
@@ -2092,6 +2094,604 @@ mod tests {
         assert_eq!(
             manual.item.error_message.as_deref(),
             Some("Needs episode mapping")
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_seed_sibling_protects_shared_payload_and_disjoint_torrent_deletes_files() {
+        let (dir, rt) = setup_test_runtime("cross_seed_payload.db").await;
+        let qbit_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(&qbit_srv)
+            .await;
+
+        let shared_dir = dir.path().join("downloads/movies/Movie.2026.1080p-FLUX");
+        let solo_dir = dir.path().join("downloads/movies/Other.Movie.2026.1080p");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&solo_dir).unwrap();
+        let shared_str = shared_dir.to_string_lossy().to_string();
+        let solo_str = solo_dir.to_string_lossy().to_string();
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "Movie.2026.1080p-FLUX",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 5.0,
+                    "seeding_time": 9999,
+                    "content_path": shared_str,
+                    "save_path": dir.path().join("downloads/movies").to_string_lossy().to_string()
+                },
+                {
+                    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "name": "Movie.2026.1080p-FLUX",
+                    "category": "cross-seed",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 0.1,
+                    "seeding_time": 60,
+                    "content_path": shared_str,
+                    "save_path": dir.path().join("downloads/movies").to_string_lossy().to_string()
+                },
+                {
+                    "hash": "cccccccccccccccccccccccccccccccccccccccc",
+                    "name": "Other.Movie.2026.1080p",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 5.0,
+                    "seeding_time": 9999,
+                    "content_path": solo_str,
+                    "save_path": dir.path().join("downloads/movies").to_string_lossy().to_string()
+                }
+            ])))
+            .mount(&qbit_srv)
+            .await;
+
+        let delete_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dc_capture = std::sync::Arc::clone(&delete_calls);
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(move |req: &wiremock::Request| {
+                dc_capture
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req.body).to_string());
+                ResponseTemplate::new(200).set_body_string("Ok.")
+            })
+            .mount(&qbit_srv)
+            .await;
+
+        let mut cfg = crate::settings::AutomationSettings {
+            default_seed_ratio_limit: Some(1.0),
+            ..Default::default()
+        };
+        cfg.default_seed_time_limit_mins = None;
+        rt.settings.update_automation(cfg).await.unwrap();
+
+        let now = Utc::now().fixed_offset();
+        let qbit_uri = qbit_srv.uri();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let dc = download_clients::ActiveModel {
+                        name: Set("qBit XSeed".to_string()),
+                        client_type: Set("qbittorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(qbit_uri),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(true),
+                        remove_failed: Set(true),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    for (hash, title) in [
+                        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Movie.2026.1080p-FLUX"),
+                        ("cccccccccccccccccccccccccccccccccccccccc", "Other.Movie.2026.1080p"),
+                    ] {
+                        tracked_downloads::ActiveModel {
+                            client_id: Set(Some(dc.id)),
+                            external_id: Set(Some(hash.to_string())),
+                            protocol: Set("torrent".to_string()),
+                            release_title: Set(title.to_string()),
+                            state: Set(DownloadState::ImportedSeeding.as_str().to_string()),
+                            grabbed_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                    Ok::<_, crate::error::CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let summary = rt
+            .acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(summary.seeding_completed, 2);
+
+        let bodies = delete_calls.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "got {bodies:?}");
+        let shared_body = bodies
+            .iter()
+            .find(|b| b.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+            .expect("shared torrent deleted");
+        assert!(
+            shared_body.contains("deleteFiles=false"),
+            "cross-seed sibling must force deleteFiles=false, got {shared_body}"
+        );
+        let solo_body = bodies
+            .iter()
+            .find(|b| b.contains("cccccccccccccccccccccccccccccccccccccccc"))
+            .expect("solo torrent deleted");
+        assert!(
+            solo_body.contains("deleteFiles=true"),
+            "unrelated torrent must use deleteFiles=true, got {solo_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_root_nosubfolder_compares_file_lists_without_false_positive() {
+        let (dir, rt) = setup_test_runtime("shared_root_nosub.db").await;
+        let qbit_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(&qbit_srv)
+            .await;
+
+        let dl_root = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        let dl_root_str = dl_root.to_string_lossy().to_string();
+        let movie_a = dl_root.join("Movie.A.mkv").to_string_lossy().to_string();
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "Movie.A.mkv",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 5.0,
+                    "seeding_time": 9999,
+                    "content_path": movie_a,
+                    "save_path": dl_root_str
+                },
+                {
+                    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "name": "Movie.B.mkv",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 0.1,
+                    "seeding_time": 10,
+                    "content_path": dl_root_str,
+                    "save_path": dl_root_str
+                }
+            ])))
+            .mount(&qbit_srv)
+            .await;
+
+        // Disjoint file list on the NoSubfolder sibling.
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "Movie.B.mkv", "size": 1000 }
+            ])))
+            .mount(&qbit_srv)
+            .await;
+
+        let delete_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dc_capture = std::sync::Arc::clone(&delete_calls);
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(move |req: &wiremock::Request| {
+                dc_capture
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req.body).to_string());
+                ResponseTemplate::new(200).set_body_string("Ok.")
+            })
+            .mount(&qbit_srv)
+            .await;
+
+        rt.settings
+            .update_automation(crate::settings::AutomationSettings {
+                default_seed_ratio_limit: Some(1.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now().fixed_offset();
+        let qbit_uri = qbit_srv.uri();
+        let (dc_id, td_id) = rt
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let dc = download_clients::ActiveModel {
+                        name: Set("qBit Flat".to_string()),
+                        client_type: Set("qbittorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(qbit_uri),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(true),
+                        remove_failed: Set(true),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(dc.id)),
+                        external_id: Set(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Movie.A.mkv".to_string()),
+                        state: Set(DownloadState::ImportedSeeding.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, crate::error::CoreError>((dc.id, td.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        rt.acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        let bodies = delete_calls.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("deleteFiles=true"),
+            "disjoint NoSubfolder sibling must not block deleteFiles=true, got {}",
+            bodies[0]
+        );
+
+        // Now verify overlapping file list on the NoSubfolder sibling forces deleteFiles=false.
+        let srv_overlap = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(&srv_overlap)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "Movie.A.mkv",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 5.0,
+                    "seeding_time": 9999,
+                    "content_path": movie_a,
+                    "save_path": dl_root_str
+                },
+                {
+                    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "name": "Movie.A.CrossSeed",
+                    "category": "cross-seed",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "ratio": 0.1,
+                    "seeding_time": 10,
+                    "content_path": dl_root_str,
+                    "save_path": dl_root_str
+                }
+            ])))
+            .mount(&srv_overlap)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "Movie.A.mkv", "size": 1000 }
+            ])))
+            .mount(&srv_overlap)
+            .await;
+        let overlap_deletes: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let od_cap = std::sync::Arc::clone(&overlap_deletes);
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(move |req: &wiremock::Request| {
+                od_cap
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req.body).to_string());
+                ResponseTemplate::new(200).set_body_string("Ok.")
+            })
+            .mount(&srv_overlap)
+            .await;
+
+        let overlap_uri = srv_overlap.uri();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    download_clients::Entity::update_many()
+                        .col_expr(
+                            download_clients::Column::BaseUrl,
+                            sea_orm::sea_query::Expr::value(overlap_uri),
+                        )
+                        .filter(download_clients::Column::Id.eq(dc_id))
+                        .exec(tx)
+                        .await?;
+                    tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::State,
+                            sea_orm::sea_query::Expr::value(DownloadState::ImportedSeeding.as_str()),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, crate::error::CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+        rt.acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        let obodies = overlap_deletes.lock().unwrap().clone();
+        assert_eq!(obodies.len(), 1);
+        assert!(
+            obodies[0].contains("deleteFiles=false"),
+            "overlapping NoSubfolder sibling must force deleteFiles=false, got {}",
+            obodies[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_tracker_reaper_grace_recovery_reap_and_rtorrent_cross_seed_preservation() {
+        let (dir, rt) = setup_test_runtime("dead_tracker_reaper.db").await;
+        let payload_dir = dir.path().join("downloads/Trumped.Shared.2026");
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        let payload_file = payload_dir.join("Trumped.Shared.2026.mkv");
+        std::fs::write(&payload_file, b"video").unwrap();
+        let payload_str = payload_dir.to_string_lossy().to_string();
+
+        let rt_srv = MockServer::start().await;
+        let dead_phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let phase_c = std::sync::Arc::clone(&dead_phase);
+        let payload_c = payload_str.clone();
+        Mock::given(method("POST"))
+            .and(path("/RPC2"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&req.body);
+                if body.contains("d.multicall2") {
+                    let msg = match phase_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 | 3 => "Tracker: [Torrent has been trumped]",
+                        _ => "",
+                    };
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><array><data>
+  <value><array><data>
+    <value><string>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</string></value>
+    <value><string>Trumped.Shared.2026</string></value>
+    <value><string>movies</string></value>
+    <value><i8>1000</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>100</i8></value>
+    <value><i8>1</i8></value>
+    <value><i8>1</i8></value>
+    <value><string>/downloads</string></value>
+    <value><string>{payload_c}</string></value>
+    <value><string>{msg}</string></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>1</i8></value>
+  </data></array></value>
+  <value><array><data>
+    <value><string>BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</string></value>
+    <value><string>Trumped.Shared.2026</string></value>
+    <value><string>cross-seed</string></value>
+    <value><i8>1000</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>100</i8></value>
+    <value><i8>1</i8></value>
+    <value><i8>1</i8></value>
+    <value><string>/downloads</string></value>
+    <value><string>{payload_c}</string></value>
+    <value><string /></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>1</i8></value>
+  </data></array></value>
+</data></array></value></param></params></methodResponse>"#
+                    );
+                    ResponseTemplate::new(200).set_body_string(xml)
+                } else {
+                    ResponseTemplate::new(200).set_body_string(
+                        r#"<?xml version="1.0"?><methodResponse><params><param><value><int>0</int></value></param></params></methodResponse>"#,
+                    )
+                }
+            })
+            .mount(&rt_srv)
+            .await;
+
+        rt.settings
+            .update_automation(crate::settings::AutomationSettings {
+                default_seed_ratio_limit: Some(5.0),
+                reap_dead_tracker_seeds: true,
+                dead_tracker_grace_mins: 30,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now().fixed_offset();
+        let rt_uri = format!("{}/RPC2", rt_srv.uri());
+        let td_id = rt
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let dc = download_clients::ActiveModel {
+                        name: Set("rTorrent Reaper".to_string()),
+                        client_type: Set("rtorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(rt_uri),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(true),
+                        remove_failed: Set(true),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(dc.id)),
+                        external_id: Set(Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Trumped.Shared.2026".to_string()),
+                        state: Set(DownloadState::ImportedSeeding.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, crate::error::CoreError>(td.id)
+                })
+            })
+            .await
+            .unwrap();
+
+        // Phase 1: first fatal tracker sighting sets fatal_tracker_error_since without reaping.
+        let s1 = rt
+            .acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(s1.seeding_completed, 0);
+        let row1 = tracked_downloads::Entity::find_by_id(td_id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row1.state, DownloadState::ImportedSeeding.as_str());
+        assert!(row1.fatal_tracker_error_since.is_some());
+
+        // Phase 2: tracker recovers -> fatal_tracker_error_since cleared immediately.
+        dead_phase.store(2, std::sync::atomic::Ordering::SeqCst);
+        let s2 = rt
+            .acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(s2.seeding_completed, 0);
+        let row2 = tracked_downloads::Entity::find_by_id(td_id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row2.fatal_tracker_error_since, None);
+
+        // Phase 3: fatal tracker persists past 30m grace -> reaped to Imported while preserving
+        // local payload files on disk because cross-seed sibling BBBB shares payload_dir.
+        dead_phase.store(3, std::sync::atomic::Ordering::SeqCst);
+        let old_since = (Utc::now() - chrono::Duration::minutes(35)).fixed_offset();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::FatalTrackerErrorSince,
+                            sea_orm::sea_query::Expr::value(Some(old_since)),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, crate::error::CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+        let s3 = rt
+            .acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(s3.seeding_completed, 1);
+        let row3 = tracked_downloads::Entity::find_by_id(td_id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row3.state, DownloadState::Imported.as_str());
+        assert_eq!(row3.fatal_tracker_error_since, None);
+        assert!(
+            row3.status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Removed: unregistered/trumped on tracker")),
+            "unexpected status_message: {:?}",
+            row3.status_message
+        );
+        assert!(
+            payload_file.exists(),
+            "rTorrent cross-seed sibling must preserve local files on disk!"
         );
     }
 }

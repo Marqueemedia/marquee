@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 use super::super::discovery::{DiscoveredDownloadFiles, ImportPlanOutcome};
 use super::super::finalize::FinalizeImportedRequest;
 use super::super::{
-    CdhCycleSummary, external_ids_match, is_seeding_finished, load_tracked_episodes_map,
+    CdhCycleSummary, apply_mapped_path, external_ids_match, is_seeding_finished,
+    load_tracked_episodes_map,
 };
 use super::{DownloadedPathScanRequest, resolve_path_scan_import_mode};
 use crate::acquisition::AcquisitionService;
@@ -183,20 +184,37 @@ impl AcquisitionService {
             .map(|(_, v)| v)
             .unwrap_or_default();
 
-        let live_item: Option<QueueItem> = if protocol == DownloadProtocol::Torrent
+        let mappings = self.load_remote_path_rules().await?;
+        let client_queue_items: Option<Vec<QueueItem>> = if protocol == DownloadProtocol::Torrent
             && let Some(ref c) = client_row
             && let Some(ref ext_id) = td.external_id
             && let Ok(adapter) = self.build_client_adapter(c)
-            && let Ok(Ok(items)) =
+            && let Ok(Ok(mut items)) =
                 tokio::time::timeout(CLIENT_QUEUE_TIMEOUT, adapter.list_queue()).await
         {
-            let client_type = c.client_type.parse::<DownloadClientType>().ok();
-            items
-                .into_iter()
-                .find(|i| external_ids_match(client_type, &i.external_id, ext_id))
+            let cid_str = c.id.to_string();
+            for it in &mut items {
+                apply_mapped_path(&c.base_url, &cid_str, it, &mappings);
+            }
+            let _ = ext_id;
+            Some(items)
         } else {
             None
         };
+        let live_item: Option<QueueItem> =
+            if let (Some(c), Some(ext_id), Some(items)) = (
+                client_row.as_ref(),
+                td.external_id.as_deref(),
+                client_queue_items.as_ref(),
+            ) {
+                let client_type = c.client_type.parse::<DownloadClientType>().ok();
+                items
+                    .iter()
+                    .find(|i| external_ids_match(client_type, &i.external_id, ext_id))
+                    .cloned()
+            } else {
+                None
+            };
 
         let seeding_done = live_item.as_ref().is_some_and(|live| {
             is_seeding_finished(
@@ -223,7 +241,33 @@ impl AcquisitionService {
         } else {
             false
         };
-        let can_move_torrent = remove_completed && seeding_done && !has_sibling;
+        let shares_payload = if protocol == DownloadProtocol::Torrent
+            && remove_completed
+            && seeding_done
+            && !has_sibling
+            && let Some(ref c) = client_row
+            && let Some(ref ext_id) = td.external_id
+        {
+            match client_queue_items.as_deref() {
+                Some(items) => {
+                    self.client_queue_shares_payload_path(
+                        c,
+                        client_type,
+                        ext_id,
+                        Some(&req.scan_path),
+                        live_item.as_ref().is_some_and(|i| i.output_path_is_shared_root),
+                        items,
+                        None,
+                        &mappings,
+                    )
+                    .await
+                }
+                None => true,
+            }
+        } else {
+            false
+        };
+        let can_move_torrent = remove_completed && seeding_done && !has_sibling && !shares_payload;
         let effective_mode = resolve_path_scan_import_mode(
             req.import_mode,
             Some(protocol),
@@ -362,6 +406,8 @@ impl AcquisitionService {
                 client_row: client_row.as_ref(),
                 live_item: live_item.as_ref(),
                 existing_adapter: None,
+                client_live_items: client_queue_items.as_deref(),
+                mappings: &mappings,
                 seeding_eps: &td_eps,
                 indexer_opt: indexer_opt.as_ref(),
                 output_path: &req.scan_path,
