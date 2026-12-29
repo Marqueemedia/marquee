@@ -180,6 +180,7 @@ fn v1_openapi_router(
     OpenApiRouter::new()
         .routes(routes!(api_health))
         .merge(routes::dashboard::router())
+        .merge(routes::analytics::router())
         .merge(routes::auth::router(auth_rate_limiter, audit_state))
         .merge(routes::iam::router())
         .merge(routes::security::router())

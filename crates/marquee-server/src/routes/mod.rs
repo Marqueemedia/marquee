@@ -5,6 +5,7 @@
 
 pub mod account_lists;
 pub mod acquisition;
+pub mod analytics;
 pub mod auth;
 pub mod dashboard;
 pub mod events;

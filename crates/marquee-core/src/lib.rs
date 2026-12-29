@@ -103,7 +103,7 @@ pub use external_auth::{
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
 pub use hooks::{
-    IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook,
+    FileLifecycleHook, IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook,
     UserPrivilegeGuard,
 };
 pub use iam::{
@@ -170,14 +170,14 @@ pub use quality::{
     UpdateQualityDefinitionInput,
 };
 pub use read_models::{
-    BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
-    DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
-    DiscoverSeasonSummaryView, DiscoverShelfCatalogEntry, FacetBucket, LibraryBrowseQuery,
-    LibraryBrowseResponse,
-    LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
-    PersonSearchResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket,
-    SortDirection, TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView, WantedFilter,
-    WantedItemView, WantedPageResponse,
+    AnalyticsBucket, AnalyticsOutlierRow, BrowseFacets, BrowseSortField, BrowseTargetCard,
+    CalendarEntryView, DashboardRecentActivity, DashboardSummary, DiscoverCreditView,
+    DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView, DiscoverShelfCatalogEntry,
+    FacetBucket, LibraryAnalyticsView, LibraryBrowseQuery, LibraryBrowseResponse,
+    LibraryStorageSummary, LocalPersonSummaryView, LookupResultView, PersonCreditItemView,
+    PersonDetailView, PersonSearchResultView, ReadModelService, SaveVirtualLibraryInput,
+    ScrubberBucket, SortDirection, TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView,
+    WantedFilter, WantedItemView, WantedPageResponse,
 };
 pub use requests::{
     ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateRequestInput, DeclineRequestInput,

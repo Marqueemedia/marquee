@@ -137,6 +137,7 @@ impl TargetService {
                 let canon_dest_folder = canon_dest_folder.clone();
                 let ruleset = Arc::clone(&ruleset);
                 let target_hooks = self.target_hooks.clone();
+                let file_hooks = self.file_hooks.clone();
 
                 Box::pin(async move {
                     let old_refresh_dk = emit_move_refresh
@@ -478,6 +479,17 @@ impl TargetService {
                     // 2-phase relative_path updates so chain renames (`A.mkv` -> `B.mkv`, `B.mkv` -> `C.mkv`)
                     // never trip `uq_media_files_target_path`.
                     if !updated_rel_paths.is_empty() {
+                        let reloc_file_ids: Vec<i64> =
+                            updated_rel_paths.iter().map(|(fid, _)| *fid).collect();
+                        let old_rel_paths: std::collections::HashMap<i64, String> =
+                            media_files::Entity::find()
+                                .filter(media_files::Column::VersionTargetId.eq(target_id))
+                                .filter(media_files::Column::Id.is_in(reloc_file_ids))
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .map(|mf| (mf.id, mf.relative_path))
+                                .collect();
                         for (file_id, _) in &updated_rel_paths {
                             let tmp_rel =
                                 format!(".marquee-reloc-tmp-{file_id}-{}", Uuid::new_v4().simple());
@@ -488,10 +500,13 @@ impl TargetService {
                                 .exec(tx)
                                 .await?;
                         }
-                        for (file_id, new_rel) in updated_rel_paths {
+                        for (file_id, new_rel) in &updated_rel_paths {
                             let res = media_files::Entity::update_many()
-                                .col_expr(media_files::Column::RelativePath, Expr::value(new_rel))
-                                .filter(media_files::Column::Id.eq(file_id))
+                                .col_expr(
+                                    media_files::Column::RelativePath,
+                                    Expr::value(new_rel.clone()),
+                                )
+                                .filter(media_files::Column::Id.eq(*file_id))
                                 .filter(media_files::Column::VersionTargetId.eq(target_id))
                                 .exec(tx)
                                 .await;
@@ -503,6 +518,21 @@ impl TargetService {
                                     ));
                                 }
                                 return Err(db_err.into());
+                            }
+                            if let Some(old_rel) = old_rel_paths.get(file_id)
+                                && old_rel != new_rel
+                            {
+                                for hook in &file_hooks {
+                                    hook_events.extend(
+                                        hook.on_file_relocated_tx(
+                                            tx,
+                                            marquee_domain::MediaFileId::new(*file_id),
+                                            old_rel,
+                                            new_rel,
+                                        )
+                                        .await?,
+                                    );
+                                }
                             }
                         }
                     }

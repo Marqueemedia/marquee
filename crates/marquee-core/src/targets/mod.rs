@@ -105,7 +105,7 @@ impl TargetLockRegistry {
 }
 
 use crate::artwork::ArtworkService;
-use crate::hooks::TargetLifecycleHook;
+use crate::hooks::{FileLifecycleHook, TargetLifecycleHook};
 
 #[derive(Clone)]
 pub struct TargetService {
@@ -118,6 +118,7 @@ pub struct TargetService {
     pub(super) artwork: Option<ArtworkService>,
     pub(super) target_locks: Arc<TargetLockRegistry>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
+    pub(super) file_hooks: Vec<Arc<dyn FileLifecycleHook>>,
 }
 
 impl TargetService {
@@ -137,6 +138,7 @@ impl TargetService {
             artwork: None,
             target_locks: Arc::new(TargetLockRegistry::new()),
             target_hooks: Vec::new(),
+            file_hooks: Vec::new(),
         }
     }
 
@@ -162,6 +164,11 @@ impl TargetService {
 
     pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
         self.target_hooks.push(hook);
+        self
+    }
+
+    pub fn with_file_hook(mut self, hook: Arc<dyn FileLifecycleHook>) -> Self {
+        self.file_hooks.push(hook);
         self
     }
 

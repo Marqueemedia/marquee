@@ -78,10 +78,12 @@ impl ImportService {
     ) -> Result<(media_files::Model, ActivityHistoryId, Vec<DomainEvent>), CoreError> {
         let now = Utc::now().fixed_offset();
         let target_hooks = self.target_hooks.clone();
+        let file_hooks = self.file_hooks.clone();
         self.db
             .write_tx_retry(|tx| {
                 let input = input.clone();
                 let target_hooks = target_hooks.clone();
+                let file_hooks = file_hooks.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: single upfront outbox dedup advisory lock batch ->
                     // libraries (sorted FOR SHARE) -> version_targets (sorted FOR UPDATE).
@@ -249,14 +251,24 @@ impl ImportService {
                         .collect();
                     delete_ids.sort_unstable();
                     delete_ids.dedup();
+                    let mut hook_events = Vec::new();
                     if !delete_ids.is_empty() {
+                        for &del_id in &delete_ids {
+                            for hook in &file_hooks {
+                                hook_events.extend(
+                                    hook.before_file_deleted_tx(
+                                        tx,
+                                        marquee_domain::MediaFileId::new(del_id),
+                                    )
+                                    .await?,
+                                );
+                            }
+                        }
                         media_files::Entity::delete_many()
                             .filter(media_files::Column::Id.is_in(delete_ids))
                             .exec(tx)
                             .await?;
                     }
-
-                    let mut hook_events = Vec::new();
                     if let Some((
                         new_lib_id,
                         new_rf_id,
@@ -441,6 +453,17 @@ impl ImportService {
                         hook_events.extend(
                             hook.on_target_changed_tx(tx, VersionTargetId::new(input.target_id))
                                 .await?,
+                        );
+                    }
+                    for hook in &file_hooks {
+                        hook_events.extend(
+                            hook.on_file_imported_tx(
+                                tx,
+                                VersionTargetId::new(input.target_id),
+                                marquee_domain::MediaFileId::new(saved.id),
+                                input.is_upgrade,
+                            )
+                            .await?,
                         );
                     }
 

@@ -60,6 +60,7 @@ impl ScannerService {
             .db
             .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
+                let file_hooks = self.file_hooks.clone();
                 let pruned_ids = pruned_ids.clone();
                 let unmonitor_ep_ids = unmonitor_ep_ids.clone();
                 let media_item_type = media_item_type.clone();
@@ -76,6 +77,18 @@ impl ScannerService {
                     };
                     let live_mid = target_row.media_item_id;
 
+                    let mut hook_events = Vec::new();
+                    for &pid in &pruned_ids {
+                        for hook in &file_hooks {
+                            hook_events.extend(
+                                hook.before_file_deleted_tx(
+                                    tx,
+                                    marquee_domain::MediaFileId::new(pid),
+                                )
+                                .await?,
+                            );
+                        }
+                    }
                     for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
                         media_files::Entity::delete_many()
                             .filter(media_files::Column::Id.is_in(chunk.to_vec()))
@@ -120,7 +133,6 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
-                    let mut hook_events = Vec::new();
                     for hook in &target_hooks {
                         hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
                     }
@@ -160,6 +172,7 @@ impl ScannerService {
             .db
             .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
+                let file_hooks = self.file_hooks.clone();
                 let pending_upserts = pending_upserts.clone();
                 let pruned_ids = pruned_ids.clone();
                 let pruned_ep_ids = pruned_ep_ids.clone();
@@ -213,17 +226,21 @@ impl ScannerService {
                             .await?;
                     }
 
+                    let mut hook_events = Vec::new();
                     if !pruned_ids.is_empty() {
-                        prune_target_media_files_in_tx(
-                            tx,
-                            &target_row,
-                            &media_item_type,
-                            pruned_ids,
-                            pruned_ep_ids,
-                            unmonitor_deleted,
-                            now,
-                        )
-                        .await?;
+                        hook_events.extend(
+                            prune_target_media_files_in_tx(
+                                tx,
+                                &target_row,
+                                &media_item_type,
+                                pruned_ids,
+                                pruned_ep_ids,
+                                unmonitor_deleted,
+                                now,
+                                &file_hooks,
+                            )
+                            .await?,
+                        );
                     }
 
                     recompute_target_rollups(
@@ -233,7 +250,6 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
-                    let mut hook_events = Vec::new();
                     for hook in &target_hooks {
                         hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
                     }

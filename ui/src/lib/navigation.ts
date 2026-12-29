@@ -13,7 +13,8 @@ export type ActivityIconName =
   | 'requests'
   | 'calendar'
   | 'collections'
-  | 'discover';
+  | 'discover'
+  | 'analytics';
 
 export interface ActivityNavItem {
   id: string;
@@ -98,6 +99,14 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
     labelKey: 'nav.items.discover',
     icon: 'discover',
     permissions: ['library.view', 'requests.create'],
+  },
+  {
+    id: 'analytics',
+    to: '/analytics',
+    labelKey: 'nav.items.analytics',
+    icon: 'analytics',
+    permission: 'library.view',
+    operatorOnly: true,
   },
 ];
 

@@ -182,6 +182,7 @@ pub(super) async fn upsert_target_media_files_in_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prune_target_media_files_in_tx(
     tx: &sea_orm::DatabaseTransaction,
     target_row: &version_targets::Model,
@@ -190,7 +191,17 @@ pub(super) async fn prune_target_media_files_in_tx(
     pruned_ep_ids: BTreeSet<i64>,
     unmonitor_deleted: bool,
     now: chrono::DateTime<chrono::FixedOffset>,
-) -> Result<(), CoreError> {
+    file_hooks: &[std::sync::Arc<dyn crate::hooks::FileLifecycleHook>],
+) -> Result<Vec<crate::events::DomainEvent>, CoreError> {
+    let mut hook_events = Vec::new();
+    for &pid in &pruned_ids {
+        for hook in file_hooks {
+            hook_events.extend(
+                hook.before_file_deleted_tx(tx, marquee_domain::MediaFileId::new(pid))
+                    .await?,
+            );
+        }
+    }
     for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
         media_files::Entity::delete_many()
             .filter(media_files::Column::Id.is_in(chunk.to_vec()))
@@ -198,7 +209,7 @@ pub(super) async fn prune_target_media_files_in_tx(
             .await?;
     }
     if !unmonitor_deleted {
-        return Ok(());
+        return Ok(hook_events);
     }
 
     let remaining_files = media_files::Entity::find()
@@ -212,11 +223,11 @@ pub(super) async fn prune_target_media_files_in_tx(
             active.updated_at = Set(now);
             active.update(tx).await?;
         }
-        return Ok(());
+        return Ok(hook_events);
     }
 
     if pruned_ep_ids.is_empty() {
-        return Ok(());
+        return Ok(hook_events);
     }
 
     let remaining_ids: Vec<i64> = remaining_files.iter().map(|f| f.id).collect();
@@ -248,5 +259,5 @@ pub(super) async fn prune_target_media_files_in_tx(
             .exec(tx)
             .await?;
     }
-    Ok(())
+    Ok(hook_events)
 }

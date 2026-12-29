@@ -405,11 +405,12 @@ impl TargetService {
             delete_disk_files(&mm_cfg, vec![del]).await?;
         }
 
-        let (deleted_row, media_item_id, ep_ids) = self
+        let (deleted_row, media_item_id, ep_ids, file_hook_events) = self
             .db
             .write_tx_retry(|tx| {
                 let ruleset = Arc::clone(&ruleset);
                 let refresh_path = refresh_path_precomputed.clone();
+                let file_hooks = self.file_hooks.clone();
                 Box::pin(async move {
                     let refresh_dk = refresh_path
                         .as_deref()
@@ -461,6 +462,13 @@ impl TargetService {
                         row.relative_path.clone()
                     };
 
+                    let mut file_hook_events = Vec::new();
+                    for hook in &file_hooks {
+                        file_hook_events.extend(
+                            hook.before_file_deleted_tx(tx, MediaFileId::new(row.id))
+                                .await?,
+                        );
+                    }
                     media_files::Entity::delete_by_id(row.id).exec(tx).await?;
                     if let Some(ref t) = target {
                         recompute_target_rollups_with_options(
@@ -514,6 +522,7 @@ impl TargetService {
                         row,
                         target.map(|t| MediaItemId::new(t.media_item_id)),
                         ep_ids,
+                        file_hook_events,
                     ))
                 })
             })
@@ -524,6 +533,9 @@ impl TargetService {
                 media_item_id: mid,
                 reason: "target.file_removed".to_string(),
             });
+        }
+        for ev in file_hook_events {
+            self.events.publish(ev);
         }
 
         Ok(model_to_media_file_view(deleted_row, ep_ids))
@@ -726,5 +738,126 @@ impl TargetService {
         }
 
         Ok(model_to_media_file_view(saved, ep_ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use marquee_db::entities::{libraries, media_files, media_items, root_folders, version_targets};
+    use sea_orm::{ActiveModelTrait, DatabaseTransaction, Set};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::hooks::FileLifecycleHook;
+    use crate::settings::SettingsService;
+    use crate::{ConfigStore, EventBus, QualityService};
+
+    struct RecordingFileHook {
+        deleted_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl FileLifecycleHook for RecordingFileHook {
+        async fn before_file_deleted_tx(
+            &self,
+            _tx: &DatabaseTransaction,
+            _media_file_id: MediaFileId,
+        ) -> Result<Vec<DomainEvent>, CoreError> {
+            self.deleted_called.store(true, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn file_lifecycle_hook_fires_before_media_file_delete() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("file_hook.db");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let events = EventBus::new();
+        let quality = QualityService::new(pools.clone());
+        let _settings = SettingsService::new(
+            cfg.clone(),
+            marquee_integrations::HttpClientFactory::new_default(),
+        );
+        let deleted_called = Arc::new(AtomicBool::new(false));
+        let targets = TargetService::new(pools.clone(), quality, cfg, events).with_file_hook(
+            Arc::new(RecordingFileHook {
+                deleted_called: Arc::clone(&deleted_called),
+            }),
+        );
+
+        let now = Utc::now().fixed_offset();
+        let rf_path = dir.path().to_string_lossy().to_string();
+        let file_id = pools
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set("Movies".to_string()),
+                        media_type: Set("movie".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set(rf_path),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let item = media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("Hook Movie".to_string()),
+                        sort_title: Set("hook movie".to_string()),
+                        status: Set("released".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let tgt = version_targets::ActiveModel {
+                        media_item_id: Set(item.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("1080p".to_string()),
+                        folder_path: Set("Hook Movie".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let mf = media_files::ActiveModel {
+                        version_target_id: Set(tgt.id),
+                        relative_path: Set("hook.mkv".to_string()),
+                        size_bytes: Set(1024),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>(mf.id)
+                })
+            })
+            .await
+            .unwrap();
+
+        targets
+            .remove_media_file(MediaFileId::new(file_id))
+            .await
+            .unwrap();
+        assert!(deleted_called.load(Ordering::SeqCst));
     }
 }

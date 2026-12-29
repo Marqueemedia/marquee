@@ -1,9 +1,9 @@
 //! Core-to-Sidecar lifecycle hook contracts.
 //!
 //! Owns narrow, one-way trait interfaces (`RoleDeleteGuard`, `UserPrivilegeGuard`,
-//! `IdentityLifecycleHook`, `TargetLifecycleHook`) so Core Kernel modules (`iam`, `external_auth`,
-//! `catalog`, `targets`, `scanner`, `importer`) never import sidecar modules or sidecar SeaORM
-//! entities (`requests`, `invites`, `watchlist`, `import_lists`).
+//! `IdentityLifecycleHook`, `TargetLifecycleHook`, `FileLifecycleHook`) so Core Kernel modules
+//! (`iam`, `external_auth`, `catalog`, `targets`, `scanner`, `importer`) never import sidecar
+//! modules or sidecar SeaORM entities (`requests`, `invites`, `watchlist`, `import_lists`).
 //! Does *not* own any concrete sidecar implementations (those live inside each sidecar and are
 //! wired during `AppRuntime` bootstrap).
 //! Invariants: all hooks execute inside the caller's existing `DatabaseTransaction` — hooks must
@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
-use marquee_domain::{LibraryId, MediaItemId, UserId, VersionTargetId};
+use marquee_domain::{LibraryId, MediaFileId, MediaItemId, UserId, VersionTargetId};
 
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
@@ -204,6 +204,43 @@ pub trait TargetLifecycleHook: Send + Sync {
         _media_item_id: MediaItemId,
         _new_tmdb_id: Option<i32>,
         _new_tvdb_id: Option<i32>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Hook invoked by core media file pipelines (`importer`, `targets`, `scanner`) when an
+/// individual `media_files` row is imported, relocated/renamed, or deleted.
+///
+/// Sidecars (such as `requests/issues` and `subtitles`) implement this trait inside the caller's
+/// existing write transaction without Core importing sidecar tables. Returned [`DomainEvent`]s
+/// are published post-commit.
+#[async_trait]
+pub trait FileLifecycleHook: Send + Sync {
+    async fn on_file_imported_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _version_target_id: VersionTargetId,
+        _media_file_id: MediaFileId,
+        _is_upgrade: bool,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn on_file_relocated_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _media_file_id: MediaFileId,
+        _old_relative_path: &str,
+        _new_relative_path: &str,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn before_file_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _media_file_id: MediaFileId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
         Ok(Vec::new())
     }

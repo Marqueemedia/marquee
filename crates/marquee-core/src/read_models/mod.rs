@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::error::CoreError;
 use crate::settings::SettingsService;
 
+mod analytics;
 mod browse;
 mod calendar;
 mod dashboard;
@@ -33,6 +34,9 @@ mod wanted;
 pub(super) const IN_CHUNK_SIZE: usize = 500;
 pub(super) const MAX_PAGE_NUMBER: u64 = 10_000;
 
+pub use analytics::{
+    AnalyticsBucket, AnalyticsOutlierRow, LibraryAnalyticsView, LibraryStorageSummary,
+};
 pub use types::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
     DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,

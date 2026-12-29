@@ -324,6 +324,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/analytics/library": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_library_analytics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/artwork/collections/{id}/{kind}": {
         parameters: {
             query?: never;
@@ -4702,6 +4718,36 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        AnalyticsBucketResponse: {
+            /** Format: int64 */
+            file_count: number;
+            label: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        AnalyticsOutlierResponse: {
+            audio_codec?: string | null;
+            /** Format: int64 */
+            duration_secs?: number | null;
+            hdr_format?: string | null;
+            is_legacy_codec: boolean;
+            library_id: components["schemas"]["LibraryId"];
+            library_name: string;
+            /** Format: double */
+            mb_per_minute?: number | null;
+            media_file_id: components["schemas"]["MediaFileId"];
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: string;
+            relative_path: string;
+            resolution?: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+            title: string;
+            version_target_id: components["schemas"]["VersionTargetId"];
+            video_codec?: string | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
         /** @example 1 */
         AnimeMappingId: string;
         AnimeMappingResponse: {
@@ -6412,6 +6458,33 @@ export interface components {
         };
         /** @enum {string} */
         JobState: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+        LibraryAnalyticsResponse: {
+            audio_codecs: components["schemas"]["AnalyticsBucketResponse"][];
+            hdr_formats: components["schemas"]["AnalyticsBucketResponse"][];
+            highest_bitrate_files: components["schemas"]["AnalyticsOutlierResponse"][];
+            largest_files: components["schemas"]["AnalyticsOutlierResponse"][];
+            /** Format: int64 */
+            legacy_codec_bytes: number;
+            /** Format: int64 */
+            legacy_codec_files: number;
+            libraries: components["schemas"]["LibraryStorageSummaryResponse"][];
+            library_id?: components["schemas"]["LibraryId"] | null;
+            /** Format: int64 */
+            missing_audio_lang_files: number;
+            /** Format: int64 */
+            missing_subtitle_files: number;
+            resolutions: components["schemas"]["AnalyticsBucketResponse"][];
+            /** Format: int64 */
+            total_files: number;
+            /** Format: int64 */
+            total_size_bytes: number;
+            /** Format: int64 */
+            total_targets_with_files: number;
+            /** Format: int64 */
+            unprobed_files: number;
+            unprobed_sample: components["schemas"]["AnalyticsOutlierResponse"][];
+            video_codecs: components["schemas"]["AnalyticsBucketResponse"][];
+        };
         LibraryBrowsePageResponse: {
             facets?: components["schemas"]["BrowseFacetsResponse"] | null;
             has_more: boolean;
@@ -6452,6 +6525,15 @@ export interface components {
             scan_quality_profile_mode: components["schemas"]["ScanProfileMode"];
             /** Format: date-time */
             updated_at: string;
+        };
+        LibraryStorageSummaryResponse: {
+            /** Format: int64 */
+            file_count: number;
+            library_id: components["schemas"]["LibraryId"];
+            library_name: string;
+            media_type: string;
+            /** Format: int64 */
+            size_bytes: number;
         };
         LibraryTagResponse: {
             id: components["schemas"]["TagId"];
@@ -11309,6 +11391,29 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_library_analytics: {
+        parameters: {
+            query?: {
+                library_id?: components["schemas"]["LibraryId"] | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Library codec, HDR, audio, bitrate, and health analytics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryAnalyticsResponse"];
                 };
             };
         };

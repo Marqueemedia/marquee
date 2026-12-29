@@ -69,7 +69,7 @@ pub(super) fn should_retry_probe_failed(raw: Option<&str>, now_unix: i64) -> boo
         .is_some_and(|failed_at| now_unix.saturating_sub(failed_at) >= PROBE_FAILED_RETRY_SECS)
 }
 
-use crate::hooks::TargetLifecycleHook;
+use crate::hooks::{FileLifecycleHook, TargetLifecycleHook};
 
 #[derive(Clone)]
 pub struct ScannerService {
@@ -83,6 +83,7 @@ pub struct ScannerService {
     pub(super) prober: MediaInfoProber,
     pub(super) target_locks: Arc<TargetLockRegistry>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
+    pub(super) file_hooks: Vec<Arc<dyn FileLifecycleHook>>,
 }
 
 impl ScannerService {
@@ -109,6 +110,7 @@ impl ScannerService {
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
             target_locks,
             target_hooks: Vec::new(),
+            file_hooks: Vec::new(),
         }
     }
 
@@ -119,6 +121,11 @@ impl ScannerService {
 
     pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
         self.target_hooks.push(hook);
+        self
+    }
+
+    pub fn with_file_hook(mut self, hook: Arc<dyn FileLifecycleHook>) -> Self {
+        self.file_hooks.push(hook);
         self
     }
 }

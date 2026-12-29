@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import {
+  BarChart3,
   BookOpen,
   Calendar,
   Clock,
@@ -87,6 +88,8 @@ function activityIcon(icon: ActivityIconName) {
       return LayoutGrid;
     case 'discover':
       return Compass;
+    case 'analytics':
+      return BarChart3;
   }
 }
 </script>

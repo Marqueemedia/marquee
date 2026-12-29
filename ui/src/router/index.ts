@@ -112,6 +112,12 @@ export const routes: RouteRecordRaw[] = [
     meta: { permissions: ['library.view'] },
   },
   {
+    path: '/analytics',
+    name: 'analytics',
+    component: () => import('@/views/activity/AnalyticsView.vue'),
+    meta: { permissions: ['library.view'] },
+  },
+  {
     path: '/unmatched',
     name: 'unmatched',
     component: () => import('@/views/activity/UnmatchedView.vue'),

@@ -217,7 +217,7 @@ fn pick_original_title(
         .map(|a| a.alias.trim().to_string())
 }
 
-use crate::hooks::TargetLifecycleHook;
+use crate::hooks::{FileLifecycleHook, TargetLifecycleHook};
 
 #[derive(Clone)]
 pub struct ImportService {
@@ -231,6 +231,7 @@ pub struct ImportService {
     pub(super) data_dir: Option<PathBuf>,
     pub(super) target_locks: Arc<crate::targets::TargetLockRegistry>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
+    pub(super) file_hooks: Vec<Arc<dyn FileLifecycleHook>>,
 }
 
 impl ImportService {
@@ -252,6 +253,7 @@ impl ImportService {
             data_dir: None,
             target_locks: Arc::new(crate::targets::TargetLockRegistry::new()),
             target_hooks: Vec::new(),
+            file_hooks: Vec::new(),
         }
     }
 
@@ -280,6 +282,11 @@ impl ImportService {
 
     pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
         self.target_hooks.push(hook);
+        self
+    }
+
+    pub fn with_file_hook(mut self, hook: Arc<dyn FileLifecycleHook>) -> Self {
+        self.file_hooks.push(hook);
         self
     }
 
