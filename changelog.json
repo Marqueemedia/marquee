@@ -1,21 +1,22 @@
 [
   {
     "version": "2.0.0-rc.30",
-    "date": "2026-12-28",
-    "title": "9-Slice Deep Security, Concurrency, MediaFS & Arr v3 Hardening",
+    "date": "2026-12-29",
+    "title": "12-Slice Deep Security, Concurrency, MediaFS, Relocation, Artwork & Arr v3 Hardening",
     "new": [],
     "improved": [
       "Hardened the acquisition, search, indexer, blocklist, and CDH pipelines with Move rollback safety, Submitting CAS, delayed-grab atomicity, infohash/protocol/Unicode blocklist parity, tier-override/anime scoring, ongoing-series RSS/sweep rollups, Prowlarr partial-error preservation, and GUID/param redaction",
-      "Hardened Radarr/Sonarr Arr v3 compatibility and RBAC across commands, calendar, filesystem confinement, media add/editor root moves, collection scoping, delayed queue pagination, Recyclarr quality/indexer parity, and strict bulk ID validation",
+      "Hardened Radarr/Sonarr Arr v3 compatibility and RBAC across commands, calendar, filesystem confinement, media add/editor root moves, collection scoping, delayed queue pagination, MediaCover artwork parity, Recyclarr quality/indexer parity, and strict bulk ID validation",
       "Hardened auth, IAM, sessions, invites, requests, and backup control plane with live-DB anti-escalation and UserPrivilegeGuard, Forward-Auth proxy lockout guards, session revocation and provider reconciliation, 6-path pre-auth rate-limit cooldown, method-aware CSRF, and signed backup snapshots with restore RBAC/lockout",
-      "Hardened dual SQLite + PostgreSQL concurrency and migrations with canonical PG lock ordering and pg_concurrent_* tests, sorted multi-row locks, write_tx_retry, sqlite_rebuild TX safety, populated-FK down() parity, and automated static guards for blocking async FS and locked write_tx",
-      "Hardened media_fs, scanner, and importer pipelines with cross-device move/recycle-bin/bind-mount safety, detached sync import, bulk organize/exclusions RBAC, and faster parallelized local CI checks"
+      "Hardened dual SQLite + PostgreSQL concurrency and migrations with canonical PG lock ordering, compile-time advisory lock witnesses across cross-module transactions, pg_concurrent_* parity tests, sorted multi-row locks, write_tx_retry, sqlite_rebuild TX safety, and populated-FK down() parity",
+      "Hardened media_fs, scanner, importer, target relocation, and routing pipelines with cross-device move/recycle-bin/bind-mount safety, relocation preflight/rollback/sidecar exclusion guards, bounded routing collision evaluation and auto-retag protection, detached sync import, and bulk organize/exclusions RBAC",
+      "Hardened external HTTP integrations and local artwork caching with SSRF proxy/redirect invariants, bounded DNS resolution, resilient ETag caching, URL/text secret redaction, strict image decoder limits, and safe media-folder sidecar ownership handling"
     ],
     "fixed": [
-      "Fixed PostgreSQL 500 errors on /api/v1/wanted/missing and /api/v1/wanted/cutoff caused by quoted COUNT(\"*\") SQL generation",
-      "Fixed mid-scan NAS unmount pruning in the library scanner and stale exclusion handling across scanner and importer flows",
-      "Fixed Forward-Auth login loops, auth modal secret retention, and double-submit races in auth and security UI modals",
-      "Fixed destructive Move rollback data loss, bulk organize cancellation/race bugs, and error-banner tab unmounting in media-management settings"
+      "Fixed PostgreSQL 500 errors on /api/v1/wanted/missing, /api/v1/wanted/cutoff, and artwork cache BIGINT byte-sum queries",
+      "Fixed mid-scan NAS unmount pruning in the library scanner and stale/concurrent-rematch import exclusion handling across scanner, importer, and target lifecycle flows",
+      "Fixed catalog merge and rematch concurrency hazards including active-download guards, sidecar request/watchlist hook reconciliation, ascending-PK delayed-grab locking, and orphaned artwork cleanup",
+      "Fixed artwork cache slot parent/eviction races, cache_epoch TOCTOU checks, Forward-Auth login loops, auth modal secret retention, destructive Move rollback data loss, and bulk organize cancellation races"
     ]
   },
   {
