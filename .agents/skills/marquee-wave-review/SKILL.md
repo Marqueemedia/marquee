@@ -1,69 +1,60 @@
 ---
 name: marquee-wave-review
 description: >-
-  Fast read-only diff-only pre-commit review for multi-file feature or fix waves
-  (>= 3 source files or >= 200 handwritten insertions). Activate right before
-  committing any multi-file wave to catch Critical/High bugs early without full-repo noise.
+  Fast, quota-disciplined read-only diff review for multi-file feature or fix waves
+  (>= 3 source files or >= 200 handwritten insertions, or any Tier 1 edit). Activate
+  right before committing a wave to catch Critical/High bugs in <= 3 subagent turns.
 ---
 
-# Marquee v2 — Pre-Commit Wave Review
+# Marquee v2 — Pre-Commit Wave Review (Audit System v2)
 
-Use this runbook **before committing every multi-file wave** (`>= 3` source files or `>= 200` handwritten insertions). The goal is a fast, high-recall read-only check focused strictly on the **Critical & High** defect classes that slip past single-file edits.
+Use this runbook **before committing standalone multi-file bugfix/tweak waves** (`>= 3` non-test source files, `>= 200` non-test insertions, or any standalone Tier 1 fix).
+- **Two-Speed Multi-Wave Rule:** On **intermediate waves (`1..N-1`) of a planned multi-wave feature/rewrite**, do **not** burn `Model: "pro"` subagents per wave (use local `clippy` + targeted `nextest` + static guards, or at most `Model: "flash"` on migration/destructive-FS waves, and spend `1–2 × Model: "pro"` **once** after final Wave `N` via `marquee-code-audit` `--feature-brief`).
 
 ---
 
-## 1. Verify Wave Size & Risk Tier First
+## 1. Pack the Zero-Token Wave Brief First (1 Command)
 
-Measure the uncommitted wave (excluding generated OpenAPI/schema/lockfiles and docs) and classify its risk tier:
+Never spawn a cold subagent to run `git diff` or `grep` loops on its own. Pack the filtered diff, touched slices, and cross-crate `pub` symbol callers locally first:
 
 ```bash
-git diff HEAD --numstat -- . \
-  ':!ui/openapi.json' ':!ui/src/api/schema.d.ts' ':!Cargo.lock' \
-  ':!ui/package-lock.json' ':!docs/*' ':!*.md' ':!changelog.json'
-git ls-files --others --exclude-standard -- crates ui
-./scripts/audit-risk-tier.sh --working
+./scripts/audit-risk-tier.sh --wave-brief
 ```
 
-- Target: `<= 1,500` handwritten insertions per commit.
-- Hard pre-commit block: `>= 2,500` handwritten insertions (enforced in `.githooks/pre-commit` / `scripts/ci-check.sh`).
-- If the diff spans multiple unrelated waves or exceeds `2,500` lines, split and commit one vertical slice at a time before reviewing.
+- Target wave size: `<= 1,500` non-test production insertions per commit (hard block at `>= 2,500` non-test lines in `.githooks/pre-commit`; **test files are excluded** so thorough tests are never penalized).
+- Never split a cohesive single-scope file just to hit an arbitrary line count; split files only along responsibility or I/O-vs-`write_tx` boundaries.
 
 ---
 
-## 2. Run a Fresh Read-Only Diff Review (Tier-Routed)
+## 2. Quota-Safe Subagent Routing (`NEVER` Use `Model: "inherit"`)
 
-Route the reviewer subagent's model and depth directly from `./scripts/audit-risk-tier.sh`:
+> **Hard Quota Rule:** **NEVER** pass `Model: "inherit"` (or omit `Model`) when invoking `research` subagents. If the parent session is running `Orchestrator (Neon)`, `Gemini Neon (Extra / XHigh)`, or `Gemini Carbon (High)`, `"inherit"` forces every read-only subagent into nested orchestration or `XHigh` thinking across every tool turn. Always pass the explicit `Model` prescribed by `--wave-brief`:
 
-| Risk Tier | `invoke_subagent` `Model` & Depth |
+| Wave Classification (`--wave-brief`) | `invoke_subagent` `Model` & Turn Cap |
 | :--- | :--- |
-| **Tier 1 (High Risk)** | `TypeName: "research"`, `Model: "pro"` (or `"inherit"`) inspecting all 6 defect classes below |
-| **Tier 2 (Standard)** | 1 `research` subagent with `Model: "flash"`; escalate to `"pro"` only if it flags an ambiguous Critical/High security, RBAC, or concurrency seam |
-| **Tier 3 (Lightweight)** | Skip subagent review for small waves (`< 300` insertions) and rely on CI + static guards + Vitest; for larger Tier 3 waves use 1 `Model: "flash_lite"` or `"flash"` pass |
+| **Tier 1 Substantive** (`>= 80` changed T1 lines, or any touch in `migration/*`, `system/backups/*`, `crypto.rs`) | **1** `research` subagent with **`Model: "pro"`** (`<= 3` turns; reads `/tmp/marquee-wave-brief.md` first) |
+| **Tier 1 Surgical Spoke** (`< 80` changed T1 lines, 0 zero-threshold seams) | **1** `research` subagent with **`Model: "flash"`** (`<= 2` turns; save `"pro"` for end-of-feature `--feature-brief`) |
+| **Tier 2 Standard** (`>= 200` insertions or `>= 3` source files, 0 Tier 1 files) | **1** `research` subagent with **`Model: "flash"`** (`<= 3` turns); escalate to `"pro"` **only** if `"flash"` flags an ambiguous Critical/High race or auth seam |
+| **Tier 2 Small** (`< 200` insertions & `< 3` files) or **Tier 3 `< 500` insertions** | **0 subagents** — rely on `pre-commit`, fast `nextest`, `typecheck`, `i18n:check`, and Vitest |
+| **Tier 3 Large UI** (`>= 500` insertions, 0 Tier 1/2 files) | **1** `research` subagent with **`Model: "flash_lite"`** (`<= 2` turns) |
 
-Delegate to a fresh read-only `research` subagent (zero author bias) inspecting **only** `git diff HEAD`, untracked wave files, and the directly adjacent seam files. Report **Critical** and **High** issues across these 6 checks:
+### Subagent Prompt Template (Copy-Paste Pattern)
+Pass this exact bounded instruction to the `research` subagent:
+> *"Call `read_file` on `/tmp/marquee-wave-brief.md` in Turn 1. Obey its Static Guard Stamp (do NOT check `//!` headers, Core↔Sidecar imports, `reqwest`, single `acquire_tx_advisory_locks`, blocking `std::fs` in `async fn`, `.write_tx_retry` ratchets, or OpenAPI sync). Read at most 1–3 targeted line ranges on adjacent seam files in Turn 2 if needed, and report ONLY **Critical** and **High** defects across the 6 semantic checks below in Turn 3."*
 
-1. **Destructive & Alternate Execution Paths**
-   - Verify both non-destructive (`Copy`/`Hardlink`) and destructive (`Move`) paths, delete/rollback cleanup, and partial-failure recovery.
-   - Ensure source files and DB rows stay consistent on injected errors.
-2. **Migration `down()` With Populated FK Children**
-   - Check dual SQLite + PostgreSQL schema parity, `CHECK` constraints, and full index/unique-index/FK recreation inside `sqlite_rebuild.rs`.
-   - Confirm `down()` tests do **not** delete child FK rows beforehand and never silently lose rows via `ON DELETE CASCADE` (use `assert_sqlite_migration_down_up_preserves_tables` in `crates/marquee-db/tests/schema_and_pools/common.rs`).
-3. **Invalid / Foreign / Duplicate / Empty API ID Arrays**
-   - On every new or modified API endpoint accepting an ID array, verify explicit 4-case negative coverage: `[999_999_999]` (non-existent), `[other_parent_child_id]` (foreign scope), `[valid, valid]` (duplicates), and `[]` (empty) — all must return `400`/`404` or idempotently dedupe, **never** `500`.
-4. **Lock Ordering Across Concurrent `write_tx`s**
-   - Single `acquire_tx_advisory_locks` call per `write_tx` (all keys collected up front; enforced by `sidecar_boundaries.rs`).
-   - Sort and dedup IDs before batch `FOR UPDATE` or DML; follow canonical parent→child lock order (`roles(Admin) -> settings(auth) -> roles sorted -> users sorted` for IAM).
-   - Zero external HTTP, Argon2, or slow disk/process I/O inside `write_tx`; zero DB writes in HTTP `GET` handlers.
-5. **Cross-Subsystem Core ↔ Sidecar Seams**
-   - Whenever a sidecar policy, capability, or FK attaches to a Core entity (`users`, `roles`, `version_targets`, `libraries`), verify **every** Core mutation entry point (create, update, role/target reassignment, credential reset, delete, delegation) enforces it through a narrow hook in `crates/marquee-core/src/hooks.rs` (e.g., `UserPrivilegeGuard`, `RoleDeleteGuard`, `IdentityLifecycleHook`, `TargetLifecycleHook`).
-6. **RBAC, Control Plane, Secrets & Contract Sync**
-   - Explicit route policy (`Public`, `SelfService*`, or typed permission), interactive `SessionUser` on control-plane routes, `SecretString` + ChaCha20-Poly1305 encryption + `redact_secrets_in_text`, and `ui/openapi.json` / `ui/src/api/schema.d.ts` synced.
+### The 6 Semantic Checks (What Static Guards Cannot Prove)
+1. **Destructive & Alternate FS Paths:** Both `Copy`/`Hardlink` and destructive `Move`/delete/recycle-bin paths preserve source/backup data and DB consistency on injected mid-flight errors.
+2. **Migration `down()` & Dual-DB Parity:** Identical SQLite + PostgreSQL constraints/types, full index/unique-index/FK recreation in `sqlite_rebuild.rs`, and populated-FK `Migrator::down()` → `up()` row preservation (`assert_sqlite_migration_down_up_preserves_tables`).
+3. **4-Case API ID-Array Validation:** Every new/modified ID-array endpoint handles `[999_999_999]`, `[other_parent_child_id]`, `[valid, valid]`, and `[]` with `400`/`404` or clean dedup — **never** `500`.
+4. **PostgreSQL Lock Ordering & TX Hygiene:** Canonical parent→child lock key order (`roles(Admin) -> settings(auth) -> roles sorted -> users sorted` for IAM; sorted+deduped IDs before batch locks/DML), zero external HTTP/Argon2/disk I/O inside `write_tx`, zero DB writes on HTTP `GET`.
+5. **Core ↔ Sidecar & Cross-Pipeline Seams:** Core entity mutations enforce sidecar policies via `crates/marquee-core/src/hooks.rs`; scoring/language/default changes stay consistent across offline `marquee-db/src/rollups/`, live search, delay bypass, `Clone to Advanced`, Arr v3, and backups.
+6. **Authorization Logic & Secret Redaction:** `SessionUser` enforced on control-plane routes, live `!user.disabled` & anti-escalation inside `write_tx`, `SecretString` + ChaCha20-Poly1305 AAD + `redact_secrets_in_text`.
 
 ---
 
-## 3. Fix, Re-Review Fix Diff & Commit
+## 3. Fix & Commit Without Double-Subagent Burn
 
-1. Fix confirmed **Critical** and **High** findings in-place (avoid unrelated refactors).
-2. Re-review **only** the small fix diff to confirm zero second-order regressions.
-3. Run targeted verification tests (including `pg_concurrent_*` on PostgreSQL when locking changed), then commit the single wave before starting the next.
-4. **Guard & PG-Parity Promotion:** If a wave fixes a PostgreSQL dialect or lock bug, add a live regression test in `crates/marquee-server/tests/integration/postgres_parity.rs` or `pg_concurrent_*`. If a recurring structural defect class appears across `>= 2` waves, promote it to a static guard in `crates/marquee-core/tests/sidecar_boundaries.rs` or `crates/marquee-db/tests/schema_and_pools/parity.rs`.
+1. Fix confirmed **Critical** and **High** findings in-place.
+2. **Direct Fix Verification (Skip Second Subagent Turn on `< 80`-Line Fixes):** Verify small, targeted fixes directly via `git diff` + regression test. Only spawn a second subagent pass if the fix fundamentally redesigned lock ordering or rollback state machines.
+3. Run targeted verification tests (`cargo nextest run -P fast --workspace -E '...'`, plus `pg_concurrent_*` / `postgres_parity` when DB/locks changed) and commit the wave.
+4. **Guard & PG-Parity Promotion:** Promote any PostgreSQL dialect/lock fix into `postgres_parity.rs` or `pg_concurrent_*`, and promote any structural bug class seen `>= 2` times into `sidecar_boundaries.rs` or `parity.rs`.

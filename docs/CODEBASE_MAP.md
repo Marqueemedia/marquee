@@ -88,7 +88,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 | Invariant Guarded | Test Location |
 | :--- | :--- |
-| Core-vs-Sidecar 1-way boundaries, single advisory-lock call per `write_tx`, blocking `std::fs`/`std::thread::sleep` in `async fn`, locked `write_tx_retry` ratchet & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
+| Core-vs-Sidecar 1-way boundaries, single advisory-lock call per `write_tx`, blocking `std::fs`/`std::thread::sleep` in `async fn`, locked `write_tx_retry` ratchet, 100% `scripts/audit-slices.tsv` coverage & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
 | Dual SQLite ↔ PostgreSQL 89-table schema, populated-FK `down()` preservation, PG `VARCHAR(N)` column-length ratchet & rollup parity (incl. `m0029` / `media_artwork`, `m0030` / `indexers.base_url` TEXT, `m0031` / `media_artwork.state` `'evicted'`, `m0032` / `activity_history_episodes`, `download_blocklist_episodes`, `pending_delayed_grabs.download_client_id`, metadata parity columns) | `crates/marquee-db/tests/schema_and_pools/{common,migrations,parity,rollups}.rs` |
 | PostgreSQL concurrent `write_tx` lock-ordering & HTTP/Arr-v3/scanner parity (`pg_concurrent_*`, `postgres_parity`, run by `scripts/ci-check.sh` and `.github/workflows/ci-docker.yml`) | `crates/marquee-core/tests/integration/` (`pg_concurrent_*`, `postgres_parity`), `crates/marquee-server/tests/integration/postgres_parity.rs` |
 | Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
@@ -104,29 +104,42 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 - **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
 - **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-wave-review` · `marquee-code-audit`
-- **Review/Audit Tooling (`scripts/`):** `scripts/ci-check.sh` · `scripts/audit-risk-tier.sh` (deterministic Tier 1/2/3 path classifier for model-depth routing)
+- **Review/Audit Tooling (`scripts/`):** `scripts/ci-check.sh` · `scripts/audit-slices.tsv` (19-slice 100%-coverage manifest) · `scripts/audit-risk-tier.sh` (`--status`, `--verify-manifest`, `--wave-brief`, `--slice-brief <id>`, `--feature-brief <base> [--spec <doc>]`)
 
 ---
 
-## 8. Vertical Work & Audit Slices (`<= 2,500` Non-Test Lines Each)
+## 8. Vertical Work & Steady-State Delta Audit Slices (Audit System v2)
 
-Keep work, pre-commit reviews (`marquee-wave-review`), and incremental audits scoped to **one vertical end-to-end flow plus its direct seams** (`<= 2,500` non-test lines) instead of wide subsystem sweeps:
+All 12 initial full-repo cold sweeps (`rc.13`–`rc.30+`, Slices `1`–`12B`) are complete. **Hard-Stop Rule on Cold Sweeps:** Never run proactive cold directory sweeps on untouched slices. Instead, [`scripts/audit-slices.tsv`](../scripts/audit-slices.tsv) partitions 100% of non-generated source and `crates/*/data/*` files across **19 canonical slices** (enforced by `sidecar_boundaries.rs`), and [`scripts/audit-risk-tier.sh`](../scripts/audit-risk-tier.sh) tracks **per-slice dirty deltas** via `Audit-Slices:` commit trailers while packing zero-token briefs so subagents finish in **2–4 turns**.
 
-| Slice ID | Risk Tier | Size Target | Last Audited | Scope (1 Flow + Direct Seams) |
+### Quota-Disciplined Model Routing (`NEVER` Pass `Model: "inherit"` to `research` Subagents)
+
+| Activity | Human Top-Level Session | `research` Subagent `Model` & Fan-Out Cap |
+| :--- | :--- | :--- |
+| **Daily Wave Coding, UI & Tests** | `Orchestrator (Neon)` *(Med/High planner + Helium/Hydrogen executor)* or `Gemini Neon (Med/High)` | Intermediate feature waves (`1..N-1`): `0` `"pro"` subagents (local CI/nextest + optional `"flash"` on migrations/FS). Standalone 1-commit waves (`--wave-brief`): `0` (`<200L` T2 / `<500L` T3), `1 × "flash_lite"` (`>=500L` T3), `1 × "flash"` (T2 or `<80L` T1), `1 × "pro"` (`>=80L` standalone T1) |
+| **Post-Feature / Tripped-Slice Delta Audit** | `Gemini Neon (High)` | `--feature-brief` / `--slice-brief`: `1 × "flash"` (T2 delta), `1 × "pro"` (`<400L` T1 delta), **max `2 × "pro"`** (`>=400L` T1, Hub+Spoke feature, or `REWRITE`) |
+| **Cold Architecture Spec / Elusive Deadlock** | `Gemini Neon (Extra)` or `Gemini Carbon (High)` *(single pass only; never leave pinned for routine coding)* | Explicit `"pro"` only when delegating (**never** `"inherit"`, preventing nested `Orchestrator`/`XHigh` loops) |
+
+### Canonical 19-Slice Manifest Summary (Live Baselines via `./scripts/audit-risk-tier.sh --status`)
+
+| # | Slice ID | Tier | Gate Trigger | Core Flow & Critical Seams |
 | :--- | :--- | :--- | :--- | :--- |
-| `acquisition:cdh-import` | Tier 1 | <= 2,500 | `rc.30` (Slice 1) | `cdh/import_exec`, `cdh/manual_import`, `importer/` (`Move`/`Copy`/`Hardlink` + rollback), `ManualImportModal.vue` |
-| `acquisition:grab-and-delay` | Tier 1 | <= 2,500 | `rc.30` (Slice 2) | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
-| `acquisition:history-and-blocklist` | Tier 1 | <= 2,500 | `rc.30` (Slice 3) | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
-| `arr-v3:compatibility-bridge` | Tier 1 | <= 2,500 | `rc.30` (Slice 4) | `marquee-arr-v3/{activity,integrations,media,quality,system}`, command/calendar/filesystem/collection/Recyclarr RBAC & parity |
-| `acquisition:search-and-indexers` | Tier 1 | <= 2,500 | `rc.30` (Slice 5) | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
-| `iam:users-roles-and-policy-seams` | Tier 1 | <= 2,500 | `rc.30` (Slice 6) | `iam/{users,roles,roles_auth_refs,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`, `IamLifecycleHook`), sidecar policy/invite/delegation callers |
-| `iam:sessions-keys-and-lockout` | Tier 1 | <= 2,500 | `rc.30` (Slice 7) | `iam/sessions_audit`, `auth/{sessions,api_keys,lockout}`, `external_auth/grants`, `settings/{auth,general}`, `routes/security.rs`, `middleware/extractors.rs` |
-| `db:migrations-and-pg-locks` | Tier 1 | <= 2,500 | `rc.30` (Slice 8) | Latest migration `up()`/`down()` with populated FK children, `sqlite_rebuild.rs`, Postgres lock-order & `pg_concurrent_*` tests |
-| `media:scanner-and-importer` | Tier 1 | <= 2,500 | `rc.30` (Slice 9) | `scanner/`, `importer/organize/`, `media_fs/`, destructive/alternate file-ops & error-injection tests |
-| `targets:relocation` *(Slice 10A)* | Tier 1 | ~2,035 lines | `rc.30` *(done — Slice 10A)* | `targets/relocation/{mod,preflight,commit,disk,rollback,cleanup}.rs`, `routes/media/targets/relocation.rs` (destructive disk moves, collision/rollback recovery, PG lock order, lifecycle hooks) |
-| `routing:rules-and-reconcile` *(Slice 10B)* | Tier 1/2 | ~3,200 non-test *(split eval vs reconcile if >2.5k)* | `rc.30` *(done — Slice 10B)* | `routing/{rules,validation,evaluate,jobs}.rs`, `marquee-domain/src/routing/*`, `routes/routing/{rules,reconcile}.rs` (rule evaluation, collision resolution, reconcile moves) |
-| `catalog:merge` *(Slice 11)* | Tier 1 | ~1,090 lines + seams | `rc.30` *(done — Slice 11)* | `catalog/merge/{mod,episodes,tests}.rs` + FK/sidecar seams (`episodes`, `targets`, `requests`, `import_lists`, `activity_history`, `artwork`) |
-| `integrations:http-ssrf` *(Slice 12A)* | Tier 1 | ~2,600 non-test | `rc.30` *(done — Slice 12A)* | `marquee-integrations/src/http/{client,body,ssrf,redact/*}.rs`, `resilience.rs` (delta pass on DNS/IP pinning, redirects, decompression, redaction, circuit breakers) |
-| `artwork:storage-sidecar-proxy` *(Slice 12B)* | Tier 1 | ~5,300 non-test *(split storage/sidecar vs proxy)* | `rc.30` *(done — Slice 12B)* | `marquee-integrations/src/artwork/*`, `marquee-core/src/artwork/{storage,proxy,slots,sidecar/*}.rs`, `router/mediacover.rs`, `routes/{media,system}/artwork.rs` (delta pass on path safety, atomic sidecars, HMAC proxy cache, PG slot locks) |
-
-> **Hard-Stop Rule:** Once the remaining Tier 1 slices (`10A`–`12B`) are stamped done, stop proactive cold backend sweeps and shift to live browser E2E smoke tests + staging/Docker soak testing. Thereafter, `marquee-code-audit` fires only when new feature diffs cross the Code Audit Gate thresholds in `AGENTS.md` §5.
+| 1 | `acquisition:cdh-import` | Tier 1 | `+400L` / `10f` | `acquisition/{cdh,clients}`, `importer/{import_flow,transfer}`, Move/Copy/Hardlink rollback, download-root confinement |
+| 2 | `acquisition:grab-and-delay` | Tier 1 | `+400L` / `10f` | `acquisition/grab/*`, `download_{options,state}`, Submitting CAS, `pending_delayed_grabs` PG lock order, `daily_fast_bypass` |
+| 3 | `acquisition:history-and-blocklist` | Tier 1 | `+400L` / `10f` | `acquisition/history/*`, episode join tables, infohash/protocol blocklist parity, 4-case bulk ID arrays |
+| 4 | `acquisition:search-and-indexers` | Tier 1 | `+400L` / `10f` | `acquisition/{search,indexers,prowlarr}`, `integrations/indexers/*`, rollup===search scoring parity, GUID/URL redaction |
+| 5 | `arr-v3:compatibility-bridge` | Tier 1 | `+400L` / `10f` | `marquee-arr-v3/src/*`, zero direct SeaORM, RBAC >= `/api/v1/*`, Recyclarr/Profilarr/nzb360/Overseerr parity |
+| 6 | `iam:users-roles-and-hooks` | Tier 1 | `+400L` / `10f` | `iam/*` (excl. `sessions_audit`), `hooks.rs`, `permissions.rs`, canonical PG IAM lock order, `UserPrivilegeGuard`, last-Admin lockout |
+| 7 | `auth:sessions-providers-and-edge` | Tier 1 | `+400L` / `10f` | `auth/*`, `iam/sessions_audit`, `external_auth/*`, `settings/{auth,general}`, `server/{middleware,proxy}`, `SessionUser` control plane, CSRF, SSE |
+| 8 | `system:backups-and-crypto` | Tier 1 | **`1L` (critical)** | `system/backups/*`, `crypto.rs`, `config_store.rs`, ChaCha20-Poly1305 AAD/key rotation, signed snapshots, `settings_registry` round-trip |
+| 9 | `db:migrations-pools-and-rollups` | Tier 1 | **`1L` (`migration/*`)** | `marquee-db/{migration,pools,rollups,pagination}`, `sqlite_rebuild.rs` index/FK parity, populated-FK `down()`, offline rollups |
+| 10 | `media:scanner-organize-and-fs` | Tier 1 | `+400L` / `10f` | `scanner/*`, `importer/organize/*`, `media_fs/*`, `system/fs_browse.rs`, `mediainfo/*`, nofollow/cap_std confinement,NAS unmount guard |
+| 11 | `targets:relocation-and-delete` | Tier 1 | `+400L` / `10f` | `targets/{relocation/*,delete.rs,files.rs}`, `routing/jobs.rs`, `routes/.../{relocation,files,reconcile}`, destructive moves/deletes, `TargetLifecycleHook` |
+| 12 | `catalog:merge-and-rematch` | Tier 1 | `+400L` / `10f` | `catalog/merge/*`, `catalog/refresh/{rematch,shared}.rs`, `unmatched.rs`, `catalog:media` lock order, full FK/sidecar remapping |
+| 13 | `integrations:http-ssrf-and-artwork` | Tier 1 | `+400L` / `10f` | `integrations/{http,resilience,artwork}`, `core/{artwork,http_cache}`, `router/mediacover.rs`, SSRF IP pinning, bounded decode, redaction, PG slot locks |
+| 14 | `quality-and-routing:rules-and-sync` | Tier 2 | `+1,200L` | `domain/{data/*,quality,parser,naming,routing}`, `core/{quality,routing,libraries,tags,bootstrap}`, `integrations/quality_sync`, 6-pipeline & RC serde/boot-repair parity |
+| 15 | `catalog-and-targets:metadata-and-crud` | Tier 2 | `+1,200L` | Non-merge `catalog/*`, non-destructive `targets/*`, `integrations/metadata/*`, `ConditionalFetch`, stub→hydrated profile promotion |
+| 16 | `core:jobs-outbox-and-integrations` | Tier 2 | `+1,200L` | `core/{jobs,outbox,notifications,media_servers,settings,runtime}`, `integrations/{downloads,notifications,media_servers,email}`, `ALL_JOB_SPECS` |
+| 17 | `sidecars:requests-invites-and-lists` | Tier 2 | `+1,200L` | `core/{requests,invites,watchlist,import_lists}`, `integrations/lists/*`, 1-way Core contracts, live `!user.disabled` & anti-escalation |
+| 18 | `ui:stateful-and-settings` | Tier 2 | `+1,200L` | `ui/src/{views/{settings,auth,activity},components/{quality,settings},stores,composables,api,lib/{api,http}.ts}`, deep-links & `'any'` visibility |
+| 19 | `read-models-and-ui:display-and-shell` | Tier 3 | *Exempt* | `core/read_models/*`, diagnostic `system/*`, display routes/components/locales (`ReadDb`-only `GET`, 390px/768px responsive, CI + Vitest) |

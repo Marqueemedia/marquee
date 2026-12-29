@@ -18,6 +18,8 @@
 //!    `spawn_blocking`.
 //! 7. Legacy locked `.write_tx(...)` calls in `marquee-core` are ratcheted so no new locked
 //!    transaction can bypass `.write_tx_retry(...)`.
+//! 8. `scripts/audit-slices.tsv` must deterministically claim 100% of non-generated source and
+//!    embedded `data/` files across `crates/` and `ui/src/` with zero stale/empty slices.
 //!
 //! Only the composition root (`lib.rs`, `runtime.rs`) and explicitly documented read-only /
 //! Track-4 allowlisted files may bridge Core and Sidecar layers, so any accidental regression
@@ -1483,5 +1485,185 @@ async fn prod_ok() {
             ("prod_bad", "fs::write"),
             ("prod_bad", "std::thread::sleep"),
         ]
+    );
+}
+
+fn simple_glob_matches(pat: &str, text: &str) -> bool {
+    let p = pat.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn collect_all_files_filtered(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if matches!(name, "target" | "node_modules" | "dist" | "entities") {
+                continue;
+            }
+            collect_all_files_filtered(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn audit_slices_manifest_covers_all_source_and_data_files() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let manifest_path = repo_root.join("scripts/audit-slices.tsv");
+    let raw = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+
+    struct SliceRule {
+        id: String,
+        globs: Vec<String>,
+        matched_count: usize,
+    }
+
+    let mut slices: Vec<SliceRule> = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            cols.len(),
+            5,
+            "scripts/audit-slices.tsv line {} must have 5 tab-separated columns",
+            idx + 1
+        );
+        let id = cols[0].trim();
+        let tier = cols[1].trim();
+        let path_globs = cols[2].trim();
+        let test_globs = cols[3].trim();
+        let seam_notes = cols[4].trim();
+
+        assert!(
+            !id.is_empty() && seen_ids.insert(id.to_string()),
+            "duplicate or empty slice ID '{id}' on line {}",
+            idx + 1
+        );
+        assert!(
+            matches!(tier, "1" | "2" | "3"),
+            "slice '{id}' has invalid tier '{tier}' (expected 1, 2, or 3)"
+        );
+        assert!(!path_globs.is_empty(), "slice '{id}' has empty path_globs");
+        assert!(!test_globs.is_empty(), "slice '{id}' has empty test_globs");
+        assert!(!seam_notes.is_empty(), "slice '{id}' has empty seam_notes");
+
+        let globs = path_globs
+            .split(',')
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        slices.push(SliceRule {
+            id: id.to_string(),
+            globs,
+            matched_count: 0,
+        });
+    }
+
+    assert!(
+        !slices.is_empty(),
+        "scripts/audit-slices.tsv defined 0 slices"
+    );
+
+    let mut candidates = Vec::new();
+    if let Ok(crate_dirs) = fs::read_dir(repo_root.join("crates")) {
+        for entry in crate_dirs.flatten() {
+            let crate_path = entry.path();
+            if crate_path.is_dir() {
+                collect_all_files_filtered(&crate_path.join("src"), &mut candidates);
+                collect_all_files_filtered(&crate_path.join("data"), &mut candidates);
+            }
+        }
+    }
+    collect_all_files_filtered(&repo_root.join("ui/src"), &mut candidates);
+    candidates.sort();
+
+    let mut unmapped = Vec::new();
+    for file in candidates {
+        let rel = file
+            .strip_prefix(repo_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "ui/src/api/schema.d.ts" {
+            continue;
+        }
+        let trackable = (rel.starts_with("crates/")
+            && (rel.contains("/data/")
+                || (rel.contains("/src/")
+                    && Path::new(&rel).extension().and_then(|e| e.to_str()) == Some("rs"))))
+            || (rel.starts_with("ui/src/")
+                && matches!(
+                    Path::new(&rel).extension().and_then(|e| e.to_str()),
+                    Some("ts" | "vue")
+                ));
+        if !trackable {
+            continue;
+        }
+
+        if let Some(rule) = slices
+            .iter_mut()
+            .find(|s| s.globs.iter().any(|g| simple_glob_matches(g, &rel)))
+        {
+            rule.matched_count += 1;
+        } else {
+            unmapped.push(rel);
+        }
+    }
+
+    assert!(
+        unmapped.is_empty(),
+        "Unmapped source/data files not claimed by scripts/audit-slices.tsv (assign to an existing slice or add a new slice):\n{}",
+        unmapped.join("\n")
+    );
+
+    let empty_slices: Vec<&str> = slices
+        .iter()
+        .filter(|s| s.matched_count == 0)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert!(
+        empty_slices.is_empty(),
+        "Stale slice(s) in scripts/audit-slices.tsv matched 0 workspace files: {}",
+        empty_slices.join(", ")
     );
 }

@@ -1,112 +1,99 @@
 ---
 name: marquee-code-audit
 description: >-
-  Runbook for Marquee v2 incremental code audits and enforcing the pre-feature Code Audit Gate.
-  Activate whenever the Code Audit Gate threshold is exceeded before starting a new feature,
-  or when the user asks to audit recent additions.
+  Steady-state delta, feature, and rewrite audit runbook for Marquee v2 (Audit System v2).
+  Activate when ./scripts/audit-risk-tier.sh --status shows a tripped slice gate before a
+  new feature, at the completion of a multi-wave feature/rewrite, or when asked to audit.
 ---
 
-# Marquee v2 — Incremental Code Audit Runbook
+# Marquee v2 — Steady-State Delta & Feature Audit Runbook (v2)
 
-Use this runbook whenever the **Code Audit Gate** in `AGENTS.md` triggers (or when explicitly asked to audit recent additions). The goal is to catch architectural drift, security/RBAC regressions, TX boundary leaks, and file bloat **early** (every ~1,500–2,500 handwritten lines) so the codebase never accumulates giant-rewrite debt.
-
-- For **per-wave pre-commit checks** on a single small uncommitted wave (`>= 3` source files or `>= 200` insertions), use **`marquee-wave-review`** instead.
-- Prefer **vertical flow slices** (~500–2,000 lines, 5–15 files + direct seams; see `docs/CODEBASE_MAP.md` §8) rather than giant subsystem-wide or isolated single-file passes.
-- **Tiered Audit Depth:** Reserve deep/extra-high multi-agent passes for security/RBAC/auth, DB locking/migrations, destructive filesystem operations, and external compatibility boundaries. Use lightweight reviews, static guards, and live runtime/soak verification for read-only views and low-risk CRUD screens.
+All 12 initial full-repo cold sweeps (`v2.0.0-rc.13..rc.31`) are complete. **Never run cold full-directory sweeps on untouched slices.** Audit System v2 tracks **per-slice git baselines** (`scripts/audit-slices.tsv`), packs subagent context locally for **0 AI tokens**, and strictly caps subagent models so audits finish in minutes instead of burning weekly quota.
 
 ---
 
-## 1. Measure Audit Debt Since Last Checkpoint
+## 1. Human Session & Subagent Quota Discipline
 
-Find the last `chore(audit):` commit (falling back to the last major consolidation commit if none exists) and measure handwritten diff volume (excluding generated OpenAPI/schema/lockfiles):
+- **Human Top-Level Session Selection:**
+  - *Routine multi-wave coding, UI, & tests:* Use **`Orchestrator (Neon)`** (with `Medium`/`High` planner + `Helium`/`Hydrogen` executor) or **`Gemini Neon (Medium / High)`**. Avoid leaving `Neon (Extra / XHigh)` or `Carbon (High)` pinned across routine edit/compile loops.
+  - *End-of-feature audits & subtle concurrency design:* Use **`Gemini Neon (High)`** (reserve `Neon Extra` or `Carbon High` strictly for cold architectural specs or elusive race/deadlock root-causing).
+- **Hard Subagent Rule (`NEVER` Use `Model: "inherit"`):**
+  - **NEVER** pass `Model: "inherit"` (or omit `Model`) on `invoke_subagent` for `research` auditors — inheriting `Orchestrator` or `XHigh` multiplies token burn 5–10× across file-read turns.
+  - Always pass explicit bounded models (`"pro"`, `"flash"`, or `"flash_lite"`), hand each subagent a pre-packed `/tmp/marquee-*-brief*.md` file, and enforce a **`<= 4` turn budget**.
+
+---
+
+## 2. Check Per-Slice Audit Gate Status (1 Command)
+
+Before starting any **new feature** (or after completing the final wave of a multi-wave feature/rewrite), run:
 
 ```bash
-BASE=$(git log -1 --format=%H --grep='^chore(audit):')
-BASE=${BASE:-cf8882a}
-
-echo "Audit baseline: $(git log -1 --oneline "$BASE")"
-git rev-list --count "$BASE..HEAD"
-git diff --shortstat "$BASE..HEAD" -- ':!ui/openapi.json' ':!ui/src/api/schema.d.ts' ':!Cargo.lock' ':!ui/package-lock.json'
-./scripts/audit-risk-tier.sh --range "$BASE..HEAD"
+./scripts/audit-risk-tier.sh --status
 ```
 
-Check for oversized non-test source files touched since `$BASE` (>800 lines):
-
-```bash
-git diff --name-only --diff-filter=AM "$BASE..HEAD" -- \
-  'crates/*/src/*' 'ui/src/*' \
-  ':!ui/src/api/schema.d.ts' ':!ui/src/__tests__/*' \
-  | xargs wc -l 2>/dev/null | awk '$1 > 800 && $2 != "total"' | sort -rn
-```
-
-### Trigger Thresholds (Any One Trips the Gate)
-- **Handwritten insertions:** `>= 2,500` lines added since `$BASE`
-- **Touched source files:** `>= 25` files changed since `$BASE`
-- **Commit count:** `>= 5` `feat` commits or `>= 10` total commits since `$BASE`
-- **File bloat:** Any modified/added non-test source file crosses `800` lines (or grows by `+300` lines while already `> 800`)
+### Steady-State Gate Thresholds (Per-Slice Baselines via `Audit-Slices:` Trailers)
+- **Zero-Threshold Critical Seams (`1` line trips gate):** Any edit to `crates/marquee-db/src/migration/*`, `crates/marquee-core/src/system/backups/*`, or `crates/marquee-core/src/crypto.rs`.
+- **Tier 1 Slice Gate:** Any single Tier 1 slice hits **`>= 400` added lines** (warn at `250`) or **`>= 10` modified source files**, OR combined dirty Tier 1 hits **`>= 900` added lines**.
+- **Tier 2 Slice Gate:** Any single Tier 2 slice hits **`>= 1,200` added lines** (warn at `800`), OR combined dirty Tier 2 hits **`>= 2,500` added lines** (note: `crates/*/data/*.json` embedded catalogs count as Tier 2 production code).
+- **Tier 3 Exemption & Zero File-Line Rules:** Pure Tier 3 changes (`read_models/*`, system diagnostics, display Vue components, locales, tests, docs) **never** trip backend code audits, and there is **no per-file line-count gate** (split files strictly along responsibility or I/O-vs-`write_tx` boundaries, never to hit an arbitrary line number).
 
 ---
 
-## 2. Incremental Audit Checklist
+## 3. Multi-Wave Feature & Rewrite Rhythm (Zero Double-Auditing)
 
-- **Slice Size Ceiling (`<= 2,500` non-test lines):** Run `./scripts/audit-risk-tier.sh <slice_files...>` first; if `NON_TEST_LINES > 2500`, split into sub-slices (`A`/`B`) before spawning auditors.
-- **Pre-Audit Delta Brief (Mandatory Before Spawning Auditors):**
-  1. Check `Last Audited` in `docs/CODEBASE_MAP.md` §8 and inspect `git log --oneline <last_rc_or_commit>..HEAD -- <slice_paths>` plus matching `changelog.json` bullets.
-  2. List existing slice test names (`grep -rn 'fn ' <slice_test_paths>`).
-  3. Include this **Delta Brief** in every auditor prompt: *"Prior audit `<rc>` and tests `<list>` already cover baseline invariants. Do NOT re-report verified behavior; hunt strictly for uncovered races, crash/rollback cleanup bugs, auth/path bypasses, and SQLite/PostgreSQL dialect gaps."*
-- **Right-Sized Fan-Out & Model Caps** (match `./scripts/audit-risk-tier.sh` output):
-  - **Tier 1 (`<= 2,500` lines):** **1–2 focused `pro`/`inherit` auditors max** (split by seam, e.g., disk/rollback vs. DB/locking) + at most **1 `flash` auditor** for adjacent Tier 2 DTO/route wrappers (unless the user explicitly asks for full `inherit`/extra-high depth).
-  - **Tier 2:** **1 `flash` auditor**; escalate to `pro` only on flagged Critical/High seams.
-  - **Tier 3:** **0 auditors** (rely on CI + static guards + Vitest) or 1 `flash_lite` sanity check.
+1. **Pre-Wave-1 Clean Check:** Run `./scripts/audit-risk-tier.sh --status` before Wave 1; if unrelated slices are tripped, clear them first and note `<pre_wave_1_sha>`.
+2. **During Intermediate Waves `1..N-1` (`<= 1,500` non-test prod lines/wave, tests excluded):**
+   - **Spend `0` `"pro"` subagents on intermediate waves** of a planned multi-wave feature so you never pay frontier tokens twice on the same diff. Rely on `clippy`, targeted `nextest`, static guards, and at most a fast `Model: "flash"` check if an intermediate wave contains a migration `down()` or destructive FS move.
+3. **Post-Wave-`N` Cohesive Audit (Pack Context First — 0 Tokens):**
+   - **For a multi-wave feature or rewrite (Hub + Spokes):**
+     ```bash
+     ./scripts/audit-risk-tier.sh --feature-brief <pre_wave_1_sha> --spec docs/<FEATURE>_TECH_SPEC.md
+     ```
+     Bundles the primary Hub slice(s) **plus every touched Tier 1 spoke (even 10-line edits in `migration/`, `rollups/`, `delayed/`, `scanner/`, `backups/`, `arr-v3/`)** into `/tmp/marquee-feature-brief.md`.
+   - **For a single tripped slice:**
+     ```bash
+     ./scripts/audit-risk-tier.sh --slice-brief <slice_id>
+     ```
+     Auto-detects **`DELTA`**, **`REWRITE`** (`>= 150` deleted lines or `>= 40%` churn), or **`COLD`** (new slice), and packs diff hunks, cross-crate `pub` callers, and existing slice test names into `/tmp/marquee-slice-brief-<id>.md`.
 
-Inspect the diff `$BASE..HEAD` across only the touched crates/areas:
-
-1. **Architecture & Boundaries**
-   - Strictly 1-way 6-crate DAG (`domain -> db/integrations -> core -> arr-v3/server`).
-   - Core Kernel never imports Sidecars (`requests/`, `invites/`, `watchlist/`, `import_lists/`); Sidecars never touch core IAM/auth/settings tables directly.
-   - Zero `reqwest` in `marquee-core` or `marquee-server`; zero `OnceLock` mutable globals; zero `openssl-sys`/`native-tls`.
-   - Every non-generated Rust module has a `//!` header; every touched UI view/composable/api/store/reusable component has a `/** ... */` JSDoc header.
-   - New modules/submodules, pluggable targets, shared helpers, and guard tests are reflected in `docs/CODEBASE_MAP.md` (and new external API endpoints in `docs/EXTERNAL_API_REFERENCE.md`).
-2. **Database & Transaction Discipline**
-   - Migrations preserve dual SQLite + PostgreSQL parity (indexes, unique indexes, FKs recreated in `sqlite_rebuild.rs`, CHECK constraints, clean `down`).
-   - Zero DB write transactions held across external HTTP calls, Argon2 hashing, or disk/process I/O.
-   - All HTTP `GET` handlers and `read_models/*` accept `ReadDb` only — zero writes on `GET`.
-3. **Security, RBAC & Secrets**
-   - Zero-Escape RBAC on all `/api/v1/*` and `/api/v3/*` routes (pre-body auth/RBAC, Interactive Session Control Plane rejects `AuthMethod::ApiKey` on sensitive control-plane routes).
-   - Secrets wrapped in `SecretString`, encrypted with ChaCha20-Poly1305, never logged in plaintext or unredacted error strings.
-   - External HTTP calls use SSRF-safe pooled client, bounded decompression, timeouts, and `docs/EXTERNAL_API_REFERENCE.md` rules.
-4. **Modularity & Duplication**
-   - Flag files >800 lines that absorbed multiple responsibilities and identify surgical split seams (no generic `helpers.rs`/`utils.rs` dumping grounds).
-   - Flag duplicated logic across adapters, services, or views.
-5. **Frontend Contract & Mobile-First UI**
-   - `ui/openapi.json` and `ui/src/api/schema.d.ts` synced; all API calls go through `ui/src/lib/api.ts`.
-   - Views stay thin (state/fetching in `composables/`, modals/cards in `components/`).
-   - Mobile-first invariants: `390px` & `768px`, no horizontal overflow, `text-base sm:text-sm` on inputs/selects/textareas, `dvh`, no hover-only actions, timers/polling cleaned up in `onUnmounted`.
-6. **Recurring Critical/High Defect Classes & Core↔Sidecar Seams**
-   - Destructive + alternate FS/import paths (`Move`, `Copy`, `Hardlink`, rollback cleanup).
-   - Migration `down()` with populated FK children (no silent `ON DELETE CASCADE` wipes).
-   - Invalid/foreign/duplicate/empty IDs on every new/changed API array (`400`/`404`, never `500`).
-   - Concurrent `write_tx` lock ordering on PostgreSQL (single `acquire_tx_advisory_locks` call per `write_tx`, sorted+deduped IDs, `pg_concurrent_*` coverage).
-   - Cross-subsystem Core↔Sidecar seams: sidecar capabilities/policies/FKs attached to Core entities (`users`, `roles`, `version_targets`, `libraries`) must enforce invariants on Core mutations through `crates/marquee-core/src/hooks.rs`.
+### Right-Sized Subagent Caps
+- **Tier 1 Micro-Delta (`< 400` added L, non-rewrite):** **1** `research` subagent with **`Model: "pro"`** (`<= 3` turns).
+- **Tier 1 Standard Delta / Hub+Spoke Feature / Any `REWRITE`:** **Max 2** `research` subagents with **`Model: "pro"`** (`<= 4` turns each), split cleanly by orthogonal seam:
+  - *Auditor A (Data, State & Upgrade Safety):* Migrations, `sqlite_rebuild.rs`, PG lock ordering, offline rollups, legacy RC serde + `bootstrap` non-clobber, backup/restore round-trip.
+  - *Auditor B (Callsites, Security & Parity):* Destructive FS rollback, RBAC/`SessionUser`/anti-escalation, 4-case ID arrays, 6-pipeline behavioral parity, Arr v3, UI deep-links/legacy entities.
+- **Tier 2 Non-Rewrite Delta:** **1** `research` subagent with **`Model: "flash"`** (`<= 3` turns; escalate to `"pro"` only if it flags an ambiguous Critical/High bug).
+- **Tier 3 / Clean Slices (`0` dirty files):** **0 subagents**.
 
 ---
 
-## 3. Run Guard Verification
+## 4. Six Mandatory Feature & Rewrite Invariants (Focus Only Beyond Static Guards)
 
-Run the fast guard tests matching the touched areas (always pass `--workspace -E 'package(...)'` instead of `-p` to preserve Cargo's unified workspace feature fingerprint):
+Every generated brief includes the **Zero-Token Static Guard Stamp** forbidding auditors from wasting turns on `//!` headers, Core↔Sidecar imports, `reqwest`, single `acquire_tx_advisory_locks`, blocking `std::fs` in `async fn`, `.write_tx_retry` ratchets, or OpenAPI sync. Auditors hunt strictly for:
 
-```bash
-cargo nextest run -P fast --workspace -E 'package(marquee-core) & test(sidecar_boundaries)'
-cargo nextest run -P fast --workspace -E 'package(marquee-server) & (test(rbac_zero_escape) | test(openapi))'
-```
+1. **Dropped Invariants in `REWRITE` Mode:** Compare `-` (deleted) lines in `<base>..HEAD` against replacement code so no PG lock order, root-confinement check, anti-escalation guard, or error rollback is silently lost.
+2. **Multi-Pipeline Evaluation & Default-Resolution Parity ("Zero Forgotten 6th Callsite"):**
+   - Scoring/language/size/upgrade rules must match across: (a) offline `marquee-db/src/rollups/`, (b) live `acquisition/search/*`, (c) `acquisition/grab/delayed/*` hold bypass, (d) `scanner/*` & `importer/*`, (e) `simple_clone.rs` & `marquee-arr-v3`, and (f) UI simulator/presets (including embedded `crates/*/data/*.json` stage contiguity).
+   - New inherited parent defaults/FKs (e.g. `libraries.default_daily_quality_profile_id`) must wire **all** paths: CRUD, `quick_add`, `scanner`, sidecar `requests/{fulfill,options}`, **and** async stub→hydration promotion (`import_lists` → `catalog::refresh`).
+3. **Legacy RC/GA Serde Upgrade + Boot-Repair Non-Clobber:** Existing DB JSON/rows deserialize without shifting live behavior (`#[serde(default)]` compat), **and** `bootstrap/` (`backfills.rs` / `repair_*_tx`) never clobbers new v2 variants back to v1 on server restart.
+4. **Zero-Touch Schema, Lock & Backup Omission Check:** Populated-FK `Migrator::down()` → `up()`, full index/FK recreation in `sqlite_rebuild.rs`, parent→child PG lock order + type-narrowing/delete guards, and `system/backups/{archive,config_restore,validation}` round-trip.
+5. **UI IA Reorganization, Deep-Links & Legacy-Entity Visibility:** Legacy `?tab=...` query params redirect cleanly, unscoped (`media_type == "any"`) entities remain visible/badged, and per-entity editors never fire hidden global mutations.
+6. **Tech-Spec Contract Parity (`--spec`):** Cross-check every locked decision and Verification Matrix item in `docs/*_TECH_SPEC.md` against landed code and tests.
 
 ---
 
-## 4. Report & Reset Checkpoint
+## 5. Verify Guards, Fix & Stamp Per-Slice Checkpoint
 
-1. Present findings grouped by severity: **Critical** (security/data-loss/TX deadlock), **High** (RBAC/parity/bug), **Medium** (validation/UX/duplication), **Low / Maintainability** (file splits, headers, cleanup), with exact file links and line numbers.
-2. **Guard & PG-Parity Promotion:**
-   - Any PostgreSQL SQL/lock defect fixed during an audit must add a live test case to `crates/marquee-server/tests/integration/postgres_parity.rs` or `pg_concurrent_*`.
-   - Any recurring structural defect class seen `>= 2` times across slices must be promoted into a static guard in `crates/marquee-core/tests/sidecar_boundaries.rs` or `crates/marquee-db/tests/schema_and_pools/parity.rs`.
-3. **Hard-Stop Rule:** Once the registered Tier 1 backend slices in `docs/CODEBASE_MAP.md` §8 are complete, do not run cold sweeps on untouched Tier 2/3 views — only fire when new feature diffs trip the Code Audit Gate.
-4. Fix Critical/High issues (and any agreed refactors), verify tests pass, and commit with a `chore(audit): <summary>` message so the next audit cycle automatically baselines from that commit.
+1. Run fast deterministic guards (`0` tokens, always using `--workspace -E` to keep Cargo's unified feature cache):
+   ```bash
+   ./scripts/audit-risk-tier.sh --verify-manifest
+   cargo nextest run -P fast --workspace -E 'package(marquee-core) & binary(sidecar_boundaries)'
+   cargo nextest run -P fast --workspace -E 'package(marquee-server) & (test(rbac_zero_escape) | test(openapi))'
+   ```
+2. Promote any PG SQL/lock fix to `postgres_parity.rs` or `pg_concurrent_*`, and any recurring (`>= 2×`) structural bug to `sidecar_boundaries.rs` or `parity.rs`.
+3. Fix Critical/High findings, verify `./scripts/ci-check.sh`, and commit with an explicit **`Audit-Slices:` trailer** on any commit (e.g., `chore(audit): ...` or the feature's final fix commit — **no `Cargo.toml` SemVer bump required**, avoiding full-workspace recompiles) so **only the audited slices reset**:
+   ```text
+   chore(audit): harden <feature or slice summary>
+
+   Audit-Slices: <slice-id-1>, <slice-id-2>
+   ```
+   *(Use `Audit-Slices: all` only on full-repo consolidation checkpoints.)*

@@ -67,9 +67,9 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
 2. **Top-Down Pluggable Target Frameworks (Mirror `downloads/`):**
    - Multi-provider integrations (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`) keep the trait, declarative `*Capabilities`, shared helpers, and factory in `mod.rs`, with **one dedicated file/module per target** (e.g., `media_servers/{plex/, jellyfin.rs, silo.rs}`).
    - **Orchestrators coordinate; adapters own quirks:** Keep all external HTTP calls, headers, and protocol quirks strictly inside `marquee-integrations` (never raw `reqwest` in `marquee-core` or `marquee-server`). Consult [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) before calling external APIs.
-3. **One Clear Responsibility per File/Module (Cohesion Over Arbitrary Line Counts):**
-   - Do not append unrelated features, endpoints, or helpers onto an existing file just because it is open. If a file is growing past ~800 lines, check whether it has absorbed multiple responsibilities and extract a cohesive domain/feature submodule (or promote `foo.rs` → `foo/{mod.rs, ...}`) rather than creating generic `helpers.rs` / `utils.rs` dumping grounds.
-   - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
+3. **One Clear Responsibility per File/Module (Scope & Boundary Ownership — Never Arbitrary Line Counts):**
+   - A file owns one cohesive domain responsibility, state machine, or target—there is **no per-file line-count limit**. Never split a single-scope module just to hit an arbitrary line number (which weakens private struct encapsulation and wastes tokens).
+   - Split modules strictly along **architectural or invariant boundaries**: (a) separating external/disk I/O (`disk.rs`) from pure DB `write_tx` commits (`commit.rs`) so transactions cannot span I/O, (b) keeping one dedicated file/folder per concrete provider/target, (c) keeping Vue state/fetching in `composables/`, reusable modals/cards in `components/`, and page orchestration in `views/`, and (d) never creating generic `helpers.rs` / `utils.rs` dumping grounds.
 4. **Codebase Map, Workspace Skills & Living Architecture Docs:**
    - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, shared helpers, and architectural guard test map.
    - **Keep Living Docs in Sync:** Whenever you add or split a module/submodule, pluggable target/provider, reusable shared helper (Rule of Two), or architectural guard test, update [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) (and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) for new external API endpoints) in the same commit.
@@ -116,39 +116,41 @@ cd ui && npm run api:gen && npm run build && npm run i18n:check && npm test
 
 ---
 
-## 5. Mandatory Code Audit Gate (Before New Features)
+## 5. Mandatory Code Audit Gate & Quota-Efficient Review Engine (v2)
 
-Prevent giant rewrites by keeping every wave small and auditing incrementally **before** adding new features whenever recent additions cross a debt threshold.
+Prevent giant rewrites while keeping token burn low through **per-wave pre-commit diff reviews** and **per-slice steady-state delta audits** backed by [`scripts/audit-slices.tsv`](./scripts/audit-slices.tsv) and [`scripts/audit-risk-tier.sh`](./scripts/audit-risk-tier.sh).
 
-### One Vertical Wave per Commit
-- Keep every wave small: target `<= 1,500` handwritten lines (`MARQUEE_WAVE_WARN_LINES=1500` warns, `MARQUEE_WAVE_MAX_LINES=2500` hard-blocks in `.githooks/pre-commit` / `scripts/ci-check.sh`, excluding generated OpenAPI/schema/lockfiles and docs; override only for mechanical splits/renames with `MARQUEE_ALLOW_LARGE_COMMIT=1`).
-- Never stack multiple waves uncommitted: review, test, and commit Wave N before starting Wave N+1.
-- Before committing any multi-file feature or fix wave (`>= 3` source files or `>= 200` insertions), run `./scripts/audit-risk-tier.sh --working` for automatic Tier 1/2/3 model-depth routing and perform the matching diff-only review via the `marquee-wave-review` skill.
-- Explicitly test all recurring defect classes on every relevant change:
-  1. **Destructive + alternate paths:** `Move` + `Copy` (+ `Hardlink`) and failure rollback.
-  2. **Migration `down()` with populated FK children:** never delete child rows before calling `Migrator::down()` (use `assert_sqlite_migration_down_up_preserves_tables`).
+### One Vertical Wave per Commit, Two-Speed Review Funnel & Subagent Model Discipline
+- Keep every wave focused: target `<= 1,500` non-test production lines (`MARQUEE_WAVE_WARN_LINES=1500` warns, `MARQUEE_WAVE_MAX_LINES=2500` hard-blocks in `.githooks/pre-commit` / `scripts/ci-check.sh`, **excluding test files**, generated OpenAPI/schema/entities/lockfiles, and docs; override only for mechanical splits/renames with `MARQUEE_ALLOW_LARGE_COMMIT=1`). Never penalize a commit for thorough tests.
+- Never stack multiple waves uncommitted: verify and commit Wave N before starting Wave N+1.
+- **Two-Speed Review Funnel (Zero Double-Auditing):**
+  - **Standalone 1-commit bugfixes / isolated waves:** Run `./scripts/audit-risk-tier.sh --wave-brief` and follow `marquee-wave-review` (`flash` for Tier 2 or `< 80L` surgical Tier 1; `pro` for standalone `>= 80L` Tier 1).
+  - **Planned multi-wave features & rewrites (Waves `1..N`):** During intermediate waves `1..N-1`, use **`0` `"pro"` subagents** (rely on `clippy`, targeted `nextest`, static guards, and at most `Model: "flash"` if a wave touches migration `down()` or destructive FS moves). Spend your `1–2 × Model: "pro"` budget **once after final Wave `N`** via `./scripts/audit-risk-tier.sh --feature-brief <pre_wave_1_sha> [--spec docs/<FEATURE>_TECH_SPEC.md]` when the complete vertical feature is wired end-to-end.
+- **Hard Subagent Quota Rule (`NEVER` Use `Model: "inherit"` on `research` Subagents):** Always pass the explicit bounded `Model` (`"pro"`, `"flash"`, or `"flash_lite"` — **never** `"inherit"`, which amplifies nested `Orchestrator` / `Extra High` token burn across file-read turns) and hand subagents the pre-packed `/tmp/marquee-*-brief*.md` packet (`<= 3–4` turns, zero re-checking of CI static-guard invariants).
+- Explicitly test all recurring semantic defect classes on every relevant change:
+  1. **Destructive + alternate paths:** `Move` + `Copy` (+ `Hardlink`), delete/recycle-bin, and failure rollback.
+  2. **Migration `down()` with populated FK children:** never delete child rows before calling `Migrator::down()` (use `assert_sqlite_migration_down_up_preserves_tables` and full index/FK recreation in `sqlite_rebuild.rs`).
   3. **Invalid / foreign / duplicate / empty IDs on every new API array:** `[999_999_999]`, `[other_parent_child_id]`, `[valid, valid]`, `[]` → `400`/`404`, never `500`.
-  4. **Lock ordering across concurrent `write_tx`s on PostgreSQL:** single `acquire_tx_advisory_locks` call per `write_tx`, sorted+deduped IDs, `pg_concurrent_*` tests run by `scripts/ci-check.sh`.
-  5. **Core ↔ Sidecar seams:** any sidecar capability/policy/FK attached to Core entities must hook into every Core mutation path via `hooks.rs`.
-- Automated CI guards in `crates/marquee-core/tests/sidecar_boundaries.rs` block `std::fs`/`std::thread::sleep` inside `async fn` and ratchet legacy locked `.write_tx(...)` calls toward `.write_tx_retry(...)`. `.githooks/pre-commit` (`scripts/ci-check.sh`) also warns when a staged non-test source file exceeds `800` lines (`MARQUEE_MAX_FILE_LINES`).
+  4. **Lock ordering across concurrent `write_tx`s on PostgreSQL:** single `acquire_tx_advisory_locks` call per `write_tx`, sorted+deduped IDs, canonical parent→child order, `pg_concurrent_*` tests run by `scripts/ci-check.sh`.
+  5. **Core ↔ Sidecar & multi-pipeline seams:** enforce sidecar policies on Core mutations via `hooks.rs`, and preserve behavioral parity across offline `marquee-db/src/rollups/`, live search, delay bypass, `Clone to Advanced`, Arr v3, backups, and `bootstrap` repairs.
+- Automated CI guards in `crates/marquee-core/tests/sidecar_boundaries.rs` block `std::fs`/`std::thread::sleep` inside `async fn`, ratchet legacy locked `.write_tx(...)` calls toward `.write_tx_retry(...)`, and verify 100% file coverage in `scripts/audit-slices.tsv`.
 
-- **Baseline:** Measured from the most recent `chore(audit):` commit (`git log -1 --format=%H --grep='^chore(audit):'`), **plus any uncommitted diff (`git diff HEAD` and untracked source files)**, excluding generated files (`ui/openapi.json`, `ui/src/api/schema.d.ts`, `Cargo.lock`, `ui/package-lock.json`).
-- **Thresholds (any single trigger trips the gate):**
-  - **Handwritten additions:** `>= 2,500` inserted lines (`+`) since the last audit checkpoint (heads-up warning at `>= 1,500`).
-  - **File breadth:** `>= 25` modified/added source files since the last audit checkpoint.
-  - **Commit count:** `>= 5` `feat(...)` commits or `>= 10` total non-audit commits since the last audit checkpoint.
-  - **File bloat:** Any modified/added non-test source file crosses `800` lines (or grows by `+300` lines while already `> 800`).
-- **Required Agent Behavior:**
-  1. Before implementing any **new feature** (`feat`) or multi-file addition, check the diff volume since the last `chore(audit):` commit.
-  2. If any threshold is exceeded, **pause before writing feature code**, report the current audit debt (lines, files, commits, oversized files), and propose running the `marquee-code-audit` runbook first. Only skip the audit if the user explicitly waives it for that task.
-  3. After completing an audit (and its fixes), commit with a `chore(audit): <summary>` message to reset the baseline automatically.
+### Per-Slice Steady-State Audit Gate (`./scripts/audit-risk-tier.sh --status`)
+- **Per-Slice Baselines (Decoupled From SemVer Bumps):** Each of the 19 canonical slices in `scripts/audit-slices.tsv` tracks its own last commit carrying an `Audit-Slices: <slice-id>, ...` trailer (or `Audit-Slices: all`), plus any uncommitted working-tree diff and embedded `crates/*/data/*.json` changes. Any commit (including a feature's final audit/polish commit) may carry `Audit-Slices:` without bumping `Cargo.toml` / `ui/package.json`, avoiding unnecessary full-workspace recompiles.
+- **Risk-Weighted Thresholds (any single trigger trips the gate before a *new* feature):**
+  - **Zero-Threshold Critical Seams (`1` line):** Any touch in `crates/marquee-db/src/migration/*`, `crates/marquee-core/src/system/backups/*`, or `crates/marquee-core/src/crypto.rs`.
+  - **Tier 1 Slice / Pool:** `>= 400` added prod lines (or `>= 10` touched files) in a single Tier 1 slice, or `>= 900` added prod lines combined across Tier 1.
+  - **Tier 2 Slice / Pool:** `>= 1,200` added prod lines in a single Tier 2 slice, or `>= 2,500` added prod lines combined across Tier 2 (Tier 3 display/read-model changes are exempt).
+- **Multi-Wave Feature & Rewrite Rhythm:**
+  1. Before starting **Wave 1 of a new feature**, run `./scripts/audit-risk-tier.sh --status`. If prior unrelated slices tripped the gate, propose running `marquee-code-audit` on those dirty slices first (unless waived by the user).
+  2. Build Waves `1..N` without pausing mid-feature for full slice audits, then run **one cohesive post-feature audit** (`./scripts/audit-risk-tier.sh --feature-brief <pre_wave_1_sha> [--spec docs/<FEATURE>_TECH_SPEC.md]`) once Wave `N` lands, fix findings, and include `Audit-Slices: <slice-id-1>, <slice-id-2>` in the final commit message.
 
 ---
 
 ## 6. Versioning, Changelog & Git Remote Policy
 
 - **SemVer 2.0 (`MAJOR.MINOR.PATCH[-rc.N]`):** Keep root `Cargo.toml` (`[workspace.package]`), `ui/package.json`, and the top entry of root `changelog.json` strictly in sync (verified by `marquee-core` unit tests).
-  - Bump `PATCH` (or `-rc.N` while in release-candidate phase) for fixes/tweaks, `MINOR` for new features, and `MAJOR` for breaking releases.
+  - Bump `PATCH` (or `-rc.N` while in release-candidate phase) for user-facing RC/release cuts, `MINOR` for new feature releases, and `MAJOR` for breaking releases (internal `Audit-Slices:` checkpoints do **not** require a SemVer bump).
   - On user-facing changes (`feat`, `fix`, `perf`, UI/API improvements), add concise bullets under `new`, `improved`, or `fixed` in `changelog.json` (which powers the in-app **What's New** modal and **Update Available** preview). Finalize and group entries at each `chore(audit):` checkpoint before promoting to `main`.
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.
   - **Local-First CI & Fast-Path Docker Builds:** Pushes to `develop`, `main`, and `v*` tags skip the redundant lint/audit/test jobs in [`.github/workflows/ci-docker.yml`](./.github/workflows/ci-docker.yml) and fast-path straight to `docker-build` (with container Trivy scan) → `docker-manifest`, relying on 100% local verification via `.githooks/pre-push` / `./scripts/ci-check.sh` (which includes UI audit/i18n/tests/build, `cargo-deny`, Trivy fs, Clippy, Rustdoc, SQLite Nextest, ephemeral local PostgreSQL dual-DB parity, OpenAPI parity, and a clean-tree check). Never bypass `pre-push` (`--no-verify`) on code pushes unless explicitly requested. Pull requests and manual `workflow_dispatch` runs always execute the full GitHub CI gate.

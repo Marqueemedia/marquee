@@ -14,10 +14,9 @@
 #   MARQUEE_SKIP_OPENAPI=1   Skip OpenAPI/TypeScript parity check
 #   MARQUEE_SKIP_TRIVY=1     Skip trivy filesystem scan
 #   MARQUEE_BUILD_JOBS=4          Parallel build jobs for cargo nextest (default: auto, 4..8)
-#   MARQUEE_WAVE_WARN_LINES=1500  Warn when staged handwritten insertions reach this count
-#   MARQUEE_WAVE_MAX_LINES=2500   Block commit when staged handwritten insertions reach this count
-#   MARQUEE_WAVE_WARN_FILES=20    Warn when staged handwritten source files reach this count
-#   MARQUEE_MAX_FILE_LINES=800    Warn when staged non-test source files exceed this line count
+#   MARQUEE_WAVE_WARN_LINES=1500  Warn when staged non-test production insertions reach this count
+#   MARQUEE_WAVE_MAX_LINES=2500   Block commit when staged non-test production insertions reach this count
+#   MARQUEE_WAVE_WARN_FILES=20    Warn when staged non-test production files reach this count
 #   MARQUEE_ALLOW_LARGE_COMMIT=1  Bypass staged wave-size hard block (mechanical splits/renames)
 #   TEST_POSTGRES_URL=...         Use an existing PostgreSQL instance instead of auto-starting an ephemeral local one
 
@@ -147,7 +146,7 @@ require_cmd() {
 # Match `paths-ignore` in `.github/workflows/ci-docker.yml`.
 is_ignored_path() {
   case "$1" in
-    docs/*|reviews/*|*.md|docker/Dockerfile.ci|.github/workflows/ci-image.yml|.githooks/*|scripts/ci-check.sh|scripts/audit-risk-tier.sh)
+    docs/*|reviews/*|*.md|docker/Dockerfile.ci|.github/workflows/ci-image.yml|.githooks/*|scripts/ci-check.sh|scripts/audit-risk-tier.sh|scripts/audit-slices.tsv)
       return 0
       ;;
     *)
@@ -238,39 +237,16 @@ run_pre_commit() {
   done < <(
     git diff --cached --numstat -- . \
       ':!ui/openapi.json' ':!ui/src/api/schema.d.ts' ':!Cargo.lock' \
-      ':!ui/package-lock.json' ':!docs/*' ':!*.md' ':!changelog.json'
+      ':!ui/package-lock.json' ':!docs/*' ':!*.md' ':!changelog.json' \
+      ':!crates/marquee-db/src/entities/*' ':!*/tests/*' ':!*_tests.rs' \
+      ':!*_test.rs' ':!*/tests.rs' ':!ui/src/__tests__/*' ':!*.spec.ts'
   )
 
   if [ "${MARQUEE_ALLOW_LARGE_COMMIT:-0}" != "1" ] && [ "$staged_added" -ge "$wave_max_lines" ]; then
-    fail "Staged wave is too large (+${staged_added} handwritten lines across ${staged_files} files; max ${wave_max_lines}). Split into smaller vertical wave commits (<= 1,500-2,500 lines), or set MARQUEE_ALLOW_LARGE_COMMIT=1 for mechanical splits/renames."
+    fail "Staged production wave is too large (+${staged_added} non-test lines across ${staged_files} files; max ${wave_max_lines}, tests excluded). Split into smaller vertical wave commits (<= 1,500-2,500 prod lines), or set MARQUEE_ALLOW_LARGE_COMMIT=1 for mechanical splits/renames."
   elif [ "$staged_added" -ge "$wave_warn_lines" ] || [ "$staged_files" -ge "$wave_warn_files" ]; then
-    warn "Large staged wave (+${staged_added} handwritten lines across ${staged_files} files; warn at ${wave_warn_lines} lines / ${wave_warn_files} files). Ensure you ran a read-only diff review (marquee-wave-review) before committing."
+    warn "Large staged production wave (+${staged_added} non-test lines across ${staged_files} files; warn at ${wave_warn_lines} lines / ${wave_warn_files} files)."
   fi
-
-  local max_file_lines="${MARQUEE_MAX_FILE_LINES:-800}"
-  if ! [[ "$max_file_lines" =~ ^[0-9]+$ ]]; then
-    max_file_lines=800
-  fi
-  local f staged_line_count
-  while IFS= read -r f; do
-    [ -z "$f" ] && continue
-    case "$f" in
-      crates/*/src/*.rs|ui/src/*.ts|ui/src/*.vue) ;;
-      *) continue ;;
-    esac
-    case "$f" in
-      */entities/*|*/migration/*|*/tests/*|*_tests.rs|*/tests.rs|ui/src/api/schema.d.ts|ui/src/__tests__/*|*.spec.ts)
-        continue
-        ;;
-    esac
-    if ! staged_line_count="$(git show ":$f" 2>/dev/null | wc -l)"; then
-      continue
-    fi
-    staged_line_count="${staged_line_count//[[:space:]]/}"
-    if [[ "$staged_line_count" =~ ^[0-9]+$ ]] && [ "$staged_line_count" -gt "$max_file_lines" ]; then
-      warn "Oversized staged source file: ${f} (${staged_line_count} lines; threshold ${max_file_lines}). Consider extracting a cohesive submodule per AGENTS.md §3.3."
-    fi
-  done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
 
   if [ -x "$REPO_ROOT/scripts/audit-risk-tier.sh" ]; then
     local tier_summary=""
@@ -631,6 +607,14 @@ run_pre_push_or_full() {
     step "UI production build (vite build)"
     (cd "$REPO_ROOT/ui" && npx --no-install vite build)
     ok "UI production build passed"
+  fi
+
+  if [ -x "$REPO_ROOT/scripts/audit-risk-tier.sh" ]; then
+    "$REPO_ROOT/scripts/audit-risk-tier.sh" --verify-manifest >/dev/null
+    local audit_hud=""
+    if audit_hud="$("$REPO_ROOT/scripts/audit-risk-tier.sh" --status --brief 2>/dev/null)" && [ -n "$audit_hud" ]; then
+      step "$audit_hud"
+    fi
   fi
 
   local elapsed
