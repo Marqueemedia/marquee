@@ -288,13 +288,9 @@ pub(crate) fn should_keep_existing_delayed_hold(
             return true;
         }
     }
-    if existing.episode_count > 0
+    !(existing.episode_count > 0
         && incoming.episode_count > 0
-        && incoming.episode_count > existing.episode_count
-    {
-        return false;
-    }
-    true
+        && incoming.episode_count > existing.episode_count)
 }
 
 pub(crate) fn episodes_overlap(a: &[i64], b: &[i64]) -> bool {

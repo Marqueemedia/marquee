@@ -2064,6 +2064,16 @@ async fn email_notifications_reject_api_keys_and_media_server_refresh_checks_pat
         credential_expires_at: None,
         auth_epoch: 0,
     };
+    // Use a real executable temp file outside `data_dir` rather than `/bin/true`, which is a
+    // symlink on Ubuntu 26.04 (`uutils-coreutils` / usrmerge).
+    let script_dir = tempfile::tempdir().unwrap();
+    let script_file = script_dir.path().join("notify.sh");
+    std::fs::write(&script_file, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let gate_err = runtime
         .notifications
         .create_for_actor(
@@ -2086,7 +2096,7 @@ async fn email_notifications_reject_api_keys_and_media_server_refresh_checks_pat
                 on_request_available: false,
                 tag_ids: vec![],
                 config: marquee_integrations::notifications::ChannelPublicConfig {
-                    script_path: Some("/bin/true".to_string()),
+                    script_path: Some(script_file.to_string_lossy().into_owned()),
                     ..Default::default()
                 },
                 secrets: None,

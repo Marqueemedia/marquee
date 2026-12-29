@@ -375,12 +375,8 @@ impl NotificationService {
         principal: &AuthPrincipal,
         input: SaveNotificationChannelInput,
     ) -> Result<NotificationChannelView, CoreError> {
-        if input.channel_type == NotificationChannelType::Email {
-            principal.require_session()?;
-        }
-        if input.channel_type == NotificationChannelType::CustomScript {
-            principal.require_admin_session()?;
-        }
+        self.require_channel_actor_gate_readonly(principal, Some(input.channel_type), None)
+            .await?;
         self.create_inner(input, Some(principal.clone())).await
     }
 

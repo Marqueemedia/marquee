@@ -128,10 +128,13 @@ pub fn is_same_or_ancestor_path(ancestor: &Path, descendant: &Path) -> bool {
         return true;
     }
     #[cfg(unix)]
-    if unix_dev_ino_is_same_or_ancestor(&anc_norm, &desc_norm) {
-        return true;
+    {
+        unix_dev_ino_is_same_or_ancestor(&anc_norm, &desc_norm)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

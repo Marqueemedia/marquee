@@ -186,7 +186,7 @@ fn parse_delay_input(
         name,
         priority: clamp_i32(body.get("order").and_then(Value::as_i64).unwrap_or(1)),
         enabled: enable_usenet || enable_torrent,
-        is_default: existing.map_or_else(|| tag_ids.is_empty(), |e| e.is_default),
+        is_default: existing.map_or(tag_ids.is_empty(), |e| e.is_default),
         media_type: existing.map_or(default_media_type, |e| e.media_type),
         enable_usenet,
         enable_torrent,
