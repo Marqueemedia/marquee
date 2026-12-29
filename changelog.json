@@ -1,5 +1,20 @@
 [
   {
+    "version": "2.0.0",
+    "date": "2026-12-29",
+    "title": "Marquee v2.0.0 General Availability",
+    "new": [
+      "Graduated Marquee v2.0.0 out of release candidate into General Availability with full dual SQLite + PostgreSQL 17 parity, self-contained single-binary deployment, and full CI-gated release publishing"
+    ],
+    "improved": [
+      "Aligned workspace Rust toolchain and CI lint parity on Rust 1.101.0 across all six workspace crates",
+      "Enforced live-DB Admin session verification before custom script path inspection on notification channel creation"
+    ],
+    "fixed": [
+      "Fixed notification channel RBAC integration test compatibility with Ubuntu 26.04 symlinked system binaries"
+    ]
+  },
+  {
     "version": "2.0.0-rc.30",
     "date": "2026-12-29",
     "title": "12-Slice Deep Security, Concurrency, MediaFS, Relocation, Artwork & Arr v3 Hardening",
