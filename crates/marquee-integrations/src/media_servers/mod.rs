@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use moka::future::Cache;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,7 @@ pub struct MediaServerCapabilities {
     pub supports_pin_discovery: bool,
     pub supports_user_directory: bool,
     pub supports_credential_auth: bool,
+    pub supports_watch_activity: bool,
     pub default_port: u16,
 }
 
@@ -70,6 +72,7 @@ pub const fn media_server_capabilities(server_type: MediaServerType) -> MediaSer
             supports_pin_discovery: true,
             supports_user_directory: true,
             supports_credential_auth: false,
+            supports_watch_activity: true,
             default_port: 32400,
         },
         MediaServerType::Jellyfin | MediaServerType::Emby => MediaServerCapabilities {
@@ -79,6 +82,7 @@ pub const fn media_server_capabilities(server_type: MediaServerType) -> MediaSer
             supports_pin_discovery: false,
             supports_user_directory: true,
             supports_credential_auth: true,
+            supports_watch_activity: true,
             default_port: 8096,
         },
         MediaServerType::Silo => MediaServerCapabilities {
@@ -88,6 +92,7 @@ pub const fn media_server_capabilities(server_type: MediaServerType) -> MediaSer
             supports_pin_discovery: false,
             supports_user_directory: false,
             supports_credential_auth: false,
+            supports_watch_activity: true,
             default_port: 8090,
         },
     }
@@ -209,6 +214,44 @@ pub struct MediaServerTestResult {
     pub libraries: Vec<RemoteLibraryInfo>,
 }
 
+/// Normalized watch-activity observation returned by [`MediaServerClient::fetch_watch_activity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchActivityItem {
+    pub external_account_key: String,
+    /// `"movie"` or `"episode"`.
+    pub media_type: String,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub play_count: i32,
+    pub in_progress: bool,
+    pub last_watched_at: Option<DateTime<Utc>>,
+}
+
+/// Bounded page of watch-activity records plus cursor metadata for incremental sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchActivityPage {
+    pub items: Vec<WatchActivityItem>,
+    pub max_history_epoch: Option<i64>,
+    pub did_full_reconcile: bool,
+    pub truncated: bool,
+}
+
+/// Active playback stream reported by [`MediaServerClient::fetch_active_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSessionItem {
+    pub external_account_key: Option<String>,
+    /// `"movie"` or `"episode"`.
+    pub media_type: String,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+}
+
 /// Shared instance-owned runtime context passed into [`build_media_server_client`].
 #[derive(Clone)]
 pub struct MediaServerContext {
@@ -265,6 +308,16 @@ pub trait MediaServerClient: Send + Sync {
     async fn test(&self) -> Result<MediaServerTestResult>;
     async fn refresh_path(&self, path: &str, event: MediaServerEvent) -> Result<String>;
     async fn refresh_all(&self) -> Result<String>;
+    async fn fetch_watch_activity(
+        &self,
+        _watermark_epoch: Option<i64>,
+        _include_full_reconcile: bool,
+    ) -> Result<WatchActivityPage> {
+        Ok(WatchActivityPage::default())
+    }
+    async fn fetch_active_sessions(&self) -> Result<Vec<ActiveSessionItem>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Single factory instantiating the target [`MediaServerClient`] for `config.server_type`.
@@ -331,6 +384,20 @@ impl MediaServerClient for HttpMediaServerClient {
 
     async fn refresh_all(&self) -> Result<String> {
         self.to_client().refresh_all().await
+    }
+
+    async fn fetch_watch_activity(
+        &self,
+        watermark_epoch: Option<i64>,
+        include_full_reconcile: bool,
+    ) -> Result<WatchActivityPage> {
+        self.to_client()
+            .fetch_watch_activity(watermark_epoch, include_full_reconcile)
+            .await
+    }
+
+    async fn fetch_active_sessions(&self) -> Result<Vec<ActiveSessionItem>> {
+        self.to_client().fetch_active_sessions().await
     }
 }
 

@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use chrono::DateTime;
 use reqwest::StatusCode;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,9 @@ use crate::http::{
 use crate::resilience::ClassifiedHttpError;
 
 use super::{
-    MediaServerClient, MediaServerConfig, MediaServerContext, MediaServerEvent,
-    MediaServerTestResult, RemoteLibraryInfo, apply_path_mappings,
+    ActiveSessionItem, MediaServerClient, MediaServerConfig, MediaServerContext, MediaServerEvent,
+    MediaServerTestResult, RemoteLibraryInfo, WatchActivityItem, WatchActivityPage,
+    apply_path_mappings,
 };
 
 fn sanitize_header_param(raw: &str) -> String {
@@ -293,6 +295,265 @@ impl MediaServerClient for JellyfinMediaServerClient {
     async fn refresh_all(&self) -> Result<String> {
         self.refresh_inner(None, MediaServerEvent::Import).await
     }
+
+    async fn fetch_active_sessions(&self) -> Result<Vec<ActiveSessionItem>> {
+        let (base, token) = self.validated_base_and_token()?;
+        let client = self
+            .ctx
+            .http
+            .get_or_build_no_redirects(self.config.allow_insecure_tls, None)
+            .await?;
+        let auth_header = mediabrowser_auth_header(&self.ctx.instance_client_id, Some(token));
+
+        let res = client
+            .get(format!("{base}/Sessions"))
+            .header("Authorization", &auth_header)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .context("Failed to fetch Jellyfin/Emby /Sessions")?;
+        if !res.status().is_success() {
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                res.status(),
+                res.headers(),
+                format!("Jellyfin/Emby /Sessions returned HTTP {}", res.status()),
+            )
+            .into());
+        }
+        let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+        let Some(rows) = body.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            let Some(now_playing) = row.get("NowPlayingItem") else {
+                continue;
+            };
+            let Some(media_type) = jf_media_type(now_playing) else {
+                continue;
+            };
+            let (tmdb_id, tvdb_id, imdb_id) = jf_provider_ids(now_playing);
+            out.push(ActiveSessionItem {
+                external_account_key: row
+                    .get("UserId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                media_type: media_type.to_string(),
+                tmdb_id,
+                tvdb_id,
+                imdb_id,
+                season_number: (media_type == "episode")
+                    .then(|| now_playing.get("ParentIndexNumber").and_then(Value::as_i64))
+                    .flatten()
+                    .and_then(|v| i32::try_from(v).ok()),
+                episode_number: (media_type == "episode")
+                    .then(|| now_playing.get("IndexNumber").and_then(Value::as_i64))
+                    .flatten()
+                    .and_then(|v| i32::try_from(v).ok()),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_watch_activity(
+        &self,
+        watermark_epoch: Option<i64>,
+        _include_full_reconcile: bool,
+    ) -> Result<WatchActivityPage> {
+        const PAGE_LIMIT: usize = 500;
+        const MAX_PAGES_PER_USER: usize = 50;
+
+        let (base, token) = self.validated_base_and_token()?;
+        let client = self
+            .ctx
+            .http
+            .get_or_build_no_redirects(self.config.allow_insecure_tls, None)
+            .await?;
+        let auth_header = mediabrowser_auth_header(&self.ctx.instance_client_id, Some(token));
+
+        let users_res = client
+            .get(format!("{base}/Users"))
+            .header("Authorization", &auth_header)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .context("Failed to fetch Jellyfin/Emby /Users")?;
+        if !users_res.status().is_success() {
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                users_res.status(),
+                users_res.headers(),
+                format!("Jellyfin/Emby /Users returned HTTP {}", users_res.status()),
+            )
+            .into());
+        }
+        let users_val: Value = read_limited_json(users_res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+        let user_ids: Vec<String> = users_val
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| {
+                u.get("Id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+                    .map(str::to_string)
+            })
+            .collect();
+
+        let mut items = Vec::new();
+        let mut max_epoch = watermark_epoch;
+        let mut truncated = false;
+
+        for uid in user_ids {
+            for (filter_name, force_in_progress) in [("IsPlayed", false), ("IsResumable", true)] {
+                let mut start = 0usize;
+                for page_idx in 0..MAX_PAGES_PER_USER {
+                    let url = format!(
+                        "{base}/Users/{uid}/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Filters={filter_name}&Fields=ProviderIds,UserData&StartIndex={start}&Limit={PAGE_LIMIT}"
+                    );
+                    let res = client
+                        .get(&url)
+                        .header("Authorization", &auth_header)
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                        .map_err(|e| e.without_url())
+                        .context("Failed to fetch Jellyfin/Emby user watch items")?;
+                    if !res.status().is_success() {
+                        return Err(ClassifiedHttpError::from_status_and_headers(
+                            res.status(),
+                            res.headers(),
+                            format!(
+                                "Jellyfin/Emby /Users/{uid}/Items returned HTTP {}",
+                                res.status()
+                            ),
+                        )
+                        .into());
+                    }
+                    let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+                    let rows = body
+                        .get("Items")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in rows {
+                        let Some(media_type) = jf_media_type(row) else {
+                            continue;
+                        };
+                        let (tmdb_id, tvdb_id, imdb_id) = jf_provider_ids(row);
+                        let user_data = row.get("UserData");
+                        let play_count = user_data
+                            .and_then(|u| u.get("PlayCount"))
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                            .unwrap_or(if force_in_progress { 0 } else { 1 });
+                        let played = user_data
+                            .and_then(|u| u.get("Played"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(!force_in_progress);
+                        let effective_plays = if played && play_count == 0 {
+                            1
+                        } else {
+                            play_count.max(0)
+                        };
+                        let last_watched_at = user_data
+                            .and_then(|u| u.get("LastPlayedDate"))
+                            .and_then(Value::as_str)
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.to_utc());
+                        if let Some(dt) = last_watched_at {
+                            let ep = dt.timestamp();
+                            max_epoch = Some(max_epoch.map_or(ep, |prev| prev.max(ep)));
+                        }
+                        let in_progress = force_in_progress
+                            || user_data
+                                .and_then(|u| u.get("PlaybackPositionTicks"))
+                                .and_then(Value::as_i64)
+                                .is_some_and(|t| t > 0);
+                        items.push(WatchActivityItem {
+                            external_account_key: uid.clone(),
+                            media_type: media_type.to_string(),
+                            tmdb_id,
+                            tvdb_id,
+                            imdb_id,
+                            season_number: (media_type == "episode")
+                                .then(|| row.get("ParentIndexNumber").and_then(Value::as_i64))
+                                .flatten()
+                                .and_then(|v| i32::try_from(v).ok()),
+                            episode_number: (media_type == "episode")
+                                .then(|| row.get("IndexNumber").and_then(Value::as_i64))
+                                .flatten()
+                                .and_then(|v| i32::try_from(v).ok()),
+                            play_count: effective_plays,
+                            in_progress,
+                            last_watched_at,
+                        });
+                    }
+                    let total = body
+                        .get("TotalRecordCount")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    start += rows.len();
+                    if rows.len() < PAGE_LIMIT || total.is_some_and(|t| start >= t) {
+                        break;
+                    }
+                    if page_idx + 1 == MAX_PAGES_PER_USER {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+
+        Ok(WatchActivityPage {
+            items,
+            max_history_epoch: max_epoch,
+            did_full_reconcile: true,
+            truncated,
+        })
+    }
+}
+
+fn jf_media_type(item: &Value) -> Option<&'static str> {
+    match item
+        .get("Type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "movie" => Some("movie"),
+        "episode" => Some("episode"),
+        _ => None,
+    }
+}
+
+fn jf_provider_ids(item: &Value) -> (Option<i32>, Option<i32>, Option<String>) {
+    let Some(map) = item.get("ProviderIds").and_then(Value::as_object) else {
+        return (None, None, None);
+    };
+    let get_ci = |key: &str| -> Option<&str> {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let tmdb_id = get_ci("Tmdb").and_then(|s| s.parse::<i32>().ok());
+    let tvdb_id = get_ci("Tvdb").and_then(|s| s.parse::<i32>().ok());
+    let imdb_id = get_ci("Imdb")
+        .filter(|s| s.starts_with("tt"))
+        .map(str::to_string);
+    (tmdb_id, tvdb_id, imdb_id)
 }
 
 // ============================================================================
@@ -621,5 +882,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(user.id, "u1");
+    }
+
+    #[tokio::test]
+    async fn jellyfin_watch_activity_and_active_sessions_parse_provider_ids() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/Users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "Id": "jf-user-1", "Name": "alice" }
+            ])))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/Users/jf-user-1/Items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "TotalRecordCount": 1,
+                "Items": [{
+                    "Type": "Movie",
+                    "ProviderIds": { "Tmdb": "550", "Imdb": "tt0137523" },
+                    "UserData": {
+                        "Played": true,
+                        "PlayCount": 1,
+                        "LastPlayedDate": "2026-12-20T12:00:00Z"
+                    }
+                }]
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/Sessions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "UserId": "jf-user-1",
+                "NowPlayingItem": {
+                    "Type": "Episode",
+                    "ParentIndexNumber": 2,
+                    "IndexNumber": 5,
+                    "ProviderIds": { "Tvdb": "81189" }
+                }
+            }])))
+            .mount(&srv)
+            .await;
+
+        let ms = JellyfinMediaServerClient::new(
+            MediaServerConfig {
+                server_type: marquee_domain::MediaServerType::Jellyfin,
+                base_url: srv.uri(),
+                api_token: secrecy::SecretString::from("jf-token".to_string()),
+                allow_insecure_tls: false,
+                path_mappings: vec![],
+            },
+            MediaServerContext::new(HttpClientFactory::new_default(), "marquee-test"),
+        );
+        let page = ms.fetch_watch_activity(None, true).await.unwrap();
+        assert!(!page.truncated);
+        assert!(page.items.iter().any(|i| i.tmdb_id == Some(550) && i.play_count == 1));
+        let sessions = ms.fetch_active_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].tvdb_id, Some(81189));
+        assert_eq!(sessions[0].season_number, Some(2));
+        assert_eq!(sessions[0].episode_number, Some(5));
     }
 }

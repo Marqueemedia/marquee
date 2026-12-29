@@ -31,6 +31,7 @@ pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
 pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
 pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
 pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
+pub const DEDUP_WATCH_ACTIVITY_SYNC: &str = "watch_activity_sync";
 
 /// Minimum RBAC visibility tier required to inspect a job kind via `/api/v1/jobs` or `/api/v3/command`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +210,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_priority: 0,
         schedule_dedup_key: Some(DEDUP_PLEX_WATCHLIST_SYNC),
         default_interval_secs: Some(1800),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "watch_activity_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_WATCH_ACTIVITY_SYNC),
+        default_interval_secs: Some(21_600),
         visibility: JobVisibility::System,
     },
     JobSpec {

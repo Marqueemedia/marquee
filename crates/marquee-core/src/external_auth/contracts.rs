@@ -433,4 +433,31 @@ impl ExternalAuthService {
 
         Ok(inserted.id)
     }
+
+    /// Read-only batch lookup resolving `(provider, optional issuer, provider_subject)` tuples to
+    /// Marquee `UserId` values so sidecars (e.g. `retention/`) never import `user_identities`.
+    pub async fn resolve_users_by_provider_identities(
+        &self,
+        provider: &str,
+        issuer: Option<&str>,
+        subjects: &[String],
+    ) -> Result<HashMap<String, UserId>, CoreError> {
+        if subjects.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut q = user_identities::Entity::find()
+            .filter(user_identities::Column::Provider.eq(provider))
+            .filter(user_identities::Column::ProviderSubject.is_in(subjects.to_vec()));
+        if let Some(iss) = issuer {
+            q = q.filter(user_identities::Column::ProviderIssuer.eq(iss));
+        }
+        let rows = q.all(self.db.read().conn()).await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(uid) = row.user_id.parse::<UserId>() {
+                out.insert(row.provider_subject, uid);
+            }
+        }
+        Ok(out)
+    }
 }

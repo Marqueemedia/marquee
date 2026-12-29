@@ -8,6 +8,7 @@
 
 pub mod cloud;
 pub mod headers;
+pub mod watch;
 pub mod watchlist;
 
 use anyhow::{Context, Result};
@@ -419,6 +420,19 @@ impl MediaServerClient for PlexMediaServerClient {
 
     async fn refresh_all(&self) -> Result<String> {
         self.refresh_inner(None, MediaServerEvent::Import).await
+    }
+
+    async fn fetch_watch_activity(
+        &self,
+        watermark_epoch: Option<i64>,
+        include_full_reconcile: bool,
+    ) -> Result<super::WatchActivityPage> {
+        self.fetch_watch_activity_inner(watermark_epoch, include_full_reconcile)
+            .await
+    }
+
+    async fn fetch_active_sessions(&self) -> Result<Vec<super::ActiveSessionItem>> {
+        self.fetch_active_sessions_inner().await
     }
 }
 

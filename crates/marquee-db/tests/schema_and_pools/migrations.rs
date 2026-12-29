@@ -3121,6 +3121,186 @@ async fn migration_000035_down_up_preserves_notification_channels_and_media_item
     reopened.close_gracefully().await;
 }
 
+#[tokio::test]
+async fn migration_000036_down_up_preserves_parent_tables() {
+    use chrono::Utc;
+    use marquee_db::entities::{
+        libraries, media_items, media_servers, media_watch_state, media_watch_sync_cursors,
+        retention_candidates, retention_history, retention_rules, root_folders, users,
+        version_targets,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("m0036_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let user = users::ActiveModel {
+                    id: Set("00000000-0000-0000-0000-000000000036".to_string()),
+                    username: Set("retention_tester".to_string()),
+                    disabled: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let srv = media_servers::ActiveModel {
+                    name: Set("Plex m0036".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32400".to_string()),
+                    enabled: Set(true),
+                    allow_insecure_tls: Set(false),
+                    notify_on_import: Set(true),
+                    notify_on_upgrade: Set(true),
+                    notify_on_rename: Set(true),
+                    notify_on_delete: Set(true),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies m0036".to_string()),
+                    media_type: Set("movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/tmp/m0036-movies".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Retention Movie".to_string()),
+                    sort_title: Set("retention movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let tgt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("4K".to_string()),
+                    folder_path: Set("Retention Movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_watch_state::ActiveModel {
+                    server_id: Set(srv.id),
+                    media_item_id: Set(item.id),
+                    episode_id: Set(None),
+                    episode_scope_key: Set(0),
+                    user_id: Set(Some(user.id)),
+                    external_account_key: Set("1".to_string()),
+                    play_count: Set(1),
+                    in_progress: Set(false),
+                    last_watched_at: Set(Some(now)),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_watch_sync_cursors::ActiveModel {
+                    source_key: Set(format!("server:{}", srv.id)),
+                    last_history_epoch: Set(Some(1_700_000_000)),
+                    last_full_reconcile_at: Set(Some(now)),
+                    last_sync_at: Set(Some(now)),
+                    last_sync_ok: Set(true),
+                    last_error: Set(None),
+                }
+                .insert(tx)
+                .await?;
+                let rule = retention_rules::ActiveModel {
+                    name: Set("Watched Movies".to_string()),
+                    enabled: Set(true),
+                    dry_run: Set(true),
+                    priority: Set(10),
+                    trigger_mode: Set("scheduled".to_string()),
+                    grace_days: Set(14),
+                    scope_json: Set("{}".to_string()),
+                    conditions_json: Set("{}".to_string()),
+                    action_kind: Set("prune_target".to_string()),
+                    keep_unmonitored_target: Set(false),
+                    action_config_json: Set("{}".to_string()),
+                    add_import_exclusion: Set(true),
+                    respect_active_seeding: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                retention_candidates::ActiveModel {
+                    rule_id: Set(rule.id),
+                    media_item_id: Set(item.id),
+                    version_target_id: Set(tgt.id),
+                    state: Set("leaving_soon".to_string()),
+                    matched_reason_json: Set("{}".to_string()),
+                    reclaimable_bytes: Set(4096),
+                    hardlinked_seeding: Set(false),
+                    staged_at: Set(now),
+                    scheduled_action_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                retention_history::ActiveModel {
+                    rule_id: Set(Some(rule.id)),
+                    rule_name: Set(rule.name),
+                    media_item_id: Set(Some(item.id)),
+                    title: Set(item.title),
+                    media_type: Set("movie".to_string()),
+                    action_kind: Set("prune_target".to_string()),
+                    freed_bytes: Set(4096),
+                    files_recycled: Set(1),
+                    details_json: Set("{}".to_string()),
+                    executed_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("seed m0036 rows");
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("users", 1),
+            ("media_servers", 1),
+            ("media_items", 1),
+            ("version_targets", 1),
+        ],
+    )
+    .await;
+}
+
 
 
 

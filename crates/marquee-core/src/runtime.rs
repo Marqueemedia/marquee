@@ -74,6 +74,7 @@ use crate::requests::{
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
+use crate::retention::{JOB_WATCH_ACTIVITY_SYNC, RetentionService, WatchActivitySyncJobHandler};
 use crate::watchlist::{
     JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC,
     MdbListWatchlistSyncJobHandler, PlexWatchlistSyncJobHandler, TraktWatchlistSyncJobHandler,
@@ -115,6 +116,7 @@ pub struct AppRuntime {
     pub read_models: ReadModelService,
     pub requests: RequestService,
     pub watchlist: WatchlistService,
+    pub retention: RetentionService,
     pub import_lists: ImportListService,
     pub iam: IamService,
     pub external_auth: ExternalAuthService,
@@ -348,6 +350,13 @@ impl AppRuntime {
             jobs.clone(),
             events.clone(),
         );
+        let retention = RetentionService::new(
+            db.clone(),
+            media_servers.clone(),
+            external_auth.clone(),
+            config_store.clone(),
+            events.clone(),
+        );
         let watchlist = WatchlistService::new(
             db.clone(),
             secret_key.clone(),
@@ -433,6 +442,10 @@ impl AppRuntime {
             Arc::new(PlexWatchlistSyncJobHandler),
         );
         jobs.register_handler_sync(
+            JOB_WATCH_ACTIVITY_SYNC,
+            Arc::new(WatchActivitySyncJobHandler),
+        );
+        jobs.register_handler_sync(
             JOB_IMPORT_LIST_SYNC,
             Arc::new(ImportListSyncJobHandler),
         );
@@ -471,6 +484,7 @@ impl AppRuntime {
             read_models,
             requests,
             watchlist,
+            retention,
             import_lists,
             iam,
             external_auth,

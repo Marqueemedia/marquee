@@ -204,6 +204,36 @@ impl MediaServerService {
         Ok(build_media_server_client(config, ctx))
     }
 
+    /// Returns enabled media server clients (with decrypted tokens encapsulated inside the adapter)
+    /// so sidecars such as `retention/` never read `api_token_enc` or `secret_key` directly.
+    pub(crate) async fn enabled_clients(
+        &self,
+    ) -> Result<Vec<(i64, MediaServerType, String, Box<dyn MediaServerClient>)>, CoreError> {
+        let rows = media_servers::Entity::find()
+            .filter(media_servers::Column::Enabled.eq(true))
+            .order_by_asc(media_servers::Column::Id)
+            .all(self.db.read().conn())
+            .await?;
+        let client_id = self.instance_client_id().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Ok(server_type) = MediaServerType::from_str(&row.server_type) else {
+                continue;
+            };
+            match self.build_client(&row, client_id.clone()) {
+                Ok(client) => out.push((row.id, server_type, row.base_url, client)),
+                Err(err) => {
+                    tracing::warn!(
+                        server_id = row.id,
+                        error = %err,
+                        "skipping enabled media server with unusable credentials"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) async fn load_server_tags_map(
         &self,
         server_ids: &[i64],
