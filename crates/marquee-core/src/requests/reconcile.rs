@@ -440,6 +440,48 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                     .exec(tx)
                     .await?;
                 (req_id, uid, RequestStatus::Failed.as_str().to_string())
+            } else if row.status == RequestStatus::Available.as_str()
+                || row.status == RequestStatus::PartiallyAvailable.as_str()
+            {
+                let has_sibling = if let Some(mid) = row.media_item_id {
+                    version_targets::Entity::find()
+                        .filter(version_targets::Column::MediaItemId.eq(mid))
+                        .filter(version_targets::Column::Id.ne(version_target_id.as_i64()))
+                        .filter(version_targets::Column::FileCount.gt(0))
+                        .filter(
+                            version_targets::Column::QualityProfileId.eq(row.quality_profile_id),
+                        )
+                        .one(tx)
+                        .await?
+                        .is_some()
+                } else {
+                    false
+                };
+                if has_sibling {
+                    (row.id, row.user_id, row.status)
+                } else {
+                    let req_id = row.id;
+                    let uid = row.user_id.clone();
+                    let mut am: media_requests::ActiveModel = row.into();
+                    am.version_target_id = Set(None);
+                    am.status = Set(RequestStatus::Archived.as_str().to_string());
+                    am.updated_at = Set(now);
+                    am.update(tx).await?;
+                    media_request_seasons::Entity::update_many()
+                        .col_expr(
+                            media_request_seasons::Column::Status,
+                            Expr::value(RequestStatus::Archived.as_str().to_string()),
+                        )
+                        .col_expr(media_request_seasons::Column::UpdatedAt, Expr::value(now))
+                        .filter(media_request_seasons::Column::RequestId.eq(req_id))
+                        .filter(media_request_seasons::Column::Status.is_in([
+                            RequestStatus::Available.as_str(),
+                            RequestStatus::PartiallyAvailable.as_str(),
+                        ]))
+                        .exec(tx)
+                        .await?;
+                    (req_id, uid, RequestStatus::Archived.as_str().to_string())
+                }
             } else {
                 (row.id, row.user_id, row.status)
             };
@@ -489,6 +531,31 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                     .exec(tx)
                     .await?;
                 (req_id, uid, RequestStatus::Failed.as_str().to_string())
+            } else if row.status == RequestStatus::Available.as_str()
+                || row.status == RequestStatus::PartiallyAvailable.as_str()
+            {
+                let req_id = row.id;
+                let uid = row.user_id.clone();
+                let mut am: media_requests::ActiveModel = row.into();
+                am.media_item_id = Set(None);
+                am.version_target_id = Set(None);
+                am.status = Set(RequestStatus::Archived.as_str().to_string());
+                am.updated_at = Set(now);
+                am.update(tx).await?;
+                media_request_seasons::Entity::update_many()
+                    .col_expr(
+                        media_request_seasons::Column::Status,
+                        Expr::value(RequestStatus::Archived.as_str().to_string()),
+                    )
+                    .col_expr(media_request_seasons::Column::UpdatedAt, Expr::value(now))
+                    .filter(media_request_seasons::Column::RequestId.eq(req_id))
+                    .filter(media_request_seasons::Column::Status.is_in([
+                        RequestStatus::Available.as_str(),
+                        RequestStatus::PartiallyAvailable.as_str(),
+                    ]))
+                    .exec(tx)
+                    .await?;
+                (req_id, uid, RequestStatus::Archived.as_str().to_string())
             } else {
                 (row.id, row.user_id, row.status)
             };

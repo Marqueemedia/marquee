@@ -3636,6 +3636,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/retention/evaluate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_evaluate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_execute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/retention/history": {
         parameters: {
             query?: never;
@@ -3646,6 +3678,38 @@ export interface paths {
         get: operations["list_history"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/leaving-soon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_leaving_soon"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/leaving-soon/{id}/keep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["keep_leaving_soon"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6680,6 +6744,32 @@ export interface components {
         };
         /** @enum {string} */
         JobState: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+        LeavingSoonItemResponse: {
+            action_kind: string;
+            /** Format: int64 */
+            days_remaining: number;
+            hardlinked_seeding: boolean;
+            /** Format: int64 */
+            id: number;
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: string;
+            poster_url?: string | null;
+            reasons: string[];
+            /** Format: int64 */
+            reclaimable_bytes: number;
+            /** Format: int64 */
+            rule_id: number;
+            rule_name: string;
+            /** Format: date-time */
+            scheduled_action_at: string;
+            /** Format: date-time */
+            staged_at: string;
+            state: string;
+            title: string;
+            version_target_id: components["schemas"]["VersionTargetId"];
+            /** Format: int32 */
+            year?: number | null;
+        };
         LibraryAnalyticsResponse: {
             audio_codecs: components["schemas"]["AnalyticsBucketResponse"][];
             hdr_formats: components["schemas"]["AnalyticsBucketResponse"][];
@@ -8692,7 +8782,7 @@ export interface components {
         /** @enum {string} */
         RequestSource: "manual" | "plex_watchlist" | "mdblist_watchlist" | "trakt_watchlist" | "import_list";
         /** @enum {string} */
-        RequestStatus: "pending" | "approved" | "processing" | "partially_available" | "available" | "declined" | "cancelled" | "failed";
+        RequestStatus: "pending" | "approved" | "processing" | "partially_available" | "available" | "declined" | "cancelled" | "failed" | "archived";
         RequestSummaryResponse: {
             /** Format: int64 */
             approved: number;
@@ -8772,6 +8862,9 @@ export interface components {
             rule_id?: number | null;
             rule_name: string;
             title: string;
+        };
+        RetentionJobEnqueuedResponse: {
+            job_id: components["schemas"]["JobId"];
         };
         RetentionMatchedCandidate: {
             hardlinked_seeding: boolean;
@@ -25750,6 +25843,100 @@ export interface operations {
             };
         };
     };
+    trigger_evaluate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Retention evaluation job enqueued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionJobEnqueuedResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    trigger_execute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Retention execution job enqueued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionJobEnqueuedResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_history: {
         parameters: {
             query?: {
@@ -25781,6 +25968,101 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_leaving_soon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Items currently in the Leaving Soon grace window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LeavingSoonItemResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    keep_leaving_soon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Retention candidate ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Item tagged 'keep' and removed from Leaving Soon */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

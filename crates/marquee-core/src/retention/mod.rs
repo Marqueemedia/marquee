@@ -1,12 +1,13 @@
 //! Lifecycle & Storage Retention sidecar (`retention/`).
 //!
-//! Owns [`RetentionService`], `watch_activity_sync`, rule CRUD, 5 fail-closed safety gates, and
-//! `ReadDb` dry-run preview simulation.
+//! Owns [`RetentionService`], `watch_activity_sync`, rule CRUD, 5 fail-closed safety gates,
+//! `ReadDb` dry-run preview simulation, Leaving Soon grace workflow, and execution jobs.
 //! Does *not* own media server HTTP protocols (`marquee-integrations::media_servers`),
 //! `user_identities` (`external_auth`), or sibling sidecar tables (`requests`, `watchlist`).
 //! Invariants: strictly 1-way sidecar; never holds DB write transactions across external HTTP or
 //! disk I/O; uses narrow read-only lookup traits (`WatchlistLookup`, `RequestProvenanceLookup`).
 
+mod execute;
 mod preview;
 mod rules;
 mod watch_sync;
@@ -19,8 +20,16 @@ use crate::config_store::ConfigStore;
 use crate::events::EventBus;
 use crate::external_auth::ExternalAuthService;
 use crate::hooks::{RequestProvenanceLookup, WatchlistLookup};
+use crate::jobs::JobEngine;
 use crate::media_servers::MediaServerService;
+use crate::tags::TagService;
+use crate::targets::TargetService;
 
+pub use execute::{
+    JOB_RETENTION_EVALUATE, JOB_RETENTION_EXECUTE, KEEP_TAG_NAME, LeavingSoonItemView,
+    RetentionEvalRunSummary, RetentionEvaluateJobHandler, RetentionExecRunSummary,
+    RetentionExecuteJobHandler, RetentionTargetLifecycleHook,
+};
 pub use preview::{
     RetentionHistoryView, RetentionPreviewReport, SafetyGateStatus, WatchSyncCursorView,
 };
@@ -37,6 +46,9 @@ pub struct RetentionService {
     pub(super) events: EventBus,
     pub(super) watchlist_lookup: Option<Arc<dyn WatchlistLookup>>,
     pub(super) request_provenance: Option<Arc<dyn RequestProvenanceLookup>>,
+    pub(super) targets: Option<TargetService>,
+    pub(super) tags: Option<TagService>,
+    pub(super) jobs: Option<JobEngine>,
 }
 
 impl RetentionService {
@@ -55,6 +67,9 @@ impl RetentionService {
             events,
             watchlist_lookup: None,
             request_provenance: None,
+            targets: None,
+            tags: None,
+            jobs: None,
         }
     }
 
@@ -65,6 +80,21 @@ impl RetentionService {
 
     pub fn with_request_provenance(mut self, lookup: Arc<dyn RequestProvenanceLookup>) -> Self {
         self.request_provenance = Some(lookup);
+        self
+    }
+
+    pub fn with_targets(mut self, targets: TargetService) -> Self {
+        self.targets = Some(targets);
+        self
+    }
+
+    pub fn with_tags(mut self, tags: TagService) -> Self {
+        self.tags = Some(tags);
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 }

@@ -176,6 +176,8 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/retention/rules"),
     ("PUT", "/api/v1/retention/rules/{id}"),
     ("DELETE", "/api/v1/retention/rules/{id}"),
+    ("POST", "/api/v1/retention/evaluate"),
+    ("POST", "/api/v1/retention/execute"),
 ];
 
 fn materialize_path(template: &str) -> String {
@@ -3378,4 +3380,49 @@ async fn retention_rules_rbac_session_and_dry_run_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // 4. Leaving Soon view allowed for Viewer; Keep Permanently denied for Viewer.
+    let (st, _, leaving) = send(
+        &app,
+        Method::GET,
+        "/api/v1/retention/leaving-soon",
+        &viewer_hdr_refs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(leaving.as_array().unwrap().len(), 0);
+
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/leaving-soon/1/keep",
+        &viewer_hdr_refs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Admin API key denied on evaluate/execute; interactive Admin session gets 202.
+    for path in ["/api/v1/retention/evaluate", "/api/v1/retention/execute"] {
+        let (st, _, _) = send(&app, Method::POST, path, &admin_key_headers, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "api key must be denied on {path}");
+    }
+    let (st, _, enq) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/evaluate",
+        &admin_hdr_refs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "evaluate failed: {enq}");
+    assert!(
+        enq["job_id"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some()
+            || enq["job_id"].as_i64().is_some(),
+        "expected valid job_id in response: {enq}"
+    );
 }

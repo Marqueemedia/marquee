@@ -234,9 +234,11 @@ pub use targets::{
     UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary, sanitize_default_folder_name,
 };
 pub use retention::{
-    JOB_WATCH_ACTIVITY_SYNC, RetentionHistoryView, RetentionPreviewReport, RetentionRuleView,
-    RetentionService, SafetyGateStatus, SaveRetentionRuleInput, WatchSyncCursorView,
-    WatchSyncSummary,
+    JOB_RETENTION_EVALUATE, JOB_RETENTION_EXECUTE, JOB_WATCH_ACTIVITY_SYNC, KEEP_TAG_NAME,
+    LeavingSoonItemView, RetentionEvalRunSummary, RetentionEvaluateJobHandler,
+    RetentionExecRunSummary, RetentionExecuteJobHandler, RetentionHistoryView,
+    RetentionPreviewReport, RetentionRuleView, RetentionService, RetentionTargetLifecycleHook,
+    SafetyGateStatus, SaveRetentionRuleInput, WatchSyncCursorView, WatchSyncSummary,
 };
 pub use watchlist::{
     AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,

@@ -2981,7 +2981,7 @@ async fn migration_000034_down_up_preserves_tracked_downloads_and_children() {
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        2,
+        4,
         &[
             ("download_clients", 1),
             ("seasons", 1),
@@ -3105,7 +3105,7 @@ async fn migration_000035_down_up_preserves_notification_channels_and_media_item
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        1,
+        3,
         &[("users", 1), ("media_items", 1), ("notification_channels", 1)],
     )
     .await;
@@ -3290,13 +3290,102 @@ async fn migration_000036_down_up_preserves_parent_tables() {
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        1,
+        2,
         &[
             ("users", 1),
             ("media_servers", 1),
             ("media_items", 1),
             ("version_targets", 1),
         ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn migration_000037_allows_archived_request_status_and_preserves_fks() {
+    use marquee_db::entities::{media_request_seasons, media_requests, quality_profiles, users};
+    use sea_orm::PaginatorTrait;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("m0037_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let uid = uuid::Uuid::now_v7().to_string();
+                users::ActiveModel {
+                    id: Set(uid.clone()),
+                    username: Set("archive_u".to_string()),
+                    password_hash: Set(None),
+                    disabled: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("HD-1080p".to_string()),
+                    media_type: Set("series".to_string()),
+                    language: Set("original".to_string()),
+                    mode: Set("advanced".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEBDL-1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(100),
+                    min_upgrade_increment: Set(1),
+                    source: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let req = media_requests::ActiveModel {
+                    user_id: Set(uid),
+                    media_type: Set("series".to_string()),
+                    tmdb_id: Set(1396),
+                    title: Set("Breaking Bad".to_string()),
+                    quality_profile_id: Set(qp.id),
+                    status: Set("archived".to_string()),
+                    source: Set("manual".to_string()),
+                    monitor_future_seasons: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_request_seasons::ActiveModel {
+                    request_id: Set(req.id),
+                    season_number: Set(1),
+                    status: Set("archived".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert archived request and season");
+
+    let count = media_requests::Entity::find()
+        .count(pools.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[("media_requests", 1), ("media_request_seasons", 1)],
     )
     .await;
 }

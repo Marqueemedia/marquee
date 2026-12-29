@@ -32,6 +32,8 @@ pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
 pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
 pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
 pub const DEDUP_WATCH_ACTIVITY_SYNC: &str = "watch_activity_sync";
+pub const DEDUP_RETENTION_EVALUATE: &str = "retention_evaluate";
+pub const DEDUP_RETENTION_EXECUTE: &str = "retention_execute";
 
 /// Minimum RBAC visibility tier required to inspect a job kind via `/api/v1/jobs` or `/api/v3/command`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +220,22 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_priority: 0,
         schedule_dedup_key: Some(DEDUP_WATCH_ACTIVITY_SYNC),
         default_interval_secs: Some(21_600),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "retention_evaluate",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_RETENTION_EVALUATE),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "retention_execute",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_RETENTION_EXECUTE),
+        default_interval_secs: Some(3_600),
         visibility: JobVisibility::System,
     },
     JobSpec {
@@ -542,7 +560,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 22);
+        assert_eq!(scheduled_count, 25);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));

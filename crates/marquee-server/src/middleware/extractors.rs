@@ -546,3 +546,23 @@ define_perm_extractor!(
     /// Interactive session principal with `system.settings` + `library.delete`, enforced before Path/JSON extraction.
     pub struct SessionSystemSettingsAndLibraryDelete(SessionUser, ["system.settings", "library.delete"]);
 );
+
+/// Authenticated principal with `library.manage` OR `requests.manage`, enforced before Path/JSON extraction.
+pub struct RequireLibraryManageOrRequestsManage(pub AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireLibraryManageOrRequestsManage {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.manage")
+            && !principal.has_permission("requests.manage")
+        {
+            principal.require_permission("library.manage")?;
+        }
+        Ok(Self(principal))
+    }
+}

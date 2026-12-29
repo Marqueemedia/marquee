@@ -72,7 +72,10 @@ fn request_status_rank(status: RequestStatus) -> u8 {
         RequestStatus::Processing => 3,
         RequestStatus::Approved => 2,
         RequestStatus::Pending => 1,
-        RequestStatus::Failed | RequestStatus::Declined | RequestStatus::Cancelled => 0,
+        RequestStatus::Failed
+        | RequestStatus::Declined
+        | RequestStatus::Cancelled
+        | RequestStatus::Archived => 0,
     }
 }
 

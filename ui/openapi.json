@@ -22005,6 +22005,116 @@
         ]
       }
     },
+    "/api/v1/retention/evaluate": {
+      "post": {
+        "tags": [
+          "Retention"
+        ],
+        "operationId": "trigger_evaluate",
+        "responses": {
+          "202": {
+            "description": "Retention evaluation job enqueued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionJobEnqueuedResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/retention/execute": {
+      "post": {
+        "tags": [
+          "Retention"
+        ],
+        "operationId": "trigger_execute",
+        "responses": {
+          "202": {
+            "description": "Retention execution job enqueued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionJobEnqueuedResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/retention/history": {
       "get": {
         "tags": [
@@ -22052,6 +22162,136 @@
           },
           "403": {
             "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/retention/leaving-soon": {
+      "get": {
+        "tags": [
+          "Retention"
+        ],
+        "operationId": "list_leaving_soon",
+        "responses": {
+          "200": {
+            "description": "Items currently in the Leaving Soon grace window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LeavingSoonItemResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/retention/leaving-soon/{id}/keep": {
+      "post": {
+        "tags": [
+          "Retention"
+        ],
+        "operationId": "keep_leaving_soon",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Retention candidate ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Item tagged 'keep' and removed from Leaving Soon"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
             "content": {
               "application/json": {
                 "schema": {
@@ -35154,6 +35394,95 @@
           "cancelled"
         ]
       },
+      "LeavingSoonItemResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "rule_id",
+          "rule_name",
+          "media_item_id",
+          "version_target_id",
+          "title",
+          "media_type",
+          "action_kind",
+          "state",
+          "reclaimable_bytes",
+          "hardlinked_seeding",
+          "reasons",
+          "staged_at",
+          "scheduled_action_at",
+          "days_remaining"
+        ],
+        "properties": {
+          "action_kind": {
+            "type": "string"
+          },
+          "days_remaining": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "hardlinked_seeding": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reclaimable_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rule_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "scheduled_action_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "staged_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "LibraryAnalyticsResponse": {
         "type": "object",
         "required": [
@@ -43216,7 +43545,8 @@
           "available",
           "declined",
           "cancelled",
-          "failed"
+          "failed",
+          "archived"
         ]
       },
       "RequestSummaryResponse": {
@@ -43501,6 +43831,17 @@
           },
           "title": {
             "type": "string"
+          }
+        }
+      },
+      "RetentionJobEnqueuedResponse": {
+        "type": "object",
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/JobId"
           }
         }
       },

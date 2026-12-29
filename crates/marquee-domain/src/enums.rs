@@ -363,6 +363,7 @@ define_str_enum!(RequestStatus, "request_status" {
     Declined => "declined",
     Cancelled => "cancelled",
     Failed => "failed",
+    Archived => "archived",
 });
 
 impl RequestStatus {
@@ -721,6 +722,7 @@ mod tests {
             RequestStatus::Declined,
             RequestStatus::Cancelled,
             RequestStatus::Failed,
+            RequestStatus::Archived,
         ]);
         assert_roundtrip(&[
             RequestSource::Manual,

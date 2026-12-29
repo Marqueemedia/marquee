@@ -458,6 +458,8 @@ function statusLabel(status: RequestStatus): string {
       return 'Cancelled';
     case 'failed':
       return 'Failed';
+    case 'archived':
+      return 'Archived';
   }
 }
 

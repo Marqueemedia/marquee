@@ -21,18 +21,20 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
+    EnqueueJobRequest, JOB_RETENTION_EVALUATE, JOB_RETENTION_EXECUTE, LeavingSoonItemView,
     RetentionHistoryView, RetentionPreviewReport, RetentionRuleView, SafetyGateStatus,
     SaveRetentionRuleInput, WatchSyncCursorView,
 };
 use marquee_domain::{
-    MediaItemId, RetentionMatchedCandidate, RetentionPresetSpec, RetentionRuleSpec,
-    retention_presets,
+    JobId, MediaItemId, QueueClass, RetentionMatchedCandidate, RetentionPresetSpec,
+    RetentionRuleSpec, VersionTargetId, retention_presets,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
 use crate::middleware::{
-    RequireLibraryViewAndSystemSettings, ServerState, SessionSystemSettingsAndLibraryDelete,
+    RequireLibraryManageOrRequestsManage, RequireLibraryView, RequireLibraryViewAndSystemSettings,
+    ServerState, SessionSystemSettingsAndLibraryDelete,
 };
 use crate::proxy::RequestContext;
 
@@ -198,6 +200,56 @@ impl From<WatchSyncCursorView> for WatchSyncCursorResponse {
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct RetentionHistoryQuery {
     pub limit: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LeavingSoonItemResponse {
+    pub id: i64,
+    pub rule_id: i64,
+    pub rule_name: String,
+    pub media_item_id: MediaItemId,
+    pub version_target_id: VersionTargetId,
+    pub title: String,
+    pub media_type: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub action_kind: String,
+    pub state: String,
+    pub reclaimable_bytes: i64,
+    pub hardlinked_seeding: bool,
+    pub reasons: Vec<String>,
+    pub staged_at: DateTime<Utc>,
+    pub scheduled_action_at: DateTime<Utc>,
+    pub days_remaining: i64,
+}
+
+impl From<LeavingSoonItemView> for LeavingSoonItemResponse {
+    fn from(v: LeavingSoonItemView) -> Self {
+        Self {
+            id: v.id,
+            rule_id: v.rule_id,
+            rule_name: v.rule_name,
+            media_item_id: v.media_item_id,
+            version_target_id: v.version_target_id,
+            title: v.title,
+            media_type: v.media_type,
+            year: v.year,
+            poster_url: v.poster_url,
+            action_kind: v.action_kind,
+            state: v.state,
+            reclaimable_bytes: v.reclaimable_bytes,
+            hardlinked_seeding: v.hardlinked_seeding,
+            reasons: v.reasons,
+            staged_at: v.staged_at,
+            scheduled_action_at: v.scheduled_action_at,
+            days_remaining: v.days_remaining,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RetentionJobEnqueuedResponse {
+    pub job_id: JobId,
 }
 
 #[utoipa::path(
@@ -433,6 +485,161 @@ async fn watch_sync_status(
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/retention/leaving-soon",
+    tag = "Retention",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Items currently in the Leaving Soon grace window", body = [LeavingSoonItemResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn list_leaving_soon(
+    State(state): State<Arc<ServerState>>,
+    RequireLibraryView(_principal): RequireLibraryView,
+) -> Result<Json<Vec<LeavingSoonItemResponse>>, ApiError> {
+    let items = state.runtime.retention.list_leaving_soon().await?;
+    Ok(Json(items.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/retention/leaving-soon/{id}/keep",
+    tag = "Retention",
+    params(("id" = i64, Path, description = "Retention candidate ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 204, description = "Item tagged 'keep' and removed from Leaving Soon"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn keep_leaving_soon(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManageOrRequestsManage(principal): RequireLibraryManageOrRequestsManage,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .check_interactive_rate_limit("retention.keep", principal.user_id)
+        .await?;
+    state.runtime.retention.keep_permanently(id).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "retention_candidate.kept",
+            None,
+            &ctx,
+            json!({ "candidate_id": id }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/retention/evaluate",
+    tag = "Retention",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 202, description = "Retention evaluation job enqueued", body = RetentionJobEnqueuedResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn trigger_evaluate(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionSystemSettingsAndLibraryDelete(principal): SessionSystemSettingsAndLibraryDelete,
+) -> Result<(StatusCode, Json<RetentionJobEnqueuedResponse>), ApiError> {
+    state
+        .check_ops_rate_limit("retention.evaluate", principal.user_id)
+        .await?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_RETENTION_EVALUATE.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(JOB_RETENTION_EVALUATE.to_string()),
+            priority: 0,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "retention.evaluate_triggered",
+            None,
+            &ctx,
+            json!({ "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(RetentionJobEnqueuedResponse {
+            job_id: enqueued.job_id,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/retention/execute",
+    tag = "Retention",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 202, description = "Retention execution job enqueued", body = RetentionJobEnqueuedResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+async fn trigger_execute(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionSystemSettingsAndLibraryDelete(principal): SessionSystemSettingsAndLibraryDelete,
+) -> Result<(StatusCode, Json<RetentionJobEnqueuedResponse>), ApiError> {
+    state
+        .check_ops_rate_limit("retention.execute", principal.user_id)
+        .await?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_RETENTION_EXECUTE.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(JOB_RETENTION_EXECUTE.to_string()),
+            priority: 0,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "retention.execute_triggered",
+            None,
+            &ctx,
+            json!({ "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(RetentionJobEnqueuedResponse {
+            job_id: enqueued.job_id,
+        }),
+    ))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_presets))
@@ -441,4 +648,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(preview_rule))
         .routes(routes!(list_history))
         .routes(routes!(watch_sync_status))
+        .routes(routes!(list_leaving_soon))
+        .routes(routes!(keep_leaving_soon))
+        .routes(routes!(trigger_evaluate))
+        .routes(routes!(trigger_execute))
 }

@@ -45,7 +45,7 @@ fn add_status_count(summary: &mut RequestSummaryView, status: &str, count: i64) 
         Ok(RequestStatus::Declined) => summary.declined = summary.declined.saturating_add(n),
         Ok(RequestStatus::Cancelled) => summary.cancelled = summary.cancelled.saturating_add(n),
         Ok(RequestStatus::Failed) => summary.failed = summary.failed.saturating_add(n),
-        Err(_) => {}
+        Ok(RequestStatus::Archived) | Err(_) => {}
     }
 }
 

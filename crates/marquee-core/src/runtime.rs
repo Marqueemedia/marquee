@@ -74,7 +74,11 @@ use crate::requests::{
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
-use crate::retention::{JOB_WATCH_ACTIVITY_SYNC, RetentionService, WatchActivitySyncJobHandler};
+use crate::retention::{
+    JOB_RETENTION_EVALUATE, JOB_RETENTION_EXECUTE, JOB_WATCH_ACTIVITY_SYNC,
+    RetentionEvaluateJobHandler, RetentionExecuteJobHandler, RetentionService,
+    RetentionTargetLifecycleHook, WatchActivitySyncJobHandler,
+};
 use crate::watchlist::{
     JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC,
     MdbListWatchlistSyncJobHandler, PlexWatchlistSyncJobHandler, TraktWatchlistSyncJobHandler,
@@ -215,12 +219,14 @@ impl AppRuntime {
             .with_http(http_factory.clone(), http_resilience.clone());
         let request_target_hook = Arc::new(RequestTargetLifecycleHook);
         let import_list_target_hook = Arc::new(ImportListTargetLifecycleHook);
+        let retention_target_hook = Arc::new(RetentionTargetLifecycleHook);
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone())
             .with_data_dir(data_dir.clone())
             .with_config_store(config_store.clone())
             .with_events(events.clone())
-            .with_target_hook(request_target_hook.clone());
+            .with_target_hook(request_target_hook.clone())
+            .with_target_hook(retention_target_hook.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let invite_iam_hook = Arc::new(InviteIamLifecycleHook::new(config_store.clone()));
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
@@ -243,7 +249,8 @@ impl AppRuntime {
             .with_artwork(artwork.clone())
             .with_target_locks(target_locks.clone())
             .with_target_hook(request_target_hook.clone())
-            .with_target_hook(import_list_target_hook.clone());
+            .with_target_hook(import_list_target_hook.clone())
+            .with_target_hook(retention_target_hook.clone());
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),
@@ -255,7 +262,8 @@ impl AppRuntime {
         .with_artwork(artwork.clone())
         .with_target_locks(target_locks.clone())
         .with_target_hook(request_target_hook.clone())
-        .with_target_hook(import_list_target_hook.clone());
+        .with_target_hook(import_list_target_hook.clone())
+        .with_target_hook(retention_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let scanner = ScannerService::new(
@@ -270,7 +278,8 @@ impl AppRuntime {
         )
         .with_target_locks(target_locks.clone())
         .with_target_hook(request_target_hook.clone())
-        .with_target_hook(import_list_target_hook.clone());
+        .with_target_hook(import_list_target_hook.clone())
+        .with_target_hook(retention_target_hook.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -284,6 +293,7 @@ impl AppRuntime {
         .with_target_locks(target_locks)
         .with_target_hook(request_target_hook)
         .with_target_hook(import_list_target_hook)
+        .with_target_hook(retention_target_hook)
         .with_file_hook(Arc::new(RequestFileLifecycleHook));
         let acquisition = AcquisitionService::new(
             db.clone(),
@@ -370,7 +380,10 @@ impl AppRuntime {
         .with_external_auth(external_auth.clone());
         let retention = retention
             .with_watchlist_lookup(Arc::new(watchlist.clone()))
-            .with_request_provenance(Arc::new(requests.clone()));
+            .with_request_provenance(Arc::new(requests.clone()))
+            .with_targets(targets.clone())
+            .with_tags(tags.clone())
+            .with_jobs(jobs.clone());
         let import_lists = ImportListService::new(
             db.clone(),
             secret_key.clone(),
@@ -447,6 +460,14 @@ impl AppRuntime {
         jobs.register_handler_sync(
             JOB_WATCH_ACTIVITY_SYNC,
             Arc::new(WatchActivitySyncJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_RETENTION_EVALUATE,
+            Arc::new(RetentionEvaluateJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_RETENTION_EXECUTE,
+            Arc::new(RetentionExecuteJobHandler),
         );
         jobs.register_handler_sync(
             JOB_IMPORT_LIST_SYNC,

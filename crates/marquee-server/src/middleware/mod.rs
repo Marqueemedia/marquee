@@ -25,8 +25,8 @@ pub(crate) use self::csrf::{extract_forward_auth_headers, has_bearer_authorizati
 pub use self::extractors::{
     AdminSessionSystemSettingsAndUsers, AdminSessionUser, AuthUser, RequireCalendarView,
     RequireDiscoverView, RequireLibraryDelete, RequireLibraryManage,
-    RequireLibraryManageAndSystemSettings, RequireLibraryManageOrSystemSettings,
-    RequireLibraryView, RequireLibraryViewAndSystemSettings, RequireLibraryViewOrRequestsManage,
+    RequireLibraryManageAndSystemSettings, RequireLibraryManageOrRequestsManage,
+    RequireLibraryManageOrSystemSettings, RequireLibraryView, RequireLibraryViewAndSystemSettings, RequireLibraryViewOrRequestsManage,
     RequireManualImportPerms, RequireQueueManage, RequireQueueManageAndSystemSettings,
     RequireQueueView, RequireRequestsManage, RequireSystemSettings, SessionCalendarView,
     SessionPersonalLists, SessionQueueManageAndLibraryDelete,
