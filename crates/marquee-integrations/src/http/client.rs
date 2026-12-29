@@ -21,8 +21,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
 use super::ssrf::{
-    MetadataSafeDnsResolver, PublicOnlyDnsResolver, SsrfBlockedError, is_public_origin_url,
-    reject_cloud_metadata_proxy_url, reject_cloud_metadata_url,
+    MetadataSafeDnsResolver, PublicOnlyDnsResolver, reject_cloud_metadata_proxy_url,
 };
 
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(20);
@@ -75,10 +74,8 @@ pub struct HttpClientFactory {
     certs_dir: PathBuf,
     custom_certs: Vec<Certificate>,
     loaded_cert_files: Vec<String>,
-    cached_default_redirects: Option<Client>,
     cached_default_no_redirects: Option<Client>,
     cached_public_only_no_redirects: Option<Client>,
-    cached_insecure_redirects: Option<Client>,
     cached_insecure_no_redirects: Option<Client>,
     /// Keyed by `(allow_insecure_tls, public_only, proxy_digest)`.
     proxy_clients: Cache<(bool, bool, String), Client>,
@@ -131,10 +128,8 @@ impl HttpClientFactory {
             certs_dir,
             custom_certs,
             loaded_cert_files,
-            cached_default_redirects: None,
             cached_default_no_redirects: None,
             cached_public_only_no_redirects: None,
-            cached_insecure_redirects: None,
             cached_insecure_no_redirects: None,
             proxy_clients: Cache::builder()
                 .max_capacity(32)
@@ -151,24 +146,16 @@ impl HttpClientFactory {
                 .build(),
             long_session_locks: Arc::new(LiveLockMap::default()),
         };
-        factory.cached_default_redirects = factory
-            .build_fresh(false, None, true)
-            .map_err(|e| tracing::error!(error = %e, "failed to build default redirect HTTP client"))
-            .ok();
         factory.cached_default_no_redirects = factory
-            .build_fresh(false, None, false)
+            .build_fresh(false, None)
             .map_err(|e| tracing::error!(error = %e, "failed to build default HTTP client"))
             .ok();
         factory.cached_public_only_no_redirects = factory
             .build_public_only_fresh(false, None)
             .map_err(|e| tracing::error!(error = %e, "failed to build public-only HTTP client"))
             .ok();
-        factory.cached_insecure_redirects = factory
-            .build_fresh(true, None, true)
-            .map_err(|e| tracing::error!(error = %e, "failed to build insecure redirect HTTP client"))
-            .ok();
         factory.cached_insecure_no_redirects = factory
-            .build_fresh(true, None, false)
+            .build_fresh(true, None)
             .map_err(|e| tracing::error!(error = %e, "failed to build insecure HTTP client"))
             .ok();
         factory
@@ -263,21 +250,6 @@ impl HttpClientFactory {
         matches!(res, CompResult::Removed(_))
     }
 
-    pub fn build(&self, allow_insecure_tls: bool, explicit_proxy: Option<&str>) -> Result<Client> {
-        let clean_proxy = explicit_proxy.map(str::trim).filter(|s| !s.is_empty());
-        if clean_proxy.is_none() {
-            let cached = if allow_insecure_tls {
-                self.cached_insecure_redirects.as_ref()
-            } else {
-                self.cached_default_redirects.as_ref()
-            };
-            if let Some(client) = cached {
-                return Ok(client.clone());
-            }
-        }
-        self.build_fresh(allow_insecure_tls, clean_proxy, true)
-    }
-
     /// Builds (or returns a cached) outbound HTTP client that refuses to follow redirects.
     /// Use for credential-bearing requests (OIDC token exchange, Jellyfin/Emby
     /// password auth, download clients) so secrets are never forwarded across 3xx redirects.
@@ -297,7 +269,7 @@ impl HttpClientFactory {
                 return Ok(client.clone());
             }
         }
-        self.build_fresh(allow_insecure_tls, clean_proxy, false)
+        self.build_fresh(allow_insecure_tls, clean_proxy)
     }
 
     /// Async lookup that also caches explicit-proxy clients safely.
@@ -314,7 +286,7 @@ impl HttpClientFactory {
         let key = (allow_insecure_tls, false, cache_secret_digest(proxy_str));
         self.proxy_clients
             .try_get_with(key, async {
-                self.build_fresh(allow_insecure_tls, Some(proxy_str), false)
+                self.build_fresh(allow_insecure_tls, Some(proxy_str))
             })
             .await
             .map_err(|arc_err| anyhow::anyhow!("{arc_err}"))
@@ -362,20 +334,27 @@ impl HttpClientFactory {
         allow_insecure_tls: bool,
         explicit_proxy: Option<&str>,
     ) -> Result<Client> {
+        let clean_proxy = explicit_proxy.map(str::trim).filter(|s| !s.is_empty());
         let mut builder = Client::builder()
             .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
             .timeout(DEFAULT_READ_TIMEOUT)
             .read_timeout(DEFAULT_READ_TIMEOUT)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
             .redirect(reqwest::redirect::Policy::none());
+        if clean_proxy.is_some() {
+            // Operator-configured Docker/VPN proxies (e.g. `socks5h://gluetun:1080`) live on
+            // private/LAN networks; allow proxy-host resolution while blocking metadata IPs.
+            builder = builder.dns_resolver(Arc::new(MetadataSafeDnsResolver));
+        } else {
+            builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+        }
         for cert in &self.custom_certs {
             builder = builder.add_root_certificate(cert.clone());
         }
         if allow_insecure_tls {
             builder = builder.danger_accept_invalid_certs(true);
         }
-        if let Some(proxy_url) = explicit_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(proxy_url) = clean_proxy {
             reject_cloud_metadata_proxy_url(proxy_url)
                 .context("Explicit proxy URL failed SSRF validation")?;
             let proxy = Proxy::all(proxy_url)
@@ -394,48 +373,14 @@ impl HttpClientFactory {
         &self,
         allow_insecure_tls: bool,
         explicit_proxy: Option<&str>,
-        follow_redirects: bool,
     ) -> Result<Client> {
-        let redirect_policy = if follow_redirects {
-            reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("Too many redirects");
-                }
-                let next = attempt.url();
-                if let Err(err) = reject_cloud_metadata_url(next.as_str()) {
-                    return attempt.error(SsrfBlockedError(err.to_string()));
-                }
-                if !next.username().is_empty() || next.password().is_some() {
-                    return attempt.error(SsrfBlockedError(
-                        "Redirect URL must not contain embedded credentials".to_string(),
-                    ));
-                }
-                if let Some(prev) = attempt.previous().last() {
-                    if prev.scheme() == "https" && next.scheme() != "https" {
-                        return attempt.error(SsrfBlockedError(
-                            "Blocked HTTPS-to-HTTP redirect downgrade".to_string(),
-                        ));
-                    }
-                    if is_public_origin_url(prev) && !is_public_origin_url(next) {
-                        return attempt.error(SsrfBlockedError(
-                            "Blocked redirect from public origin to private or local host"
-                                .to_string(),
-                        ));
-                    }
-                }
-                attempt.follow()
-            })
-        } else {
-            reqwest::redirect::Policy::none()
-        };
-
         let mut builder = Client::builder()
             .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
             .timeout(DEFAULT_READ_TIMEOUT)
             .read_timeout(DEFAULT_READ_TIMEOUT)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .dns_resolver(Arc::new(MetadataSafeDnsResolver))
-            .redirect(redirect_policy);
+            .redirect(reqwest::redirect::Policy::none());
 
         for cert in &self.custom_certs {
             builder = builder.add_root_certificate(cert.clone());
@@ -462,7 +407,7 @@ impl HttpClientFactory {
     }
 
     pub fn default_client(&self) -> Result<Client> {
-        self.build(false, None)
+        self.build_no_redirects(false, None)
     }
 }
 
@@ -597,31 +542,14 @@ mod tests {
             .await;
 
         let factory = HttpClientFactory::new_default();
-        let follow_client = factory.build(false, None).unwrap();
-        for (p, loc) in cases {
-            let err = follow_client
-                .get(format!("{}{}", srv.uri(), p))
-                .send()
-                .await
-                .expect_err(&format!("302 to {loc} must be blocked"));
-            assert!(
-                is_ssrf_blocked_error(&err),
-                "302 to {loc} must surface SsrfBlockedError, got: {err:?}"
-            );
-        }
-
-        // Redirects to non-HTTP schemes like file:// are never followed.
-        match follow_client
-            .get(format!("{}/redir-file", srv.uri()))
+        // Default client never follows redirects (callers validate each hop manually).
+        let default_client = factory.default_client().unwrap();
+        let resp = default_client
+            .get(format!("{}/redir-imds", srv.uri()))
             .send()
             .await
-        {
-            Ok(resp) => {
-                assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
-                assert_eq!(resp.url().scheme(), "http");
-            }
-            Err(err) => assert!(is_ssrf_blocked_error(&err)),
-        }
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
 
         // No-redirect client stops at 302 without following Location.
         let no_redir_client = factory.build_no_redirects(false, None).unwrap();
@@ -631,6 +559,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+
+        // Direct hostname request to cloud metadata is blocked by MetadataSafeDnsResolver.
+        let dns_err = default_client
+            .get("http://metadata.google.internal/")
+            .send()
+            .await
+            .expect_err("metadata hostname must be blocked by DNS resolver");
+        assert!(
+            is_ssrf_blocked_error(&dns_err),
+            "metadata hostname must surface SsrfBlockedError, got: {dns_err:?}"
+        );
+
+        // Manual redirect validation blocks every metadata/credential target (including literal IPs).
+        let base_url = url::Url::parse(&srv.uri()).unwrap();
+        for (_p, loc) in cases {
+            let err = crate::http::validate_redirect_target(&base_url, loc, false)
+                .await
+                .expect_err(&format!("redirect target {loc} must be blocked"));
+            assert!(
+                is_ssrf_blocked_error(err.as_ref()),
+                "redirect target {loc} must surface SsrfBlockedError, got: {err:?}"
+            );
+        }
+
+        // Public-only client with explicit LAN/Docker proxy hostname succeeds (uses MetadataSafeDnsResolver).
+        assert!(
+            factory
+                .get_or_build_public_only_no_redirects(false, Some("socks5h://gluetun:1080"))
+                .await
+                .is_ok()
+        );
 
         // Proxy factory accepts socks5h and blocks metadata/file proxies.
         assert!(

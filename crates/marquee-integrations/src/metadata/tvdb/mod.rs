@@ -309,7 +309,7 @@ impl TvdbClient {
         let mut sorted_query: Vec<(&str, &str)> =
             query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
-        let clean_etag = if_none_match.map(str::trim).filter(|s| !s.is_empty());
+        let clean_etag = if_none_match.and_then(super::sanitize_etag_value);
 
         match &self.auth {
             TvdbAuth::KeylessRelay { bearer_token } => {
@@ -344,7 +344,7 @@ impl TvdbClient {
                 let mut attempt = 0u8;
                 loop {
                     let token = self.direct_token(api_key, pin, session_cache_key).await?;
-                    let res = send_idempotent_post_with_resilience(&self.resilience, "tvdb", || {
+                    let res = send_with_resilience(&self.resilience, "tvdb", || {
                         let mut req = client
                             .get(&url)
                             .header(reqwest::header::ACCEPT, "application/json")

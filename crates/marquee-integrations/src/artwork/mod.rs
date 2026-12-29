@@ -196,7 +196,10 @@ async fn fetch_raw_image_bytes(
         return Err(ArtworkFetchError::Cancelled);
     }
 
-    let mut current_url = validate_artwork_url(raw_url, policy).await?;
+    let mut current_url = tokio::select! {
+        _ = cancel.cancelled() => return Err(ArtworkFetchError::Cancelled),
+        res = validate_artwork_url(raw_url, policy) => res?,
+    };
     let client = match policy {
         ArtworkFetchPolicy::PublicOnly => http.get_or_build_public_only_no_redirects(false, None).await,
         ArtworkFetchPolicy::AllowLoopbackForTests => http.get_or_build_no_redirects(false, None).await,
@@ -271,14 +274,12 @@ async fn fetch_raw_image_bytes(
                 )));
             };
             let started_public = matches!(policy, ArtworkFetchPolicy::PublicOnly);
-            let next_url = validate_redirect_target(&current_url, location, started_public)
-                .await
-                .map_err(|err| ArtworkFetchError::SsrfBlocked(err.to_string()))?;
-            if matches!(policy, ArtworkFetchPolicy::PublicOnly) {
-                validate_public_backchannel_url(&next_url)
-                    .await
-                    .map_err(|err| ArtworkFetchError::SsrfBlocked(err.to_string()))?;
-            }
+            let next_url = tokio::select! {
+                _ = cancel.cancelled() => return Err(ArtworkFetchError::Cancelled),
+                res = validate_redirect_target(&current_url, location, started_public) => {
+                    res.map_err(|err| ArtworkFetchError::SsrfBlocked(err.to_string()))?
+                }
+            };
             redirects += 1;
             current_url = next_url;
             continue;

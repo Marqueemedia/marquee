@@ -154,7 +154,7 @@ pub fn sanitize_https_poster_url(raw: &str) -> Option<String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    if reject_cloud_metadata_url(trimmed).is_err() {
+    if reject_cloud_metadata_url(trimmed).is_err() || !is_public_origin_url(&parsed) {
         return None;
     }
     Some(parsed.to_string())
@@ -332,21 +332,12 @@ pub async fn fetch_feed_bytes(
     let mut current_url = validate_feed_url(raw_url, opts.require_https)
         .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
     let initial_url = current_url.clone();
-    let started_public = is_public_origin_url(&initial_url);
+    let mut entered_public = is_public_origin_url(&initial_url);
     // Latch HTTPS monotonically: allow http->https upgrades, block https->http downgrades.
     let mut require_https = opts.require_https || current_url.scheme() == "https";
     // Latch auth monotonically: once a redirect leaves initial_url's origin, never re-attach
     // credentials even if a later hop redirects back (blocks A -> B -> A replay).
     let mut auth_allowed = validated_auth.is_some();
-
-    let client = if started_public {
-        http.build_public_only_no_redirects()
-            .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?
-    } else {
-        http.get_or_build_no_redirects(false, None)
-            .await
-            .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?
-    };
 
     let rate_key = format!("import_list:{}", opts.provider_label);
     let rps = opts.rate_limit_rps.max(1);
@@ -360,6 +351,15 @@ pub async fn fetch_feed_bytes(
         )?;
         reject_cloud_metadata_url(current_url.as_str())
             .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
+
+        let client = if entered_public {
+            http.build_public_only_no_redirects()
+                .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?
+        } else {
+            http.get_or_build_no_redirects(false, None)
+                .await
+                .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?
+        };
 
         let send_auth = auth_allowed;
         let target_url = current_url.as_str().to_string();
@@ -428,7 +428,7 @@ pub async fn fetch_feed_bytes(
                 &initial_url,
                 &current_url,
                 loc,
-                started_public,
+                entered_public,
                 opts.allowed_hosts,
                 opts.provider_label,
                 &mut require_https,
@@ -436,6 +436,7 @@ pub async fn fetch_feed_bytes(
                 secret_ref,
             )
             .await?;
+            entered_public |= is_public_origin_url(&validated_next);
             drop(res);
             current_url = validated_next;
             continue;

@@ -35,13 +35,22 @@ pub(crate) fn strip_bearer_prefix(raw: &str) -> &str {
     }
 }
 
-/// Extracts a trimmed, non-empty `ETag` header value from an HTTP response.
+/// Validates an HTTP `ETag` header value for safe outbound `If-None-Match` use and
+/// `http_metadata_cache` `VARCHAR(255)` storage (non-empty, `<= 255` bytes, printable ASCII/space).
+pub(crate) fn sanitize_etag_value(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 255
+        && trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+    .then_some(trimmed)
+}
+
+/// Extracts a validated, trimmed `ETag` header value from an HTTP response.
 pub(crate) fn extract_etag_header(headers: &HeaderMap) -> Option<String> {
     headers
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(sanitize_etag_value)
         .map(str::to_string)
 }
 

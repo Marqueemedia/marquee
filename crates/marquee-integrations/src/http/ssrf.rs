@@ -8,10 +8,21 @@
 //! at both URL pre-flight and DNS resolution time while permitting operator LAN/Docker hosts.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
+
+const PREFLIGHT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn lookup_host_bounded(host: &str, port: u16, label: &str) -> Result<Vec<SocketAddr>> {
+    let resolved = tokio::time::timeout(PREFLIGHT_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out resolving {label} hostname"))?
+        .map_err(|_| anyhow::anyhow!("Failed to resolve {label} hostname"))?;
+    Ok(resolved.collect())
+}
 
 /// Extracts an embedded IPv4 address from IPv6 transition/mapping encodings:
 /// IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), local-use NAT64 (`64:ff9b:1::/48`),
@@ -128,18 +139,31 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_non_public_v4(v4),
         IpAddr::V6(v6) => {
             let seg = v6.segments();
-            if v6.is_loopback()
-                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
-                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // discard-only 100::/64
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // local-use NAT64 64:ff9b:1::/48
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+            // Strict IPv6 allowlist: permit only IANA Global Unicast (`2000::/3`, excluding
+            // special/doc/transition sub-blocks) and well-known NAT64 (`64:ff9b::/96`) with a
+            // globally routable embedded IPv4 address.
+            let is_well_known_nat64 = seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            if is_well_known_nat64 {
+                return extract_embedded_ipv4(v6).is_none_or(is_non_public_v4);
+            }
+            let is_global_unicast = (seg[0] & 0xe000) == 0x2000;
+            if !is_global_unicast {
+                return true;
+            }
+            if (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000) // documentation 3fff::/20 (RFC 9637)
                 || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // benchmarking 2001:2::/48
                 || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010) // ORCHID 2001:10::/28
                 || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // ORCHIDv2 2001:20::/28
             {
                 return true;
             }
+            // Reject 6to4 (`2002::/16`) and Teredo (`2001:0::/32`) wrapping non-public IPv4.
             extract_embedded_ipv4(v6).is_some_and(is_non_public_v4)
         }
     }
@@ -216,10 +240,7 @@ pub async fn resolve_and_check_ssrf(raw_url: &str) -> Result<Url> {
         return Ok(parsed);
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let resolved = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| anyhow::anyhow!("Failed to resolve target hostname"))?;
-    let addrs: Vec<SocketAddr> = resolved.collect();
+    let addrs = lookup_host_bounded(&host, port, "target").await?;
     if addrs.is_empty() {
         bail!("Target hostname resolved to no addresses");
     }
@@ -230,20 +251,32 @@ pub async fn resolve_and_check_ssrf(raw_url: &str) -> Result<Url> {
 /// Pre-flight DNS SSRF check for requests routed through an outbound HTTP/SOCKS proxy.
 ///
 /// When a request uses a proxy, `reqwest` sends the target hostname to the proxy instead of
-/// invoking `MetadataSafeDnsResolver` on the target host. This helper checks literal metadata
-/// hosts/IPs (with trailing-dot normalization) and resolves domain names locally via
-/// `tokio::net::lookup_host`, failing closed with `SsrfBlockedError` if any resolved A/AAAA
-/// record is a blocked cloud metadata / link-local IP (or if resolution returns an empty set).
-/// Local DNS lookup errors are logged and permitted so split-horizon VPN/Gluetun/`.onion`
-/// hostnames resolved exclusively by the proxy continue to work (direct non-proxied callers
-/// use [`resolve_and_check_ssrf`], which remains strictly fail-closed on DNS errors).
-pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
+/// invoking the client's DNS resolver on the target host. Always blocks cloud-metadata hosts/IPs.
+/// When `require_public` is `true`, also enforces [`is_public_origin_url`] and blocks non-public
+/// resolved IPs (note: proxy-side DNS rebinding on `socks5h://` / HTTP proxies must additionally
+/// be constrained via proxy-container egress rules). Local DNS lookup errors/timeouts are logged
+/// and permitted for valid non-`.onion`/VPN hostnames resolved exclusively by the proxy.
+pub async fn check_proxy_target_ssrf_with_policy(
+    raw_url: &str,
+    require_public: bool,
+) -> Result<()> {
     reject_cloud_metadata_url(raw_url)
         .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
     let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
     let host = normalized_host(&parsed)?;
+    if require_public && !is_public_origin_url(&parsed) {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Blocked proxied request from public origin to private or local host".to_string(),
+        )));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_metadata_ip(ip) {
+        if require_public {
+            if is_non_public_ip(ip) {
+                return Err(anyhow::Error::new(SsrfBlockedError(
+                    "Proxy target is in a non-public IP range".to_string(),
+                )));
+            }
+        } else if is_blocked_metadata_ip(ip) {
             return Err(anyhow::Error::new(SsrfBlockedError(
                 "Proxy target is in a blocked cloud metadata / link-local range".to_string(),
             )));
@@ -255,13 +288,22 @@ pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
         return Ok(());
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(resolved) => {
-            let addrs: Vec<SocketAddr> = resolved.collect();
+    match lookup_host_bounded(&host, port, "proxy target").await {
+        Ok(addrs) => {
             if addrs.is_empty() {
                 bail!("Proxy target hostname resolved to no addresses");
             }
-            reject_blocked_metadata_addrs(&addrs)?;
+            if require_public {
+                for addr in &addrs {
+                    if is_non_public_ip(addr.ip()) {
+                        return Err(anyhow::Error::new(SsrfBlockedError(
+                            "Proxy target hostname resolved to a non-public IP".to_string(),
+                        )));
+                    }
+                }
+            } else {
+                reject_blocked_metadata_addrs(&addrs)?;
+            }
         }
         Err(err) => {
             tracing::debug!(
@@ -272,6 +314,12 @@ pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Pre-flight DNS SSRF check for requests routed through an outbound HTTP/SOCKS proxy
+/// (blocks cloud metadata/link-local ranges while permitting operator LAN/VPN hosts).
+pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
+    check_proxy_target_ssrf_with_policy(raw_url, false).await
 }
 
 /// Custom DNS resolver that enforces cloud metadata IP blocking on resolved addresses
@@ -447,6 +495,9 @@ pub fn validate_base_url(raw: &str, default_url: &str) -> Result<String> {
     } else {
         trimmed.to_string()
     };
+    if clean.bytes().any(|b| b.is_ascii_control()) {
+        bail!("Base URL must not contain control characters");
+    }
     reject_cloud_metadata_url(&clean)?;
     let parsed = Url::parse(&clean).context("Invalid base URL")?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -455,7 +506,7 @@ pub fn validate_base_url(raw: &str, default_url: &str) -> Result<String> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         bail!("Base URL must not contain a query string or fragment");
     }
-    Ok(clean)
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Rejects URLs containing embedded `username:password@` credentials.
@@ -522,10 +573,7 @@ pub async fn validate_public_backchannel_url(url: &Url) -> Result<()> {
         return Ok(());
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| anyhow::anyhow!("Failed to resolve back-channel endpoint hostname"))?
-        .collect();
+    let addrs = lookup_host_bounded(&host, port, "back-channel endpoint").await?;
     if addrs.is_empty() {
         bail!("Back-channel endpoint hostname resolved to no addresses");
     }
@@ -594,10 +642,7 @@ pub async fn validate_redirect_target(
     }
 
     let port = next.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| anyhow::anyhow!("Failed to resolve redirect hostname"))?
-        .collect();
+    let addrs = lookup_host_bounded(&host, port, "redirect").await?;
     if addrs.is_empty() {
         bail!("Redirect hostname resolved to no addresses");
     }

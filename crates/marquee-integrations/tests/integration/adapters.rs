@@ -1299,10 +1299,16 @@ async fn http_redirect_ssrf_and_notification_error_redaction() {
         .await;
     let resilience = HttpResilience::new();
     let default_client = http.default_client().unwrap();
-    let ssrf_err = resilience
+    // Default client never follows redirects automatically; direct metadata requests are blocked.
+    let redir_resp = resilience
         .send_with_retry("test", || default_client.get(format!("{}/ssrf", redirect_srv.uri())))
         .await
-        .expect_err("redirect to metadata must fail");
+        .expect("default client returns 302 without following redirect");
+    assert_eq!(redir_resp.status(), reqwest::StatusCode::FOUND);
+    let ssrf_err = resilience
+        .send_with_retry("test", || default_client.get("http://metadata.google.internal/latest/meta-data"))
+        .await
+        .expect_err("direct request to metadata hostname must fail");
     assert!(ssrf_err
         .to_string()
         .contains("Blocked outbound request targeting restricted address"));

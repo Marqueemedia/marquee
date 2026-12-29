@@ -353,3 +353,56 @@ async fn fetch_feed_bytes_hardens_redirects_ssrf_and_allowed_hosts() {
         "downgrade after http->https upgrade must be blocked"
     );
 }
+
+#[tokio::test]
+async fn fetch_feed_bytes_latches_entered_public_and_blocks_private_poster_urls() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path}};
+
+    // L2: sanitize_https_poster_url rejects private/loopback/single-label HTTPS URLs.
+    assert!(sanitize_https_poster_url("https://127.0.0.1/poster.jpg").is_none());
+    assert!(sanitize_https_poster_url("https://192.168.1.50/poster.jpg").is_none());
+    assert!(sanitize_https_poster_url("https://internal/poster.jpg").is_none());
+    assert!(sanitize_https_poster_url("https://8.8.8.8/poster.jpg").is_some());
+
+    // H6: LAN -> public origin -> loopback redirect must be blocked monotonically.
+    let lan_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/start"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "https://8.8.8.8/mid"))
+        .mount(&lan_srv)
+        .await;
+    let init = Url::parse(&format!("{}/start", lan_srv.uri())).unwrap();
+    let mut entered_public = is_public_origin_url(&init);
+    assert!(!entered_public);
+    let mut req_https = false;
+    let mut auth_on = false;
+    let hop1 = resolve_redirect_target(
+        &init,
+        &init,
+        "https://8.8.8.8/mid",
+        entered_public,
+        &[],
+        "test_lan_pivot",
+        &mut req_https,
+        &mut auth_on,
+        None,
+    )
+    .await
+    .unwrap();
+    entered_public |= is_public_origin_url(&hop1);
+    assert!(entered_public, "redirect to public IP must latch entered_public");
+    let pivot_err = resolve_redirect_target(
+        &init,
+        &hop1,
+        "https://127.0.0.1/internal",
+        entered_public,
+        &[],
+        "test_lan_pivot",
+        &mut req_https,
+        &mut auth_on,
+        None,
+    )
+    .await
+    .expect_err("public hop must not pivot back to loopback");
+    assert!(is_ssrf_blocked_error(pivot_err.as_ref()), "{pivot_err:?}");
+}

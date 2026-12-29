@@ -75,11 +75,25 @@ pub async fn store_cached_etag(
     }
     let clean_etag = etag.trim();
     if !is_valid_etag(clean_etag) {
+        let key_owned = cache_key.to_string();
+        db.write_tx_retry(|tx| {
+            let key_owned = key_owned.clone();
+            Box::pin(async move {
+                http_metadata_cache::Entity::delete_by_id(key_owned)
+                    .exec(tx)
+                    .await?;
+                Ok::<(), CoreError>(())
+            })
+        })
+        .await?;
         return Ok(());
     }
     let now = Utc::now();
     let now_fixed = now.fixed_offset();
-    let expires_at = (now + ttl).fixed_offset();
+    let expires_at = now
+        .checked_add_signed(ttl)
+        .unwrap_or_else(|| now + Duration::days(3650))
+        .fixed_offset();
     let key_owned = cache_key.to_string();
     let etag_owned = clean_etag.to_string();
     db.write_tx_retry(|tx| {
@@ -230,6 +244,19 @@ mod tests {
             load_cached_etag(&pools, "non_ascii_etag").await.unwrap(),
             None
         );
+
+        // M3: invalid/oversized ETag update clears any previously stored stale ETag.
+        store_cached_etag(&pools, "stale_key", "\"v1\"", Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            load_cached_etag(&pools, "stale_key").await.unwrap().as_deref(),
+            Some("\"v1\"")
+        );
+        store_cached_etag(&pools, "stale_key", &etag_256, Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(load_cached_etag(&pools, "stale_key").await.unwrap(), None);
 
         // Expired rows inserted directly are pruned by prune_expired.
         let now = Utc::now().fixed_offset();

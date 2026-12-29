@@ -1267,3 +1267,98 @@ async fn postgres_parity_catalog_rematch_merge_and_validation_http() {
 
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_parity_http_metadata_cache_etag_and_prune() {
+    use chrono::Duration;
+    use marquee_core::http_cache::{load_cached_etag, prune_expired, store_cached_etag};
+    use marquee_db::entities::http_metadata_cache;
+    use marquee_db::migration::sea_orm::{EntityTrait, Set};
+
+    let Some(env) = boot_admin_env_on_postgres_when_configured("http_cache").await else {
+        return;
+    };
+
+    // Upsert & update ETag via PostgreSQL OnConflict.
+    store_cached_etag(&env.runtime.db, "pg:etag:1", "\"v1\"", Duration::hours(1))
+        .await
+        .expect("store v1");
+    assert_eq!(
+        load_cached_etag(&env.runtime.db, "pg:etag:1")
+            .await
+            .expect("load v1")
+            .as_deref(),
+        Some("\"v1\"")
+    );
+    store_cached_etag(&env.runtime.db, "pg:etag:1", "\"v2\"", Duration::hours(1))
+        .await
+        .expect("update v2");
+    assert_eq!(
+        load_cached_etag(&env.runtime.db, "pg:etag:1")
+            .await
+            .expect("load v2")
+            .as_deref(),
+        Some("\"v2\"")
+    );
+
+    // Invalid or oversized (>255 bytes) ETag clears previously stored stale row on PostgreSQL.
+    store_cached_etag(&env.runtime.db, "pg:etag:1", "bad\tvalue", Duration::hours(1))
+        .await
+        .expect("clear invalid");
+    assert_eq!(
+        load_cached_etag(&env.runtime.db, "pg:etag:1")
+            .await
+            .expect("load cleared"),
+        None
+    );
+    let etag_256 = "a".repeat(256);
+    store_cached_etag(&env.runtime.db, "pg:etag:256", "\"keep\"", Duration::hours(1))
+        .await
+        .expect("store live row");
+    store_cached_etag(&env.runtime.db, "pg:etag:256", &etag_256, Duration::hours(1))
+        .await
+        .expect("clear oversized");
+    assert_eq!(
+        load_cached_etag(&env.runtime.db, "pg:etag:256")
+            .await
+            .expect("load oversized cleared"),
+        None
+    );
+
+    // Keep one non-expired row alive while pruning an expired TIMESTAMPTZ row.
+    store_cached_etag(&env.runtime.db, "pg:etag:live", "\"live\"", Duration::hours(1))
+        .await
+        .expect("store surviving row");
+    let now = chrono::Utc::now().fixed_offset();
+    env.runtime
+        .db
+        .write_tx_retry(|tx| {
+            Box::pin(async move {
+                http_metadata_cache::Entity::insert(http_metadata_cache::ActiveModel {
+                    cache_key: Set("pg:etag:expired".to_string()),
+                    etag: Set(Some("\"old\"".to_string())),
+                    payload_json: Set("{}".to_string()),
+                    expires_at: Set(now - Duration::minutes(5)),
+                    updated_at: Set(now - Duration::minutes(10)),
+                })
+                .exec_without_returning(tx)
+                .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .expect("seed expired row");
+    let pruned = prune_expired(&env.runtime.db, &CancellationToken::new())
+        .await
+        .expect("prune expired");
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        load_cached_etag(&env.runtime.db, "pg:etag:live")
+            .await
+            .expect("load live row after prune")
+            .as_deref(),
+        Some("\"live\"")
+    );
+
+    env.cleanup().await;
+}

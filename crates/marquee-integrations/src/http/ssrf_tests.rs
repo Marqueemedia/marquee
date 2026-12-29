@@ -298,3 +298,46 @@ async fn validate_redirect_target_blocks_downgrade_credentials_controls_and_priv
         .unwrap();
     assert_eq!(ok.as_str(), "https://8.8.8.8/ok");
 }
+
+#[tokio::test]
+async fn ipv6_allowlist_base_url_control_chars_and_public_proxy_policy() {
+    // L2: IPv6 Global Unicast allowlist rejects RFC 9637 doc, 5f00::/16, 100:0:0:1::/64, SIIT.
+    for ip_str in [
+        "3fff::1",
+        "5f00::1",
+        "100:0:0:1::1",
+        "::ffff:0:8.8.8.8",
+        "2001:db8::1",
+    ] {
+        let ip: IpAddr = ip_str.parse().unwrap();
+        assert!(is_non_public_ip(ip), "{ip_str} must be non-public");
+    }
+    assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
+    assert!(!is_non_public_ip("64:ff9b::8.8.8.8".parse().unwrap()));
+
+    // M2: validate_base_url rejects ASCII control characters and returns canonicalized URL.
+    assert!(validate_base_url("https://relay.example\r\n/v3", "https://default.example").is_err());
+    assert!(validate_base_url("https://relay.example\t/v3", "https://default.example").is_err());
+    assert_eq!(
+        validate_base_url("HTTPS://RELAY.EXAMPLE/v3/", "https://default.example").unwrap(),
+        "https://relay.example/v3"
+    );
+
+    // H5: public-only proxy policy blocks loopback/RFC1918/single-label while allowing public IP.
+    for blocked in [
+        "https://127.0.0.1/dl.torrent",
+        "https://10.0.0.5/dl.torrent",
+        "http://internal-service/dl.torrent",
+        "https://service.local/dl.torrent",
+    ] {
+        let err = check_proxy_target_ssrf_with_policy(blocked, true)
+            .await
+            .expect_err(&format!("{blocked} must be blocked under require_public"));
+        assert!(is_ssrf_blocked_error(err.as_ref()), "{blocked} -> {err:?}");
+    }
+    assert!(
+        check_proxy_target_ssrf_with_policy("https://8.8.8.8/dl.torrent", true)
+            .await
+            .is_ok()
+    );
+}

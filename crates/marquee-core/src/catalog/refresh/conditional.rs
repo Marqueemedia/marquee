@@ -73,7 +73,7 @@ impl CatalogService {
         let now = Utc::now().fixed_offset();
         let mid = id.as_i64();
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     media_items::Entity::update_many()
                         .col_expr(

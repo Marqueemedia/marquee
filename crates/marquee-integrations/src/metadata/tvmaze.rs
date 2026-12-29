@@ -16,8 +16,9 @@ use url::Url;
 use marquee_domain::parser::make_sort_title;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
-    redact_url_secrets, reject_cloud_metadata_url, same_url_origin, validate_base_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, is_public_origin_url,
+    read_limited_json, redact_url_secrets, reject_cloud_metadata_url, same_url_origin,
+    validate_base_url,
 };
 use crate::metadata::send_with_resilience;
 use crate::resilience::HttpResilience;
@@ -111,12 +112,19 @@ impl TvMazeClient {
         initial_url: &str,
         initial_query: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
-        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let mut current_url = Url::parse(initial_url).context("Invalid TVMaze URL")?;
+        let mut entered_public = is_public_origin_url(&current_url);
         let mut attach_query = true;
 
         for hop in 0..=MAX_REDIRECT_HOPS {
             reject_cloud_metadata_url(current_url.as_str())?;
+            let client = if entered_public {
+                self.http
+                    .get_or_build_public_only_no_redirects(false, None)
+                    .await?
+            } else {
+                self.http.get_or_build_no_redirects(false, None).await?
+            };
             let url_str = current_url.to_string();
             let send_query = attach_query;
             let res = send_with_resilience(&self.resilience, "tvmaze", || {
@@ -146,9 +154,14 @@ impl TvMazeClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("TVMaze redirect missing Location header")?;
-                let next_url = crate::http::validate_redirect_target(&current_url, location, false)
-                    .await
-                    .context("Invalid TVMaze redirect Location URL")?;
+                let next_url = crate::http::validate_redirect_target(
+                    &current_url,
+                    location,
+                    entered_public,
+                )
+                .await
+                .context("Invalid TVMaze redirect Location URL")?;
+                entered_public |= is_public_origin_url(&next_url);
                 let is_http_upgrade = current_url.scheme() == "http"
                     && next_url.scheme() == "https"
                     && current_url

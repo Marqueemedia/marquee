@@ -238,7 +238,7 @@ impl TmdbClient {
         let url = format!("{}{}", self.base_url, path);
         let mut sorted_query: Vec<(&str, &str)> = query.to_vec();
         sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
-        let clean_etag = if_none_match.map(str::trim).filter(|s| !s.is_empty());
+        let clean_etag = if_none_match.and_then(super::sanitize_etag_value);
         let provider_label = self.provider_label();
         let res = send_with_resilience(&self.resilience, provider_label, || {
             let mut req = self.build_get(&client, &url);

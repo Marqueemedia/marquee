@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use reqwest::StatusCode;
-use reqwest::header::{ETAG, IF_NONE_MATCH, LOCATION};
+use reqwest::header::{IF_NONE_MATCH, LOCATION};
 use url::Url;
 
 use crate::http::{
@@ -169,13 +169,7 @@ impl ImdbRatingsClient {
             )
             .into());
         }
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let etag = crate::metadata::extract_etag_header(resp.headers());
 
         let bytes = crate::http::read_limited_bytes(resp, MAX_DATASET_BYTES)
             .await

@@ -333,12 +333,7 @@ impl AnimeClient {
             .into());
         }
 
-        let new_etag = res
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let new_etag = crate::metadata::extract_etag_header(res.headers());
 
         let bytes = read_limited_bytes(res, FRIBB_MAX_BYTES)
             .await

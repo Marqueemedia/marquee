@@ -14,8 +14,8 @@ use reqwest::header::LOCATION;
 use url::Url;
 
 use crate::http::{
-    HttpClientFactory, check_proxy_target_ssrf, is_public_origin_url, is_ssrf_blocked_error,
-    redact_url_secrets, reject_cloud_metadata_url, reject_url_credentials,
+    HttpClientFactory, check_proxy_target_ssrf_with_policy, is_public_origin_url,
+    is_ssrf_blocked_error, redact_url_secrets, reject_cloud_metadata_url, reject_url_credentials,
     validate_redirect_target,
 };
 
@@ -192,7 +192,7 @@ async fn prefetch_payload_bytes(
     for _ in 0..=MAX_REDIRECT_HOPS {
         validate_download_url(&current_url, false)?;
         if clean_proxy.is_some() {
-            check_proxy_target_ssrf(&current_url).await?;
+            check_proxy_target_ssrf_with_policy(&current_url, entered_public).await?;
         }
         let client = if entered_public {
             http_factory
@@ -296,10 +296,19 @@ async fn prefetch_payload_bytes(
         loop {
             match res.chunk().await {
                 Ok(Some(chunk)) => {
-                    if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    let needed = buf.len().saturating_add(chunk.len());
+                    if needed > max_bytes {
                         bail!(
                             "{kind_label} payload exceeded maximum streaming size ({max_bytes} bytes)"
                         );
+                    }
+                    if needed > buf.capacity() {
+                        let target = buf.len().saturating_mul(2).max(needed).min(max_bytes);
+                        buf.try_reserve_exact(target - buf.len()).map_err(|_| {
+                            anyhow::anyhow!(
+                                "{kind_label} payload allocation failed within {max_bytes}-byte limit"
+                            )
+                        })?;
                     }
                     buf.extend_from_slice(&chunk);
                 }
