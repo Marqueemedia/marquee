@@ -158,16 +158,11 @@ impl AcquisitionService {
         let heartbeat_now = Utc::now().fixed_offset();
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let claim_keys = claim_keys.clone();
                 Box::pin(async move {
-                    for chunk in claim_keys.chunks(500) {
-                        active_download_claims::Entity::delete_many()
-                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
-                            .filter(active_download_claims::Column::ClaimKey.is_in(chunk.to_vec()))
-                            .exec(tx)
-                            .await?;
-                    }
+                    // Canonical PG lock order: update `tracked_downloads` BEFORE deleting
+                    // `active_download_claims` (matches `catalog::merge` to avoid AB/BA deadlocks).
                     tracked_downloads::Entity::update_many()
                         .col_expr(
                             tracked_downloads::Column::UpdatedAt,
@@ -177,6 +172,13 @@ impl AcquisitionService {
                         .filter(tracked_downloads::Column::State.eq(importing_state.as_str()))
                         .exec(tx)
                         .await?;
+                    for chunk in claim_keys.chunks(500) {
+                        active_download_claims::Entity::delete_many()
+                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+                            .filter(active_download_claims::Column::ClaimKey.is_in(chunk.to_vec()))
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(())
                 })
             })

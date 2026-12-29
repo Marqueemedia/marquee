@@ -145,6 +145,7 @@ impl TargetService {
                     } else {
                         (None, None, Vec::new())
                     };
+                    advisory_keys.push(format!("catalog:media:{}", item.id));
                     for path_str in precomputed_refresh_paths.values() {
                         let dk = hash_dedup_key("ms_refresh:delete", path_str);
                         if let Some(lk) = OutboxDispatcher::dedup_lock_key(
@@ -343,6 +344,7 @@ impl TargetService {
                     } else {
                         (None, None, Vec::new())
                     };
+                    advisory_keys.push(format!("catalog:media:{}", target_peek.media_item_id));
                     if let Some(ref path_str) = refresh_path {
                         let dk = hash_dedup_key("ms_refresh:delete", path_str);
                         if let Some(lk) = OutboxDispatcher::dedup_lock_key(
@@ -366,6 +368,11 @@ impl TargetService {
                             id.as_i64()
                         )));
                     };
+                    if target.media_item_id != target_peek.media_item_id {
+                        return Err(CoreError::Conflict(
+                            "Version target was merged or reassigned concurrently".to_string(),
+                        ));
+                    }
                     let item_id = target.media_item_id;
                     let target_library_id = target.library_id;
                     let target_label = target.label.clone();

@@ -150,10 +150,23 @@ impl TargetService {
                     } else {
                         (None, None, Vec::new())
                     };
+                    advisory_keys.push(format!("catalog:media:{}", item.id));
                     advisory_keys.push(format!("target:folder:{}:{canon_folder}", rf.id));
                     let advisory_refs: Vec<&str> =
                         advisory_keys.iter().map(String::as_str).collect();
                     marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+                    // Re-verify item still exists under `catalog:media:{item.id}` so a concurrent
+                    // merge deleting `source_id` returns 404 NotFound instead of an FK violation.
+                    if media_items::Entity::find_by_id(item.id)
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            item.id
+                        )));
+                    }
 
                     // Pre-check duplicate (library_id, media_item_id, label) so conflicts map
                     // cleanly to 409 Conflict before hitting `uq_vt_library_media_label`.

@@ -133,11 +133,18 @@ impl ImportService {
                         .lock_exclusive_pg(tx)
                         .all(tx)
                         .await?;
-                    if !locked_targets.iter().any(|t| t.id == input.target_id) {
+                    let Some(locked_target) =
+                        locked_targets.iter().find(|t| t.id == input.target_id)
+                    else {
                         return Err(CoreError::NotFound(format!(
                             "Version target {} not found",
                             input.target_id
                         )));
+                    };
+                    if locked_target.media_item_id != input.media_item_id {
+                        return Err(CoreError::Conflict(
+                            "Version target was merged or reassigned concurrently".to_string(),
+                        ));
                     }
                     // Re-verify inside the write TX after locking `version_targets FOR UPDATE`
                     // that a replaced sibling target did not acquire an active download during
