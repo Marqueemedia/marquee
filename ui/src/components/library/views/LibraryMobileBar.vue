@@ -2,9 +2,8 @@
 /**
  * Compact mobile-first (`md:hidden`) Library toolbar with thumb-reachable bottom sheets.
  *
- * Replaces the 7-row wrapped desktop CommandBar on phones with a 2-row bar (Search + Filter sheet +
- * View/Actions sheet + Add button, plus a single-line horizontally scrollable status strip) so
- * poster artwork starts immediately above the fold.
+ * Consumes `LibraryFiltersController` and `LibraryFilterOptions` directly instead of duplicating
+ * 40 scalar filter props and 25 update emits across desktop and mobile toolbars.
  */
 import { computed, ref } from 'vue';
 import {
@@ -25,55 +24,20 @@ import {
   X,
 } from 'lucide-vue-next';
 import type { CommandMetric } from '@/components/primitives/types';
-import type { BrowseFacetsResponse } from '@/api/libraries';
-import type { GenreResponse, MediaType } from '@/api/media';
-import type { LocalPersonSummaryResponse } from '@/api/people';
-import type { QualityProfileResponse } from '@/api/quality';
-import type { TagResponse } from '@/api/tags';
-import type { LibraryVersionsFilter } from '@/composables/useLibraryFilters';
 import type {
-  LibraryQuickStatus,
-  LibrarySortBy,
-  LibraryViewMode,
-} from '@/lib/libraryCard';
+  LibraryFilterOptions,
+  LibraryFiltersController,
+} from '@/composables/useLibraryFilters';
+import type { LibrarySortBy, LibraryViewMode } from '@/lib/libraryCard';
 import type { TrackedJob } from '@/stores/jobs';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { useOverlayStack } from '@/composables/useOverlayStack';
 import LibrarySecondaryFilters from './LibrarySecondaryFilters.vue';
 
 const props = defineProps<{
+  filters: LibraryFiltersController;
+  options: LibraryFilterOptions;
   metrics: CommandMetric[];
-  secondaryFilterCount: number;
-  hasAnyFilter: boolean;
-  quickStatus: LibraryQuickStatus;
-  filterVersions?: LibraryVersionsFilter;
-  filterLabel?: string;
-  searchText: string;
-  sortBy: LibrarySortBy;
-  sortDir: 'asc' | 'desc';
-  viewMode: LibraryViewMode;
-  density: 1 | 2 | 3;
-  showScrubber: boolean;
-  filterProfileId: string;
-  filterResolution: string;
-  filterHdr: string;
-  filterContentRating?: string;
-  filterGenreId: string;
-  filterPersonId?: string;
-  filterTagId: string;
-  filterStatus: string;
-  filterMediaType: '' | MediaType;
-  filterYearMin: string;
-  filterYearMax: string;
-  yearRangeInvalid: boolean;
-  startsWith: string | null;
-  showStatusFilter: boolean;
-  showMediaTypeFilter: boolean;
-  facets: BrowseFacetsResponse | null;
-  profiles: QualityProfileResponse[];
-  genres: GenreResponse[];
-  people?: LocalPersonSummaryResponse[];
-  tags: TagResponse[];
   canManage: boolean;
   libraryId: string | null;
   scanning: boolean;
@@ -85,31 +49,10 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  'update:quickStatus': [value: LibraryQuickStatus];
-  'update:filterVersions': [value: LibraryVersionsFilter];
-  'update:filterLabel': [value: string];
-  'update:searchText': [value: string];
-  'update:sortBy': [value: LibrarySortBy];
-  'update:sortDir': [value: 'asc' | 'desc'];
-  'update:density': [value: 1 | 2 | 3];
-  'update:showScrubber': [value: boolean];
-  'update:filterProfileId': [value: string];
-  'update:filterResolution': [value: string];
-  'update:filterHdr': [value: string];
-  'update:filterContentRating': [value: string];
-  'update:filterGenreId': [value: string];
-  'update:filterPersonId': [value: string];
-  'update:filterTagId': [value: string];
-  'update:filterStatus': [value: string];
-  'update:filterMediaType': [value: '' | MediaType];
-  'update:filterYearMin': [value: string];
-  'update:filterYearMax': [value: string];
-  'update:startsWith': [value: string | null];
   setViewMode: [mode: LibraryViewMode];
   toggleSelectMode: [];
   triggerScan: [];
   openAdd: [];
-  resetFilters: [];
 }>();
 
 const activeSheet = ref<'filters' | 'actions' | null>(null);
@@ -123,7 +66,8 @@ const SORT_LABELS: Record<LibrarySortBy, string> = {
 };
 
 const sortSummary = computed(
-  () => `${SORT_LABELS[props.sortBy] ?? 'Title'} ${props.sortDir === 'asc' ? '↑' : '↓'}`,
+  () =>
+    `${SORT_LABELS[props.filters.sortBy] ?? 'Title'} ${props.filters.sortDir === 'asc' ? '↑' : '↓'}`,
 );
 
 const metricsCaption = computed(() =>
@@ -156,12 +100,12 @@ useOverlayStack(anySheetOpen, {
       <div class="relative flex-1 min-w-0">
         <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
         <input
-          :value="searchText"
+          :value="filters.searchText"
           type="search"
           aria-label="Filter library titles"
           placeholder="Filter titles…"
           class="h-10 w-full border border-border bg-card pl-8 pr-2.5 text-base text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
-          @input="emit('update:searchText', ($event.target as HTMLInputElement).value)"
+          @input="filters.searchText = ($event.target as HTMLInputElement).value"
         />
       </div>
 
@@ -170,7 +114,7 @@ useOverlayStack(anySheetOpen, {
         data-mobile-filter-trigger
         class="relative inline-flex h-10 shrink-0 items-center gap-1.5 border px-2.5 text-xs font-medium rounded-ui cursor-pointer transition-colors"
         :class="
-          secondaryFilterCount > 0 || activeSheet === 'filters'
+          filters.secondaryFilterCount > 0 || activeSheet === 'filters'
             ? 'border-accent bg-accent-soft text-accent'
             : 'border-border bg-card text-fg'
         "
@@ -181,10 +125,10 @@ useOverlayStack(anySheetOpen, {
         <SlidersHorizontal class="h-3.5 w-3.5" />
         <span>Filter</span>
         <span
-          v-if="secondaryFilterCount > 0"
+          v-if="filters.secondaryFilterCount > 0"
           class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] font-semibold text-accent-fg tabular-nums"
         >
-          {{ secondaryFilterCount }}
+          {{ filters.secondaryFilterCount }}
         </span>
       </button>
 
@@ -193,7 +137,7 @@ useOverlayStack(anySheetOpen, {
         data-mobile-actions-trigger
         class="inline-flex h-10 w-10 shrink-0 items-center justify-center border rounded-ui cursor-pointer transition-colors"
         :class="
-          selectMode || showScrubber || activeSheet === 'actions'
+          selectMode || filters.showScrubber || activeSheet === 'actions'
             ? 'border-accent bg-accent-soft text-accent'
             : 'border-border bg-card text-fg'
         "
@@ -230,24 +174,24 @@ useOverlayStack(anySheetOpen, {
         type="button"
         class="h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer"
         :class="
-          quickStatus === tab.id
+          filters.quickStatus === tab.id
             ? 'border-accent bg-accent text-accent-fg'
             : 'border-border bg-card text-muted hover:text-fg'
         "
-        @click="emit('update:quickStatus', tab.id)"
+        @click="filters.quickStatus = tab.id"
       >
         {{ tab.label }}
       </button>
       <button
         type="button"
-        :aria-pressed="filterVersions === 'multi'"
+        :aria-pressed="filters.filterVersions === 'multi'"
         class="h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer"
         :class="
-          filterVersions === 'multi'
+          filters.filterVersions === 'multi'
             ? 'border-accent bg-accent text-accent-fg'
             : 'border-border bg-card text-muted hover:text-fg'
         "
-        @click="emit('update:filterVersions', filterVersions === 'multi' ? '' : 'multi')"
+        @click="filters.filterVersions = filters.filterVersions === 'multi' ? '' : 'multi'"
       >
         Has Versions
       </button>
@@ -302,10 +246,10 @@ useOverlayStack(anySheetOpen, {
       {{ bulkSearchNotice }}
     </div>
 
-    <div v-if="startsWith" class="flex items-center gap-2 text-xs">
+    <div v-if="filters.startsWith" class="flex items-center gap-2 text-xs">
       <span class="inline-flex items-center gap-1.5 border border-accent/40 bg-accent-soft px-2 py-0.5 font-mono text-[11px] text-accent rounded-chip">
-        <span>Starts with: {{ startsWith }}</span>
-        <button type="button" class="hover:text-fg cursor-pointer" aria-label="Clear letter filter" @click="emit('update:startsWith', null)">
+        <span>Starts with: {{ filters.startsWith }}</span>
+        <button type="button" class="hover:text-fg cursor-pointer" aria-label="Clear letter filter" @click="filters.startsWith = null">
           <X class="h-3 w-3" />
         </button>
       </span>
@@ -331,10 +275,10 @@ useOverlayStack(anySheetOpen, {
           </span>
           <div class="flex items-center gap-3">
             <button
-              v-if="hasAnyFilter"
+              v-if="filters.hasAnyFilter"
               type="button"
               class="inline-flex items-center gap-1 text-xs text-muted hover:text-fg cursor-pointer"
-              @click="emit('resetFilters')"
+              @click="filters.resetFilters()"
             >
               <RotateCcw class="h-3 w-3" />
               Reset
@@ -355,10 +299,10 @@ useOverlayStack(anySheetOpen, {
             <label class="block micro-label">Sort</label>
             <div class="flex items-center gap-2">
               <select
-                :value="sortBy"
+                :value="filters.sortBy"
                 aria-label="Mobile sort by"
                 class="h-10 flex-1 border border-border bg-card px-2.5 text-base text-fg rounded-ui"
-                @change="emit('update:sortBy', ($event.target as HTMLSelectElement).value as LibrarySortBy)"
+                @change="filters.sortBy = ($event.target as HTMLSelectElement).value as LibrarySortBy"
               >
                 <option value="sort_title">Title</option>
                 <option value="year">Year</option>
@@ -369,55 +313,17 @@ useOverlayStack(anySheetOpen, {
               <button
                 type="button"
                 class="inline-flex h-10 items-center gap-1.5 border border-border bg-card px-3 text-xs font-medium text-fg rounded-ui cursor-pointer"
-                @click="emit('update:sortDir', sortDir === 'asc' ? 'desc' : 'asc')"
+                @click="filters.sortDir = filters.sortDir === 'asc' ? 'desc' : 'asc'"
               >
-                <ArrowUp v-if="sortDir === 'asc'" class="h-3.5 w-3.5" />
+                <ArrowUp v-if="filters.sortDir === 'asc'" class="h-3.5 w-3.5" />
                 <ArrowDown v-else class="h-3.5 w-3.5" />
-                <span>{{ sortDir === 'asc' ? 'Asc' : 'Desc' }}</span>
+                <span>{{ filters.sortDir === 'asc' ? 'Asc' : 'Desc' }}</span>
               </button>
             </div>
           </div>
 
           <!-- Filter Grid & Year Range -->
-          <LibrarySecondaryFilters
-            layout="mobile"
-            :filter-profile-id="filterProfileId"
-            :filter-resolution="filterResolution"
-            :filter-hdr="filterHdr"
-            :filter-content-rating="filterContentRating"
-            :filter-genre-id="filterGenreId"
-            :filter-person-id="filterPersonId"
-            :filter-tag-id="filterTagId"
-            :filter-status="filterStatus"
-            :filter-media-type="filterMediaType"
-            :filter-label="filterLabel"
-            :filter-versions="filterVersions"
-            :filter-year-min="filterYearMin"
-            :filter-year-max="filterYearMax"
-            :year-range-invalid="yearRangeInvalid"
-            :has-any-filter="hasAnyFilter"
-            :show-status-filter="showStatusFilter"
-            :show-media-type-filter="showMediaTypeFilter"
-            :profiles="profiles"
-            :genres="genres"
-            :people="people"
-            :tags="tags"
-            :facets="facets"
-            @update:filter-profile-id="emit('update:filterProfileId', $event)"
-            @update:filter-resolution="emit('update:filterResolution', $event)"
-            @update:filter-hdr="emit('update:filterHdr', $event)"
-            @update:filter-content-rating="emit('update:filterContentRating', $event)"
-            @update:filter-genre-id="emit('update:filterGenreId', $event)"
-            @update:filter-person-id="emit('update:filterPersonId', $event)"
-            @update:filter-tag-id="emit('update:filterTagId', $event)"
-            @update:filter-status="emit('update:filterStatus', $event)"
-            @update:filter-media-type="emit('update:filterMediaType', $event)"
-            @update:filter-label="emit('update:filterLabel', $event)"
-            @update:filter-versions="emit('update:filterVersions', $event)"
-            @update:filter-year-min="emit('update:filterYearMin', $event)"
-            @update:filter-year-max="emit('update:filterYearMax', $event)"
-            @reset-filters="emit('resetFilters')"
-          />
+          <LibrarySecondaryFilters layout="mobile" :filters="filters" :options="options" />
         </div>
       </div>
     </div>
@@ -457,7 +363,7 @@ useOverlayStack(anySheetOpen, {
               <button
                 type="button"
                 class="flex flex-col items-center gap-1 rounded-ui border py-2 text-xs font-medium cursor-pointer"
-                :class="viewMode === 'shelf' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
+                :class="filters.viewMode === 'shelf' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
                 @click="emit('setViewMode', 'shelf')"
               >
                 <Grid3x3 class="h-4 w-4" />
@@ -466,7 +372,7 @@ useOverlayStack(anySheetOpen, {
               <button
                 type="button"
                 class="flex flex-col items-center gap-1 rounded-ui border py-2 text-xs font-medium cursor-pointer"
-                :class="viewMode === 'overview' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
+                :class="filters.viewMode === 'overview' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
                 @click="emit('setViewMode', 'overview')"
               >
                 <LayoutList class="h-4 w-4" />
@@ -475,7 +381,7 @@ useOverlayStack(anySheetOpen, {
               <button
                 type="button"
                 class="flex flex-col items-center gap-1 rounded-ui border py-2 text-xs font-medium cursor-pointer"
-                :class="viewMode === 'ledger' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
+                :class="filters.viewMode === 'ledger' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
                 @click="emit('setViewMode', 'ledger')"
               >
                 <Table2 class="h-4 w-4" />
@@ -484,7 +390,7 @@ useOverlayStack(anySheetOpen, {
               <button
                 type="button"
                 class="flex flex-col items-center gap-1 rounded-ui border py-2 text-xs font-medium cursor-pointer"
-                :class="viewMode === 'compact' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
+                :class="filters.viewMode === 'compact' ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted'"
                 @click="emit('setViewMode', 'compact')"
               >
                 <List class="h-4 w-4" />
@@ -495,19 +401,19 @@ useOverlayStack(anySheetOpen, {
 
           <!-- Poster Size Slider -->
           <div
-            v-if="viewMode === 'shelf'"
+            v-if="filters.viewMode === 'shelf'"
             class="flex items-center justify-between gap-3 rounded-ui border border-border bg-card px-3 py-2.5"
           >
             <span class="micro-label">Poster Size</span>
             <input
-              :value="density"
+              :value="filters.density"
               type="range"
               min="1"
               max="3"
               step="1"
               class="w-32 cursor-pointer accent-accent"
               aria-label="Mobile poster size"
-              @input="emit('update:density', Number(($event.target as HTMLInputElement).value) as 1 | 2 | 3)"
+              @input="filters.density = Number(($event.target as HTMLInputElement).value) as 1 | 2 | 3"
             />
           </div>
 

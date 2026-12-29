@@ -4,10 +4,14 @@
  * Persists view mode, density, and A-Z scrubber visibility in storage, debounces search and year
  * range inputs, and keeps filter state synchronized with Vue Router query parameters without loops.
  */
-import { computed, nextTick, ref, watch, type Ref } from 'vue';
+import { computed, nextTick, reactive, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useDebounceFn, useStorage } from '@vueuse/core';
-import type { MediaType } from '@/api/media';
+import type { BrowseFacetsResponse } from '@/api/libraries';
+import type { GenreResponse, MediaType } from '@/api/media';
+import type { LocalPersonSummaryResponse } from '@/api/people';
+import type { QualityProfileResponse } from '@/api/quality';
+import type { TagResponse } from '@/api/tags';
 import type {
   LibraryQuickStatus,
   LibrarySortBy,
@@ -25,6 +29,49 @@ const VALID_SORT_BY: readonly LibrarySortBy[] = ['sort_title', 'year', 'added', 
 const VALID_MEDIA_TYPES: readonly MediaType[] = ['movie', 'series', 'anime'];
 
 export type LibraryVersionsFilter = '' | 'multi' | 'single';
+
+/**
+ * Reactive controller passed directly to `LibraryFilterBar`, `LibraryMobileBar`, and
+ * `LibrarySecondaryFilters` so child toolbars read/write filter state without 40-prop / 25-emit chains.
+ */
+export interface LibraryFiltersController {
+  viewMode: LibraryViewMode;
+  density: 1 | 2 | 3;
+  showScrubber: boolean;
+  searchText: string;
+  quickStatus: LibraryQuickStatus;
+  filterVersions: LibraryVersionsFilter;
+  filterLabel: string;
+  filterProfileId: string;
+  filterResolution: string;
+  filterHdr: string;
+  filterContentRating: string;
+  filterGenreId: string;
+  filterPersonId: string;
+  filterTagId: string;
+  filterStatus: string;
+  filterMediaType: '' | MediaType;
+  filterYearMin: string;
+  filterYearMax: string;
+  startsWith: string | null;
+  sortBy: LibrarySortBy;
+  sortDir: 'asc' | 'desc';
+  readonly yearRangeInvalid: boolean;
+  readonly secondaryFilterCount: number;
+  readonly hasAnyFilter: boolean;
+  resetFilters: () => void;
+}
+
+/** Shared lookup collections and facet visibility flags for secondary library filters. */
+export interface LibraryFilterOptions {
+  facets: BrowseFacetsResponse | null;
+  profiles: QualityProfileResponse[];
+  genres: GenreResponse[];
+  people: LocalPersonSummaryResponse[];
+  tags: TagResponse[];
+  showStatusFilter: boolean;
+  showMediaTypeFilter: boolean;
+}
 
 export const LIBRARY_PAGE_SIZE = 120;
 
@@ -359,7 +406,36 @@ export function useLibraryFilters(opts: {
     },
   );
 
+  const controller: LibraryFiltersController = reactive({
+    viewMode,
+    density,
+    showScrubber,
+    searchText,
+    quickStatus,
+    filterVersions,
+    filterLabel,
+    filterProfileId,
+    filterResolution,
+    filterHdr,
+    filterContentRating,
+    filterGenreId,
+    filterPersonId,
+    filterTagId,
+    filterStatus,
+    filterMediaType,
+    filterYearMin,
+    filterYearMax,
+    startsWith,
+    sortBy,
+    sortDir,
+    yearRangeInvalid,
+    secondaryFilterCount,
+    hasAnyFilter,
+    resetFilters,
+  });
+
   return {
+    controller,
     viewMode,
     density,
     showScrubber,

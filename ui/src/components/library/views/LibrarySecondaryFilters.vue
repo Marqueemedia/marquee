@@ -3,66 +3,30 @@
  * Shared secondary filter grid (quality profile, resolution, HDR, content rating, genre,
  * cast & crew, tag, status, media type, version label, versions, and release year range).
  *
- * Used by both `LibraryFilterBar.vue` (desktop drawer) and `LibraryMobileBar.vue` (mobile
- * bottom sheet) so filter controls and fallback options stay in strict parity across viewports.
+ * Accepts the reactive `LibraryFiltersController` and `LibraryFilterOptions` bundle directly
+ * from `LibraryFilterBar.vue` (desktop drawer) and `LibraryMobileBar.vue` (mobile bottom sheet)
+ * without prop-drilling individual scalar filter props and emits.
  */
 import { computed } from 'vue';
 import { RotateCcw } from 'lucide-vue-next';
-import type { BrowseFacetsResponse } from '@/api/libraries';
-import type { GenreResponse, MediaType } from '@/api/media';
-import type { LocalPersonSummaryResponse } from '@/api/people';
-import type { QualityProfileResponse } from '@/api/quality';
-import type { TagResponse } from '@/api/tags';
-import type { LibraryVersionsFilter } from '@/composables/useLibraryFilters';
+import type { MediaType } from '@/api/media';
+import type {
+  LibraryFilterOptions,
+  LibraryFiltersController,
+  LibraryVersionsFilter,
+} from '@/composables/useLibraryFilters';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const props = withDefaults(
   defineProps<{
     layout?: 'desktop' | 'mobile';
-    filterProfileId: string;
-    filterResolution: string;
-    filterHdr: string;
-    filterContentRating?: string;
-    filterGenreId: string;
-    filterPersonId?: string;
-    filterTagId: string;
-    filterStatus: string;
-    filterMediaType: '' | MediaType;
-    filterLabel?: string;
-    filterVersions?: LibraryVersionsFilter;
-    filterYearMin: string;
-    filterYearMax: string;
-    yearRangeInvalid: boolean;
-    hasAnyFilter: boolean;
-    showStatusFilter?: boolean;
-    showMediaTypeFilter?: boolean;
-    profiles: QualityProfileResponse[];
-    genres: GenreResponse[];
-    people?: LocalPersonSummaryResponse[];
-    tags: TagResponse[];
-    facets: BrowseFacetsResponse | null;
+    filters: LibraryFiltersController;
+    options: LibraryFilterOptions;
   }>(),
   {
     layout: 'desktop',
   },
 );
-
-const emit = defineEmits<{
-  'update:filterProfileId': [value: string];
-  'update:filterResolution': [value: string];
-  'update:filterHdr': [value: string];
-  'update:filterContentRating': [value: string];
-  'update:filterGenreId': [value: string];
-  'update:filterPersonId': [value: string];
-  'update:filterTagId': [value: string];
-  'update:filterStatus': [value: string];
-  'update:filterMediaType': [value: '' | MediaType];
-  'update:filterLabel': [value: string];
-  'update:filterVersions': [value: LibraryVersionsFilter];
-  'update:filterYearMin': [value: string];
-  'update:filterYearMax': [value: string];
-  resetFilters: [];
-}>();
 
 const selectClass = computed(() =>
   props.layout === 'mobile'
@@ -83,12 +47,13 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Quality Profile</label>
         <select
-          aria-label="Filter by quality profile" :value="filterProfileId"
+          aria-label="Filter by quality profile"
+          :value="filters.filterProfileId"
           :class="selectClass"
-          @change="emit('update:filterProfileId', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterProfileId = ($event.target as HTMLSelectElement).value"
         >
           <option value="">All Profiles</option>
-          <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
+          <option v-for="p in options.profiles" :key="String(p.id)" :value="String(p.id)">
             {{ qualityProfileOptionLabel(p) }}
           </option>
         </select>
@@ -97,12 +62,13 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Resolution</label>
         <select
-          aria-label="Filter by resolution" :value="filterResolution"
+          aria-label="Filter by resolution"
+          :value="filters.filterResolution"
           :class="selectClass"
-          @change="emit('update:filterResolution', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterResolution = ($event.target as HTMLSelectElement).value"
         >
           <option value="">Any</option>
-          <option v-for="b in facets?.resolutions ?? []" :key="b.value" :value="b.value">
+          <option v-for="b in options.facets?.resolutions ?? []" :key="b.value" :value="b.value">
             {{ b.value }} ({{ b.count }})
           </option>
         </select>
@@ -111,12 +77,13 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">HDR</label>
         <select
-          aria-label="Filter by HDR format" :value="filterHdr"
+          aria-label="Filter by HDR format"
+          :value="filters.filterHdr"
           :class="selectClass"
-          @change="emit('update:filterHdr', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterHdr = ($event.target as HTMLSelectElement).value"
         >
           <option value="">Any</option>
-          <option v-for="b in facets?.hdr_formats ?? []" :key="b.value" :value="b.value">
+          <option v-for="b in options.facets?.hdr_formats ?? []" :key="b.value" :value="b.value">
             {{ b.value }} ({{ b.count }})
           </option>
         </select>
@@ -125,19 +92,24 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Content Rating</label>
         <select
-          :value="filterContentRating ?? ''"
+          :value="filters.filterContentRating"
           aria-label="Filter by content rating"
           :class="selectClass"
-          @change="emit('update:filterContentRating', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterContentRating = ($event.target as HTMLSelectElement).value"
         >
           <option value="">Any Rating</option>
           <option
-            v-if="filterContentRating && !(facets?.content_ratings ?? []).some((b) => b.value.toLowerCase() === (filterContentRating ?? '').toLowerCase())"
-            :value="filterContentRating"
+            v-if="
+              filters.filterContentRating &&
+              !(options.facets?.content_ratings ?? []).some(
+                (b) => b.value.toLowerCase() === filters.filterContentRating.toLowerCase(),
+              )
+            "
+            :value="filters.filterContentRating"
           >
-            {{ filterContentRating }}
+            {{ filters.filterContentRating }}
           </option>
-          <option v-for="b in facets?.content_ratings ?? []" :key="b.value" :value="b.value">
+          <option v-for="b in options.facets?.content_ratings ?? []" :key="b.value" :value="b.value">
             {{ b.value }} ({{ b.count }})
           </option>
         </select>
@@ -146,27 +118,28 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Genre</label>
         <select
-          aria-label="Filter by genre" :value="filterGenreId"
+          aria-label="Filter by genre"
+          :value="filters.filterGenreId"
           :class="selectClass"
-          @change="emit('update:filterGenreId', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterGenreId = ($event.target as HTMLSelectElement).value"
         >
           <option value="">All Genres</option>
-          <option v-for="g in genres" :key="String(g.id)" :value="String(g.id)">
+          <option v-for="g in options.genres" :key="String(g.id)" :value="String(g.id)">
             {{ g.name }}
           </option>
         </select>
       </div>
 
-      <div v-if="(people && people.length > 0) || Boolean(filterPersonId)" class="space-y-1">
+      <div v-if="options.people.length > 0 || Boolean(filters.filterPersonId)" class="space-y-1">
         <label class="block micro-label">Cast &amp; Crew</label>
         <select
-          :value="filterPersonId ?? ''"
+          :value="filters.filterPersonId"
           aria-label="Filter by person"
           :class="selectClass"
-          @change="emit('update:filterPersonId', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterPersonId = ($event.target as HTMLSelectElement).value"
         >
           <option value="">All People</option>
-          <option v-for="p in people ?? []" :key="String(p.id)" :value="String(p.id)">
+          <option v-for="p in options.people" :key="String(p.id)" :value="String(p.id)">
             {{ p.name }} ({{ p.media_count }})
           </option>
         </select>
@@ -175,40 +148,45 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Tag</label>
         <select
-          aria-label="Filter by tag" :value="filterTagId"
+          aria-label="Filter by tag"
+          :value="filters.filterTagId"
           :class="selectClass"
-          @change="emit('update:filterTagId', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterTagId = ($event.target as HTMLSelectElement).value"
         >
           <option value="">All Tags</option>
-          <option v-for="t in tags" :key="String(t.id)" :value="String(t.id)">
+          <option v-for="t in options.tags" :key="String(t.id)" :value="String(t.id)">
             {{ t.name }}
           </option>
         </select>
       </div>
 
-      <div v-if="showStatusFilter" class="space-y-1">
+      <div v-if="options.showStatusFilter" class="space-y-1">
         <label class="block micro-label">Status</label>
         <select
-          aria-label="Filter by status" :value="filterStatus"
+          aria-label="Filter by status"
+          :value="filters.filterStatus"
           :class="selectClass"
-          @change="emit('update:filterStatus', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterStatus = ($event.target as HTMLSelectElement).value"
         >
           <option value="">Any Status</option>
-          <option v-for="b in facets?.statuses ?? []" :key="b.value" :value="b.value">
+          <option v-for="b in options.facets?.statuses ?? []" :key="b.value" :value="b.value">
             {{ b.value }} ({{ b.count }})
           </option>
         </select>
       </div>
 
-      <div v-if="showMediaTypeFilter" class="space-y-1">
+      <div v-if="options.showMediaTypeFilter" class="space-y-1">
         <label class="block micro-label">Media Type</label>
         <select
-          aria-label="Filter by media type" :value="filterMediaType"
+          aria-label="Filter by media type"
+          :value="filters.filterMediaType"
           :class="selectClass"
-          @change="emit('update:filterMediaType', ($event.target as HTMLSelectElement).value as '' | MediaType)"
+          @change="
+            filters.filterMediaType = ($event.target as HTMLSelectElement).value as '' | MediaType
+          "
         >
           <option value="">All Types</option>
-          <option v-for="b in facets?.media_types ?? []" :key="b.value" :value="b.value">
+          <option v-for="b in options.facets?.media_types ?? []" :key="b.value" :value="b.value">
             {{ b.value.toUpperCase() }} ({{ b.count }})
           </option>
         </select>
@@ -217,19 +195,24 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Version Label</label>
         <select
-          :value="filterLabel ?? ''"
+          :value="filters.filterLabel"
           aria-label="Filter by version label"
           :class="selectClass"
-          @change="emit('update:filterLabel', ($event.target as HTMLSelectElement).value)"
+          @change="filters.filterLabel = ($event.target as HTMLSelectElement).value"
         >
           <option value="">All Versions</option>
           <option
-            v-if="filterLabel && !(facets?.labels ?? []).some((b) => b.value.toLowerCase() === (filterLabel ?? '').toLowerCase())"
-            :value="filterLabel"
+            v-if="
+              filters.filterLabel &&
+              !(options.facets?.labels ?? []).some(
+                (b) => b.value.toLowerCase() === filters.filterLabel.toLowerCase(),
+              )
+            "
+            :value="filters.filterLabel"
           >
-            {{ filterLabel }}
+            {{ filters.filterLabel }}
           </option>
-          <option v-for="b in facets?.labels ?? []" :key="b.value" :value="b.value">
+          <option v-for="b in options.facets?.labels ?? []" :key="b.value" :value="b.value">
             {{ b.value }} ({{ b.count }})
           </option>
         </select>
@@ -238,10 +221,13 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Versions</label>
         <select
-          :value="filterVersions ?? ''"
+          :value="filters.filterVersions"
           aria-label="Filter by versions"
           :class="selectClass"
-          @change="emit('update:filterVersions', ($event.target as HTMLSelectElement).value as LibraryVersionsFilter)"
+          @change="
+            filters.filterVersions = ($event.target as HTMLSelectElement)
+              .value as LibraryVersionsFilter
+          "
         >
           <option value="">Any</option>
           <option value="multi">Has Versions (2+)</option>
@@ -251,31 +237,28 @@ const gridClass = computed(() =>
     </div>
 
     <!-- Year Range -->
-    <div
-      v-if="layout === 'mobile'"
-      class="space-y-1.5"
-    >
+    <div v-if="layout === 'mobile'" class="space-y-1.5">
       <label class="block micro-label">Release Year</label>
       <div class="flex items-center gap-2">
         <input
-          :value="filterYearMin"
+          :value="filters.filterYearMin"
           type="number"
           aria-label="Minimum release year"
           placeholder="Min year"
           class="field flex-1 font-mono tabular-nums text-base"
-          @input="emit('update:filterYearMin', ($event.target as HTMLInputElement).value)"
+          @input="filters.filterYearMin = ($event.target as HTMLInputElement).value"
         />
         <span class="text-xs text-muted" aria-hidden="true">–</span>
         <input
-          :value="filterYearMax"
+          :value="filters.filterYearMax"
           type="number"
           aria-label="Maximum release year"
           placeholder="Max year"
           class="field flex-1 font-mono tabular-nums text-base"
-          @input="emit('update:filterYearMax', ($event.target as HTMLInputElement).value)"
+          @input="filters.filterYearMax = ($event.target as HTMLInputElement).value"
         />
       </div>
-      <p v-if="yearRangeInvalid" role="alert" class="text-xs text-err">
+      <p v-if="filters.yearRangeInvalid" role="alert" class="text-xs text-err">
         Min year must be ≤ max year.
       </p>
     </div>
@@ -286,31 +269,31 @@ const gridClass = computed(() =>
     >
       <div class="flex flex-wrap items-center gap-2">
         <input
-          :value="filterYearMin"
+          :value="filters.filterYearMin"
           type="number"
           aria-label="Minimum release year"
           placeholder="Year min"
           class="field w-28 font-mono tabular-nums text-base lg:text-xs"
-          @input="emit('update:filterYearMin', ($event.target as HTMLInputElement).value)"
+          @input="filters.filterYearMin = ($event.target as HTMLInputElement).value"
         />
         <span class="text-xs text-muted" aria-hidden="true">–</span>
         <input
-          :value="filterYearMax"
+          :value="filters.filterYearMax"
           type="number"
           aria-label="Maximum release year"
           placeholder="Year max"
           class="field w-28 font-mono tabular-nums text-base lg:text-xs"
-          @input="emit('update:filterYearMax', ($event.target as HTMLInputElement).value)"
+          @input="filters.filterYearMax = ($event.target as HTMLInputElement).value"
         />
-        <span v-if="yearRangeInvalid" role="alert" class="text-xs text-err">
+        <span v-if="filters.yearRangeInvalid" role="alert" class="text-xs text-err">
           Min year must be ≤ max year.
         </span>
       </div>
       <button
-        v-if="hasAnyFilter"
+        v-if="filters.hasAnyFilter"
         type="button"
         class="inline-flex h-8 items-center gap-1.5 text-xs text-muted hover:text-fg cursor-pointer"
-        @click="emit('resetFilters')"
+        @click="filters.resetFilters()"
       >
         <RotateCcw class="h-3.5 w-3.5" />
         Reset Filters
