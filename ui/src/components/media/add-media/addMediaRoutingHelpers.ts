@@ -27,6 +27,8 @@ export interface DraftVersionTarget {
   libraryId: string;
   rootFolderId: string;
   profileId: string;
+  profileTouched: boolean;
+  dailyDefaultApplied: boolean;
   label: string;
   labelTouched: boolean;
   edition: string;
@@ -86,9 +88,14 @@ export function defaultProfileIdFor(
   lib: LibraryResponse,
   compatibleProfiles: QualityProfileResponse[],
   allProfiles: QualityProfileResponse[],
+  isDaily = false,
 ): string {
-  if (lib.default_quality_profile_id) {
-    const id = String(lib.default_quality_profile_id);
+  const preferredId =
+    isDaily && lib.default_daily_quality_profile_id
+      ? lib.default_daily_quality_profile_id
+      : lib.default_quality_profile_id;
+  if (preferredId) {
+    const id = String(preferredId);
     if (
       compatibleProfiles.some((p) => String(p.id) === id) ||
       allProfiles.some((p) => String(p.id) === id)

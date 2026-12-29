@@ -6,7 +6,7 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { AlertTriangle, Loader2, Sparkles } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import type { LibraryResponse } from '@/api/libraries';
-import type { MediaType } from '@/api/media';
+import type { MediaType, SeriesType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
 import {
   evaluateRouting,
@@ -38,6 +38,7 @@ const props = defineProps<{
   editingTarget: VersionTargetDetailResponse | null;
   mediaItemId: string;
   mediaType: MediaType;
+  seriesType?: SeriesType | null;
   mediaTitle: string;
   targets: VersionTargetDetailResponse[];
   libraries: LibraryResponse[];
@@ -83,6 +84,8 @@ const availableRootFolders = computed(() => selectedLibrary.value?.root_folders 
 
 const labelTouched = ref(false);
 const tagsTouched = ref(false);
+const profileTouched = ref(false);
+const dailyDefaultApplied = ref(false);
 const destinationOverridden = ref(false);
 const evalResult = ref<EvaluateRoutingResponse | null>(null);
 const evaluatingRouting = ref(false);
@@ -146,6 +149,8 @@ function hydrateCreateForm(): void {
   formError.value = '';
   labelTouched.value = false;
   tagsTouched.value = false;
+  profileTouched.value = false;
+  dailyDefaultApplied.value = false;
   destinationOverridden.value = false;
   evalResult.value = null;
   const existingLibIds = new Set(props.targets.map((t) => String(t.summary.library_id)));
@@ -166,12 +171,19 @@ function hydrateCreateForm(): void {
   form.edition = '';
   form.preferred_language = '';
   form.folder_path = sanitizeFolderName(props.mediaTitle);
+  const isDaily = props.mediaType !== 'movie' && props.seriesType === 'daily';
+  const libDailyId =
+    isDaily && defaultLib?.default_daily_quality_profile_id
+      ? String(defaultLib.default_daily_quality_profile_id)
+      : '';
+  dailyDefaultApplied.value = Boolean(libDailyId);
   form.quality_profile_id =
-    defaultLib?.default_quality_profile_id
+    libDailyId ||
+    (defaultLib?.default_quality_profile_id
       ? String(defaultLib.default_quality_profile_id)
       : props.profiles[0]
         ? String(props.profiles[0].id)
-        : '';
+        : '');
   form.minimum_availability = (defaultLib?.default_minimum_availability ?? 'released') as MinimumAvailability;
   form.monitor_preset = (defaultLib?.default_monitor_preset ?? 'all') as MonitorPreset;
   form.monitor_new_items = 'all';
@@ -275,6 +287,18 @@ watch(
     }
     if (props.mode === 'create' && !tagsTouched.value && selectedLibrary.value) {
       form.tag_ids = (selectedLibrary.value.default_tags ?? []).map((t) => String(t.id));
+    }
+    if (props.mode === 'create' && !profileTouched.value && selectedLibrary.value) {
+      const isDaily = props.mediaType !== 'movie' && props.seriesType === 'daily';
+      if (isDaily && selectedLibrary.value.default_daily_quality_profile_id) {
+        form.quality_profile_id = String(selectedLibrary.value.default_daily_quality_profile_id);
+        dailyDefaultApplied.value = true;
+      } else if (selectedLibrary.value.default_quality_profile_id) {
+        form.quality_profile_id = String(selectedLibrary.value.default_quality_profile_id);
+        dailyDefaultApplied.value = false;
+      } else {
+        dailyDefaultApplied.value = false;
+      }
     }
     if (!applyingRoutingEval && props.mode === 'create' && !labelTouched.value && selectedLibrary.value) {
       const hasOtherLibraries = props.targets.some(
@@ -380,12 +404,19 @@ async function submitTarget(): Promise<void> {
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="block space-y-1">
           <span class="micro-label">Quality Profile</span>
-          <select v-model="form.quality_profile_id" class="field text-base sm:text-sm">
+          <select
+            v-model="form.quality_profile_id"
+            class="field text-base sm:text-sm"
+            @change="profileTouched = true; dailyDefaultApplied = false"
+          >
             <option value="">None</option>
             <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
               {{ qualityProfileOptionLabel(p) }}
             </option>
           </select>
+          <span v-if="dailyDefaultApplied" class="block text-[11px] text-accent">
+            Auto-selected library's Daily Show default profile.
+          </span>
         </label>
         <label class="block space-y-1">
           <span class="micro-label">Target Audio Language</span>

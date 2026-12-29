@@ -3,8 +3,13 @@
     "version": "2.0.0-rc.30",
     "date": "2026-12-29",
     "title": "12-Slice Deep Security, Concurrency, MediaFS, Relocation, Artwork & Arr v3 Hardening",
-    "new": [],
+    "new": [
+      "Added Simple Quality Profiles 2.0 with media-first Quality tabs (Movies, TV & Daily, Anime, Community Sync, Advanced Rules), per-profile size curves, 4-way HDR & audio modes, 58-language household audio policies, Movie editions, daily broadcast fast-bypass, and an Upgrade Journey release simulator",
+      "Added 1-click scoped Import TRaSH / Dictionarry modal pre-locked to the active media tab with optional auto-sync, plus 1-click Enable Recommended Anime Profiles seeding (including Dub Only)",
+      "Added migration m0033 adding libraries.default_daily_quality_profile_id with automatic Daily Show routing across manual adds, quick-add, import lists, metadata hydration, library scans, and requests"
+    ],
     "improved": [
+      "Split Simple Mode Editor into cohesive Strategy & Timeline, Playback & Language, and Groups & Extras steps with 100% per-profile size curves, Remux opt-in, safe-encoder notices for compact/HEVC/daily profiles, and full 1:1 Clone to Advanced translation",
       "Hardened the acquisition, search, indexer, blocklist, and CDH pipelines with Move rollback safety, Submitting CAS, delayed-grab atomicity, infohash/protocol/Unicode blocklist parity, tier-override/anime scoring, ongoing-series RSS/sweep rollups, Prowlarr partial-error preservation, and GUID/param redaction",
       "Hardened Radarr/Sonarr Arr v3 compatibility and RBAC across commands, calendar, filesystem confinement, media add/editor root moves, collection scoping, delayed queue pagination, MediaCover artwork parity, Recyclarr quality/indexer parity, and strict bulk ID validation",
       "Hardened auth, IAM, sessions, invites, requests, and backup control plane with live-DB anti-escalation and UserPrivilegeGuard, Forward-Auth proxy lockout guards, session revocation and provider reconciliation, 6-path pre-auth rate-limit cooldown, method-aware CSRF, and signed backup snapshots with restore RBAC/lockout",

@@ -15,6 +15,7 @@ import {
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt, toFiniteNumber } from '@/lib/formUtils';
+import type { VirtualMediaType } from '@/api/libraries';
 import {
   catalogStages,
   defaultTiers,
@@ -29,7 +30,7 @@ import ProfileSelectorBar from './editor/ProfileSelectorBar.vue';
 import ProfileOutcomeBanner from './editor/ProfileOutcomeBanner.vue';
 import SimpleModeEditor from './editor/SimpleModeEditor.vue';
 import AdvancedModeEditor from './editor/AdvancedModeEditor.vue';
-import LiveReleaseSimulator from './editor/LiveReleaseSimulator.vue';
+import LiveReleaseSimulator, { type SimulatorScenario } from './editor/LiveReleaseSimulator.vue';
 import CreateProfileModal from './editor/CreateProfileModal.vue';
 
 const props = defineProps<{
@@ -38,6 +39,7 @@ const props = defineProps<{
   formats: CustomFormatResponse[];
   definitions: QualityDefinitionResponse[];
   initialProfileId?: string | null;
+  lockedMediaType?: VirtualMediaType | null;
 }>();
 
 const emit = defineEmits<{
@@ -67,6 +69,7 @@ const simulating = ref(false);
 const simulationError = ref('');
 const customReleaseTitle = ref('');
 const customSizeGb = ref('8.5');
+const scenario = ref<SimulatorScenario>('standard');
 let simTimer: ReturnType<typeof setTimeout> | null = null;
 let simRequestSeq = 0;
 
@@ -244,6 +247,7 @@ async function runSimulation(): Promise<void> {
       custom_release_title: customTitle || null,
       custom_size_gb: customTitle ? toFiniteNumber(customSizeGb.value, 8.5, { min: 0.1 }) : null,
       runtime_mins: d.media_type === 'anime' ? 24 : d.media_type === 'series' ? 45 : 120,
+      scenario: scenario.value,
     });
     if (seq === simRequestSeq) {
       simulation.value = result;
@@ -355,10 +359,8 @@ onBeforeUnmount(() => {
           :draft="draft"
           :definitions="definitions"
           @dirty="markDirty"
-          @resimulate="runSimulation"
           @open-size-limits="emit('openSizeLimits')"
-          @definitions-updated="emit('definitionsUpdated', $event)"
-          @notify="emit('notify', $event)"
+          @open-sync="emit('openSync')"
           @error="emit('error', $event)"
         />
 
@@ -382,8 +384,10 @@ onBeforeUnmount(() => {
         :show-raw-scores="showRawScores"
         :custom-release-title="customReleaseTitle"
         :custom-size-gb="customSizeGb"
+        :scenario="scenario"
         @update:custom-release-title="customReleaseTitle = $event"
         @update:custom-size-gb="customSizeGb = $event"
+        @update:scenario="scenario = $event; runSimulation()"
         @run="runSimulation"
       />
     </div>
@@ -391,6 +395,7 @@ onBeforeUnmount(() => {
     <CreateProfileModal
       :open="showCreateModal"
       :mode="mode"
+      :locked-media-type="lockedMediaType ?? null"
       @close="showCreateModal = false"
       @created="handleProfileCreated"
       @error="emit('error', $event)"

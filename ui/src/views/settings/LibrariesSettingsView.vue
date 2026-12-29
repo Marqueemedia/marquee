@@ -461,6 +461,7 @@ onMounted(() => {
       :profiles="profiles"
       @close="libModalOpen = false"
       @saved="onLibrarySaved"
+      @profiles-updated="loadAll"
     />
 
     <VirtualLibraryFormModal

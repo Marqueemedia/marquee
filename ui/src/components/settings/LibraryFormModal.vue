@@ -1,6 +1,10 @@
 <script setup lang="ts">
+/**
+ * Add/Edit Library modal managing default quality profiles (including Daily Show auto-routing),
+ * scan behavior, root folders, and 1-click starter Anime profile seeding during creation.
+ */
 import { computed, reactive, ref, watch } from 'vue';
-import { Folder, FolderSearch, Info, Loader2, Plus, ShieldAlert, X } from 'lucide-vue-next';
+import { Folder, FolderSearch, Info, Loader2, Plus, ShieldAlert, Sparkles, X } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -13,7 +17,7 @@ import {
   type LibraryResponse,
 } from '@/api/libraries';
 import type { MediaType } from '@/api/media';
-import type { QualityProfileResponse } from '@/api/quality';
+import { seedAnimeQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import type { MinimumAvailability, MonitorPreset } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
@@ -35,9 +39,11 @@ const props = withDefaults(
 const emit = defineEmits<{
   close: [];
   saved: [library: LibraryResponse];
+  profilesUpdated: [];
 }>();
 
 const saving = ref(false);
+const seedingAnime = ref(false);
 const error = ref('');
 const folderInput = ref('');
 const stagedFolders = ref<string[]>([]);
@@ -51,6 +57,7 @@ const form = reactive({
   name: '',
   media_type: 'movie' as MediaType,
   default_quality_profile_id: '',
+  default_daily_quality_profile_id: '',
   scan_quality_profile_mode: 'none' as ScanProfileMode,
   scan_quality_profile_id: '',
   scan_label_mode: 'auto' as ScanLabelMode,
@@ -67,6 +74,70 @@ const compatibleProfiles = computed(() =>
   props.profiles.filter((p) => p.media_type === 'any' || p.media_type === form.media_type),
 );
 
+const hasAnimeProfiles = computed(() =>
+  props.profiles.some((p) => p.media_type === 'anime'),
+);
+
+function pickStarterProfileId(mediaType: MediaType): string {
+  const compat = props.profiles.filter((p) => p.media_type === 'any' || p.media_type === mediaType);
+  if (mediaType === 'movie') {
+    const match =
+      compat.find((p) => p.mode === 'simple' && /movies.*1080p/i.test(p.name)) ??
+      compat.find((p) => p.mode === 'simple' && p.media_type === 'movie');
+    return match ? String(match.id) : '';
+  }
+  if (mediaType === 'series') {
+    const match =
+      compat.find((p) => p.mode === 'simple' && /weekly.*1080p/i.test(p.name)) ??
+      compat.find(
+        (p) =>
+          p.mode === 'simple' &&
+          p.media_type === 'series' &&
+          p.simple_config?.archetype !== 'tv_daily',
+      );
+    return match ? String(match.id) : '';
+  }
+  const match =
+    compat.find((p) => p.mode === 'simple' && /weekly.*sub/i.test(p.name)) ??
+    compat.find((p) => p.mode === 'simple' && p.media_type === 'anime');
+  return match ? String(match.id) : '';
+}
+
+function pickStarterDailyProfileId(): string {
+  const match = props.profiles.find(
+    (p) =>
+      (p.media_type === 'series' || p.media_type === 'any') &&
+      (p.simple_config?.archetype === 'tv_daily' || /daily/i.test(p.name)),
+  );
+  return match ? String(match.id) : '';
+}
+
+function applyStarterProfilesForMedia(mediaType: MediaType): void {
+  if (props.editing) return;
+  form.default_quality_profile_id = pickStarterProfileId(mediaType);
+  form.default_daily_quality_profile_id =
+    mediaType === 'series' ? pickStarterDailyProfileId() : '';
+}
+
+async function handleSeedAnime(): Promise<void> {
+  if (seedingAnime.value) return;
+  seedingAnime.value = true;
+  error.value = '';
+  try {
+    const created = await seedAnimeQualityProfiles();
+    emit('profilesUpdated');
+    if (created.length > 0 && !props.editing && form.media_type === 'anime') {
+      const weekly = created.find((p) => /weekly.*sub/i.test(p.name)) ?? created[0];
+      if (weekly) form.default_quality_profile_id = String(weekly.id);
+    }
+  } catch (err) {
+    error.value =
+      err instanceof ApiClientError ? err.message : 'Failed to enable recommended Anime profiles.';
+  } finally {
+    seedingAnime.value = false;
+  }
+}
+
 function normalizeFolderPath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === '/' || trimmed === '\\') return trimmed;
@@ -76,12 +147,24 @@ function normalizeFolderPath(raw: string): string {
 
 watch(
   () => form.media_type,
-  () => {
-    if (
-      form.default_quality_profile_id &&
-      !compatibleProfiles.value.some((p) => String(p.id) === form.default_quality_profile_id)
-    ) {
-      form.default_quality_profile_id = '';
+  (next) => {
+    if (!props.editing && props.open) {
+      applyStarterProfilesForMedia(next);
+    } else {
+      if (
+        form.default_quality_profile_id &&
+        !compatibleProfiles.value.some((p) => String(p.id) === form.default_quality_profile_id)
+      ) {
+        form.default_quality_profile_id = '';
+      }
+      if (next !== 'series') {
+        form.default_daily_quality_profile_id = '';
+      } else if (
+        form.default_daily_quality_profile_id &&
+        !compatibleProfiles.value.some((p) => String(p.id) === form.default_daily_quality_profile_id)
+      ) {
+        form.default_daily_quality_profile_id = '';
+      }
     }
     if (
       form.scan_quality_profile_id &&
@@ -129,6 +212,9 @@ watch(
       form.default_quality_profile_id = lib.default_quality_profile_id
         ? String(lib.default_quality_profile_id)
         : '';
+      form.default_daily_quality_profile_id = lib.default_daily_quality_profile_id
+        ? String(lib.default_daily_quality_profile_id)
+        : '';
       form.scan_quality_profile_mode = lib.scan_quality_profile_mode ?? 'none';
       form.scan_quality_profile_id = lib.scan_quality_profile_id
         ? String(lib.scan_quality_profile_id)
@@ -145,7 +231,7 @@ watch(
     } else {
       form.name = preset?.name ?? '';
       form.media_type = preset?.media_type ?? 'movie';
-      form.default_quality_profile_id = '';
+      applyStarterProfilesForMedia(form.media_type);
       form.scan_quality_profile_mode = 'none';
       form.scan_quality_profile_id = '';
       form.scan_label_mode = 'auto';
@@ -264,6 +350,8 @@ async function submit(): Promise<void> {
       const saved = await updateLibrary(String(props.editing.id), {
         name: form.name.trim(),
         default_quality_profile_id: form.default_quality_profile_id || null,
+        default_daily_quality_profile_id:
+          form.media_type === 'series' ? form.default_daily_quality_profile_id || null : null,
         scan_quality_profile_mode: form.scan_quality_profile_mode,
         scan_quality_profile_id:
           form.scan_quality_profile_mode === 'explicit'
@@ -291,6 +379,8 @@ async function submit(): Promise<void> {
         name: form.name.trim(),
         media_type: form.media_type,
         default_quality_profile_id: form.default_quality_profile_id || null,
+        default_daily_quality_profile_id:
+          form.media_type === 'series' ? form.default_daily_quality_profile_id || null : null,
         scan_quality_profile_mode: form.scan_quality_profile_mode,
         scan_quality_profile_id:
           form.scan_quality_profile_mode === 'explicit'
@@ -393,6 +483,43 @@ async function submit(): Promise<void> {
             <option value="none">None</option>
           </select>
         </label>
+      </div>
+
+      <div
+        v-if="form.media_type === 'series'"
+        class="rounded-ui border border-border bg-obi/50 p-3 space-y-1.5"
+      >
+        <label class="block space-y-1">
+          <span class="micro-label">Default Daily Show Profile (Optional)</span>
+          <select v-model="form.default_daily_quality_profile_id" class="field text-base sm:text-sm">
+            <option value="">Use Default Quality Profile</option>
+            <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
+              {{ qualityProfileOptionLabel(p) }}
+            </option>
+          </select>
+        </label>
+        <p class="text-[11px] text-muted">
+          Shows detected as daily talk, news, or late-night broadcasts automatically use this profile when added, scanned, or requested.
+        </p>
+      </div>
+
+      <div
+        v-if="form.media_type === 'anime' && !hasAnimeProfiles"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-ui border border-accent/40 bg-accent-soft px-3 py-2.5 text-xs"
+      >
+        <div class="flex items-center gap-2 text-fg">
+          <Sparkles class="h-4 w-4 shrink-0 text-accent" />
+          <span>No Anime profiles installed yet. Seed Marquee's recommended Anime presets (Subbed, Dual Audio, Dub Only, Archival Blu-ray)?</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="seedingAnime"
+          @click="handleSeedAnime"
+        >
+          <Loader2 v-if="seedingAnime" class="h-3.5 w-3.5 animate-spin" />
+          <span>Enable Recommended Anime Profiles</span>
+        </button>
       </div>
 
       <!-- Initial Scan Behavior (Quality Profile + Version Label) -->

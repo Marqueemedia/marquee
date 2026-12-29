@@ -188,7 +188,10 @@ const sampleFormats: CustomFormatResponse[] = [
 ];
 
 const sampleSimpleCatalog: SimpleCatalog = {
-  version: 1,
+  version: 2,
+  daily_tv_stages: [],
+  compact_safe_groups: [],
+  supported_languages: ['English', 'Japanese', 'Spanish'],
   movie_stages: [
     {
       id: 'cam',
@@ -288,11 +291,17 @@ const sampleSimpleCatalog: SimpleCatalog = {
       target_stage: '1080p_web',
       config: {
         enabled: true,
-        codec: 'any',
-        language: 'any',
-        prefer_hdr: false,
-        avoid_incompatible: true,
-        prefer_surround: false,
+        archetype: 'anime_series',
+        size_strategy: 'balanced',
+        include_remux: false,
+        preference_upgrade_mode: 'tiebreak_only',
+        codec: 'h265',
+        hdr_mode: 'neutral',
+        block_av1: true,
+        audio_mode: 'any',
+        primary_language: 'English',
+        foreign_audio_policy: 'original_with_subs',
+        edition_preference: 'any',
         block_junk: true,
         block_known_bad_groups: true,
         avoid_groups: [],
@@ -310,11 +319,17 @@ const sampleSimpleCatalog: SimpleCatalog = {
       target_stage: '1080p_bluray',
       config: {
         enabled: true,
-        codec: 'any',
-        language: 'any',
-        prefer_hdr: false,
-        avoid_incompatible: true,
-        prefer_surround: false,
+        archetype: 'anime_series',
+        size_strategy: 'trash',
+        include_remux: false,
+        preference_upgrade_mode: 'major_improvements',
+        codec: 'h265',
+        hdr_mode: 'neutral',
+        block_av1: true,
+        audio_mode: 'any',
+        primary_language: 'English',
+        foreign_audio_policy: 'prefer_primary_dub',
+        edition_preference: 'any',
         block_junk: true,
         block_known_bad_groups: true,
         avoid_groups: [],
@@ -332,11 +347,17 @@ const sampleSimpleCatalog: SimpleCatalog = {
       target_stage: '1080p_bluray',
       config: {
         enabled: true,
-        codec: 'any',
-        language: 'any',
-        prefer_hdr: false,
-        avoid_incompatible: true,
-        prefer_surround: false,
+        archetype: 'anime_series',
+        size_strategy: 'trash',
+        include_remux: true,
+        preference_upgrade_mode: 'major_improvements',
+        codec: 'h265',
+        hdr_mode: 'neutral',
+        block_av1: true,
+        audio_mode: 'home_theater_lossless',
+        primary_language: 'English',
+        foreign_audio_policy: 'original_with_subs',
+        edition_preference: 'any',
         block_junk: true,
         block_known_bad_groups: true,
         avoid_groups: [],
@@ -370,6 +391,29 @@ const sampleSimpleCatalog: SimpleCatalog = {
         { name: 'Telesync', min_mb_per_min: 0.5, max_mb_per_min: 25.0 },
         { name: 'CAM', min_mb_per_min: 0.5, max_mb_per_min: 20.0 },
       ],
+      tiers_by_scope: {
+        movie: [
+          { name: 'Remux-2160p', min_mb_per_min: 150.0, max_mb_per_min: 400.0 },
+          { name: 'Bluray-2160p', min_mb_per_min: 40.0, max_mb_per_min: 160.0 },
+          { name: 'WEBDL-2160p', min_mb_per_min: 20.0, max_mb_per_min: 110.0 },
+          { name: 'WEBRip-2160p', min_mb_per_min: 18.0, max_mb_per_min: 100.0 },
+          { name: 'Remux-1080p', min_mb_per_min: 70.0, max_mb_per_min: 180.0 },
+          { name: 'Bluray-1080p', min_mb_per_min: 15.0, max_mb_per_min: 85.0 },
+          { name: 'WEBDL-1080p', min_mb_per_min: 8.0, max_mb_per_min: 55.0 },
+          { name: 'WEBRip-1080p', min_mb_per_min: 8.0, max_mb_per_min: 45.0 },
+          { name: 'Bluray-720p', min_mb_per_min: 10.0, max_mb_per_min: 45.0 },
+          { name: 'WEBDL-720p', min_mb_per_min: 6.0, max_mb_per_min: 35.0 },
+          { name: 'WEBRip-720p', min_mb_per_min: 6.0, max_mb_per_min: 30.0 },
+          { name: 'HDTV-1080p', min_mb_per_min: 8.0, max_mb_per_min: 50.0 },
+          { name: 'HDTV-720p', min_mb_per_min: 5.0, max_mb_per_min: 30.0 },
+          { name: 'SD', min_mb_per_min: 1.5, max_mb_per_min: 20.0 },
+          { name: 'Telesync', min_mb_per_min: 0.5, max_mb_per_min: 25.0 },
+          { name: 'CAM', min_mb_per_min: 0.5, max_mb_per_min: 20.0 },
+        ],
+        tv_weekly: [],
+        tv_daily: [],
+        anime: [],
+      },
     },
   ],
 };
@@ -488,7 +532,8 @@ describe('QualityProfileEditor component', () => {
     await flushPromises();
 
     expect(mockSimulate).toHaveBeenCalledTimes(1);
-    expect(wrapper.text()).toContain('GLOBAL · SAVES IMMEDIATELY');
+    expect(wrapper.text()).toContain('FILE SIZE TARGET');
+    expect(wrapper.text()).toContain('THIS PROFILE ONLY');
 
     // Disable 1080p Disc (the current target) -> cutoff falls back to 1080p WEB
     const blurayBtn = wrapper
@@ -521,7 +566,7 @@ describe('QualityProfileEditor component', () => {
     expect(savedWebrip.allowed).toBe(false);
   });
 
-  it('cleans hidden tiers and anime fields on media_type switch and allows clearing anime_preset', async () => {
+  it('supports clearing and re-applying anime presets while keeping Simple Mode media type locked', async () => {
     const animeProfile = makeSimpleProfile({
       id: 'prof-anime-1',
       media_type: 'anime',
@@ -545,28 +590,47 @@ describe('QualityProfileEditor component', () => {
     });
     await flushPromises();
 
+    // Simple Mode 2.0 locks media_type mid-edit instead of offering a destructive dropdown
+    expect(wrapper.find('select[aria-label="Media type"]').exists()).toBe(false);
+
     // Clicking "Clear anime preset" clears anime_preset back to null
     const clearBtn = wrapper.findAll('button').find((b) => b.text().includes('Clear anime preset'));
     expect(clearBtn).toBeDefined();
     await clearBtn!.trigger('click');
+    expect(wrapper.findAll('button').some((b) => b.text().includes('Clear anime preset'))).toBe(false);
 
-    // Re-apply anime preset, then switch media_type from anime -> movie -> must clear anime fields & HDTV-1080p
+    // Re-apply Dual Audio Upgrade preset and opt in to Include Remux before saving
     const dualBtn = wrapper.findAll('button').find((b) => b.text().includes('Dual Audio Upgrade'));
+    expect(dualBtn).toBeDefined();
     await dualBtn!.trigger('click');
-    const mtSelect = wrapper.find('select[aria-label="Media type"]');
-    await mtSelect.setValue('movie');
-    await mtSelect.trigger('change');
+
+    const remuxLabel = wrapper.findAll('label').find((l) => l.text().includes('Include Remux'));
+    expect(remuxLabel).toBeDefined();
+    await remuxLabel!.find('input[type="checkbox"]').setValue(true);
 
     const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('Save Profile'));
     await saveBtn!.trigger('click');
     await flushPromises();
 
     const [, payload] = mockUpdateProfile.mock.calls[0];
-    expect(payload.media_type).toBe('movie');
-    expect(payload.simple_config.anime_preset).toBeNull();
-    expect(payload.simple_config.prefer_seadex).toBe(false);
-    const hdtv = payload.qualities.find((q: { name: string }) => q.name === 'HDTV-1080p');
-    expect(hdtv.allowed).toBe(false);
+    expect(payload.media_type).toBe('anime');
+    expect(payload.simple_config.anime_preset).toBe(sampleSimpleCatalog.anime_presets[1].id);
+    expect(payload.simple_config.include_remux).toBe(true);
+    wrapper.unmount();
+
+    // Advanced Mode retains the Media type switcher dropdown
+    const advWrapper = mount(QualityProfileEditor, {
+      global: { plugins: [i18n] },
+      props: {
+        mode: 'advanced',
+        profiles: [makeAdvancedProfile()],
+        formats: sampleFormats,
+        definitions: compactAllDefinitions,
+      },
+    });
+    await flushPromises();
+    expect(advWrapper.find('select[aria-label="Media type"]').exists()).toBe(true);
+    advWrapper.unmount();
   });
 
   it('defaults Advanced Mode to raw scores, supports group TARGET badge, tier reordering, compile warnings, and non-destructive stance clicks', async () => {

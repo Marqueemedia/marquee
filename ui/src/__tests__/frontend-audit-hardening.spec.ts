@@ -339,7 +339,7 @@ describe('Frontend audit hardening regressions', () => {
         id: '7',
         name: 'Japanese Anime',
         media_type: 'anime',
-        mode: 'simple',
+        mode: 'advanced',
         source: 'local',
         language: 'Japanese',
         upgrade_allowed: true,
@@ -357,20 +357,26 @@ describe('Frontend audit hardening regressions', () => {
     });
     await flushPromises();
 
-    const toggleBtn = qWrapper.findAll('button').find((b) => b.text().includes('To Advanced'));
+    const animeTab = qWrapper.findAll('[role="tab"]').find((b) => b.text().includes('Anime'));
+    expect(animeTab).toBeTruthy();
+    await animeTab!.trigger('click');
+    await flushPromises();
+
+    const toggleBtn = qWrapper.findAll('button').find((b) => b.text().includes('To Simple'));
+    expect(toggleBtn).toBeTruthy();
     await toggleBtn!.trigger('click');
     await flushPromises();
 
     const confirmBtn = qWrapper
       .findAll('button')
-      .find((b) => b.text().includes('Convert to Advanced'));
+      .find((b) => b.text().includes('Convert to Simple'));
     expect(confirmBtn).toBeTruthy();
     await confirmBtn!.trigger('click');
     await flushPromises();
 
     expect(updateQualityProfileMock).toHaveBeenCalledWith(
       '7',
-      expect.objectContaining({ language: 'Japanese', mode: 'advanced' }),
+      expect.objectContaining({ language: 'Japanese', mode: 'simple' }),
     );
 
     const cfWrapper = mount(CustomFormatsTab, {

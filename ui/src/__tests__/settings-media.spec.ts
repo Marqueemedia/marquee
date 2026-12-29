@@ -753,20 +753,30 @@ describe('Settings — Media, Quality & Tags', () => {
     wrapper.unmount();
   });
 
-  it('renders QualitySettingsView unified Profiles list, opens inline editor, and shows Release & Delay tab', async () => {
+  it('renders QualitySettingsView media-first tabs, opens inline editor, and shows Release & Delay under Advanced Rules', async () => {
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
+    expect(wrapper.text()).toContain('Movies');
+    expect(wrapper.text()).toContain('TV & Daily');
+    expect(wrapper.text()).toContain('Anime');
+    expect(wrapper.text()).toContain('Community Sync');
+    expect(wrapper.text()).toContain('Advanced Rules');
     expect(wrapper.text()).toContain('UHD Bluray + WEB');
-    expect(wrapper.text()).toContain('New Simple');
-    expect(wrapper.text()).toContain('New Advanced');
+    expect(wrapper.text()).toContain('Import TRaSH / Dictionarry…');
+    expect(wrapper.text()).toContain('New Movie Profile');
 
     const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit'));
     expect(editBtn).toBeTruthy();
     await editBtn!.trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('Back to Profiles');
+    expect(wrapper.text()).toContain('Back to Movies');
     expect(wrapper.text()).toContain('Grabs 4K Blu-ray and upgrades automatically.');
     expect(wrapper.text()).toContain('LIVE RELEASE SIMULATOR');
+
+    const advancedTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Advanced Rules'));
+    expect(advancedTab).toBeTruthy();
+    await advancedTab!.trigger('click');
+    await flushPromises();
 
     const rulesTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Release & Delay'));
     expect(rulesTab).toBeTruthy();
@@ -776,7 +786,7 @@ describe('Settings — Media, Quality & Tags', () => {
     expect(wrapper.text()).toContain('Delay Profiles');
   });
 
-  it('renders Simple Mode with Step 1 Global Size Strategy, Step 2 lifecycle with approximate file size ranges, and Steps 3-4', async () => {
+  it('renders Simple Mode with per-profile File Size Target (zero global overwrite), lifecycle ranges, and Steps 3-4', async () => {
     const qualityApi = await import('@/api/quality');
     vi.mocked(qualityApi.listQualityProfiles).mockResolvedValueOnce([
       {
@@ -797,11 +807,17 @@ describe('Settings — Media, Quality & Tags', () => {
         format_scores: {},
         simple_config: {
           enabled: true,
-          codec: 'any',
-          language: 'english_prefer',
-          prefer_hdr: true,
-          avoid_incompatible: true,
-          prefer_surround: false,
+          archetype: 'movie',
+          size_strategy: 'inherit',
+          include_remux: false,
+          preference_upgrade_mode: 'major_improvements',
+          codec: 'smart',
+          hdr_mode: 'neutral',
+          block_av1: true,
+          audio_mode: 'streaming_surround',
+          primary_language: 'English',
+          foreign_audio_policy: 'original_with_subs',
+          edition_preference: 'any',
           block_junk: true,
           block_known_bad_groups: true,
           avoid_groups: [],
@@ -814,17 +830,6 @@ describe('Settings — Media, Quality & Tags', () => {
         updated_at: '2026-01-01T00:00:00Z',
       },
     ]);
-    vi.mocked(qualityApi.applyQualitySizePreset).mockResolvedValueOnce([
-      {
-        id: '1',
-        media_type: 'movie',
-        quality_name: 'Bluray-1080p',
-        title: '1080p Blu-ray',
-        min_mb_per_min: 15,
-        max_mb_per_min: 85,
-        preferred_mb_per_min: 50,
-      },
-    ]);
 
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
@@ -834,7 +839,8 @@ describe('Settings — Media, Quality & Tags', () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain('STEP 1');
-    expect(wrapper.text()).toContain('GLOBAL SIZE STRATEGY');
+    expect(wrapper.text()).toContain('FILE SIZE TARGET');
+    expect(wrapper.text()).toContain('THIS PROFILE ONLY');
     expect(wrapper.text()).toContain('STEP 2');
     expect(wrapper.text()).toContain('MOVIE QUALITY LIFECYCLE');
     expect(wrapper.text()).toContain('STEP 3');
@@ -847,14 +853,9 @@ describe('Settings — Media, Quality & Tags', () => {
     await compactBtn!.trigger('click');
     await flushPromises();
 
-    // Global size strategy overwrites DB definitions — requires confirmation
+    // Per-profile size strategy updates draft preview immediately with zero global overwrite
     expect(qualityApi.applyQualitySizePreset).not.toHaveBeenCalled();
-    const confirmStrategyBtn = document.body.querySelector<HTMLButtonElement>('button[data-confirm]');
-    expect(confirmStrategyBtn).not.toBeNull();
-    confirmStrategyBtn!.click();
-    await flushPromises();
-
-    expect(qualityApi.applyQualitySizePreset).toHaveBeenCalledWith({ preset: 'compact' });
+    expect(document.body.querySelector('button[data-confirm]')).toBeNull();
     // 15 MB/min * 120m = 1.8 GB, 85 MB/min * 120m = 10.0 GB
     expect(wrapper.text()).toContain('≈ 1.8 GB – 10.0 GB');
     wrapper.unmount();

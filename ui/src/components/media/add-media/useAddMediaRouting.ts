@@ -44,6 +44,7 @@ export interface UseAddMediaRoutingOptions {
   open: Ref<boolean>;
   libraryId: Ref<string | null>;
   activeType: Ref<MediaType>;
+  seriesType?: Ref<string>;
   selected: Ref<MediaLookupResult | null>;
   baseFolderName: Ref<string>;
   minimumAvailability: Ref<MinimumAvailability>;
@@ -124,11 +125,17 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
   }
 
   function makeDraftForLibrary(lib: LibraryResponse): DraftVersionTarget {
+    const isDaily = opts.activeType.value !== 'movie' && opts.seriesType?.value === 'daily';
+    const dailyId = isDaily && lib.default_daily_quality_profile_id
+      ? String(lib.default_daily_quality_profile_id)
+      : '';
     return {
       key: nextDraftKey(),
       libraryId: String(lib.id),
       rootFolderId: defaultRootFolderIdFor(lib),
-      profileId: defaultProfileIdFor(lib, compatibleProfiles.value, profiles.value),
+      profileId: defaultProfileIdFor(lib, compatibleProfiles.value, profiles.value, isDaily),
+      profileTouched: false,
+      dailyDefaultApplied: Boolean(dailyId),
       label: 'Default',
       labelTouched: false,
       edition: '',
@@ -341,8 +348,17 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     if (!draft.tagsTouched) {
       draft.tagIds = defaultTagIdsFor(lib);
     }
-    if (lib.default_quality_profile_id) {
-      draft.profileId = String(lib.default_quality_profile_id);
+    if (!draft.profileTouched) {
+      const isDaily = opts.activeType.value !== 'movie' && opts.seriesType?.value === 'daily';
+      if (isDaily && lib.default_daily_quality_profile_id) {
+        draft.profileId = String(lib.default_daily_quality_profile_id);
+        draft.dailyDefaultApplied = true;
+      } else if (lib.default_quality_profile_id) {
+        draft.profileId = String(lib.default_quality_profile_id);
+        draft.dailyDefaultApplied = false;
+      } else {
+        draft.dailyDefaultApplied = false;
+      }
     }
     draft.monitorPreset = (lib.default_monitor_preset ?? 'all') as MonitorPreset;
     // Only pin when overriding an actively matched routing rule; selecting a library
@@ -370,9 +386,32 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     const draft = drafts.value.find((d) => d.key === draftKey);
     if (!draft || draft.created) return;
     draft.profileId = nextProfileId;
+    draft.profileTouched = true;
+    draft.dailyDefaultApplied = false;
     recomputeAutoLabels();
     recomputeAutoFolderPaths();
     void runRoutingEvalForDraft(draftKey);
+  }
+
+  function applySeriesTypeDefaults(isDaily: boolean): void {
+    if (opts.activeType.value === 'movie') return;
+    let changed = false;
+    for (const draft of drafts.value) {
+      if (draft.created || draft.profileTouched) continue;
+      const lib = libraryById(draft.libraryId);
+      if (!lib) continue;
+      const nextId = defaultProfileIdFor(lib, compatibleProfiles.value, profiles.value, isDaily);
+      const nextDailyApplied = Boolean(isDaily && lib.default_daily_quality_profile_id);
+      if (draft.profileId !== nextId || draft.dailyDefaultApplied !== nextDailyApplied) {
+        draft.profileId = nextId;
+        draft.dailyDefaultApplied = nextDailyApplied;
+        changed = true;
+      }
+    }
+    if (changed) {
+      recomputeAutoLabels();
+      recomputeAutoFolderPaths();
+    }
   }
 
   function updateDraftLabel(draftKey: string, nextLabel: string): void {
@@ -609,6 +648,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     updateDraftRoutingMode,
     applyDraftRoutingRule,
     toggleDraftAdvanced,
+    applySeriesTypeDefaults,
     runRoutingEvalForDraft,
     loadExistingTargetsForItem,
     loadOptions,

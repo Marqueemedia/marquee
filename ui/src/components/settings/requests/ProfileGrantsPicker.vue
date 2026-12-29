@@ -55,7 +55,7 @@ const groups = computed<GroupDef[]>(() => {
     props.profiles.filter((p) => p.media_type === mt || p.media_type === 'any');
   const all: GroupDef[] = [
     { key: 'movie', label: 'Movies', profiles: forType('movie') },
-    { key: 'series', label: 'Series / TV', profiles: forType('series') },
+    { key: 'series', label: 'TV & Daily', profiles: forType('series') },
     { key: 'anime', label: 'Anime', profiles: forType('anime') },
   ];
   return all.filter((g) => g.profiles.length > 0);

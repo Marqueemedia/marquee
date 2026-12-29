@@ -28,6 +28,7 @@ export type MatchedFormat = Schema<'MatchedFormat'>;
 export type AnimeSimplePreset = Schema<'AnimeSimplePreset'>;
 export type SimulateProfileBody = Schema<'SimulateProfileBody'>;
 export type SimulationResponse = Schema<'SimulationResponse'>;
+export type SimulatedJourneyStep = Schema<'SimulatedJourneyStep'>;
 export type ProfileOutcomeSummary = Schema<'ProfileOutcomeSummary'>;
 export type SimulatedReleaseVerdict = Schema<'SimulatedReleaseVerdict'>;
 export type BadGroupsFeed = Schema<'BadGroupsFeed'>;
@@ -107,6 +108,11 @@ export function cloneProfileToAdvanced(
 
 export function getSimpleCatalog(): Promise<SimpleCatalog> {
   return api.get('/api/v1/quality/simple-catalog');
+}
+
+/** Idempotently seeds the 4 recommended Anime Simple profiles and returns all anime profiles. */
+export function seedAnimeQualityProfiles(): Promise<QualityProfileResponse[]> {
+  return api.post('/api/v1/quality/profiles/seed-anime');
 }
 
 // ── Custom formats ───────────────────────────────────────────────────────

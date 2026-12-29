@@ -22,8 +22,8 @@ const saving = ref(false);
 const form = reactive({
   bad_groups_enabled: true,
   seadex_enabled: true,
-  seadex_best_bonus: 2000,
-  seadex_preferred_bonus: 1000,
+  seadex_best_bonus: 3000,
+  seadex_preferred_bonus: 1500,
 });
 
 async function load(): Promise<void> {
@@ -47,8 +47,8 @@ async function save(): Promise<void> {
       ...current,
       bad_groups_enabled: form.bad_groups_enabled,
       seadex_enabled: form.seadex_enabled,
-      seadex_best_bonus: toFiniteInt(form.seadex_best_bonus, 2000),
-      seadex_preferred_bonus: toFiniteInt(form.seadex_preferred_bonus, 1000),
+      seadex_best_bonus: toFiniteInt(form.seadex_best_bonus, 3000),
+      seadex_preferred_bonus: toFiniteInt(form.seadex_preferred_bonus, 1500),
       cross_seed_api_key: null,
     });
     automationBase.value = saved;

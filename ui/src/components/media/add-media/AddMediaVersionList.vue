@@ -258,6 +258,9 @@ function advancedSummary(draft: DraftVersionTarget): string {
                 {{ qualityProfileOptionLabel(p) }}
               </option>
             </select>
+            <p v-if="draft.dailyDefaultApplied" class="text-[11px] text-accent">
+              Auto-selected library's Daily Show default profile.
+            </p>
           </div>
 
           <div v-if="rootFoldersFor(draft.libraryId).length !== 1" class="min-w-0 space-y-1 sm:col-span-2">

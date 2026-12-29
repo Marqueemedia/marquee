@@ -34,6 +34,7 @@ const emit = defineEmits<{
           @input="emit('dirty')"
         />
         <select
+          v-if="draft.mode !== 'simple'"
           v-model="draft.media_type"
           aria-label="Media type"
           class="field w-auto max-w-full text-base sm:text-xs"
@@ -44,6 +45,7 @@ const emit = defineEmits<{
           <option value="series">TV Series</option>
           <option value="anime">Anime</option>
         </select>
+        <span v-else class="chip uppercase">{{ draft.media_type }}</span>
         <span class="chip uppercase">{{ draft.source }}</span>
         <span v-if="dirty" class="chip text-warn">UNSAVED</span>
       </div>

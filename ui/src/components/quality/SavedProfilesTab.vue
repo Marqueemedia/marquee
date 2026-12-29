@@ -1,23 +1,30 @@
 <script setup lang="ts">
 /**
- * Saved Quality Profiles list tab for `QualitySettingsView`.
+ * Media-scoped Saved Quality Profiles list tab for `QualitySettingsView`.
  *
- * Provides mode filter pills, text search, and per-profile Edit, Clone to Advanced,
- * Mode Toggle, and Delete actions.
+ * Surfaces mode filter pills, text search, `Import TRaSH / Dictionarry…`, a `SHARED` chip for
+ * legacy `media_type === 'any'` profiles, 1-click Anime seeding empty state, and Clone to Advanced.
  */
 import { computed, ref } from 'vue';
-import { ArrowRightLeft, Copy, Pencil, Plus, Trash2 } from 'lucide-vue-next';
+import { ArrowRightLeft, Copy, Download, Loader2, Pencil, Plus, Sparkles, Trash2 } from 'lucide-vue-next';
 import type { QualityProfileResponse } from '@/api/quality';
 import { qualityDisplayLabel } from '@/lib/quality';
 
-const props = defineProps<{
-  profiles: QualityProfileResponse[];
-  togglingModeId: string | null;
-  cloningProfileId: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    profiles: QualityProfileResponse[];
+    mediaScope?: 'movie' | 'series' | 'anime';
+    togglingModeId: string | null;
+    cloningProfileId: string | null;
+    seedingAnime?: boolean;
+  }>(),
+  { mediaScope: 'movie', seedingAnime: false },
+);
 
 const emit = defineEmits<{
   create: [mode: 'simple' | 'advanced'];
+  importCommunity: [];
+  seedAnime: [];
   edit: [profile: QualityProfileResponse];
   cloneToAdvanced: [profile: QualityProfileResponse];
   toggleMode: [profile: QualityProfileResponse];
@@ -29,6 +36,10 @@ const savedModeFilter = ref<'all' | 'simple' | 'advanced'>('all');
 
 const simpleCount = computed(() => props.profiles.filter((p) => p.mode === 'simple').length);
 const advancedCount = computed(() => props.profiles.filter((p) => p.mode !== 'simple').length);
+
+const scopeLabel = computed(() =>
+  props.mediaScope === 'anime' ? 'Anime' : props.mediaScope === 'series' ? 'TV' : 'Movie',
+);
 
 const filteredSavedProfiles = computed(() => {
   const q = savedSearch.value.trim().toLowerCase();
@@ -79,20 +90,41 @@ function targetSummary(p: QualityProfileResponse): string {
           type="text"
           aria-label="Search saved profiles"
           placeholder="Search profiles…"
-          class="field w-full sm:w-52 text-base sm:text-xs"
+          class="field w-full sm:w-44 text-base sm:text-xs"
         />
+        <button type="button" class="btn btn-sm" @click="emit('importCommunity')">
+          <Download class="h-3.5 w-3.5" />
+          <span>Import TRaSH / Dictionarry…</span>
+        </button>
         <button type="button" class="btn btn-sm btn-primary" @click="emit('create', 'simple')">
           <Plus class="h-3.5 w-3.5" />
-          <span>New Simple</span>
-        </button>
-        <button type="button" class="btn btn-sm" @click="emit('create', 'advanced')">
-          <Plus class="h-3.5 w-3.5" />
-          <span>New Advanced</span>
+          <span>New {{ scopeLabel }} Profile</span>
         </button>
       </div>
     </div>
 
-    <div v-if="!filteredSavedProfiles.length" class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted">
+    <div
+      v-if="mediaScope === 'anime' && profiles.length === 0"
+      class="border border-dashed border-border rounded-ui py-10 px-4 text-center space-y-3 bg-card"
+    >
+      <div class="space-y-1">
+        <p class="text-sm font-semibold text-fg">No Anime Series Profiles Yet</p>
+        <p class="text-xs text-muted max-w-md mx-auto">
+          Seed the 4 recommended Anime presets (Weekly Subbed, Dual Audio, Dub Only, Archival SeaDex Best) in one click. Mapped Anime Movies inside your Movies library are handled automatically.
+        </p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        :disabled="seedingAnime"
+        @click="emit('seedAnime')"
+      >
+        <Loader2 v-if="seedingAnime" class="h-3.5 w-3.5 animate-spin" />
+        <Sparkles v-else class="h-3.5 w-3.5" />
+        <span>Enable Recommended Anime Profiles</span>
+      </button>
+    </div>
+    <div v-else-if="!filteredSavedProfiles.length" class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted">
       No quality profiles match this filter.
     </div>
     <div v-else class="divide-y divide-border border border-border rounded-ui bg-card">
@@ -107,11 +139,12 @@ function targetSummary(p: QualityProfileResponse): string {
             <span class="chip" :class="p.mode === 'simple' ? 'text-ok' : 'text-info'">
               {{ p.mode === 'simple' ? 'SIMPLE' : 'TRASH / ADVANCED' }}
             </span>
-            <span class="chip uppercase">{{ p.media_type }}</span>
+            <span v-if="p.media_type === 'any'" class="chip text-warn">SHARED</span>
+            <span v-if="p.simple_config?.archetype === 'tv_daily'" class="chip text-info">DAILY</span>
             <span class="chip uppercase">{{ p.source }}</span>
           </div>
           <div class="font-mono text-[11px] text-muted">
-            {{ targetSummary(p) }} · {{ p.upgrade_allowed ? 'Upgrades on' : 'No upgrades' }}
+            {{ targetSummary(p) }} · {{ p.upgrade_allowed ? 'Upgrades on' : 'Grab once' }}
           </div>
         </div>
 
@@ -131,13 +164,14 @@ function targetSummary(p: QualityProfileResponse): string {
             <span>Clone to Advanced</span>
           </button>
           <button
+            v-if="p.mode !== 'simple'"
             type="button"
             class="btn btn-sm"
             :disabled="togglingModeId === String(p.id)"
             @click="emit('toggleMode', p)"
           >
             <ArrowRightLeft class="h-3.5 w-3.5" />
-            <span>{{ p.mode === 'simple' ? 'To Advanced' : 'To Simple' }}</span>
+            <span>To Simple</span>
           </button>
           <button
             type="button"

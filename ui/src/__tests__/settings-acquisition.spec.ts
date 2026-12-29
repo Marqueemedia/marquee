@@ -358,6 +358,11 @@ describe('Settings — Indexers & Downloads', () => {
     });
     await flushPromises();
 
+    const advancedTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Advanced Rules'));
+    expect(advancedTab).toBeDefined();
+    await advancedTab!.trigger('click');
+    await flushPromises();
+
     const delayTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Release & Delay'));
     expect(delayTab).toBeDefined();
     await delayTab!.trigger('click');

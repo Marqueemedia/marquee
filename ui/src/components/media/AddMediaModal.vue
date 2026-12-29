@@ -105,6 +105,7 @@ const {
   updateDraftRoutingMode,
   applyDraftRoutingRule,
   toggleDraftAdvanced,
+  applySeriesTypeDefaults,
   runRoutingEvalForDraft,
   loadExistingTargetsForItem,
   loadOptions,
@@ -114,6 +115,7 @@ const {
   open: toRef(props, 'open'),
   libraryId: toRef(props, 'libraryId'),
   activeType,
+  seriesType,
   selected,
   baseFolderName: folderName,
   minimumAvailability,
@@ -464,6 +466,12 @@ watch(activeType, (next, prev) => {
 watch([folderName, minimumAvailability, useSeasonFolders], () => {
   if (selected.value) {
     syncSharedDefaultsToDrafts();
+  }
+});
+
+watch(seriesType, (next) => {
+  if (selected.value && activeType.value !== 'movie') {
+    applySeriesTypeDefaults(next === 'daily');
   }
 });
 

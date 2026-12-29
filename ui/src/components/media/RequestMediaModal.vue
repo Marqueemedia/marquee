@@ -496,6 +496,12 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
                   <Zap class="h-3 w-3" /> Auto-approve
                 </span>
                 <span v-else class="text-muted">Manual approval</span>
+                <span
+                  v-if="prof.is_daily_preset"
+                  class="rounded border border-border bg-obi px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-muted"
+                >
+                  Daily
+                </span>
               </div>
             </button>
           </div>

@@ -380,6 +380,7 @@ onMounted(() => {
       :preset="libPreset"
       @close="libModalOpen = false"
       @saved="loadWizardResources()"
+      @profiles-updated="loadWizardResources()"
     />
     <DownloadClientFormModal
       :open="clientModalOpen"

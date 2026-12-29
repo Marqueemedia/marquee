@@ -18995,6 +18995,70 @@
         ]
       }
     },
+    "/api/v1/quality/profiles/seed-anime": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "seed_anime_profiles",
+        "responses": {
+          "200": {
+            "description": "Recommended Anime Simple profiles seeded (idempotent) and returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/QualityProfileResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/quality/profiles/{id}": {
       "get": {
         "tags": [
@@ -29526,6 +29590,16 @@
           "media_type"
         ],
         "properties": {
+          "default_daily_quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "default_minimum_availability": {
             "oneOf": [
               {
@@ -32410,6 +32484,9 @@
               }
             ]
           },
+          "is_daily_preset": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -33741,6 +33818,16 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "default_daily_quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "default_minimum_availability": {
             "$ref": "#/components/schemas/MinimumAvailability"
@@ -42254,6 +42341,41 @@
           "best_match"
         ]
       },
+      "ScopedSizeTiers": {
+        "type": "object",
+        "required": [
+          "movie",
+          "tv_weekly",
+          "tv_daily",
+          "anime"
+        ],
+        "properties": {
+          "anime": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TierSizeLimit"
+            }
+          },
+          "movie": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TierSizeLimit"
+            }
+          },
+          "tv_daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TierSizeLimit"
+            }
+          },
+          "tv_weekly": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TierSizeLimit"
+            }
+          }
+        }
+      },
       "ScrubberBucketResponse": {
         "type": "object",
         "required": [
@@ -42728,10 +42850,13 @@
           "version",
           "movie_stages",
           "tv_stages",
+          "daily_tv_stages",
           "movie_presets",
           "tv_presets",
           "quick_fill_templates",
           "anime_presets",
+          "compact_safe_groups",
+          "supported_languages",
           "size_strategies"
         ],
         "properties": {
@@ -42739,6 +42864,18 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SimpleAnimePresetDef"
+            }
+          },
+          "compact_safe_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "daily_tv_stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleStageDef"
             }
           },
           "movie_presets": {
@@ -42763,6 +42900,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SimpleSizeStrategyDef"
+            }
+          },
+          "supported_languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           },
           "tv_presets": {
@@ -42793,7 +42936,15 @@
               "string",
               "null"
             ],
-            "description": "Optional curated anime preset: `\"subbed_fast\"` | `\"dual_audio\"` | `\"archival_bd\"`."
+            "description": "Optional curated anime preset: `\"subbed_fast\"` | `\"dual_audio\"` | `\"dub_only\"` | `\"archival_bd\"`."
+          },
+          "archetype": {
+            "type": "string",
+            "description": "`\"movie\"` | `\"anime_movie\"` | `\"tv_weekly\"` | `\"tv_daily\"` | `\"anime_series\"` | `\"kids_family\"`"
+          },
+          "audio_mode": {
+            "type": "string",
+            "description": "`\"any\"` | `\"streaming_surround\"` | `\"home_theater_lossless\"` | `\"stereo_safe\"`"
           },
           "avoid_groups": {
             "type": "array",
@@ -42801,9 +42952,9 @@
               "type": "string"
             }
           },
-          "avoid_incompatible": {
+          "block_av1": {
             "type": "boolean",
-            "description": "Block AV1 and Dolby Vision without HDR10 fallback (prevents playback/tint issues)."
+            "description": "Independent AV1 playback compatibility guard (`true` blocks AV1)."
           },
           "block_junk": {
             "type": "boolean"
@@ -42813,15 +42964,27 @@
           },
           "codec": {
             "type": "string",
-            "description": "`any` | `h264` | `h265` | `h264_only`"
+            "description": "`\"smart\"` | `\"any\"` | `\"h264\"` | `\"h265\"` | `\"h264_only\"`"
+          },
+          "edition_preference": {
+            "type": "string",
+            "description": "Movie cut preference: `\"any\"` | `\"prefer_special\"` | `\"prefer_theatrical\"`"
           },
           "enabled": {
             "type": "boolean",
             "description": "When `true`, Simple Lifecycle Mode drives scoring and ignores external CF scores.\nWhen `false`, the full TRaSH Guides / Profilarr Custom Format scoring engine runs."
           },
-          "language": {
+          "foreign_audio_policy": {
             "type": "string",
-            "description": "`english_prefer` | `english_only` | `original` | `any`"
+            "description": "`\"original_with_subs\"` | `\"prefer_dub\"` | `\"require_primary\"` | `\"any\"`"
+          },
+          "hdr_mode": {
+            "type": "string",
+            "description": "`\"prefer_dv_hdr10_fallback\"` | `\"prefer_any_hdr\"` | `\"neutral\"` | `\"sdr_only\"`"
+          },
+          "include_remux": {
+            "type": "boolean",
+            "description": "Explicit opt-in for lossless `Remux-1080p` / `Remux-2160p` tiers on non-Collector profiles."
           },
           "prefer_groups": {
             "type": "array",
@@ -42829,15 +42992,21 @@
               "type": "string"
             }
           },
-          "prefer_hdr": {
-            "type": "boolean"
-          },
           "prefer_seadex": {
             "type": "boolean",
             "description": "Boost SeaDex-verified Best (+3000) / Alt (+1500) releases when AniList ID is linked."
           },
-          "prefer_surround": {
-            "type": "boolean"
+          "preference_upgrade_mode": {
+            "type": "string",
+            "description": "`\"major_improvements\"` | `\"tiebreak_only\"`"
+          },
+          "primary_language": {
+            "type": "string",
+            "description": "Canonical Marquee language name (`\"English\"`, `\"French\"`, `\"Spanish (Latino)\"`, etc.)."
+          },
+          "size_strategy": {
+            "type": "string",
+            "description": "`\"trash\"` | `\"balanced\"` | `\"compact\"` | `\"relaxed\"` | `\"inherit\"`"
           }
         }
       },
@@ -42867,7 +43036,8 @@
           "name",
           "badge",
           "tagline",
-          "tiers"
+          "tiers",
+          "tiers_by_scope"
         ],
         "properties": {
           "badge": {
@@ -42887,6 +43057,9 @@
             "items": {
               "$ref": "#/components/schemas/TierSizeLimit"
             }
+          },
+          "tiers_by_scope": {
+            "$ref": "#/components/schemas/ScopedSizeTiers"
           }
         }
       },
@@ -42903,6 +43076,16 @@
         "properties": {
           "canonical": {
             "type": "string"
+          },
+          "default_allowed_tiers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional subset of `tiers` enabled by default when toggling this stage on (keeps\n`Remux-1080p` / TV `Remux-2160p` unchecked unless the user opts into Lossless Remuxes)."
           },
           "group": {
             "type": [
@@ -42985,6 +43168,49 @@
               "null"
             ],
             "format": "int32"
+          },
+          "scenario": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SimulatedJourneyStep": {
+        "type": "object",
+        "required": [
+          "step",
+          "phase_label",
+          "release_label",
+          "raw_title",
+          "quality_label",
+          "size_gb",
+          "reason"
+        ],
+        "properties": {
+          "phase_label": {
+            "type": "string"
+          },
+          "quality_label": {
+            "type": "string"
+          },
+          "raw_title": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "release_label": {
+            "type": "string"
+          },
+          "size_gb": {
+            "type": "number",
+            "format": "double"
+          },
+          "step": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -43084,6 +43310,12 @@
           },
           "summary": {
             "$ref": "#/components/schemas/ProfileOutcomeSummary"
+          },
+          "upgrade_journey": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimulatedJourneyStep"
+            }
           }
         }
       },
@@ -45162,6 +45394,16 @@
       "UpdateLibraryBody": {
         "type": "object",
         "properties": {
+          "default_daily_quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "default_minimum_availability": {
             "oneOf": [
               {

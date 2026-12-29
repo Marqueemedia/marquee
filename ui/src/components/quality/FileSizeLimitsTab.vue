@@ -65,8 +65,9 @@ const scopedDraft = computed(() => {
   return matches.length > 0 ? matches : draft.value;
 });
 
+const activeScope = computed(() => (mediaType.value === 'series' ? 'tv_weekly' : 'movie'));
 const activePreset = ref<string>(
-  detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value),
+  detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value, activeScope.value),
 );
 
 const dirty = computed(() => dirtyIds.value.size > 0);
@@ -75,7 +76,11 @@ watch(
   () => props.definitions,
   (val) => {
     draft.value = cloneDefs(val);
-    activePreset.value = detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value);
+    activePreset.value = detectActiveSizeStrategy(
+      scopedDraft.value,
+      sizeStrategies.value,
+      activeScope.value,
+    );
     dirtyIds.value = new Set();
   },
   { deep: true },
@@ -87,12 +92,20 @@ watch(mediaType, (mt) => {
   } else if (mt === 'movie' && runtimeId.value !== 'movie') {
     runtimeId.value = 'movie';
   }
-  activePreset.value = detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value);
+  activePreset.value = detectActiveSizeStrategy(
+    scopedDraft.value,
+    sizeStrategies.value,
+    mt === 'series' ? 'tv_weekly' : 'movie',
+  );
 });
 
 watch(sizeStrategies, (strategies) => {
   if (!dirty.value) {
-    activePreset.value = detectActiveSizeStrategy(scopedDraft.value, strategies);
+    activePreset.value = detectActiveSizeStrategy(
+      scopedDraft.value,
+      strategies,
+      activeScope.value,
+    );
   }
 });
 

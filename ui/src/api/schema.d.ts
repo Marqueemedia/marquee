@@ -3108,6 +3108,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/quality/profiles/seed-anime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["seed_anime_profiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quality/profiles/{id}": {
         parameters: {
             query?: never;
@@ -5239,6 +5255,7 @@ export interface components {
             target_plex_username?: string | null;
         };
         CreateLibraryBody: {
+            default_daily_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
             default_monitor_preset?: components["schemas"]["MonitorPreset"] | null;
             default_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
@@ -5948,6 +5965,7 @@ export interface components {
             auto_approve: boolean;
             existing_request_status?: components["schemas"]["RequestStatus"] | null;
             existing_target_id?: components["schemas"]["VersionTargetId"] | null;
+            is_daily_preset?: boolean;
             name: string;
             quality_profile_id: components["schemas"]["QualityProfileId"];
         };
@@ -6339,6 +6357,7 @@ export interface components {
         LibraryResponse: {
             /** Format: date-time */
             created_at: string;
+            default_daily_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             default_minimum_availability: components["schemas"]["MinimumAvailability"];
             default_monitor_preset: components["schemas"]["MonitorPreset"];
             default_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
@@ -8476,6 +8495,12 @@ export interface components {
         ScanLabelMode: "auto" | "library_name" | "default" | "custom";
         /** @enum {string} */
         ScanProfileMode: "none" | "library_default" | "explicit" | "best_match";
+        ScopedSizeTiers: {
+            anime: components["schemas"]["TierSizeLimit"][];
+            movie: components["schemas"]["TierSizeLimit"][];
+            tv_daily: components["schemas"]["TierSizeLimit"][];
+            tv_weekly: components["schemas"]["TierSizeLimit"][];
+        };
         ScrubberBucketResponse: {
             /** Format: int64 */
             count: number;
@@ -8597,10 +8622,13 @@ export interface components {
         };
         SimpleCatalog: {
             anime_presets: components["schemas"]["SimpleAnimePresetDef"][];
+            compact_safe_groups: string[];
+            daily_tv_stages: components["schemas"]["SimpleStageDef"][];
             movie_presets: components["schemas"]["SimpleStarterPreset"][];
             movie_stages: components["schemas"]["SimpleStageDef"][];
             quick_fill_templates: components["schemas"]["SimpleQuickFillTemplate"][];
             size_strategies: components["schemas"]["SimpleSizeStrategyDef"][];
+            supported_languages: string[];
             tv_presets: components["schemas"]["SimpleStarterPreset"][];
             tv_stages: components["schemas"]["SimpleStageDef"][];
             /** Format: int32 */
@@ -8611,27 +8639,41 @@ export interface components {
          *     (bypassing external TRaSH/Profilarr Custom Format score math).
          */
         SimpleProfileConfig: {
-            /** @description Optional curated anime preset: `"subbed_fast"` | `"dual_audio"` | `"archival_bd"`. */
+            /** @description Optional curated anime preset: `"subbed_fast"` | `"dual_audio"` | `"dub_only"` | `"archival_bd"`. */
             anime_preset?: string | null;
+            /** @description `"movie"` | `"anime_movie"` | `"tv_weekly"` | `"tv_daily"` | `"anime_series"` | `"kids_family"` */
+            archetype?: string;
+            /** @description `"any"` | `"streaming_surround"` | `"home_theater_lossless"` | `"stereo_safe"` */
+            audio_mode?: string;
             avoid_groups?: string[];
-            /** @description Block AV1 and Dolby Vision without HDR10 fallback (prevents playback/tint issues). */
-            avoid_incompatible?: boolean;
+            /** @description Independent AV1 playback compatibility guard (`true` blocks AV1). */
+            block_av1?: boolean;
             block_junk?: boolean;
             block_known_bad_groups?: boolean;
-            /** @description `any` | `h264` | `h265` | `h264_only` */
+            /** @description `"smart"` | `"any"` | `"h264"` | `"h265"` | `"h264_only"` */
             codec?: string;
+            /** @description Movie cut preference: `"any"` | `"prefer_special"` | `"prefer_theatrical"` */
+            edition_preference?: string;
             /**
              * @description When `true`, Simple Lifecycle Mode drives scoring and ignores external CF scores.
              *     When `false`, the full TRaSH Guides / Profilarr Custom Format scoring engine runs.
              */
             enabled?: boolean;
-            /** @description `english_prefer` | `english_only` | `original` | `any` */
-            language?: string;
+            /** @description `"original_with_subs"` | `"prefer_dub"` | `"require_primary"` | `"any"` */
+            foreign_audio_policy?: string;
+            /** @description `"prefer_dv_hdr10_fallback"` | `"prefer_any_hdr"` | `"neutral"` | `"sdr_only"` */
+            hdr_mode?: string;
+            /** @description Explicit opt-in for lossless `Remux-1080p` / `Remux-2160p` tiers on non-Collector profiles. */
+            include_remux?: boolean;
             prefer_groups?: string[];
-            prefer_hdr?: boolean;
             /** @description Boost SeaDex-verified Best (+3000) / Alt (+1500) releases when AniList ID is linked. */
             prefer_seadex?: boolean;
-            prefer_surround?: boolean;
+            /** @description `"major_improvements"` | `"tiebreak_only"` */
+            preference_upgrade_mode?: string;
+            /** @description Canonical Marquee language name (`"English"`, `"French"`, `"Spanish (Latino)"`, etc.). */
+            primary_language?: string;
+            /** @description `"trash"` | `"balanced"` | `"compact"` | `"relaxed"` | `"inherit"` */
+            size_strategy?: string;
         };
         SimpleQuickFillTemplate: {
             media: string;
@@ -8644,9 +8686,15 @@ export interface components {
             name: string;
             tagline: string;
             tiers: components["schemas"]["TierSizeLimit"][];
+            tiers_by_scope: components["schemas"]["ScopedSizeTiers"];
         };
         SimpleStageDef: {
             canonical: string;
+            /**
+             * @description Optional subset of `tiers` enabled by default when toggling this stage on (keeps
+             *     `Remux-1080p` / TV `Remux-2160p` unchecked unless the user opts into Lossless Remuxes).
+             */
+            default_allowed_tiers?: string[] | null;
             group?: string | null;
             hint: string;
             id: string;
@@ -8668,6 +8716,17 @@ export interface components {
             draft_profile: components["schemas"]["DraftProfileBody"];
             /** Format: int32 */
             runtime_mins?: number | null;
+            scenario?: string | null;
+        };
+        SimulatedJourneyStep: {
+            phase_label: string;
+            quality_label: string;
+            raw_title: string;
+            reason: string;
+            release_label: string;
+            /** Format: double */
+            size_gb: number;
+            step: number;
         };
         SimulatedReleaseVerdict: {
             accepted: boolean;
@@ -8691,6 +8750,7 @@ export interface components {
             effective_cutoff_format_score: number;
             releases: components["schemas"]["SimulatedReleaseVerdict"][];
             summary: components["schemas"]["ProfileOutcomeSummary"];
+            upgrade_journey?: components["schemas"]["SimulatedJourneyStep"][];
         };
         /**
          * @description Outbound SMTP TLS mode.
@@ -9229,6 +9289,7 @@ export interface components {
             trakt_oauth_grant_id?: string | null;
         };
         UpdateLibraryBody: {
+            default_daily_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
             default_monitor_preset?: components["schemas"]["MonitorPreset"] | null;
             default_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
@@ -23001,6 +23062,53 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    seed_anime_profiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recommended Anime Simple profiles seeded (idempotent) and returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QualityProfileResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
