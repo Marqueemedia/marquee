@@ -62,6 +62,8 @@ struct QbitTorrentInfo {
     #[serde(default)]
     dlspeed: i64,
     #[serde(default)]
+    upspeed: i64,
+    #[serde(default)]
     eta: i64,
     #[serde(default)]
     ratio: Option<f64>,
@@ -236,6 +238,7 @@ pub(super) async fn fetch_queue_paginated(
                 mapped_output_path: None,
                 output_path_is_shared_root,
                 fatal_tracker_error: None,
+                is_actively_uploading: t.upspeed > 0,
                 error_message,
             });
         }

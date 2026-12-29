@@ -102,12 +102,11 @@ impl AcquisitionService {
         let polled = self
             .poll_enabled_download_clients(&clients, &active_rows, &mappings, &cancel, &mut summary)
             .await?;
-        let mut live_items_by_client: HashMap<i64, Vec<QueueItem>> = HashMap::new();
-        for ((cid, _), item) in &polled.live_items {
-            live_items_by_client
-                .entry(*cid)
-                .or_default()
-                .push(item.clone());
+        let mut all_torrent_live_items: Vec<QueueItem> = Vec::new();
+        for item in polled.live_items.values() {
+            if item.protocol == DownloadProtocol::Torrent {
+                all_torrent_live_items.push(item.clone());
+            }
         }
         let usenet_clients_with_active_speed: HashSet<i64> = polled
             .live_items
@@ -167,10 +166,6 @@ impl AcquisitionService {
 
             let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
             let adapter_opt = polled.adapters_by_client.get(&td_client_id).map(|b| b.as_ref());
-            let client_live_items = live_items_by_client
-                .get(&td_client_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
 
             let Some(live) = find_live_item(&polled.live_items, td_client_id, &ext_id, client_type)
             else {
@@ -282,7 +277,7 @@ impl AcquisitionService {
                                 &live.external_id,
                                 out_path,
                                 live.output_path_is_shared_root,
-                                client_live_items,
+                                &all_torrent_live_items,
                                 adapter_opt,
                                 &mappings,
                             )
@@ -325,7 +320,7 @@ impl AcquisitionService {
                             .filter(|s| !s.is_empty())
                             .map(Path::new),
                         live.output_path_is_shared_root,
-                        client_live_items,
+                        &all_torrent_live_items,
                         &mappings,
                         media_cfg.read_only_mode,
                         auto_cfg.auto_blocklist_on_failure,
@@ -384,7 +379,7 @@ impl AcquisitionService {
                                     &live.external_id,
                                     out_path_opt,
                                     live.output_path_is_shared_root,
-                                    client_live_items,
+                                    &all_torrent_live_items,
                                     Some(adapter),
                                     &mappings,
                                 )
@@ -450,9 +445,14 @@ impl AcquisitionService {
                     continue;
                 }
 
+                if cancel.is_cancelled() {
+                    return Err(CoreError::BadRequest("CDH cancelled".into()));
+                }
                 let tracker_res = if live.fatal_tracker_error.is_some() {
                     Ok(live.fatal_tracker_error.clone())
-                } else if client_type == Some(DownloadClientType::Qbittorrent)
+                } else if ((client_type == Some(DownloadClientType::Qbittorrent)
+                    && !live.is_actively_uploading)
+                    || client_type == Some(DownloadClientType::Rtorrent))
                     && let Some(adapter) = adapter_opt
                 {
                     adapter.tracker_error(&live.external_id).await
@@ -515,7 +515,7 @@ impl AcquisitionService {
                             &live.external_id,
                             out_path_opt,
                             live.output_path_is_shared_root,
-                            client_live_items,
+                            &all_torrent_live_items,
                             Some(adapter),
                             &mappings,
                         )
@@ -705,7 +705,7 @@ impl AcquisitionService {
                                     &live.external_id,
                                     out_path,
                                     live.output_path_is_shared_root,
-                                    client_live_items,
+                                    &all_torrent_live_items,
                                     Some(adapter),
                                     &mappings,
                                 )
@@ -813,7 +813,7 @@ impl AcquisitionService {
                                                 &live.external_id,
                                                 out_path,
                                                 live.output_path_is_shared_root,
-                                                client_live_items,
+                                                &all_torrent_live_items,
                                                 adapter_opt,
                                                 &mappings,
                                             )
@@ -866,7 +866,7 @@ impl AcquisitionService {
                     client_row,
                     client_type,
                     adapter_opt,
-                    client_live_items,
+                    &all_torrent_live_items,
                     &mappings,
                     &ext_id,
                     live,

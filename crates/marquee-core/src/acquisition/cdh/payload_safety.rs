@@ -2,11 +2,12 @@
 //!
 //! Owns `AcquisitionService::client_queue_shares_payload_path`: compares a target torrent's
 //! resolved leaf payload path (and file lists when either side sits on a bare shared root such
-//! as qBittorrent `NoSubfolder`) against all other live torrents on the same download client.
+//! as qBittorrent `NoSubfolder`) against all other live torrents (same-client and cross-client).
 //! Does *not* own DB sibling checks (`transitions::has_non_terminal_sibling_for_external_id`)
 //! or filesystem unlinking (`finalize::cleanup_completed_output_path`).
 //! Invariant: fails closed (returns `true` so `delete_files = false`) whenever a shared-root
-//! `list_files` lookup errors or returns empty on a non-metadata-stalled torrent.
+//! `list_files` lookup errors, returns empty on a non-metadata-stalled torrent, or overlaps a
+//! cross-client shared-root item.
 
 use std::path::{Path, PathBuf};
 
@@ -117,9 +118,14 @@ impl AcquisitionService {
         existing_adapter: Option<&dyn DownloadClient>,
         mappings: &[RemotePathMappingRule],
     ) -> bool {
+        let client_id_str = client_row.id.to_string();
         let others: Vec<&QueueItem> = client_live_items
             .iter()
-            .filter(|other| !external_ids_match(client_type, &other.external_id, target_ext_id))
+            .filter(|other| {
+                let is_self = (other.client_id.is_empty() || other.client_id == client_id_str)
+                    && external_ids_match(client_type, &other.external_id, target_ext_id);
+                !is_self
+            })
             .collect();
         if others.is_empty() {
             return false;
@@ -134,7 +140,6 @@ impl AcquisitionService {
         }
 
         let protected_roots = self.load_protected_shared_roots().await;
-        let client_id_str = client_row.id.to_string();
         let target_p = target_path.expect("checked Some above");
         let target_shared = is_bare_shared_root(target_p, target_is_shared_root, &protected_roots);
 
@@ -142,8 +147,18 @@ impl AcquisitionService {
         let mut target_files_cache: Option<Vec<PathBuf>> = None;
 
         for other in others {
-            let Some(other_p) = resolve_item_path(other, client_row, &client_id_str, mappings)
-            else {
+            let same_client = other.client_id.is_empty() || other.client_id == client_id_str;
+            let other_p_opt = if same_client {
+                resolve_item_path(other, client_row, &client_id_str, mappings)
+            } else {
+                other
+                    .mapped_output_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            };
+            let Some(other_p) = other_p_opt else {
                 continue;
             };
             if !paths_overlap(target_p, &other_p) {
@@ -159,7 +174,20 @@ impl AcquisitionService {
 
             // Shared-root (`NoSubfolder` / bare category dir) fallback: inspect exact file lists.
             if other.is_metadata_stalled {
+                let title_trimmed = other.title.trim();
+                if !title_trimmed.is_empty()
+                    && target_p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(title_trimmed))
+                {
+                    return true;
+                }
                 continue;
+            }
+            if !same_client && other_shared {
+                // Never call `adapter.list_files` against the wrong client instance; fail safe.
+                return true;
             }
 
             if existing_adapter.is_none() && owned_adapter.is_none() {

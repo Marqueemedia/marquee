@@ -75,6 +75,7 @@ mod tests {
             mapped_output_path: None,
             output_path_is_shared_root: false,
             fatal_tracker_error: None,
+            is_actively_uploading: false,
             error_message: None,
         }
     }
@@ -2559,6 +2560,22 @@ mod tests {
 </data></array></value></param></params></methodResponse>"#
                     );
                     ResponseTemplate::new(200).set_body_string(xml)
+                } else if body.contains("d.message") {
+                    let msg = match phase_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 | 3 => "Tracker: [Torrent has been trumped]",
+                        _ => "",
+                    };
+                    ResponseTemplate::new(200).set_body_string(format!(
+                        r#"<?xml version="1.0"?><methodResponse><params><param><value><string>{msg}</string></value></param></params></methodResponse>"#
+                    ))
+                } else if body.contains("t.multicall") {
+                    let (failed, success) = match phase_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 | 3 => (3, 0),
+                        _ => (0, 10),
+                    };
+                    ResponseTemplate::new(200).set_body_string(format!(
+                        r#"<?xml version="1.0"?><methodResponse><params><param><value><array><data><value><array><data><value><i8>1</i8></value><value><i8>{failed}</i8></value><value><i8>{success}</i8></value></data></array></value></data></array></value></param></params></methodResponse>"#
+                    ))
                 } else {
                     ResponseTemplate::new(200).set_body_string(
                         r#"<?xml version="1.0"?><methodResponse><params><param><value><int>0</int></value></param></params></methodResponse>"#,

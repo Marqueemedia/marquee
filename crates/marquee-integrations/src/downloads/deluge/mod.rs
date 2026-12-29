@@ -190,6 +190,14 @@ fn truncate_redacted(raw: &str, max_chars: usize) -> String {
 }
 
 fn extract_deluge_fatal_tracker_error(t: &Value) -> Option<String> {
+    // Deluge's summary `tracker_status` reflects only a single tracker; fail safe on
+    // multi-tracker torrents so a healthy secondary tracker never gets reaped.
+    if t.get("trackers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.len() > 1)
+    {
+        return None;
+    }
     let tracker_status = t
         .get("tracker_status")
         .and_then(Value::as_str)
@@ -220,7 +228,7 @@ pub async fn fetch_fatal_tracker_error(
         conn,
         resilience,
         "core.get_torrent_status",
-        &json!([hash, ["tracker_status", "message"]]),
+        &json!([hash, ["tracker_status", "message", "trackers"]]),
     )
     .await?;
     Ok(extract_deluge_fatal_tracker_error(&val))
@@ -257,7 +265,8 @@ pub async fn fetch_queue(
                 "save_path",
                 "label",
                 "message",
-                "tracker_status"
+                "tracker_status",
+                "trackers"
             ]
         ]),
     )
@@ -389,6 +398,7 @@ pub async fn fetch_queue(
                 mapped_output_path: None,
                 output_path_is_shared_root: false,
                 fatal_tracker_error: fatal_tracker,
+                is_actively_uploading: false,
                 error_message,
             }
         })

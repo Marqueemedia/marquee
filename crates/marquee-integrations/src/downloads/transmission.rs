@@ -541,10 +541,13 @@ pub async fn fetch_queue(
                 remote_output_path: download_dir,
                 mapped_output_path: None,
                 output_path_is_shared_root: false,
-                fatal_tracker_error: fatal_tracker,
+                fatal_tracker_error: fatal_tracker.clone(),
+                is_actively_uploading: false,
                 error_message: if status == "failed" {
                     if is_fatal_tracker {
-                        err_str.map(|m| format!("Tracker error: {m}"))
+                        fatal_tracker
+                            .or(err_str)
+                            .map(|m| format!("Tracker error: {m}"))
                     } else {
                         err_str
                     }

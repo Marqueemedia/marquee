@@ -199,6 +199,15 @@ async fn rtorrent_seeding_surfaces_fatal_tracker_error_without_marking_failed() 
     let msg_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <methodResponse><params><param><value><string>Tracker: [Torrent has been trumped]</string></value></param></params></methodResponse>"#;
 
+    let trackers_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><array><data>
+  <value><array><data>
+    <value><i8>1</i8></value>
+    <value><i8>3</i8></value>
+    <value><i8>0</i8></value>
+  </data></array></value>
+</data></array></value></param></params></methodResponse>"#;
+
     Mock::given(method("POST"))
         .and(path("/RPC2"))
         .and(body_string_contains("d.multicall2"))
@@ -209,6 +218,12 @@ async fn rtorrent_seeding_surfaces_fatal_tracker_error_without_marking_failed() 
         .and(path("/RPC2"))
         .and(body_string_contains("d.message"))
         .respond_with(ResponseTemplate::new(200).set_body_string(msg_xml))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("t.multicall"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(trackers_xml))
         .mount(&srv)
         .await;
 
@@ -228,10 +243,8 @@ async fn rtorrent_seeding_surfaces_fatal_tracker_error_without_marking_failed() 
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].status, "seeding");
     assert_eq!(items[0].error_message, None);
-    assert_eq!(
-        items[0].fatal_tracker_error.as_deref(),
-        Some("Tracker: [Torrent has been trumped]")
-    );
+    // Queue fetch defers multi-tracker verification to fetch_fatal_tracker_error.
+    assert_eq!(items[0].fatal_tracker_error, None);
     assert_eq!(
         fetch_fatal_tracker_error(
             &http,
@@ -243,5 +256,63 @@ async fn rtorrent_seeding_surfaces_fatal_tracker_error_without_marking_failed() 
         .unwrap()
         .as_deref(),
         Some("Tracker: [Torrent has been trumped]")
+    );
+}
+
+#[tokio::test]
+async fn rtorrent_multi_tracker_with_healthy_peer_suppresses_fatal_error() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let msg_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><string>Tracker: [Unregistered torrent]</string></value></param></params></methodResponse>"#;
+    let trackers_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><array><data>
+  <value><array><data>
+    <value><i8>1</i8></value>
+    <value><i8>5</i8></value>
+    <value><i8>0</i8></value>
+  </data></array></value>
+  <value><array><data>
+    <value><i8>1</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>12</i8></value>
+  </data></array></value>
+</data></array></value></param></params></methodResponse>"#;
+
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("d.message"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(msg_xml))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("t.multicall"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(trackers_xml))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Rtorrent,
+        base_url: format!("{}/RPC2", srv.uri()),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resilience = HttpResilience::new();
+    assert_eq!(
+        fetch_fatal_tracker_error(
+            &http,
+            &conn,
+            &resilience,
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        )
+        .await
+        .unwrap(),
+        None
     );
 }

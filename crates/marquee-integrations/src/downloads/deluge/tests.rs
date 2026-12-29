@@ -295,3 +295,69 @@ async fn deluge_seeding_fatal_tracker_error_preserves_seeding_status() {
         Some("Error: Torrent has been trumped")
     );
 }
+
+#[tokio::test]
+async fn deluge_multi_tracker_torrent_suppresses_fatal_tracker_error() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_string_contains("auth.login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "_session_id=sid-multi; Path=/")
+                .set_body_json(json!({ "id": 1, "result": true, "error": null })),
+        )
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_string_contains("web.connected"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 2, "result": true, "error": null })),
+        )
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_string_contains("core.get_torrent_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 2,
+            "result": {
+                "tracker_status": "Error: Unregistered torrent",
+                "message": "",
+                "trackers": [
+                    { "url": "https://a.example/announce" },
+                    { "url": "https://b.example/announce" }
+                ]
+            },
+            "error": null
+        })))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Deluge,
+        base_url: srv.uri(),
+        username: None,
+        secret: Some("deluge".to_string()),
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resilience = HttpResilience::new();
+
+    assert_eq!(
+        fetch_fatal_tracker_error(
+            &http,
+            &factory,
+            &conn,
+            &resilience,
+            "6666666666666666666666666666666666666666"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+}

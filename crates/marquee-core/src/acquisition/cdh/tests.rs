@@ -106,6 +106,7 @@ fn sample_torrent_item(
         mapped_output_path: None,
         output_path_is_shared_root: false,
         fatal_tracker_error: None,
+        is_actively_uploading: false,
         error_message: None,
     }
 }

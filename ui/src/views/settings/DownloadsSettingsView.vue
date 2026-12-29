@@ -40,10 +40,17 @@ import { listTags, type TagResponse } from '@/api/tags';
 import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt } from '@/lib/formUtils';
+import { useAuthStore } from '@/stores/auth';
 
-const DOWNLOAD_TAB_IDS = ['clients', 'mappings', 'handling', 'hygiene', 'storage'] as const;
+const auth = useAuthStore();
+const canManageOrphans = computed(() => auth.hasPermission('queue.manage'));
+const allowedTabIds = computed<readonly ('clients' | 'mappings' | 'handling' | 'hygiene' | 'storage')[]>(() =>
+  canManageOrphans.value
+    ? ['clients', 'mappings', 'handling', 'hygiene', 'storage']
+    : ['clients', 'mappings', 'handling', 'hygiene'],
+);
 const activeTab = useSettingsTab<'clients' | 'mappings' | 'handling' | 'hygiene' | 'storage'>(
-  () => DOWNLOAD_TAB_IDS,
+  () => allowedTabIds.value,
   'clients',
 );
 const loading = ref(true);
@@ -111,7 +118,7 @@ const tabs = computed(() => [
   { id: 'mappings', label: 'Remote Path Mappings', count: mappings.value.length },
   { id: 'handling', label: 'Download Handling' },
   { id: 'hygiene', label: 'File Hygiene' },
-  { id: 'storage', label: 'Storage Hygiene' },
+  ...(canManageOrphans.value ? [{ id: 'storage', label: 'Storage Hygiene' }] : []),
 ]);
 
 async function loadAll(): Promise<void> {
@@ -270,8 +277,15 @@ async function saveHandling(): Promise<void> {
   feedback.value = '';
   try {
     const current = automationBase.value ?? (await getAutomationSettings());
+    // Omit orphan hygiene fields so stale `automationBase` cannot overwrite them or trip AdminSession.
+    const {
+      orphan_scan_roots: _roots,
+      min_orphan_age_hours: _minAge,
+      orphan_health_threshold_gb: _threshold,
+      ...baseWithoutOrphans
+    } = current;
     const saved = await putAutomationSettings({
-      ...current,
+      ...baseWithoutOrphans,
       cdh_interval_seconds: toFiniteInt(handling.cdh_interval_seconds, 60, { min: 15, max: 3600 }),
       max_concurrent_downloads: toFiniteInt(handling.max_concurrent_downloads, 0, { min: 0, max: 100 }),
       default_seed_ratio_limit:
@@ -588,7 +602,8 @@ onMounted(() => void loadAll());
     />
 
     <StorageHygieneTab
-      v-else-if="activeTab === 'storage'"
+      v-else-if="activeTab === 'storage' && canManageOrphans"
+      @config-updated="getAutomationSettings().then((a) => { automationBase = a; }).catch(() => {})"
       @feedback="error = ''; feedback = $event"
       @error="feedback = ''; error = $event"
     />

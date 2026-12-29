@@ -48,8 +48,15 @@ async function saveCrossSeed(): Promise<void> {
   saving.value = true;
   try {
     const current = props.automation ?? (await getAutomationSettings());
+    // Omit orphan hygiene fields so stale `props.automation` cannot overwrite them or trip AdminSession.
+    const {
+      orphan_scan_roots: _roots,
+      min_orphan_age_hours: _minAge,
+      orphan_health_threshold_gb: _threshold,
+      ...baseWithoutOrphans
+    } = current;
     const saved = await putAutomationSettings({
-      ...current,
+      ...baseWithoutOrphans,
       cross_seed_webhook_url: form.webhook_url.trim() || null,
       cross_seed_allow_insecure_tls: form.allow_insecure_tls,
       cross_seed_api_key: form.clear_api_key ? '' : form.api_key.trim() || null,

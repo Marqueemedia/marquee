@@ -354,6 +354,11 @@ pub struct QueueItem {
     /// deleted, or trumped), independent of `status` so completed/seeding items keep `seeding`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fatal_tracker_error: Option<String>,
+    /// True when the client reports active upload throughput (used internally to throttle
+    /// per-torrent tracker RPC checks on busy private-tracker seeds).
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    pub is_actively_uploading: bool,
     pub error_message: Option<String>,
 }
 

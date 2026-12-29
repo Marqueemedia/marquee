@@ -141,7 +141,50 @@ pub async fn fetch_fatal_tracker_error(
 ) -> Result<Option<String>> {
     let hash = validate_rtorrent_hash(external_id)?;
     let val = xmlrpc_call_read(http, conn, resilience, "d.message", &[hash.as_str()]).await?;
-    Ok(extract_rtorrent_fatal_tracker_error(&val.as_str()))
+    let Some(msg) = extract_rtorrent_fatal_tracker_error(&val.as_str()) else {
+        return Ok(None);
+    };
+    // Verify every enabled tracker is failing via `t.multicall` so multi-tracker seeds stay alive.
+    let trackers = xmlrpc_call_read(
+        http,
+        conn,
+        resilience,
+        "t.multicall",
+        &[
+            hash.as_str(),
+            "",
+            "t.is_enabled=",
+            "t.failed_counter=",
+            "t.success_counter=",
+        ],
+    )
+    .await?;
+    let XmlVal::Array(rows) = trackers else {
+        return Ok(None);
+    };
+    let mut enabled_count = 0usize;
+    for row in rows {
+        let XmlVal::Array(cols) = row else {
+            continue;
+        };
+        if cols.len() < 3 {
+            continue;
+        }
+        let is_enabled = cols[0].as_i64() != 0;
+        if !is_enabled {
+            continue;
+        }
+        enabled_count += 1;
+        let failed_counter = cols[1].as_i64();
+        let success_counter = cols[2].as_i64();
+        if failed_counter <= 0 || (success_counter > 0 && failed_counter == 0) {
+            return Ok(None);
+        }
+    }
+    if enabled_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(msg))
 }
 
 pub async fn fetch_queue(
@@ -279,7 +322,8 @@ pub async fn fetch_queue(
             remote_output_path: output_path,
             mapped_output_path: None,
             output_path_is_shared_root: false,
-            fatal_tracker_error: extract_rtorrent_fatal_tracker_error(&message),
+            fatal_tracker_error: None,
+            is_actively_uploading: false,
             error_message: (status == "failed").then(|| redact_secrets_in_text(&message)),
         });
     }

@@ -356,6 +356,7 @@ fn parse_sab_history_slot(s: &Value, client_id: &str, client_name: &str) -> Opti
         mapped_output_path: None,
         output_path_is_shared_root: false,
         fatal_tracker_error: None,
+        is_actively_uploading: false,
         error_message: fail_msg,
     })
 }
@@ -507,6 +508,7 @@ pub async fn fetch_queue(
             mapped_output_path: None,
             output_path_is_shared_root: false,
             fatal_tracker_error: None,
+            is_actively_uploading: false,
             error_message: None,
         };
         if let Some(&idx) = index_by_id.get(&nzo_id) {

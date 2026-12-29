@@ -8,7 +8,7 @@
 //! overlapping library `root_folders`, `recycle_bin_path`, `data_dir`, or forbidden system paths;
 //! never follows symlinks; computes Unix `nlink == 1` true-reclaimable bytes inside `spawn_blocking`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration as StdDuration, SystemTime};
 
@@ -83,7 +83,7 @@ fn file_nlink(_meta: &std::fs::Metadata) -> u64 {
     1
 }
 
-fn check_protected_overlap(candidate: &Path, protected: &ProtectedPaths) -> Result<(), String> {
+pub(super) fn check_protected_overlap(candidate: &Path, protected: &ProtectedPaths) -> Result<(), String> {
     for rf in &protected.root_folders {
         if paths_overlap(candidate, rf) {
             return Err(format!(
@@ -114,7 +114,7 @@ fn check_protected_overlap(candidate: &Path, protected: &ProtectedPaths) -> Resu
     Ok(())
 }
 
-fn canonicalize_protected_paths_sync(raw: &ProtectedPaths) -> ProtectedPaths {
+pub(super) fn canonicalize_protected_paths_sync(raw: &ProtectedPaths) -> ProtectedPaths {
     let mut rfs = Vec::with_capacity(raw.root_folders.len() * 2);
     for rf in &raw.root_folders {
         rfs.push(rf.clone());
@@ -264,6 +264,13 @@ impl AcquisitionService {
         &self,
         roots: &[String],
     ) -> Result<Vec<(String, PathBuf)>, CoreError> {
+        const MAX_ORPHAN_SCAN_ROOTS: usize = 32;
+        if roots.len() > MAX_ORPHAN_SCAN_ROOTS {
+            return Err(CoreError::validation(
+                format!("orphan_scan_roots cannot exceed {MAX_ORPHAN_SCAN_ROOTS} entries"),
+                Some("orphan_scan_roots"),
+            ));
+        }
         let mut out = Vec::with_capacity(roots.len());
         let mut seen = HashSet::new();
         for raw in roots {
@@ -441,19 +448,22 @@ impl AcquisitionService {
                     continue;
                 };
 
-                // Record non-shared-root leaf path directly; for shared-root items (NoSubfolder),
-                // fetch exact `TorrentFileEntry` paths so unrelated siblings aren't masked while
-                // every active file inside the shared root IS protected.
+                // Record non-shared-root leaf path directly; for shared-root items (NoSubfolder)
+                // or any path equal to / ancestor of a scan root, fetch exact `TorrentFileEntry`
+                // paths so unrelated siblings aren't masked while every active file IS protected.
                 let base_overlaps_scan_root =
                     scan_roots.iter().any(|sr| paths_overlap(&base_path, sr));
-                if !item.output_path_is_shared_root {
+                let base_is_root_or_ancestor = scan_roots
+                    .iter()
+                    .any(|sr| is_equal_or_ancestor_norm(&base_path, sr));
+                if !item.output_path_is_shared_root && !base_is_root_or_ancestor {
                     active_paths.push(base_path.clone());
                 }
+                let needs_file_list = item.output_path_is_shared_root || base_is_root_or_ancestor;
                 if supports_list_files
                     && base_overlaps_scan_root
                     && !item.is_metadata_stalled
-                    && (item.output_path_is_shared_root
-                        || scan_roots.iter().any(|sr| normalize_path_key(&base_path) == normalize_path_key(sr)))
+                    && needs_file_list
                 {
                     let files = match tokio::select! {
                         _ = cancel.cancelled() => return Err(CoreError::BadRequest("Orphan scan cancelled".into())),
@@ -475,11 +485,31 @@ impl AcquisitionService {
                             )));
                         }
                     };
-                    for entry in files {
-                        if let Some(joined) = join_client_file_path(&base_path, &entry.path) {
+                    if files.is_empty() {
+                        if let Some(joined) =
+                            join_client_file_path(&base_path, item.title.trim())
+                            && !scan_roots
+                                .iter()
+                                .any(|sr| is_equal_or_ancestor_norm(&joined, sr))
+                        {
                             active_paths.push(joined);
                         }
+                    } else {
+                        for entry in files {
+                            if let Some(joined) = join_client_file_path(&base_path, &entry.path) {
+                                active_paths.push(joined);
+                            }
+                        }
                     }
+                } else if needs_file_list
+                    && !item.title.trim().is_empty()
+                    && let Some(joined) = join_client_file_path(&base_path, item.title.trim())
+                    && !scan_roots
+                        .iter()
+                        .any(|sr| is_equal_or_ancestor_norm(&joined, sr))
+                {
+                    // Protect metadata-stalled or non-file-listable shared-root items by title.
+                    active_paths.push(joined);
                 }
             }
         }
@@ -498,6 +528,18 @@ impl AcquisitionService {
     }
 
     /// Returns the latest cached orphan scan report alongside candidate roots and config (ReadDb only).
+    /// Clears the cached orphan scan report when scan roots change and emits
+    /// `DomainEvent::HealthUpdated` when scan roots or health threshold change.
+    pub async fn on_orphan_config_changed(&self, roots_changed: bool, threshold_changed: bool) {
+        if roots_changed {
+            let mut guard = self.orphan_report_cache.write().await;
+            *guard = None;
+        }
+        if roots_changed || threshold_changed {
+            self.events.publish(DomainEvent::HealthUpdated);
+        }
+    }
+
     pub async fn get_orphan_report_snapshot(&self) -> Result<OrphanReportSnapshot, CoreError> {
         let auto_cfg: AutomationSettings = self
             .config_store
@@ -620,6 +662,76 @@ impl AcquisitionService {
     }
 }
 
+/// Matches a filename against normalized non-terminal `tracked_downloads.release_title` values,
+/// checking both the full name and the stem without common media/archive/sidecar extensions.
+pub(super) fn filename_matches_tracked_title(name: &str, active_titles: &HashSet<String>) -> bool {
+    if active_titles.is_empty() {
+        return false;
+    }
+    let norm_full = normalize_match_title(name);
+    if !norm_full.is_empty() && active_titles.contains(&norm_full) {
+        return true;
+    }
+    let p = Path::new(name);
+    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+        let lower_ext = ext.to_ascii_lowercase();
+        if matches!(
+            lower_ext.as_str(),
+            "mkv"
+                | "mp4"
+                | "avi"
+                | "ts"
+                | "m2ts"
+                | "mov"
+                | "wmv"
+                | "webm"
+                | "iso"
+                | "rar"
+                | "zip"
+                | "7z"
+                | "srt"
+                | "sub"
+                | "idx"
+                | "nfo"
+                | "part"
+        ) && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        {
+            let norm_stem = normalize_match_title(stem);
+            if !norm_stem.is_empty() && active_titles.contains(&norm_stem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any descendant inside `dir` matches a non-terminal tracked download title.
+/// Does not follow symlinks.
+pub(super) fn dir_contains_tracked_title(
+    dir: &Path,
+    active_titles: &HashSet<String>,
+    cancel: &CancellationToken,
+) -> Result<bool, CoreError> {
+    if active_titles.is_empty() {
+        return Ok(false);
+    }
+    for dent in WalkDir::new(dir).follow_links(false).min_depth(1) {
+        if cancel.is_cancelled() {
+            return Err(CoreError::BadRequest("Orphan scan cancelled".into()));
+        }
+        let Ok(d) = dent else {
+            continue;
+        };
+        let Some(name) = d.file_name().to_str() else {
+            continue;
+        };
+        if filename_matches_tracked_title(name, active_titles) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_orphans_in_dir(
     scan_root: &Path,
@@ -668,10 +780,25 @@ fn collect_orphans_in_dir(
         if is_active_or_inside_active {
             continue;
         }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        // Invariant 3b: defense-in-depth exclusion for non-terminal tracked_downloads titles.
+        if filename_matches_tracked_title(&name, active_titles) {
+            continue;
+        }
+        // If a directory *contains* an active path or a non-terminal tracked_downloads child
+        // (e.g. inactive category subfolder `/downloads/movies`), descend rather than rolling it up.
         if ft.is_dir()
-            && active_paths
+            && (active_paths
                 .iter()
                 .any(|ap| is_equal_or_ancestor_norm(&path, ap))
+                || dir_contains_tracked_title(&path, active_titles, cancel)?)
         {
             collect_orphans_in_dir(
                 scan_root,
@@ -684,20 +811,6 @@ fn collect_orphans_in_dir(
                 cancel,
                 out,
             )?;
-            continue;
-        }
-
-        // Invariant 3b: defense-in-depth exclusion for non-terminal tracked_downloads titles.
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        if name.is_empty() || name.starts_with('.') {
-            continue;
-        }
-        let norm_name = normalize_match_title(&name);
-        if !norm_name.is_empty() && active_titles.contains(&norm_name) {
             continue;
         }
 
@@ -764,6 +877,8 @@ pub(super) fn inspect_entry_stats(
     let mut reclaimable_bytes = 0u64;
     let mut file_count = 0u64;
     let mut hardlinked_file_count = 0u64;
+    #[cfg(unix)]
+    let mut inodes: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
 
     for dent in WalkDir::new(path).follow_links(false) {
         if cancel.is_cancelled() {
@@ -786,9 +901,34 @@ pub(super) fn inspect_entry_stats(
         }
         if ft.is_file() {
             let len = m.len();
-            size_bytes = size_bytes.saturating_add(len);
             file_count = file_count.saturating_add(1);
-            if file_nlink(&m) > 1 {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let key = (m.dev(), m.ino());
+                let nlink = m.nlink();
+                let entry = inodes.entry(key).or_insert((len, nlink, 0));
+                entry.2 = entry.2.saturating_add(1);
+            }
+            #[cfg(not(unix))]
+            {
+                size_bytes = size_bytes.saturating_add(len);
+                if file_nlink(&m) > 1 {
+                    hardlinked_file_count = hardlinked_file_count.saturating_add(1);
+                } else {
+                    reclaimable_bytes = reclaimable_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // Count each unique `(dev, ino)` once in `size_bytes`. An inode is only externally
+        // hardlinked (0 reclaimable bytes) when more links exist than appear inside this entry.
+        for (len, nlink, seen_count) in inodes.into_values() {
+            size_bytes = size_bytes.saturating_add(len);
+            if nlink > seen_count {
                 hardlinked_file_count = hardlinked_file_count.saturating_add(1);
             } else {
                 reclaimable_bytes = reclaimable_bytes.saturating_add(len);

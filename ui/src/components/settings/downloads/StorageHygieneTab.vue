@@ -35,11 +35,17 @@ import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 import { toFiniteInt } from '@/lib/formUtils';
+import { useAuthStore } from '@/stores/auth';
 
 const emit = defineEmits<{
   feedback: [message: string];
   error: [message: string];
+  'config-updated': [];
 }>();
+
+const auth = useAuthStore();
+const isAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
+const canDeleteOrphans = computed(() => auth.hasPermission('library.delete'));
 
 const loading = ref(true);
 const snapshot = ref<OrphanReportSnapshotResponse | null>(null);
@@ -136,6 +142,7 @@ async function saveConfig(): Promise<void> {
       }),
     });
     applySnapshot(updated);
+    emit('config-updated');
     emit('feedback', 'Storage hygiene scan roots and thresholds saved.');
   } catch (err) {
     emit(
@@ -242,6 +249,18 @@ useSseEvent('job.failed', (ev) => {
   }
 });
 
+useSseEvent('system.resync', () => {
+  if (!scanning.value) return;
+  const prevScannedAt = snapshot.value?.report?.scanned_at ?? null;
+  void loadSnapshot().then(() => {
+    const nextScannedAt = snapshot.value?.report?.scanned_at ?? null;
+    if (nextScannedAt && nextScannedAt !== prevScannedAt) {
+      scanning.value = false;
+      activeScanJobId.value = null;
+    }
+  });
+});
+
 onMounted(() => {
   void loadSnapshot();
 });
@@ -266,6 +285,10 @@ onMounted(() => {
             Opt in specific download directories to audit against live download client queues and active tracked downloads.
             Scans abort fail-closed if any enabled client is unreachable, never follow symlinks, and unconditionally reject library root folders, recycle bins, and Marquee's data directory.
           </p>
+          <p v-if="!isAdmin" class="text-xs text-warn flex items-center gap-1.5">
+            <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+            <span>Read-only: modifying orphan scan roots and safety thresholds requires an interactive Admin session.</span>
+          </p>
 
           <!-- Candidate roots discovered from mappings & seed relocate paths -->
           <div v-if="snapshot.candidates.length > 0" class="space-y-1.5">
@@ -281,7 +304,7 @@ onMounted(() => {
                     type="checkbox"
                     class="accent-[var(--accent)] shrink-0"
                     :checked="scanRoots.includes(cand.path)"
-                    :disabled="!cand.eligible && !scanRoots.includes(cand.path)"
+                    :disabled="!isAdmin || (!cand.eligible && !scanRoots.includes(cand.path))"
                     @change="toggleCandidateRoot(cand.path)"
                   />
                   <span class="font-mono text-fg break-all">{{ cand.path }}</span>
@@ -310,18 +333,20 @@ onMounted(() => {
                 aria-label="Download scan root path"
                 class="field flex-1 font-mono text-base sm:text-sm"
                 placeholder="/data/torrents"
+                :disabled="!isAdmin"
               />
               <div class="flex gap-2">
                 <button
                   type="button"
                   class="btn btn-sm"
                   aria-label="Browse download root"
+                  :disabled="!isAdmin"
                   @click="showRootBrowser = !showRootBrowser"
                 >
                   <FolderSearch class="h-3.5 w-3.5" />
                   <span>Browse</span>
                 </button>
-                <button type="button" class="btn btn-sm" @click="addCustomRoot">
+                <button type="button" class="btn btn-sm" :disabled="!isAdmin" @click="addCustomRoot">
                   <Plus class="h-3.5 w-3.5" />
                   <span>Add</span>
                 </button>
@@ -341,6 +366,7 @@ onMounted(() => {
               >
                 <span class="break-all">{{ root }}</span>
                 <button
+                  v-if="isAdmin"
                   type="button"
                   class="text-muted hover:text-err"
                   :aria-label="`Remove scan root ${root}`"
@@ -362,6 +388,7 @@ onMounted(() => {
                 min="6"
                 max="720"
                 class="field font-mono text-base sm:text-sm"
+                :disabled="!isAdmin"
               />
             </label>
             <label class="block space-y-1">
@@ -372,6 +399,7 @@ onMounted(() => {
                 min="0"
                 max="100000"
                 class="field font-mono text-base sm:text-sm"
+                :disabled="!isAdmin"
               />
             </label>
           </div>
@@ -388,7 +416,7 @@ onMounted(() => {
             <RefreshCw v-else class="h-3.5 w-3.5" />
             <span>{{ scanning ? 'Scanning…' : 'Scan for Orphaned Downloads' }}</span>
           </button>
-          <button type="submit" class="btn btn-primary btn-sm" :disabled="savingConfig">
+          <button type="submit" class="btn btn-primary btn-sm" :disabled="savingConfig || !isAdmin">
             <Loader2 v-if="savingConfig" class="h-3.5 w-3.5 animate-spin" />
             <Save v-else class="h-3.5 w-3.5" />
             <span>Save Hygiene Settings</span>
@@ -408,7 +436,7 @@ onMounted(() => {
           </div>
           <div class="flex items-center gap-2">
             <button
-              v-if="entries.length > 0"
+              v-if="entries.length > 0 && canDeleteOrphans"
               type="button"
               class="btn btn-sm text-err border-err/40"
               :disabled="selectedPaths.length === 0 || snapshot.read_only_mode"
@@ -437,7 +465,7 @@ onMounted(() => {
         </div>
 
         <div v-else class="divide-y divide-border">
-          <div class="px-4 py-2 bg-bg/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div v-if="canDeleteOrphans" class="px-4 py-2 bg-bg/40 flex flex-wrap items-center justify-between gap-2 text-xs">
             <label class="inline-flex items-center gap-2 cursor-pointer font-mono">
               <input
                 type="checkbox"
@@ -457,8 +485,9 @@ onMounted(() => {
             :key="entry.path"
             class="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0"
           >
-            <label class="flex items-start gap-2.5 min-w-0 cursor-pointer flex-1">
+            <label class="flex items-start gap-2.5 min-w-0 flex-1" :class="canDeleteOrphans ? 'cursor-pointer' : ''">
               <input
+                v-if="canDeleteOrphans"
                 type="checkbox"
                 class="accent-[var(--accent)] mt-0.5 shrink-0"
                 :checked="selectedPaths.includes(entry.path)"
@@ -492,6 +521,14 @@ onMounted(() => {
               >
                 Reclaims {{ formatBytes(entry.reclaimable_bytes) }}
               </span>
+              <span
+                v-if="!entry.is_hardlinked && entry.hardlinked_file_count > 0"
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-info/40 bg-info-soft text-info"
+                title="Some files inside this directory are hardlinked externally and free 0 net bytes"
+              >
+                <Link2 class="h-3 w-3" />
+                <span>{{ entry.hardlinked_file_count }} hardlinked</span>
+              </span>
               <span class="text-muted">{{ formatBytes(entry.size_bytes) }}</span>
             </div>
           </div>
@@ -508,7 +545,7 @@ onMounted(() => {
       :busy="deleting"
       :error="deleteModalError"
       @confirm="executeDelete"
-      @cancel="confirmDeleteOpen = false"
+      @close="confirmDeleteOpen = false"
     />
   </div>
 </template>

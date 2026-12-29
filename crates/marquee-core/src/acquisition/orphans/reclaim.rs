@@ -15,13 +15,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acquisition::AcquisitionService;
 use crate::acquisition::cdh::discovery::validate_output_path_safety;
-use crate::acquisition::cdh::normalize_match_title;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{ensure_within_root, load_media_management_config};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::scanner::{inspect_entry_stats, normalize_path_key, paths_overlap};
+use super::scanner::{
+    canonicalize_protected_paths_sync, check_protected_overlap, dir_contains_tracked_title,
+    filename_matches_tracked_title, inspect_entry_stats, normalize_path_key, paths_overlap,
+};
 use super::{OrphanDeleteFailure, OrphanDeleteOutcome};
 
 const MAX_DELETE_PATHS: usize = 500;
@@ -108,6 +110,7 @@ impl AcquisitionService {
         let now_utc = Utc::now();
 
         let outcome = tokio::task::spawn_blocking(move || -> OrphanDeleteOutcome {
+            let canon_protected = canonicalize_protected_paths_sync(&protected);
             let mut expanded_active: Vec<PathBuf> =
                 Vec::with_capacity(snapshot.active_paths.len() * 2);
             for ap in snapshot.active_paths {
@@ -127,6 +130,23 @@ impl AcquisitionService {
             for candidate in dedup_paths {
                 let display = candidate.to_string_lossy().to_string();
 
+                // 0. Check symlink_metadata on the raw candidate BEFORE canonicalizing so
+                // intra-root symlinks are refused instead of deleting their targets.
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(m) if m.file_type().is_symlink() || (!m.is_file() && !m.is_dir()) => {
+                        failed.push(OrphanDeleteFailure {
+                            path: display,
+                            reason: "Refusing to delete symlink or special file".to_string(),
+                        });
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        deleted_paths.push(display);
+                        continue;
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+
                 // 1. Confine strictly within one of the configured scan roots (and never equal to it).
                 let confined = canon_roots.iter().find_map(|root| {
                     let resolved = ensure_within_root(root, &candidate).ok()?;
@@ -141,7 +161,7 @@ impl AcquisitionService {
                     continue;
                 };
 
-                // 2. Output path & protected-root safety checks.
+                // 2. Output path & canonicalized protected-root safety checks.
                 if let Err(err) = validate_output_path_safety(&resolved, data_dir.as_deref()) {
                     failed.push(OrphanDeleteFailure {
                         path: display,
@@ -149,19 +169,7 @@ impl AcquisitionService {
                     });
                     continue;
                 }
-                let overlaps_protected = protected
-                    .root_folders
-                    .iter()
-                    .any(|rf| paths_overlap(&resolved, rf))
-                    || protected
-                        .recycle_bin
-                        .as_ref()
-                        .is_some_and(|rb| paths_overlap(&resolved, rb))
-                    || protected
-                        .data_dir
-                        .as_ref()
-                        .is_some_and(|dd| paths_overlap(&resolved, dd));
-                if overlaps_protected {
+                if check_protected_overlap(&resolved, &canon_protected).is_err() {
                     failed.push(OrphanDeleteFailure {
                         path: display,
                         reason: "Refusing to delete path overlapping protected library, recycle bin, or data directory".to_string(),
@@ -181,12 +189,13 @@ impl AcquisitionService {
                     });
                     continue;
                 }
-                let name_norm = resolved
+                let name = resolved
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(normalize_match_title)
-                    .unwrap_or_default();
-                if !name_norm.is_empty() && snapshot.active_tracked_titles.contains(&name_norm) {
+                    .unwrap_or("");
+                if !name.is_empty()
+                    && filename_matches_tracked_title(name, &snapshot.active_tracked_titles)
+                {
                     failed.push(OrphanDeleteFailure {
                         path: display,
                         reason: "Path matches an active non-terminal tracked download".to_string(),
@@ -215,6 +224,30 @@ impl AcquisitionService {
                         reason: "Refusing to delete symlink or special file".to_string(),
                     });
                     continue;
+                }
+                if meta.is_dir() {
+                    match dir_contains_tracked_title(
+                        &resolved,
+                        &snapshot.active_tracked_titles,
+                        &cancel,
+                    ) {
+                        Ok(true) => {
+                            failed.push(OrphanDeleteFailure {
+                                path: display,
+                                reason: "Directory contains an active non-terminal tracked download"
+                                    .to_string(),
+                            });
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            failed.push(OrphanDeleteFailure {
+                                path: display,
+                                reason: e.to_string(),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 let stats = match inspect_entry_stats(&resolved, &meta, &cancel) {
                     Ok(Some(s)) => s,

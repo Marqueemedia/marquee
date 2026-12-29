@@ -326,6 +326,8 @@ async fn update_orphan_config(
         .await?;
 
     let mut next = state.runtime.settings.get_automation().await?;
+    let roots_changed = next.orphan_scan_roots != body.orphan_scan_roots;
+    let threshold_changed = next.orphan_health_threshold_gb != body.orphan_health_threshold_gb;
     next.orphan_scan_roots = body.orphan_scan_roots;
     next.min_orphan_age_hours = body.min_orphan_age_hours;
     next.orphan_health_threshold_gb = body.orphan_health_threshold_gb;
@@ -338,6 +340,11 @@ async fn update_orphan_config(
             cross_seed_api_key: None,
         })
         .await?;
+    state
+        .runtime
+        .acquisition
+        .on_orphan_config_changed(roots_changed, threshold_changed)
+        .await;
     state
         .record_audit(
             Some(principal.user_id),

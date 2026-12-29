@@ -590,10 +590,11 @@ impl AcquisitionService {
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
         let val = fatal_tracker_error_since.map(|dt| dt.fixed_offset());
+        let require_imported_seeding = val.is_some();
         self.db
             .write_tx_retry(|tx| {
                 Box::pin(async move {
-                    tracked_downloads::Entity::update_many()
+                    let mut query = tracked_downloads::Entity::update_many()
                         .col_expr(
                             tracked_downloads::Column::FatalTrackerErrorSince,
                             sea_orm::sea_query::Expr::value(val),
@@ -602,9 +603,14 @@ impl AcquisitionService {
                             tracked_downloads::Column::UpdatedAt,
                             sea_orm::sea_query::Expr::value(now),
                         )
-                        .filter(tracked_downloads::Column::Id.eq(td_id))
-                        .exec(tx)
-                        .await?;
+                        .filter(tracked_downloads::Column::Id.eq(td_id));
+                    if require_imported_seeding {
+                        query = query.filter(
+                            tracked_downloads::Column::State
+                                .eq(DownloadState::ImportedSeeding.as_str()),
+                        );
+                    }
+                    query.exec(tx).await?;
                     Ok::<_, CoreError>(())
                 })
             })

@@ -324,6 +324,14 @@ async fn update_automation(
         .settings
         .update_automation_with_secrets(body.into_input_with_existing(&existing))
         .await?;
+    let roots_changed = updated.settings.orphan_scan_roots != existing.orphan_scan_roots;
+    let threshold_changed =
+        updated.settings.orphan_health_threshold_gb != existing.orphan_health_threshold_gb;
+    state
+        .runtime
+        .acquisition
+        .on_orphan_config_changed(roots_changed, threshold_changed)
+        .await;
     state
         .record_audit(
             Some(principal.user_id),
@@ -336,6 +344,9 @@ async fn update_automation(
                 "cross_seed_api_key_updated": cross_seed_key_updated,
                 "auto_search_on_add": updated.settings.auto_search_on_add,
                 "auto_blocklist_on_failure": updated.settings.auto_blocklist_on_failure,
+                "reap_dead_tracker_seeds": updated.settings.reap_dead_tracker_seeds,
+                "dead_tracker_grace_mins": updated.settings.dead_tracker_grace_mins,
+                "orphan_scan_roots": updated.settings.orphan_scan_roots,
             }),
         )
         .await;

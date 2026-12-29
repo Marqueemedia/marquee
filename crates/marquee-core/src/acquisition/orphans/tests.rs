@@ -37,7 +37,11 @@ async fn setup_orphan_runtime(db_name: &str) -> (TempDir, AppRuntime) {
 
 fn backdate_mtime(p: &Path, hours_ago: u64) {
     let target = SystemTime::now() - StdDuration::from_secs(hours_ago * 3600);
-    let f = std::fs::File::options().write(true).open(p).unwrap();
+    let f = if p.is_dir() {
+        std::fs::File::open(p).unwrap()
+    } else {
+        std::fs::File::options().write(true).open(p).unwrap()
+    };
     f.set_modified(target).unwrap();
 }
 
@@ -331,4 +335,158 @@ async fn orphan_scan_reports_nlink_reclaimable_excludes_active_and_deletes_selec
     assert!(media_copy.exists(), "library hardlink target must survive");
     assert!(active_file.exists(), "active client file must survive");
     assert!(sym_target.exists(), "symlink target must survive");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn orphan_scan_protects_needs_manual_child_single_file_mkv_refuses_intra_root_symlink_and_dedups_hardlinks()
+{
+    use marquee_db::entities::tracked_downloads;
+
+    let (dir, rt) = setup_orphan_runtime("orphan_audit_regressions.db").await;
+    let dl_root = dir.path().join("downloads");
+    let movies_cat = dl_root.join("movies");
+    let protected_child = movies_cat.join("Rare.Film.2026.1080p-GRP");
+    let real_orphan_in_cat = movies_cat.join("Old.Unused.2020");
+    std::fs::create_dir_all(&protected_child).unwrap();
+    std::fs::create_dir_all(&real_orphan_in_cat).unwrap();
+    let protected_video = protected_child.join("rare.film.mkv");
+    std::fs::write(&protected_video, vec![b'p'; 1024]).unwrap();
+    backdate_mtime(&protected_video, 100);
+    let old_video = real_orphan_in_cat.join("old.mkv");
+    std::fs::write(&old_video, vec![b'x'; 2048]).unwrap();
+    backdate_mtime(&old_video, 100);
+    backdate_mtime(&real_orphan_in_cat, 100);
+
+    // Single-file `.mkv` whose release_title omits `.mkv`.
+    let single_file = dl_root.join("Single.File.Manual.2026.1080p-FLUX.mkv");
+    std::fs::write(&single_file, vec![b'm'; 3072]).unwrap();
+    backdate_mtime(&single_file, 100);
+
+    // Intra-root symlink pointing to a real directory inside `dl_root`.
+    let target_dir = dl_root.join("Keep.Target.2024");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let target_file = target_dir.join("keep.mkv");
+    std::fs::write(&target_file, vec![b'k'; 512]).unwrap();
+    backdate_mtime(&target_file, 100);
+    let intra_symlink = dl_root.join("Link.To.Target.2024");
+    std::os::unix::fs::symlink(&target_dir, &intra_symlink).unwrap();
+
+    // Intra-directory hardlink pair (`nlink == 2`, both links live inside the same orphan dir).
+    let intra_hl_dir = dl_root.join("Intra.Hardlink.Orphan.2023");
+    std::fs::create_dir_all(&intra_hl_dir).unwrap();
+    let hl_a = intra_hl_dir.join("a.mkv");
+    let hl_b = intra_hl_dir.join("b.mkv");
+    std::fs::write(&hl_a, vec![b'd'; 4096]).unwrap();
+    std::fs::hard_link(&hl_a, &hl_b).unwrap();
+    backdate_mtime(&hl_a, 100);
+    backdate_mtime(&intra_hl_dir, 100);
+
+    let now = Utc::now().fixed_offset();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    release_title: Set("Rare.Film.2026.1080p-GRP".to_string()),
+                    protocol: Set("usenet".to_string()),
+                    state: Set("needs_manual_import".to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                tracked_downloads::ActiveModel {
+                    release_title: Set("Single.File.Manual.2026.1080p-FLUX".to_string()),
+                    protocol: Set("usenet".to_string()),
+                    state: Set("needs_manual_import".to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, crate::error::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    rt.settings
+        .update_automation(AutomationSettings {
+            orphan_scan_roots: vec![dl_root.to_string_lossy().to_string()],
+            min_orphan_age_hours: 48,
+            orphan_health_threshold_gb: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let report = rt
+        .acquisition
+        .scan_orphan_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+
+    let names: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        !names.contains(&"movies"),
+        "category subfolder containing NeedsManualImport child must be descended, not rolled up: {names:?}"
+    );
+    assert!(
+        !names.contains(&"Rare.Film.2026.1080p-GRP"),
+        "protected child must be excluded: {names:?}"
+    );
+    assert!(
+        names.contains(&"Old.Unused.2020"),
+        "unrelated sibling inside descended category dir should still be flagged: {names:?}"
+    );
+    assert!(
+        !names.contains(&"Single.File.Manual.2026.1080p-FLUX.mkv"),
+        "single-file .mkv matching release_title stem must be excluded: {names:?}"
+    );
+    assert!(
+        !names.contains(&"Link.To.Target.2024"),
+        "intra-root symlink must never be flagged: {names:?}"
+    );
+
+    let intra = report
+        .entries
+        .iter()
+        .find(|e| e.name == "Intra.Hardlink.Orphan.2023")
+        .expect("intra-directory hardlink orphan flagged");
+    assert_eq!(
+        intra.size_bytes, 4096,
+        "intra-directory hardlink must not double-count size_bytes"
+    );
+    assert_eq!(
+        intra.reclaimable_bytes, 4096,
+        "all nlink copies live inside orphan dir so bytes ARE reclaimable"
+    );
+    assert!(!intra.is_hardlinked);
+    assert_eq!(intra.hardlinked_file_count, 0);
+
+    // Explicitly passing the intra-root symlink or category folder containing protected child to delete must fail closed!
+    let outcome = rt
+        .acquisition
+        .delete_selected_orphans(vec![
+            intra_symlink.to_string_lossy().to_string(),
+            movies_cat.to_string_lossy().to_string(),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        outcome.deleted_paths.is_empty(),
+        "expected both deletions refused, got {:?}",
+        outcome.deleted_paths
+    );
+    assert_eq!(outcome.failed.len(), 2);
+    assert!(
+        target_dir.exists() && target_file.exists(),
+        "intra-root symlink target must NOT be deleted"
+    );
+    assert!(
+        protected_child.exists() && protected_video.exists(),
+        "NeedsManualImport child inside category folder must NOT be deleted"
+    );
 }

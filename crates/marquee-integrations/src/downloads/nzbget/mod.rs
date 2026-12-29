@@ -322,6 +322,7 @@ fn parse_nzbget_history_entry(
         mapped_output_path: None,
         output_path_is_shared_root: false,
         fatal_tracker_error: None,
+        is_actively_uploading: false,
         error_message,
     };
     Some((h.nzb_id, item))
@@ -478,6 +479,7 @@ pub async fn fetch_queue(
             mapped_output_path: None,
             output_path_is_shared_root: false,
             fatal_tracker_error: None,
+            is_actively_uploading: false,
             error_message: None,
         });
     }
