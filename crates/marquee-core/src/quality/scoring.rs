@@ -103,7 +103,7 @@ impl QualityService {
         Self::score_releases_with_ruleset(profile, ruleset, bad_groups, candidates).await
     }
 
-    pub(crate) async fn active_seadex_bonuses(&self) -> (Option<i32>, Option<i32>) {
+    pub async fn active_seadex_bonuses(&self) -> (Option<i32>, Option<i32>) {
         let Some(ref store) = self.config_store else {
             return (None, None);
         };

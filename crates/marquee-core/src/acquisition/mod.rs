@@ -213,6 +213,7 @@ impl AcquisitionService {
     ) -> (bool, Option<SeaDexEntry>) {
         if item.media_type != MediaType::Anime.as_str()
             && item.media_type != MediaType::Movie.as_str()
+            && item.media_type != MediaType::Series.as_str()
         {
             return (false, None);
         }

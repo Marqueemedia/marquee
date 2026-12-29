@@ -226,6 +226,7 @@ pub fn evaluate_simple_rules_with_context(
         seadex_best_bonus,
         seadex_preferred_bonus,
         is_anime_content,
+        languages_explicit,
         &mut score,
         &mut matched,
         &mut rejections,

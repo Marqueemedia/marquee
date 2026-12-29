@@ -91,19 +91,35 @@ impl QualityService {
                     let final_name = pick_unique_clone_name(&base_name, &used_names);
 
                     let all_cfs = custom_formats::Entity::find().all(tx).await?;
-                    let mut cf_by_ext: HashMap<String, i64> = HashMap::new();
+                    let mut cf_by_ext: HashMap<String, custom_formats::Model> = HashMap::new();
                     let mut cf_names: HashSet<String> = HashSet::new();
                     for cf in all_cfs {
                         cf_names.insert(cf.name.to_ascii_lowercase());
-                        if let Some(ext) = cf.external_id {
-                            cf_by_ext.insert(ext, cf.id);
+                        if let Some(ext) = cf.external_id.clone() {
+                            cf_by_ext.insert(ext, cf);
                         }
                     }
 
                     let mut format_scores: BTreeMap<CustomFormatId, i32> = BTreeMap::new();
                     for spec in translated_cfs {
-                        let cf_id = if let Some(&existing_id) = cf_by_ext.get(&spec.external_id) {
-                            existing_id
+                        let cf_id = if let Some(existing_cf) = cf_by_ext.get(&spec.external_id) {
+                            let id = existing_cf.id;
+                            let cond_json = serde_json::to_string(&spec.conditions)
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            if existing_cf.source == "custom"
+                                && spec.external_id.starts_with("marquee-simple:")
+                                && (existing_cf.conditions_json != cond_json
+                                    || existing_cf.description.as_deref()
+                                        != Some(spec.description.as_str()))
+                            {
+                                let mut am: custom_formats::ActiveModel = existing_cf.clone().into();
+                                am.conditions_json = Set(cond_json.clone());
+                                am.description = Set(Some(spec.description.clone()));
+                                am.updated_at = Set(now);
+                                let updated = am.update(tx).await?;
+                                cf_by_ext.insert(spec.external_id, updated);
+                            }
+                            id
                         } else {
                             let cf_name = pick_unique_clone_name(&spec.name, &cf_names);
                             cf_names.insert(cf_name.to_ascii_lowercase());
@@ -122,8 +138,9 @@ impl QualityService {
                             }
                             .insert(tx)
                             .await?;
-                            cf_by_ext.insert(spec.external_id, inserted_cf.id);
-                            inserted_cf.id
+                            let id = inserted_cf.id;
+                            cf_by_ext.insert(spec.external_id, inserted_cf);
+                            id
                         };
                         format_scores.insert(CustomFormatId::new(cf_id), spec.score);
                     }
@@ -451,15 +468,23 @@ fn build_simple_translation_specs(
                 external_id: "marquee-simple:audio-ht-ddp-atmos".to_string(),
                 name: "Simple: DDP Atmos".to_string(),
                 description: "Lossy Atmos object audio".to_string(),
-                conditions: vec![cond("DDP Atmos", "audio_codec", r"DDP\s*Atmos|E-?AC-?3\s*Atmos", false)],
+                conditions: vec![
+                    cond("DDP Atmos", "audio_codec", r"DDP\s*Atmos|E-?AC-?3\s*Atmos|Atmos", false),
+                    cond("Not TrueHD Atmos", "audio_codec", r"TrueHD\s*Atmos", true),
+                ],
                 score: 150,
             });
             specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:audio-surround-51-71".to_string(),
-                name: "Simple: Surround 5.1 / 7.1".to_string(),
+                external_id: "marquee-simple:audio-ht-surround".to_string(),
+                name: "Simple: Surround 5.1 / 7.1 (HT)".to_string(),
                 description: "Channel-guarded surround sound (excludes stereo DDP 2.0)".to_string(),
                 conditions: vec![
-                    cond("Surround Channels", "audio_channels", r"5\.1|7\.1", false),
+                    cond(
+                        "Surround Channels",
+                        "audio_channels",
+                        r"5\.[01](?:\.[24])?|6\.[01]|7\.[01](?:\.[24])?|8\.0",
+                        false,
+                    ),
                     cond(
                         "Not Object/Lossless",
                         "audio_codec",
@@ -479,11 +504,16 @@ fn build_simple_translation_specs(
                 score: 180,
             });
             specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:audio-surround-51-71".to_string(),
-                name: "Simple: Surround 5.1 / 7.1".to_string(),
+                external_id: "marquee-simple:audio-stream-surround".to_string(),
+                name: "Simple: Surround 5.1 / 7.1 (Streaming)".to_string(),
                 description: "Channel-guarded surround sound (excludes stereo DDP 2.0)".to_string(),
                 conditions: vec![
-                    cond("Surround Channels", "audio_channels", r"5\.1|7\.1", false),
+                    cond(
+                        "Surround Channels",
+                        "audio_channels",
+                        r"5\.[01](?:\.[24])?|6\.[01]|7\.[01](?:\.[24])?|8\.0",
+                        false,
+                    ),
                     cond("Not Atmos", "audio_codec", r"Atmos", true),
                 ],
                 score: 140,
@@ -543,6 +573,17 @@ fn build_simple_translation_specs(
                         cond("HEVC", "video_codec", r"265|HEVC", false),
                     ],
                     score: -100,
+                });
+            } else {
+                specs.push(TranslatedCfSpec {
+                    external_id: "marquee-simple:smart-codec-anime-10bit-hevc".to_string(),
+                    name: "Simple: Smart Codec — Anime 10-bit HEVC".to_string(),
+                    description: "Prefers 10-bit HEVC anime encodes".to_string(),
+                    conditions: vec![
+                        cond("HEVC", "video_codec", r"265|HEVC", false),
+                        cond("10-bit", "release_title", r"\b(10-?bit|HI10P?)\b", false),
+                    ],
+                    score: 100,
                 });
             }
             specs.push(TranslatedCfSpec {
@@ -671,7 +712,7 @@ fn build_simple_translation_specs(
                 conditions: vec![cond(
                     "Non-Theatrical",
                     "edition",
-                    r"Extended|Director'?s?\s*Cut|Unrated|Special\s*Edition",
+                    r"Extended|Director'?s?\s*Cut|Unrated|Special\s*Edition|Ultimate|Remastered",
                     false,
                 )],
                 score: -100,
@@ -680,18 +721,37 @@ fn build_simple_translation_specs(
         _ => {}
     }
 
-    // 7. Anime presets (all 4 presets + `[RAW]` block).
+    // 7. Daily TV tie-break (prefers 1080p over 720p inside contiguous Fast HD group).
+    if cfg.archetype.trim().eq_ignore_ascii_case("tv_daily") {
+        specs.push(TranslatedCfSpec {
+            external_id: "marquee-simple:daily-1080p-tiebreak".to_string(),
+            name: "Simple: Daily TV Prefer 1080p".to_string(),
+            description: "Prefers 1080p over 720p within the contiguous Fast HD group".to_string(),
+            conditions: vec![cond("1080p", "resolution", r"1080p", false)],
+            score: 20,
+        });
+    }
+
+    // 8. Anime presets (all 4 presets + `[RAW]` block whitelisting Erai-raws / Tsundere-raws).
     if is_anime_archetype && cfg.block_junk {
         specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:anime-block-raw".to_string(),
             name: "Simple: Anime Block RAW / NOSUB".to_string(),
-            description: "Rejects unsubbed anime RAW releases".to_string(),
-            conditions: vec![cond(
-                "RAW / NOSUB",
-                "release_title",
-                r"(\[RAW\]|\bRAWS?\b|\bNOSUB\b)",
-                false,
-            )],
+            description: "Rejects unsubbed anime RAW releases while allowing Erai-raws and Tsundere-raws".to_string(),
+            conditions: vec![
+                cond(
+                    "RAW / NOSUB",
+                    "release_title",
+                    r"(\[RAW\]|\bRAWS?\b|\bNOSUB\b)",
+                    false,
+                ),
+                cond(
+                    "Not Whitelisted RAW Group",
+                    "release_group",
+                    r"^(?:Erai-raws|Tsundere-raws)$",
+                    true,
+                ),
+            ],
             score: -10_000,
         });
     }
@@ -707,10 +767,59 @@ fn build_simple_translation_specs(
                 name: "Simple: Anime Subbed Only (Block Dub-Only)".to_string(),
                 description: "Rejects single-language dub-only anime releases".to_string(),
                 conditions: vec![
-                    cond("Dub Token", "release_title", r"(\[DUB\]|\bDUBBED\b|\bENGLISH[\s._-]DUB\b)", false),
+                    cond(
+                        "Dub Token",
+                        "release_title",
+                        r"(\[DUB\]|\bDUBBED\b|\bENGLISH[\s._-]DUB\b|\bENG[\s._-]DUB\b)",
+                        false,
+                    ),
                     cond("Not Dual Audio", "release_title", r"\bDual[\s._-]?Audio\b|\bMULTI\b", true),
+                    cond("Not Japanese Audio", "language", "Japanese", true),
                 ],
                 score: -10_000,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-10bit-std".to_string(),
+                name: "Simple: Anime 10-bit".to_string(),
+                description: "Prefers 10-bit anime encodes".to_string(),
+                conditions: vec![cond("10-bit", "release_title", r"\b(10-?bit|HI10P?)\b", false)],
+                score: 100,
+            });
+        }
+        Some("dub_only") => {
+            let require_ext = format!("marquee-simple:lang-require-{lang_slug}");
+            if !specs.iter().any(|s| s.external_id == require_ext) {
+                specs.push(TranslatedCfSpec {
+                    external_id: require_ext,
+                    name: format!("Simple: Require {}", cfg.primary_language),
+                    description: "Requires household primary language or Dual Audio".to_string(),
+                    conditions: vec![cond(
+                        "Missing Primary Language",
+                        "language",
+                        &cfg.primary_language,
+                        true,
+                    )],
+                    score: -10_000,
+                });
+            }
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-dual-audio".to_string(),
+                name: "Simple: Anime Dual Audio".to_string(),
+                description: "Strongly prefers Dual Audio anime releases".to_string(),
+                conditions: vec![cond(
+                    "Dual Audio",
+                    "release_title",
+                    r"\bDual[\s._-]?Audio\b",
+                    false,
+                )],
+                score: 2000,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-10bit-std".to_string(),
+                name: "Simple: Anime 10-bit".to_string(),
+                description: "Prefers 10-bit anime encodes".to_string(),
+                conditions: vec![cond("10-bit", "release_title", r"\b(10-?bit|HI10P?)\b", false)],
+                score: 100,
             });
         }
         Some("dual_audio") => {
@@ -726,14 +835,47 @@ fn build_simple_translation_specs(
                 )],
                 score: 2000,
             });
-        }
-        Some("archival_bd") => {
             specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:anime-10bit".to_string(),
+                external_id: "marquee-simple:anime-uncensored-std".to_string(),
+                name: "Simple: Anime Uncensored".to_string(),
+                description: "Prefers uncensored anime editions".to_string(),
+                conditions: vec![cond("Uncensored", "release_title", r"\bUNCENSORED\b", false)],
+                score: 150,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-10bit-std".to_string(),
                 name: "Simple: Anime 10-bit".to_string(),
                 description: "Prefers 10-bit anime encodes".to_string(),
                 conditions: vec![cond("10-bit", "release_title", r"\b(10-?bit|HI10P?)\b", false)],
                 score: 100,
+            });
+        }
+        Some("archival_bd") => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-10bit-bd".to_string(),
+                name: "Simple: Anime 10-bit (Archival)".to_string(),
+                description: "Prefers 10-bit archival Blu-ray encodes".to_string(),
+                conditions: vec![cond("10-bit", "release_title", r"\b(10-?bit|HI10P?)\b", false)],
+                score: 250,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-uncensored-bd".to_string(),
+                name: "Simple: Anime Uncensored (Archival)".to_string(),
+                description: "Prefers uncensored Blu-ray editions".to_string(),
+                conditions: vec![cond("Uncensored", "release_title", r"\bUNCENSORED\b", false)],
+                score: 200,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-dual-audio-bd".to_string(),
+                name: "Simple: Anime Dual Audio (Archival)".to_string(),
+                description: "Bonus for Dual Audio archival Blu-ray releases".to_string(),
+                conditions: vec![cond(
+                    "Dual Audio",
+                    "release_title",
+                    r"\bDual[\s._-]?Audio\b",
+                    false,
+                )],
+                score: 200,
             });
             specs.push(TranslatedCfSpec {
                 external_id: "marquee-simple:anime-flac".to_string(),
@@ -741,13 +883,6 @@ fn build_simple_translation_specs(
                 description: "Prefers lossless FLAC audio on archival Blu-ray releases".to_string(),
                 conditions: vec![cond("FLAC", "audio_codec", r"FLAC", false)],
                 score: 150,
-            });
-            specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:anime-uncensored".to_string(),
-                name: "Simple: Anime Uncensored".to_string(),
-                description: "Prefers uncensored Blu-ray editions".to_string(),
-                conditions: vec![cond("Uncensored", "release_title", r"\bUNCENSORED\b", false)],
-                score: 100,
             });
         }
         _ => {}
@@ -761,7 +896,7 @@ fn build_simple_translation_specs(
             conditions: vec![cond(
                 "Junk Tokens",
                 "release_title",
-                r"\b(?:KORSUB|HARDSUB|HARDSUBS|HSBS|H-SBS|HALF-SBS|HALF-OU|3D-SBS|3D-OU|BR-?DISK|BDMV|BD-?25|BD-?50|BD66|BD100|DVD-?R|DVD5|DVD9|BD-ISO)\b",
+                r"\b(?:KORSUB|HARDSUB|HARDSUBS|HSBS|H-SBS|HALF-SBS|HALF-OU|3D-SBS|3D-OU|3D|HOU|HC|BR-?DISK|BRDISK|BDMV|BD-?25|BD-?50|BD66|BD100|DVD-?R|DVD5|DVD9|BD-ISO|DVD-?ISO|SAMPLE)\b",
                 false,
             )],
             score: -10_000,
@@ -883,5 +1018,20 @@ mod tests {
         let id_a = &specs_a.iter().find(|s| s.external_id.starts_with("marquee-simple:community-bad-groups:")).unwrap().external_id;
         let id_b = &specs_b.iter().find(|s| s.external_id.starts_with("marquee-simple:community-bad-groups:")).unwrap().external_id;
         assert_ne!(id_a, id_b);
+
+        // Dub Only clone includes require-language, Dual Audio (+2000), and 10-bit (+100).
+        let dub_cfg = SimpleProfileConfig::for_anime_preset("dub_only").unwrap();
+        let dub_specs = build_simple_translation_specs(&profile, &dub_cfg, &[]);
+        assert!(dub_specs.iter().any(|s| s.external_id.starts_with("marquee-simple:lang-require-") && s.score == -10_000));
+        assert!(dub_specs.iter().any(|s| s.external_id == "marquee-simple:anime-dual-audio" && s.score == 2000));
+        assert!(dub_specs.iter().any(|s| s.external_id == "marquee-simple:anime-10bit-std" && s.score == 100));
+
+        // Subbed Fast RAW block whitelists Erai-raws / Tsundere-raws and dub-only block exempts Japanese.
+        let sub_cfg = SimpleProfileConfig::for_anime_preset("subbed_fast").unwrap();
+        let sub_specs = build_simple_translation_specs(&profile, &sub_cfg, &[]);
+        let raw_cf = sub_specs.iter().find(|s| s.external_id == "marquee-simple:anime-block-raw").unwrap();
+        assert!(raw_cf.conditions.iter().any(|c| c.condition_type == "release_group" && c.negate && c.pattern.contains("Erai-raws")));
+        let dub_block_cf = sub_specs.iter().find(|s| s.external_id == "marquee-simple:anime-block-dub-only").unwrap();
+        assert!(dub_block_cf.conditions.iter().any(|c| c.condition_type == "language" && c.negate && c.pattern == "Japanese"));
     }
 }

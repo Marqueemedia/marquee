@@ -13,8 +13,8 @@ use marquee_domain::quality::{
 
 use super::DEFAULT_SEADEX_MIN_BONUS_DELTA;
 use super::scoring::{
-    compute_series_target_cutoff_met, episode_has_aired, file_meets_cutoff, hdr_rank,
-    resolution_rank,
+    compute_series_target_cutoff_met, episode_has_aired, evaluate_file_simple, file_meets_cutoff,
+    hdr_rank, resolution_rank,
 };
 use crate::entities::media_files;
 
@@ -404,4 +404,69 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
         100,
         "probed eng+jpn (+150 Dual/Multi) must outscore eng-only dub (+50) by +100 under original_with_subs"
     );
+}
+
+#[test]
+fn empty_audio_languages_json_stays_unexplicit_and_anime_movie_keeps_seadex_cutoff() {
+    let mut empty_json_file = make_file("Oldboy.2003.1080p.BluRay.x264-GRP.mkv", "Bluray-1080p", None);
+    empty_json_file.audio_languages = Some("[]".to_string());
+    let req_cfg = SimpleProfileConfig {
+        enabled: true,
+        foreign_audio_policy: "original_with_subs".to_string(),
+        ..SimpleProfileConfig::default()
+    };
+    let (empty_score, empty_ok) =
+        evaluate_file_simple(&empty_json_file, Some("ko"), &req_cfg, &[], false);
+    let mut none_file = empty_json_file.clone();
+    none_file.audio_languages = None;
+    let (none_score, none_ok) =
+        evaluate_file_simple(&none_file, Some("ko"), &req_cfg, &[], false);
+    assert_eq!(empty_ok, none_ok);
+    assert_eq!(empty_score, none_score);
+
+    // Mapped Anime Movie under standard Movie profile (prefer_seadex = false) keeps SeaDex delta.
+    let movie_prof = QualityProfile {
+        id: QualityProfileId::new(9),
+        name: "Movies — 1080p".to_string(),
+        media_type: "movie".to_string(),
+        language: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "Bluray-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities: default_all_tiers(true),
+        format_scores: BTreeMap::new(),
+        source: "simple".to_string(),
+        external_id: None,
+        simple_config: Some(SimpleProfileConfig {
+            enabled: true,
+            archetype: "movie".to_string(),
+            prefer_seadex: false,
+            ..SimpleProfileConfig::default()
+        }),
+    };
+    let seadex_cfg = movie_prof.simple_config.as_ref().unwrap();
+    assert!(seadex_cfg.allows_seadex_for_content(true));
+    assert!(!seadex_cfg.allows_seadex_for_content(false));
+    let mut anime_movie_file = make_file(
+        "Spirited.Away.2001.1080p.BluRay.HEVC.10bit-GRP.mkv",
+        "Bluray-1080p",
+        None,
+    );
+    let (computed, accepted) =
+        evaluate_file_simple(&anime_movie_file, Some("ja"), seadex_cfg, &[], true);
+    assert!(accepted);
+    anime_movie_file.custom_format_score = Some(computed + 3000);
+    assert!(file_meets_cutoff(
+        &anime_movie_file,
+        1,
+        Some(125),
+        Some("ja"),
+        Some(&movie_prof),
+        None,
+        &[],
+        DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        true,
+    ));
 }

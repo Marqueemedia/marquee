@@ -115,8 +115,9 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         .filter(|c| c.enabled && c.foreign_audio_policy.eq_ignore_ascii_case("require_primary"))
         .map(|c| c.primary_language.as_str())
         .unwrap_or(p.language.as_str());
-    let effective_cutoff_score = marquee_core::quality::profile_view_to_domain(p)
-        .effective_cutoff_format_score_with_seadex(false);
+    let domain_prof = marquee_core::quality::profile_view_to_domain(p);
+    let effective_cutoff_score = domain_prof.effective_cutoff_format_score_with_seadex(false);
+    let effective_min_upgrade = domain_prof.effective_min_upgrade_increment();
 
     json!({
         "id": p.id.as_i64(),
@@ -126,7 +127,7 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         "items": items,
         "minFormatScore": p.min_format_score,
         "cutoffFormatScore": effective_cutoff_score,
-        "minUpgradeFormatScore": p.min_upgrade_increment,
+        "minUpgradeFormatScore": effective_min_upgrade,
         "formatItems": format_items,
         "language": arr_language_json(effective_language),
     })
@@ -719,5 +720,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn profile_to_arr_json_emits_effective_min_upgrade_increment_for_major_improvements() {
+        let p = QualityProfileView {
+            id: QualityProfileId::new(10),
+            name: "Movies — 1080p".to_string(),
+            media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: marquee_domain::quality::default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
+                enabled: true,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                ..Default::default()
+            }),
+            source: "simple".to_string(),
+            external_id: None,
+            external_slug: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let arr = profile_to_arr_json(&p, &[]);
+        assert_eq!(arr["minUpgradeFormatScore"], json!(100));
     }
 }

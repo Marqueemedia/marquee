@@ -307,6 +307,20 @@ impl<'de> Deserialize<'de> for SimpleProfileConfig {
     }
 }
 
+impl SimpleProfileConfig {
+    /// Returns whether SeaDex bonuses apply to the given content type.
+    ///
+    /// Standard Movie Simple profiles (`anime_preset = None`) automatically apply SeaDex on
+    /// mapped Anime Movies; Anime preset profiles strictly honor `self.prefer_seadex`.
+    pub fn allows_seadex_for_content(&self, is_anime_content: bool) -> bool {
+        let has_preset = self
+            .anime_preset
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        self.prefer_seadex || (is_anime_content && !has_preset)
+    }
+}
+
 /// Return a target-adjusted `QualityProfile` when the version target pins a specific
 /// `preferred_language` (e.g. `"French"`).
 pub fn effective_profile_for_target_language<'a>(

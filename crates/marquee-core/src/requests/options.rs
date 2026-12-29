@@ -136,6 +136,7 @@ impl RequestService {
                 .collect();
             let mut set: HashSet<i64> = marquee_db::entities::libraries::Entity::find()
                 .filter(marquee_db::entities::libraries::Column::MediaType.eq("series"))
+                .filter(marquee_db::entities::libraries::Column::Enabled.eq(true))
                 .all(conn)
                 .await?
                 .into_iter()

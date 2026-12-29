@@ -91,6 +91,30 @@ pub fn file_source_name(file: &media_files::Model) -> &str {
         .unwrap_or(&file.relative_path)
 }
 
+/// Parses persisted `media_files.audio_languages` (JSON array or comma-separated CSV) and returns
+/// only non-empty, trimmed explicit language entries. Empty JSON arrays (`"[]"`), blank tokens,
+/// and malformed JSON return an empty vec so parser fallback defaults never leak as explicit.
+pub fn extract_explicit_audio_languages(raw: Option<&str>) -> Vec<String> {
+    let Some(langs_raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if langs_raw.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(langs_raw)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        langs_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 /// Parses `file_source_name(file)` and overlays persisted probed/edited `media_files` columns
 /// so offline rollup scoring respects `ffprobe` streams and manual file edits.
 pub fn parse_file_with_metadata(file: &media_files::Model) -> ParsedRelease {
@@ -134,28 +158,12 @@ pub fn parse_file_with_metadata(file: &media_files::Model) -> ParsedRelease {
     if let Some(v) = file.edition.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         parsed.edition = Some(v.to_string());
     }
-    if let Some(langs_raw) = file
-        .audio_languages
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let parsed_langs: Vec<String> = if langs_raw.starts_with('[') {
-            serde_json::from_str::<Vec<String>>(langs_raw).unwrap_or_default()
-        } else {
-            langs_raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        if !parsed_langs.is_empty() {
-            parsed.languages = marquee_domain::quality::merge_probed_audio_languages(
-                &parsed.languages,
-                &parsed_langs,
-            );
-        }
+    let parsed_langs = extract_explicit_audio_languages(file.audio_languages.as_deref());
+    if !parsed_langs.is_empty() {
+        parsed.languages = marquee_domain::quality::merge_probed_audio_languages(
+            &parsed.languages,
+            &parsed_langs,
+        );
     }
     parsed
 }
@@ -169,10 +177,7 @@ pub(super) fn evaluate_file_simple(
 ) -> (i32, bool) {
     let source_name = file_source_name(file);
     let parsed = parse_file_with_metadata(file);
-    let languages_explicit = file
-        .audio_languages
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
+    let languages_explicit = !extract_explicit_audio_languages(file.audio_languages.as_deref()).is_empty();
     let anime = is_anime_content
         || matches!(
             simple_cfg.archetype.trim().to_ascii_lowercase().as_str(),
@@ -197,6 +202,7 @@ pub(super) fn evaluate_file_simple(
     (score, rejections.is_empty())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_file_cf_score(
     file: &media_files::Model,
     covered_ep_count: usize,
@@ -205,9 +211,11 @@ pub(super) fn compute_file_cf_score(
     profile: &QualityProfile,
     ruleset: &CompiledRuleset,
     community_bad_groups: &[String],
+    is_anime_content: bool,
 ) -> i32 {
     let source_name = file_source_name(file);
     let parsed = parse_file_with_metadata(file);
+    let languages_explicit = !extract_explicit_audio_languages(file.audio_languages.as_deref()).is_empty();
     let stored_flags: Vec<String> = file
         .indexer_flags_json
         .as_deref()
@@ -226,6 +234,8 @@ pub(super) fn compute_file_cf_score(
         indexer_flags: &stored_flags,
         community_bad_groups,
         skip_unscored_cfs: true,
+        is_anime_content,
+        languages_explicit,
         ..Default::default()
     };
     score_parsed_release_with_context(source_name, &parsed, profile, ruleset, &ctx)
@@ -295,7 +305,7 @@ pub(super) fn file_meets_cutoff(
         if !accepted {
             return false;
         }
-        let file_score = if simple_cfg.prefer_seadex
+        let file_score = if simple_cfg.allows_seadex_for_content(is_anime_content)
             && seadex_min_bonus_delta > 0
             && let Some(prev) = file.custom_format_score
             && prev >= computed_score.saturating_add(seadex_min_bonus_delta)
@@ -324,6 +334,7 @@ pub(super) fn file_meets_cutoff(
                     profile,
                     rs,
                     community_bad_groups,
+                    is_anime_content,
                 )
             })
             .unwrap_or(0),

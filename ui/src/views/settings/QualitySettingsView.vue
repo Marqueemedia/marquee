@@ -232,7 +232,7 @@ async function handleSeedAnime(): Promise<void> {
     const created = await seedAnimeQualityProfiles();
     showNotice(
       created.length > 0
-        ? `Added ${created.length} recommended Anime profile${created.length === 1 ? '' : 's'}.`
+        ? `Enabled recommended Anime profiles (${created.length} available).`
         : 'Recommended Anime profiles are already installed.',
     );
     await loadAll();

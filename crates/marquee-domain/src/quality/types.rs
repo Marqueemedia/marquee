@@ -382,7 +382,14 @@ impl QualityProfile {
                 let eff_cutoff = effective_cutoff_quality_name(&self.qualities, &self.cutoff_quality)
                     .unwrap_or(&self.cutoff_quality);
                 let cutoff_low = eff_cutoff.to_ascii_lowercase();
-                if cutoff_low.contains("webdl") || cutoff_low.contains("webrip") || cutoff_low.contains("web ") {
+                if !simple_cfg
+                    .archetype
+                    .trim()
+                    .eq_ignore_ascii_case("tv_daily")
+                    && (cutoff_low.contains("webdl")
+                        || cutoff_low.contains("webrip")
+                        || cutoff_low.contains("web "))
+                {
                     base += 100;
                 }
                 if cutoff_low.contains("2160p")
@@ -397,6 +404,13 @@ impl QualityProfile {
                     "streaming_surround" => base += 140,
                     "home_theater_lossless" => base += 150,
                     _ => {}
+                }
+                let ed = simple_cfg.edition_preference.trim();
+                if !ed.is_empty() && !ed.eq_ignore_ascii_case("any") {
+                    base += 150;
+                }
+                if !simple_cfg.prefer_groups.is_empty() {
+                    base += 300;
                 }
             }
 

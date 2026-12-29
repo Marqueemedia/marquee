@@ -112,22 +112,37 @@ async function importSelected(): Promise<void> {
       media_type: props.mediaType,
       selected_urls: selectedUrls.value,
     });
+    let syncWarning = '';
     if (keepSynced.value) {
-      await createSyncSource({
-        name: `${kind.value === 'trash' ? 'TRaSH Guides' : 'Profilarr / Dictionarry'} (${mediaLabel.value})`,
-        kind: kind.value,
-        repo_url: repoUrl.value.trim(),
-        branch: effectiveBranch,
-        media_type: props.mediaType,
-        enabled: true,
-        selected_profiles: selectedUrls.value,
-      }).catch(() => {});
+      try {
+        await createSyncSource({
+          name: `${kind.value === 'trash' ? 'TRaSH Guides' : 'Profilarr / Dictionarry'} (${mediaLabel.value})`,
+          kind: kind.value,
+          repo_url: repoUrl.value.trim(),
+          branch: effectiveBranch,
+          media_type: props.mediaType,
+          enabled: true,
+          selected_profiles: selectedUrls.value,
+        });
+      } catch (syncErr) {
+        syncWarning =
+          syncErr instanceof ApiClientError
+            ? syncErr.message
+            : 'Auto-sync source could not be created.';
+      }
     }
-    emit(
-      'notify',
-      `Imported ${res.profiles_synced} ${mediaLabel.value} profile(s) and ${res.formats_synced} custom format(s) from ${res.kind}.`,
-    );
     emit('imported');
+    if (syncWarning) {
+      emit(
+        'error',
+        `Imported ${res.profiles_synced} ${mediaLabel.value} profile(s), but auto-sync setup failed: ${syncWarning}`,
+      );
+    } else {
+      emit(
+        'notify',
+        `Imported ${res.profiles_synced} ${mediaLabel.value} profile(s) and ${res.formats_synced} custom format(s) from ${res.kind}.`,
+      );
+    }
     emit('close');
   } catch (err) {
     modalError.value =

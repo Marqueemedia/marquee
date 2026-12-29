@@ -227,6 +227,7 @@ fn indexer_flag_points_do_not_cause_infinite_upgrade_loop_against_on_disk_file()
         None,
         None,
         None,
+        false,
         &profile,
         &ruleset,
     );

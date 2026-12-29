@@ -143,6 +143,27 @@ impl ScannerService {
             .await
             .unwrap_or_else(|_| "Default".to_string());
 
+        let target_scan_profile_id = if ctx.scan_profile_mode
+            == marquee_domain::ScanProfileMode::LibraryDefault
+            && ctx.media_type == MediaType::Series
+            && ctx.library.default_daily_quality_profile_id.is_some()
+        {
+            let series_type = marquee_db::entities::series_details::Entity::find_by_id(
+                media_item_id.as_i64(),
+            )
+            .one(self.db.read().conn())
+            .await
+            .ok()
+            .flatten()
+            .map(|sd| sd.series_type);
+            crate::libraries::resolve_library_default_profile_id(
+                &ctx.library,
+                series_type.as_deref(),
+            )
+        } else {
+            ctx.resolved_scan_profile_id
+        };
+
         let create_res = self
             .targets
             .create_target(CreateVersionTargetInput {
@@ -151,7 +172,7 @@ impl ScannerService {
                 root_folder_id: candidate.root_folder_id,
                 label: target_label,
                 folder_path: candidate.folder_rel.clone(),
-                quality_profile_id: ctx.resolved_scan_profile_id,
+                quality_profile_id: target_scan_profile_id,
                 monitored: ctx.library.monitor_on_scan,
                 monitor_preset: ctx.default_monitor_preset,
                 monitor_new_items: marquee_domain::MonitorNewItems::All,

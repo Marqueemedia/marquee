@@ -547,3 +547,45 @@ async fn bootstrap_defaults_idempotent_on_postgres_when_configured() {
         .unwrap();
     assert_eq!(sched_count, expected_scheduled);
 }
+
+#[tokio::test]
+async fn repair_simple_profile_stage_groups_skips_corrupted_json_without_clobbering_daily_fast_hd() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("corrupt_simple_cfg.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = connect_migrate_and_bootstrap(&url).await.unwrap();
+
+    let daily_id: i64 = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let daily = quality_profiles::Entity::find()
+                    .filter(quality_profiles::Column::Name.eq("TV — Daily & Broadcast"))
+                    .one(tx)
+                    .await?
+                    .expect("seeded TV — Daily & Broadcast");
+                let mut am: quality_profiles::ActiveModel = daily.clone().into();
+                am.simple_config_json = Set(Some("{corrupted-json".to_string()));
+                am.update(tx).await?;
+                Ok::<_, sea_orm::DbErr>(daily.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    bootstrap_defaults(&pools).await.unwrap();
+
+    let items = quality_profile_items::Entity::find()
+        .filter(quality_profile_items::Column::QualityProfileId.eq(daily_id))
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    let web_1080 = items
+        .iter()
+        .find(|i| i.quality_name == "WEBDL-1080p")
+        .expect("WEBDL-1080p item");
+    assert_eq!(
+        web_1080.group_name.as_deref(),
+        Some("Fast HD"),
+        "corrupted simple_config_json must skip repair instead of clobbering Fast HD group"
+    );
+}

@@ -122,6 +122,51 @@ fn is_single_language_dub_only(raw_title: &str, parsed: &ParsedRelease) -> bool 
         || upper.contains("ENG DUB")
 }
 
+fn strip_subtitle_language_tags(raw_title: &str) -> String {
+    let tokens: Vec<&str> = raw_title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let up = tokens[i].to_ascii_uppercase();
+        if matches!(up.as_str(), "SUB" | "SUBS" | "SUBBED" | "MULTISUB" | "MULTISUBS" | "ENGSUB" | "ENGSUBS") {
+            // Drop preceding standalone language label like `ENG` / `ENGLISH` / `ES` / `FR`.
+            if let Some(prev) = kept.last() {
+                let prev_up = prev.to_ascii_uppercase();
+                if matches!(
+                    prev_up.as_str(),
+                    "ENG" | "ENGLISH" | "JPN" | "JAP" | "JAPANESE" | "SPA" | "SPANISH" | "FRE" | "FR" | "FRENCH" | "GER" | "DE" | "GERMAN" | "ITA" | "ITALIAN" | "POR" | "PORTUGUESE" | "RUS" | "RUSSIAN" | "KOR" | "KOREAN" | "CHI" | "CHINESE" | "MULTI" | "SOFT" | "HARD"
+                ) {
+                    kept.pop();
+                }
+            }
+            i += 1;
+            continue;
+        }
+        kept.push(tokens[i]);
+        i += 1;
+    }
+    kept.join(" ")
+}
+
+fn title_mentions_explicit_language(cleaned_title: &str, canonical_lang: &str) -> bool {
+    let primary_low = canonical_lang.trim().to_ascii_lowercase();
+    let mut tokens = cleaned_title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty());
+    tokens.any(|tok| {
+        if tok.len() < 3 && !matches!(tok.to_ascii_uppercase().as_str(), "ES" | "FR" | "DE" | "IT" | "PT" | "RU" | "KO" | "ZH" | "JA" | "NL" | "PL") {
+            return false;
+        }
+        if let Some(norm) = normalize_language_code_or_name(tok) {
+            return norm.to_ascii_lowercase() == primary_low;
+        }
+        false
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_anime_and_seadex(
     raw_title: &str,
@@ -131,6 +176,7 @@ pub(super) fn evaluate_anime_and_seadex(
     seadex_best_bonus: i32,
     seadex_preferred_bonus: i32,
     is_anime_content: bool,
+    languages_explicit: bool,
     score: &mut i32,
     matched: &mut Vec<MatchedFormat>,
     rejections: &mut Vec<String>,
@@ -173,20 +219,34 @@ pub(super) fn evaluate_anime_and_seadex(
             "dub_only" => {
                 let primary = normalize_language_code_or_name(&cfg.primary_language)
                     .unwrap_or("English");
-                let has_primary = effective_dual_audio
+                let cleaned_for_audio = strip_subtitle_language_tags(raw_title);
+                let is_english_primary = primary.eq_ignore_ascii_case("English");
+                let has_multi_or_dual = effective_dual_audio
                     || parsed.languages.iter().any(|l| {
                         matches!(
                             l.trim().to_ascii_lowercase().as_str(),
                             "multi" | "dual" | "dual-audio" | "dual audio"
                         )
-                    })
-                    || parsed.languages.iter().any(|l| {
-                        language_token_matches(l, primary) && !raw_title.starts_with('[')
-                    })
-                    || (raw_title
+                    });
+                let explicit_parsed_match = parsed.languages.iter().any(|l| {
+                    language_token_matches(l, primary)
+                        && (languages_explicit || !is_english_primary || !raw_title.starts_with('['))
+                });
+                let explicit_title_lang = title_mentions_explicit_language(&cleaned_for_audio, primary);
+                let bare_dub_matches = is_english_primary
+                    && cleaned_for_audio
                         .to_ascii_uppercase()
                         .split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|t| matches!(t, "DUB" | "DUBBED" | "ENGLISH" | "ENG")));
+                        .any(|t| matches!(t, "DUB" | "DUBBED"))
+                    && !parsed.languages.iter().any(|l| {
+                        let low = l.trim().to_ascii_lowercase();
+                        !matches!(low.as_str(), "multi" | "dual" | "dual-audio" | "dual audio" | "japanese")
+                            && !language_token_matches(l, primary)
+                    });
+                let has_primary = has_multi_or_dual
+                    || (explicit_parsed_match && !(!languages_explicit && raw_title.to_ascii_uppercase().contains("SUB") && !explicit_title_lang && !bare_dub_matches))
+                    || explicit_title_lang
+                    || bare_dub_matches;
                 if !has_primary {
                     rejections.push(format!(
                         "Blocked: Waiting for {primary} Dub or Dual-Audio anime release"
@@ -279,8 +339,7 @@ pub(super) fn evaluate_anime_and_seadex(
 
     // Standard Movie Simple profiles automatically apply SeaDex on mapped Anime Movies when a
     // `seadex_match` is provided; Anime profiles strictly honor `cfg.prefer_seadex`.
-    let allow_seadex_boost = (cfg.prefer_seadex
-        || (is_anime_content && preset_opt.is_none()))
+    let allow_seadex_boost = cfg.allows_seadex_for_content(is_anime_content)
         && (!is_dual_audio_preset || effective_dual_audio);
     if allow_seadex_boost && let Some(sd) = seadex_match {
         if sd.is_best {
@@ -298,5 +357,89 @@ pub(super) fn evaluate_anime_and_seadex(
                 score: seadex_preferred_bonus,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_release_name;
+    use crate::quality::simple::evaluate_simple_rules_with_context;
+
+    #[test]
+    fn dub_only_rejects_eng_sub_and_wrong_household_language_while_accepting_bracketed_primary_dub() {
+        let en_dub = SimpleProfileConfig::for_anime_preset("dub_only").unwrap();
+        let eng_sub_title = "[SubsPlease] Frieren - 01 (1080p) [ENG SUB].mkv";
+        let (_, _, rej_sub) = evaluate_simple_rules_with_context(
+            eng_sub_title,
+            &parse_release_name(eng_sub_title),
+            &en_dub,
+            &[],
+            Some("ja"),
+            None,
+            3000,
+            1500,
+            true,
+            false,
+        );
+        assert!(
+            !rej_sub.is_empty(),
+            "dub_only must reject ENG SUB Japanese-only release"
+        );
+
+        let dual_title = "[Judas] Frieren - 01 [1080p Dual Audio].mkv";
+        let (_, _, rej_dual) = evaluate_simple_rules_with_context(
+            dual_title,
+            &parse_release_name(dual_title),
+            &en_dub,
+            &[],
+            Some("ja"),
+            None,
+            3000,
+            1500,
+            true,
+            false,
+        );
+        assert!(rej_dual.is_empty(), "dub_only must accept Dual Audio");
+
+        let mut es_dub = en_dub.clone();
+        es_dub.primary_language = "Spanish".to_string();
+        let en_only_dub = "Frieren S01E01 1080p English Dub-GRP.mkv";
+        let (_, _, rej_wrong_lang) = evaluate_simple_rules_with_context(
+            en_only_dub,
+            &parse_release_name(en_only_dub),
+            &es_dub,
+            &[],
+            Some("ja"),
+            None,
+            3000,
+            1500,
+            true,
+            false,
+        );
+        assert!(
+            !rej_wrong_lang.is_empty(),
+            "Spanish dub_only must reject English-only dub"
+        );
+
+        let mut fr_dub = en_dub;
+        fr_dub.primary_language = "French".to_string();
+        let bracketed_fr = "[TeamFR] Frieren - 01 [French] 1080p.mkv";
+        let (_, _, rej_fr) = evaluate_simple_rules_with_context(
+            bracketed_fr,
+            &parse_release_name(bracketed_fr),
+            &fr_dub,
+            &[],
+            Some("ja"),
+            None,
+            3000,
+            1500,
+            true,
+            false,
+        );
+        assert!(
+            rej_fr.is_empty(),
+            "French dub_only must accept bracketed French release, got {rej_fr:?}"
+        );
     }
 }

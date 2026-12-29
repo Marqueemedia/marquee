@@ -13,11 +13,12 @@ pub fn extract_languages(upper: &str) -> Vec<String> {
 }
 
 pub(in crate::parser) fn extract_languages_with_tokens(
-    _upper: &str,
+    upper: &str,
     tokens: &[TokenSpan<'_>],
     meta_start: usize,
     meta_end: usize,
 ) -> Vec<String> {
+    let bytes = upper.as_bytes();
     let mut langs: Vec<String> = Vec::new();
     let mut push_unique = |name: &str| {
         if !langs.iter().any(|l| l.eq_ignore_ascii_case(name)) {
@@ -32,8 +33,18 @@ pub(in crate::parser) fn extract_languages_with_tokens(
             break;
         }
         if tok.start < meta_start {
-            i += 1;
-            continue;
+            // Allow unambiguous standalone bracketed language tags like `[French]` or `(Spanish)`
+            // before the first tech token (e.g. fansub anime `[Group] Title - 01 [French] 1080p`),
+            // while skipping leading `[Group]` tags at index 0.
+            let is_standalone_bracket_tag = tok.start > 1
+                && matches!(
+                    (bytes.get(tok.start - 1), bytes.get(tok.start + tok.text.len())),
+                    (Some(b'['), Some(b']')) | (Some(b'('), Some(b')'))
+                );
+            if !is_standalone_bracket_tag {
+                i += 1;
+                continue;
+            }
         }
 
         // Check two-token language markers (`DUAL AUDIO`, `PT BR`, `ES LA`, `ES 419`, `ES MX`).

@@ -338,6 +338,12 @@ impl CatalogService {
                                         && let Some(daily_pid) = lib.default_daily_quality_profile_id
                                         && vt.quality_profile_id == lib.default_quality_profile_id
                                         && vt.quality_profile_id != Some(daily_pid)
+                                        && marquee_db::entities::quality_profiles::Entity::find_by_id(
+                                            daily_pid,
+                                        )
+                                        .one(tx)
+                                        .await?
+                                        .is_some()
                                     {
                                         let mut vt_am: version_targets::ActiveModel = vt.into();
                                         vt_am.quality_profile_id = Set(Some(daily_pid));

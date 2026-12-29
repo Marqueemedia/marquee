@@ -28,7 +28,9 @@ use crate::entities::{
 
 use self::profile_loader::load_bad_groups_in_tx;
 pub use self::profile_loader::load_domain_quality_profile_in_tx;
-pub use self::scoring::{file_source_name, parse_file_with_metadata};
+pub use self::scoring::{
+    extract_explicit_audio_languages, file_source_name, parse_file_with_metadata,
+};
 use self::scoring::{
     compute_file_cf_score, compute_series_target_cutoff_met, episode_has_aired,
     evaluate_file_simple, file_meets_cutoff, hdr_rank, resolution_rank,
@@ -64,11 +66,23 @@ async fn is_item_anime_content_in_tx(
     {
         return Ok(true);
     }
+    let preferred_tmdb = if media_type == "movie" {
+        "tmdb_movie"
+    } else {
+        "tmdb_tv"
+    };
+    let fallback_tmdb = if media_type == "movie" {
+        "tmdb_tv"
+    } else {
+        "tmdb_movie"
+    };
     let tmdb_id = ext_rows
         .iter()
-        .find(|r| {
-            r.provider.eq_ignore_ascii_case("tmdb_movie")
-                || r.provider.eq_ignore_ascii_case("tmdb_tv")
+        .find(|r| r.provider.eq_ignore_ascii_case(preferred_tmdb))
+        .or_else(|| {
+            ext_rows
+                .iter()
+                .find(|r| r.provider.eq_ignore_ascii_case(fallback_tmdb))
         })
         .and_then(|r| r.external_id.trim().parse::<i32>().ok())
         .filter(|&id| id > 0);
@@ -266,7 +280,7 @@ pub async fn recompute_target_rollups_with_policy(
                         &community_bad_groups,
                         is_anime_content,
                     );
-                    if simple_cfg.prefer_seadex
+                    if simple_cfg.allows_seadex_for_content(is_anime_content)
                         && seadex_min_bonus_delta > 0
                         && accepted
                         && let Some(prev) = file.custom_format_score
@@ -289,6 +303,7 @@ pub async fn recompute_target_rollups_with_policy(
                         prof,
                         rs,
                         &community_bad_groups,
+                        is_anime_content,
                     )
                 } else {
                     continue;

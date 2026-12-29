@@ -227,6 +227,7 @@ pub(super) fn evaluate_release_for_target(
             seadex_match.as_ref(),
             input.seadex_best_bonus,
             input.seadex_preferred_bonus,
+            is_anime_content,
             eff_prof.as_ref(),
             input.ruleset,
         );

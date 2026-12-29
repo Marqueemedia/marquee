@@ -33,6 +33,7 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     mediaType: 'movie' | 'series' | 'anime';
+    seriesType?: string | null;
     tmdbId: number;
     title: string;
     year?: number | null;
@@ -44,6 +45,7 @@ const props = withDefaults(
   }>(),
   {
     year: null,
+    seriesType: null,
     posterUrl: null,
     tvdbId: null,
     imdbId: null,
@@ -155,7 +157,12 @@ const canSubmit = computed(() => {
 });
 
 function pickDefaultProfile(opts: RequestOptionsResponse): string {
-  const firstOpen = opts.profiles.find((p) => !p.already_available && !p.already_requested);
+  const open = opts.profiles.filter((p) => !p.already_available && !p.already_requested);
+  if (props.seriesType?.toLowerCase() === 'daily') {
+    const dailyOpen = open.find((p) => p.is_daily_preset);
+    if (dailyOpen) return String(dailyOpen.quality_profile_id);
+  }
+  const firstOpen = open[0];
   return String((firstOpen ?? opts.profiles[0])?.quality_profile_id ?? '');
 }
 

@@ -13,7 +13,7 @@ mod tests;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use marquee_db::entities::{episodes, media_files};
-use marquee_db::rollups::parse_file_with_metadata;
+use marquee_db::rollups::{extract_explicit_audio_languages, parse_file_with_metadata};
 use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::{
     QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade_with_policy,
@@ -202,6 +202,7 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
     seadex_match: Option<&'a marquee_domain::quality::SeaDexMatch>,
     seadex_best_bonus: Option<i32>,
     seadex_preferred_bonus: Option<i32>,
+    is_mapped_anime: bool,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -220,7 +221,8 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
         quality_tier_override: None,
-        is_anime_content: seadex_match.is_some()
+        is_anime_content: is_mapped_anime
+            || seadex_match.is_some()
             || profile.media_type.eq_ignore_ascii_case("anime")
             || profile
                 .simple_config
@@ -297,10 +299,7 @@ fn score_media_file(
             .simple_config
             .as_ref()
             .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
-        languages_explicit: f
-            .audio_languages
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty()),
+        languages_explicit: !extract_explicit_audio_languages(f.audio_languages.as_deref()).is_empty(),
     };
     score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx)
 }

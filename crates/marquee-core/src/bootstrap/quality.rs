@@ -461,16 +461,24 @@ pub(super) async fn repair_simple_profile_stage_groups_tx(tx: &DatabaseTransacti
     }
 
     let profile_ids: Vec<i64> = simple_profiles.iter().map(|p| p.id).collect();
-    let profile_meta: HashMap<i64, (String, Option<SimpleProfileConfig>)> = simple_profiles
-        .into_iter()
-        .map(|p| {
-            let cfg = p
-                .simple_config_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<SimpleProfileConfig>(raw).ok());
-            (p.id, (p.media_type, cfg))
-        })
-        .collect();
+    let mut profile_meta: HashMap<i64, (String, Option<SimpleProfileConfig>)> = HashMap::new();
+    for p in simple_profiles {
+        let cfg = match p.simple_config_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => match serde_json::from_str::<SimpleProfileConfig>(raw) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    tracing::warn!(
+                        profile_id = p.id,
+                        error = %err,
+                        "skipping simple profile stage-group repair due to unreadable simple_config_json"
+                    );
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        profile_meta.insert(p.id, (p.media_type, cfg));
+    }
     let all_items = quality_profile_items::Entity::find()
         .filter(quality_profile_items::Column::QualityProfileId.is_in(profile_ids))
         .all(tx)

@@ -81,7 +81,9 @@ pub fn extract_file_metadata_with_context(
     let mut parsed = parse_release_name(parse_input);
 
     let mut video_bit_depth = parsed.bit_depth;
-    let mut audio_languages = parsed.languages.clone();
+    // Keep only explicitly probed audio languages here so unprobed filenames never persist
+    // parser-fallback `"English"` into `audio_languages_csv` or flip `languages_explicit = true`.
+    let mut audio_languages: Vec<String> = Vec::new();
     let mut subtitle_languages: Vec<String> = Vec::new();
     let mut media_info_json = None;
 
@@ -427,5 +429,46 @@ mod tests {
         assert_eq!(meta.video_codec.as_deref(), Some("SVQ3"));
         assert_eq!(meta.audio_codec.as_deref(), Some("COOK"));
         assert_eq!(meta.release_group, None);
+    }
+
+    #[test]
+    fn unprobed_untagged_foreign_file_does_not_persist_english_fallback_as_explicit() {
+        use std::collections::BTreeMap;
+        use marquee_domain::QualityProfileId;
+        use marquee_domain::quality::{SimpleProfileConfig, default_all_tiers};
+
+        let profile = QualityProfile {
+            id: QualityProfileId::new(3),
+            name: "Foreign Simple".to_string(),
+            media_type: "movie".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig {
+                enabled: true,
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Default::default()
+            }),
+        };
+        let rs = CompiledRuleset::default();
+        let meta = extract_file_metadata(
+            "Parasite.2019.1080p.BluRay.x264-GRP.mkv",
+            None,
+            8_000_000_000,
+            Some(132),
+            Some("ko"),
+            None,
+            Some(&profile),
+            Some(&rs),
+        );
+        assert!(meta.audio_languages.is_empty());
+        assert_eq!(meta.audio_languages_csv, None);
     }
 }

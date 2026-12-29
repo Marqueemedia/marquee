@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{library_default_tags, quality_profiles, tags};
 use marquee_domain::{MediaType, QualityProfileId};
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
@@ -195,6 +196,7 @@ pub(super) async fn ensure_quality_profile_exists(
         return Ok(());
     };
     let Some(profile) = quality_profiles::Entity::find_by_id(pid.as_i64())
+        .lock_shared_pg(tx)
         .one(tx)
         .await?
     else {

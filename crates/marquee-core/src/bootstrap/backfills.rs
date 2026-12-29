@@ -88,10 +88,20 @@ pub(super) async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) 
 
     let empty_ruleset = CompiledRuleset::default();
     for prof in simple_profiles {
-        let simple_cfg = prof
-            .simple_config_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<SimpleProfileConfig>(raw).ok());
+        let simple_cfg = match prof.simple_config_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => match serde_json::from_str::<SimpleProfileConfig>(raw) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    tracing::warn!(
+                        profile_id = prof.id,
+                        error = %err,
+                        "skipping simple profile group backfill due to unreadable simple_config_json"
+                    );
+                    continue;
+                }
+            },
+            _ => None,
+        };
         let include_remux = simple_cfg.as_ref().is_some_and(|c| c.include_remux);
         let items = quality_profile_items::Entity::find()
             .filter(quality_profile_items::Column::QualityProfileId.eq(prof.id))

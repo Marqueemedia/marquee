@@ -257,7 +257,9 @@ async fn simulate_profile(
         }
         None => None,
     };
-    let effective_cutoff_format_score = domain_profile.effective_cutoff_format_score();
+    let (seadex_best_bonus, _) = state.runtime.quality.active_seadex_bonuses().await;
+    let effective_cutoff_format_score = domain_profile
+        .effective_cutoff_format_score_with_seadex_bonus(true, seadex_best_bonus);
     let sim = state
         .runtime
         .quality
