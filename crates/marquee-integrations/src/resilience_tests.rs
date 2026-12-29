@@ -252,3 +252,110 @@ async fn circuit_breaker_isolates_distinct_provider_labels_on_shared_origin() {
         .expect("tvdb_relay circuit must stay isolated from tmdb_relay");
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn half_open_probe_handles_429_retry_gate_error_and_cancellation_without_lockout() {
+    let server = wiremock::MockServer::start().await;
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_c = hits.clone();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/probe-429"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                wiremock::ResponseTemplate::new(503)
+            } else if n == 1 {
+                wiremock::ResponseTemplate::new(429).insert_header("Retry-After", "0")
+            } else {
+                wiremock::ResponseTemplate::new(200)
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let resilience = HttpResilience::with_retry_delays(
+        Duration::from_millis(5),
+        Duration::from_millis(20),
+        2,
+    )
+    .with_circuit_breaker(1, Duration::from_millis(40));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{}/probe-429", server.uri());
+
+    // Attempt 1 hits 503 and opens the circuit.
+    let res = resilience
+        .send_with_retry("test429", || client.get(&url))
+        .await
+        .expect("first request returns 503");
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Wait for open_duration so the next call enters HalfOpen.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Gate error MUST NOT claim/leak the half-open probe lease.
+    let gate_err = resilience
+        .send_with_retry_gated("test429", || async { Err::<(), &str>("rpm limit") }, || client.get(&url))
+        .await
+        .expect_err("gate error expected");
+    assert!(matches!(gate_err, GatedRetryError::Gate("rpm limit")));
+
+    // Immediately afterward, the real probe gets 429 (Retry-After: 0) and succeeds on retry.
+    let ok_resp = resilience
+        .send_with_retry("test429", || client.get(&url))
+        .await
+        .expect("half-open probe retry after 429 must not self-deadlock");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Cancelled in-flight half-open probe releases its lease immediately.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/slow-probe"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/fast-probe"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let slow_origin = format!("cancel_test:{}", url::Url::parse(&server.uri()).unwrap().origin().ascii_serialization());
+    resilience.record_circuit_failure(&slow_origin).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_c.cancel();
+    });
+    let slow_url = format!("{}/slow-probe", server.uri());
+    let fast_url = format!("{}/fast-probe", server.uri());
+    let cancel_err = resilience
+        .send_with_retry_gated_cancellable(
+            "cancel_test",
+            || async { Ok::<(), std::convert::Infallible>(()) },
+            || client.get(&slow_url),
+            Some(&cancel),
+        )
+        .await
+        .expect_err("cancelled probe must error");
+    assert!(matches!(cancel_err, GatedRetryError::Http(_)));
+
+    // Immediate next request succeeds without waiting for the 30s probe lease.
+    let recovered = resilience
+        .send_with_retry("cancel_test", || client.get(&fast_url))
+        .await
+        .expect("released probe lease must allow immediate retry");
+    assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[test]
+fn with_retry_delays_normalizes_inverted_bounds() {
+    let r = HttpResilience::with_retry_delays(
+        Duration::from_millis(500),
+        Duration::from_millis(10),
+        2,
+    );
+    let d = r.backoff_delay(0);
+    assert_eq!(d, Duration::from_millis(500));
+}

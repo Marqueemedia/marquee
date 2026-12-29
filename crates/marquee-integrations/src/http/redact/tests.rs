@@ -214,3 +214,107 @@ fn redacts_invite_paths_in_paths_urls_and_free_text() {
     assert!(!scrubbed.contains("secretCode123"), "{scrubbed}");
     assert!(!scrubbed.contains("abc999"), "{scrubbed}");
 }
+
+#[test]
+fn handles_multibyte_unicode_paths_and_bounded_nested_url_recursion() {
+    // H1: byte index 3 inside multi-byte UTF-8 path segments must never panic.
+    for path_url in [
+        "https://example.com/\u{1f980}",
+        "https://example.com/\u{00e9}\u{00e9}",
+        "https://example.com/a\u{65e5}",
+    ] {
+        let out = redact_url_secrets(path_url);
+        assert!(out.starts_with("https://example.com/"), "{out}");
+    }
+
+    // H2: deeply nested URL payload must terminate quickly without stack overflow or O(D^2) blowup.
+    let nested = format!("{}x", "http://a?b=".repeat(2000));
+    let out = redact_url_secrets(&nested);
+    assert!(
+        out.contains("nested") && out.contains("redacted"),
+        "expected nested URL cap sentinel, got: {out}"
+    );
+    assert!(out.len() < 4096, "expected bounded output length, got {}", out.len());
+}
+
+#[test]
+fn redacts_webhook_offsets_mixed_nested_urls_and_adjacent_delimiters() {
+    // Offset & percent-encoded Discord / Slack webhooks
+    for url in [
+        "https://discord.com//api/webhooks/12345/SECRET_TOK",
+        "https://proxy.example/discord/api/webhooks/12345/SECRET_TOK",
+        "https://discord.com/api/%77ebhooks/12345/SECRET_TOK",
+        "https://hooks.slack.com//services/T00/B00/SLACK_SECRET",
+    ] {
+        let out = redact_url_secrets(url);
+        assert!(!out.contains("SECRET_TOK"), "{url} -> {out}");
+        assert!(!out.contains("SLACK_SECRET"), "{url} -> {out}");
+        assert!(out.contains("REDACTED"), "{url} -> {out}");
+    }
+
+    // Mixed-encoding nested URL query param
+    let mixed = "https://proxy.example/dl?next=https%3A%2F%2Fuser:PASS_MIX@tracker.example%2Fdl?a=1";
+    let out_mixed = redact_url_secrets(mixed);
+    assert!(!out_mixed.contains("PASS_MIX"), "{out_mixed}");
+
+    // Adjacent comma/semicolon-separated URLs
+    let adj_comma = redact_urls_in_text("https://a.test?x=1,https://user:PASS_C@b.test");
+    assert!(!adj_comma.contains("PASS_C"), "{adj_comma}");
+    let adj_semi = redact_urls_in_text("https://a.test?x=1;https://user:PASS_S@b.test");
+    assert!(!adj_semi.contains("PASS_S"), "{adj_semi}");
+}
+
+#[test]
+fn redacts_truncated_escaped_and_odd_quote_json_cookies_auth_and_invite_text() {
+    // Truncated JSON secret at EOF
+    let trunc = redact_secrets_in_text(r#"{"access_token":"eyJhbGciOiTRUNCATED_SECRET"#);
+    assert!(!trunc.contains("TRUNCATED_SECRET"), "{trunc}");
+    assert!(trunc.contains("REDACTED"), "{trunc}");
+
+    // Escaped JSON (e.g. Rust Debug error wrapping JSON), including escaped quotes/backslashes
+    let escaped = redact_secrets_in_text(r#"Error("{\"access_token\":\"ESC_TOK\",\"client_secret\":\"ESC_CS\"}")"#);
+    assert!(!escaped.contains("ESC_TOK"), "{escaped}");
+    assert!(!escaped.contains("ESC_CS"), "{escaped}");
+    let escaped_inner_q = redact_secrets_in_text(r#"Error("{\"password\":\"pw\\\"INNER_SECRET\",\"ok\":1}")"#);
+    assert!(!escaped_inner_q.contains("INNER_SECRET"), "{escaped_inner_q}");
+    let escaped_bs = redact_secrets_in_text(r#"Error("{\"password\":\"abc\\\\\"}")"#);
+    assert!(!escaped_bs.contains("abc"), "{escaped_bs}");
+
+    // Odd stray quote before JSON must not desync key matching
+    let odd_q = redact_secrets_in_text(r#"Failed parsing "foo: {"access_token":"ODD_SECRET","api_key":"ODD_KEY"}"#);
+    assert!(!odd_q.contains("ODD_SECRET"), "{odd_q}");
+    assert!(!odd_q.contains("ODD_KEY"), "{odd_q}");
+
+    // Comma-folded Set-Cookie with attributes (and Expires comma that is NOT a new cookie) + DQUOTE values
+    let set_cookie = redact_secrets_in_text(
+        "Set-Cookie: sid=S1_SECRET; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly, csrf=S2_SECRET; Path=/",
+    );
+    assert!(!set_cookie.contains("S1_SECRET"), "{set_cookie}");
+    assert!(!set_cookie.contains("S2_SECRET"), "{set_cookie}");
+    assert!(set_cookie.contains("sid=REDACTED"), "{set_cookie}");
+    assert!(set_cookie.contains("csrf=REDACTED"), "{set_cookie}");
+    let set_cookie_dq = redact_secrets_in_text(r#"Set-Cookie: sid="DQ_S1"; Path=/, csrf="DQ_S2""#);
+    assert!(!set_cookie_dq.contains("DQ_S1"), "{set_cookie_dq}");
+    assert!(!set_cookie_dq.contains("DQ_S2"), "{set_cookie_dq}");
+
+    // Authorization Digest, OAuth, escaped quoted MediaBrowser, and escaped-quote prefix MediaBrowser
+    let digest = redact_secrets_in_text(r#"Authorization: Digest username="u", response="DIG_SECRET""#);
+    assert!(!digest.contains("DIG_SECRET"), "{digest}");
+    let oauth = redact_secrets_in_text(r#"Authorization: OAuth oauth_token="OAUTH_SECRET""#);
+    assert!(!oauth.contains("OAUTH_SECRET"), "{oauth}");
+    let mb_quoted = redact_secrets_in_text(r#"Authorization: "MediaBrowser Client=\"Marquee\", Token=\"JF_SECRET\"""#);
+    assert!(!mb_quoted.contains("JF_SECRET"), "{mb_quoted}");
+    let mb_esc_prefix = redact_secrets_in_text(r#"Authorization: \"MediaBrowser Client=\"Marquee\", Token=\"JF_ESC_SECRET\"\""#);
+    assert!(!mb_esc_prefix.contains("JF_ESC_SECRET"), "{mb_esc_prefix}");
+
+    // RFC 6265 DQUOTE Cookie value
+    let dquote_cookie = redact_secrets_in_text(r#"Cookie: session="CK_S1"; other=CK_S2"#);
+    assert!(!dquote_cookie.contains("CK_S1"), "{dquote_cookie}");
+    assert!(!dquote_cookie.contains("CK_S2"), "{dquote_cookie}");
+
+    // Invite path parity in free text
+    let inv_dup = redact_secrets_in_text("GET /invite/invite/INV_SECRET_1 404");
+    assert!(!inv_dup.contains("INV_SECRET_1"), "{inv_dup}");
+    let inv_enc = redact_secrets_in_text("GET /%69nvite/INV_SECRET_2 404");
+    assert!(!inv_enc.contains("INV_SECRET_2"), "{inv_enc}");
+}

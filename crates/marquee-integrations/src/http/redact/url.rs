@@ -30,25 +30,14 @@ const URL_SCHEMES: &[&str] = &[
     "ldap://",
 ];
 
+const MAX_NESTED_URL_DEPTH: usize = 4;
+
 fn starts_with_url_scheme(raw: &str) -> bool {
     URL_SCHEMES.iter().any(|scheme| {
         raw.len() >= scheme.len()
             && raw.is_char_boundary(scheme.len())
             && raw[..scheme.len()].eq_ignore_ascii_case(scheme)
     })
-}
-
-fn percent_decode_lossy(raw: &str) -> String {
-    url::form_urlencoded::parse(raw.as_bytes())
-        .next()
-        .map(|(k, v)| {
-            if v.is_empty() && !raw.contains('=') {
-                k.into_owned()
-            } else {
-                raw.to_string()
-            }
-        })
-        .unwrap_or_else(|| raw.to_string())
 }
 
 fn percent_decode_component(raw: &str) -> String {
@@ -74,6 +63,10 @@ fn percent_decode_component(raw: &str) -> String {
 }
 
 pub fn redact_additional_params(raw: &str) -> String {
+    redact_additional_params_depth(raw, 0)
+}
+
+fn redact_additional_params_depth(raw: &str, depth: usize) -> String {
     raw.trim()
         .trim_start_matches(['?', '&'])
         .split('&')
@@ -89,7 +82,11 @@ pub fn redact_additional_params(raw: &str) -> String {
                 } else {
                     let decoded_val = percent_decode_component(v);
                     if starts_with_url_scheme(&decoded_val) {
-                        format!("{raw_key}={}", redact_url_secrets(&decoded_val))
+                        if depth >= MAX_NESTED_URL_DEPTH {
+                            format!("{raw_key}=[nested URL redacted]")
+                        } else {
+                            format!("{raw_key}={}", redact_url_secrets_depth(&decoded_val, depth + 1))
+                        }
                     } else {
                         part.to_string()
                     }
@@ -142,6 +139,13 @@ pub fn redact_http_path_secrets(path: &str) -> String {
 /// Redact credentials, path-embedded webhook/bot tokens, invite codes, nested URL values,
 /// fragments, and sensitive query parameters from a URL.
 pub fn redact_url_secrets(raw: &str) -> String {
+    redact_url_secrets_depth(raw, 0)
+}
+
+fn redact_url_secrets_depth(raw: &str, depth: usize) -> String {
+    if depth > MAX_NESTED_URL_DEPTH {
+        return "[nested URL redacted]".to_string();
+    }
     let Ok(mut parsed) = Url::parse(raw.trim()) else {
         return "[unparseable URL redacted]".to_string();
     };
@@ -154,9 +158,9 @@ pub fn redact_url_secrets(raw: &str) -> String {
         parsed.set_path(&invite_redacted);
     }
 
-    // Redact Discord webhook tokens (`/api/webhooks/{id}/{token}`), Telegram bot tokens
+    // Redact Discord webhook tokens (`.../webhooks/{id}/{token}`), Telegram bot tokens
     // (`/bot{id}:{token}/...`, case-insensitive & percent-decoded), Slack webhooks
-    // (`/services/T.../B.../{token}`), and Plex Watchlist RSS feed tokens (`https://rss.plex.tv/{token}`).
+    // (`.../services/T.../B.../{token}`), and Plex Watchlist RSS feed tokens (`https://rss.plex.tv/{token}`).
     let is_plex_rss_host = parsed
         .host_str()
         .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("rss.plex.tv"));
@@ -164,6 +168,10 @@ pub fn redact_url_secrets(raw: &str) -> String {
         .path_segments()
         .map(|it| it.map(str::to_string).collect::<Vec<_>>())
     {
+        let decoded_segs: Vec<String> = segments
+            .iter()
+            .map(|seg| percent_decode_component(seg))
+            .collect();
         let mut modified = false;
         let mut next_segs = segments.clone();
         if is_plex_rss_host {
@@ -174,40 +182,33 @@ pub fn redact_url_secrets(raw: &str) -> String {
                 }
             }
         }
-        for (i, seg) in segments.iter().enumerate() {
-            let decoded = percent_decode_component(seg);
+        for (i, decoded) in decoded_segs.iter().enumerate() {
             if decoded.len() > 3
-                && decoded[..3].eq_ignore_ascii_case("bot")
+                && decoded.as_bytes()[..3].eq_ignore_ascii_case(b"bot")
                 && decoded.contains(':')
             {
                 next_segs[i] = "botREDACTED".to_string();
                 modified = true;
             }
-        }
-        if segments.len() >= 4
-            && segments[0].eq_ignore_ascii_case("api")
-            && segments[1].eq_ignore_ascii_case("webhooks")
-        {
-            next_segs[3] = "REDACTED".to_string();
-            modified = true;
-        } else if segments.len() >= 5
-            && segments[0].eq_ignore_ascii_case("api")
-            && segments[1].len() >= 2
-            && segments[1].as_bytes()[0].eq_ignore_ascii_case(&b'v')
-            && segments[1][1..].bytes().all(|b| b.is_ascii_digit())
-            && segments[2].eq_ignore_ascii_case("webhooks")
-        {
-            next_segs[4] = "REDACTED".to_string();
-            modified = true;
-        } else if segments.len() >= 4
-            && segments[0].eq_ignore_ascii_case("services")
-            && segments[1].len() > 1
-            && segments[2].len() > 1
-            && segments[1].starts_with(['T', 't'])
-            && segments[2].starts_with(['B', 'b'])
-        {
-            next_segs[3] = "REDACTED".to_string();
-            modified = true;
+            if decoded.eq_ignore_ascii_case("webhooks")
+                && i + 2 < decoded_segs.len()
+                && !segments[i + 1].is_empty()
+                && !segments[i + 2].is_empty()
+            {
+                next_segs[i + 2] = "REDACTED".to_string();
+                modified = true;
+            }
+            if decoded.eq_ignore_ascii_case("services")
+                && i + 3 < decoded_segs.len()
+                && decoded_segs[i + 1].len() > 1
+                && decoded_segs[i + 2].len() > 1
+                && decoded_segs[i + 1].as_bytes()[0].eq_ignore_ascii_case(&b't')
+                && decoded_segs[i + 2].as_bytes()[0].eq_ignore_ascii_case(&b'b')
+                && !segments[i + 3].is_empty()
+            {
+                next_segs[i + 3] = "REDACTED".to_string();
+                modified = true;
+            }
         }
         if modified {
             parsed.set_path(&format!("/{}", next_segs.join("/")));
@@ -222,11 +223,22 @@ pub fn redact_url_secrets(raw: &str) -> String {
             if SENSITIVE_KEYS.contains(&lower.as_str()) {
                 (k.into_owned(), "REDACTED".to_string())
             } else if (is_magnet && lower == "tr") || starts_with_url_scheme(&v) {
-                (k.into_owned(), redact_url_secrets(&v))
+                if depth >= MAX_NESTED_URL_DEPTH {
+                    (k.into_owned(), "[nested URL redacted]".to_string())
+                } else {
+                    (k.into_owned(), redact_url_secrets_depth(&v, depth + 1))
+                }
             } else {
-                let decoded_v = percent_decode_lossy(&v);
+                let decoded_v = percent_decode_component(&v);
                 if starts_with_url_scheme(&decoded_v) {
-                    (k.into_owned(), redact_url_secrets(&decoded_v))
+                    if depth >= MAX_NESTED_URL_DEPTH {
+                        (k.into_owned(), "[nested URL redacted]".to_string())
+                    } else {
+                        (
+                            k.into_owned(),
+                            redact_url_secrets_depth(&decoded_v, depth + 1),
+                        )
+                    }
                 } else {
                     (k.into_owned(), v.into_owned())
                 }
@@ -249,9 +261,9 @@ pub fn redact_url_secrets(raw: &str) -> String {
     {
         // Support SPA hash fragments such as `#/callback?access_token=SECRET&state=1`.
         let redacted_frag = if let Some((prefix, query)) = frag.split_once('?') {
-            format!("{prefix}?{}", redact_additional_params(query))
+            format!("{prefix}?{}", redact_additional_params_depth(query, depth))
         } else {
-            redact_additional_params(&frag)
+            redact_additional_params_depth(&frag, depth)
         };
         parsed.set_fragment(Some(&redacted_frag));
     }
@@ -274,6 +286,9 @@ pub fn redact_urls_in_text(raw: &str) -> String {
             while end < bytes.len() {
                 let b = bytes[end];
                 if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`') {
+                    break;
+                }
+                if matches!(b, b',' | b';') && starts_with_url_scheme(&raw[end + 1..]) {
                     break;
                 }
                 end += 1;

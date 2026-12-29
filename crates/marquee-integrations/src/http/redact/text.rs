@@ -2,8 +2,9 @@
 //!
 //! Owns `redact_secrets_in_text`, delegating URL redaction to `redact::url`.
 //! Does *not* own URL parsing (`redact::url`) or SSRF checks (`http::ssrf`).
-//! Invariant: strict O(N) scanning via unclosed-EOF watermark on JSON quotes and handles
-//! pretty-printed JSON, JSON string arrays, comma-folded `Set-Cookie`, and MediaBrowser auth headers.
+//! Invariant: strict O(N) scanning via bounded JSON key lookahead (and early EOF return on
+//! unclosed secret values), handling pretty-printed/escaped JSON, JSON string arrays,
+//! comma-folded `Set-Cookie`, DQUOTE cookies, and MediaBrowser/Digest/OAuth auth headers.
 
 use super::url::redact_urls_in_text;
 
@@ -128,15 +129,81 @@ fn redact_cookie_pairs(raw_value: &str) -> String {
         .join(";")
 }
 
-fn scan_json_string_end(bytes: &[u8], quote_pos: usize) -> Option<usize> {
-    let mut j = quote_pos + 1;
-    while j < bytes.len() {
-        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-            j += 2;
-            continue;
+const MAX_JSON_KEY_LEN: usize = 32;
+
+fn match_json_quote(bytes: &[u8], pos: usize) -> Option<(bool, usize)> {
+    if pos < bytes.len() && bytes[pos] == b'"' {
+        Some((false, 1))
+    } else if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b'"' {
+        Some((true, 2))
+    } else {
+        None
+    }
+}
+
+fn scan_json_key_end_bounded(bytes: &[u8], quote_pos: usize, escaped: bool) -> Option<usize> {
+    let q_len = if escaped { 2 } else { 1 };
+    let mut j = quote_pos + q_len;
+    let limit = (j + MAX_JSON_KEY_LEN).min(bytes.len());
+    while j < limit {
+        if matches!(bytes[j], b'\r' | b'\n') {
+            return None;
         }
-        if bytes[j] == b'"' {
-            return Some(j);
+        if escaped {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                if bytes[j + 1] == b'"' {
+                    return Some(j);
+                }
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return None;
+            }
+        } else {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn scan_json_string_end_mode(bytes: &[u8], quote_pos: usize, escaped: bool) -> Option<usize> {
+    let q_len = if escaped { 2 } else { 1 };
+    let mut j = quote_pos + q_len;
+    while j < bytes.len() {
+        if escaped {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                // In escaped JSON-in-JSON: `\\\\` is a literal backslash, `\\\"` is a literal
+                // quote, and `\"` closes the inner JSON string. Check 4-byte runs first.
+                if j + 3 < bytes.len()
+                    && bytes[j + 1] == b'\\'
+                    && bytes[j + 2] == b'\\'
+                    && matches!(bytes[j + 3], b'\\' | b'"')
+                {
+                    j += 4;
+                    continue;
+                }
+                if bytes[j + 1] == b'"' {
+                    return Some(j);
+                }
+                j += 2;
+                continue;
+            }
+        } else {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j);
+            }
         }
         j += 1;
     }
@@ -158,92 +225,90 @@ fn redact_json_secret_fields(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
-    // Once a quote scan hits EOF without a closing `"`, never rescan the unclosed tail.
-    let mut unclosed_eof = false;
 
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push('\\');
-            let ch = input[i + 1..].chars().next().unwrap();
-            out.push(ch);
-            i += 1 + ch.len_utf8();
-            continue;
-        }
-        if !unclosed_eof && bytes[i] == b'"' {
-            let Some(j) = scan_json_string_end(bytes, i) else {
-                unclosed_eof = true;
-                out.push('"');
-                i += 1;
-                continue;
-            };
-            let key = &input[i + 1..j];
-            let is_secret_key = JSON_SECRET_KEYS
-                .iter()
-                .any(|k| key.eq_ignore_ascii_case(k));
-            if is_secret_key {
-                let after_key = skip_json_ws(bytes, j + 1);
-                if after_key < bytes.len() && bytes[after_key] == b':' {
-                    let val_pos = skip_json_ws(bytes, after_key + 1);
-                    if val_pos < bytes.len() && bytes[val_pos] == b'"' {
-                        if let Some(v) = scan_json_string_end(bytes, val_pos) {
-                            let val_start = val_pos + 1;
-                            out.push_str(&input[i..val_start]);
-                            if v > val_start {
-                                out.push_str("REDACTED");
+        if let Some((escaped, q_len)) = match_json_quote(bytes, i) {
+            if let Some(j) = scan_json_key_end_bounded(bytes, i, escaped) {
+                let key = &input[i + q_len..j];
+                let is_secret_key = JSON_SECRET_KEYS
+                    .iter()
+                    .any(|k| key.eq_ignore_ascii_case(k));
+                if is_secret_key {
+                    let after_key = skip_json_ws(bytes, j + q_len);
+                    if after_key < bytes.len() && bytes[after_key] == b':' {
+                        let val_pos = skip_json_ws(bytes, after_key + 1);
+                        if match_json_quote(bytes, val_pos) == Some((escaped, q_len)) {
+                            let val_start = val_pos + q_len;
+                            if let Some(v_end) = scan_json_string_end_mode(bytes, val_pos, escaped) {
+                                out.push_str(&input[i..val_start]);
+                                if v_end > val_start {
+                                    out.push_str("REDACTED");
+                                }
+                                out.push_str(&input[v_end..v_end + q_len]);
+                                i = v_end + q_len;
+                                continue;
+                            } else {
+                                // Truncated secret value at EOF: redact remaining tail in O(N).
+                                out.push_str(&input[i..val_start]);
+                                if val_start < bytes.len() {
+                                    out.push_str("REDACTED");
+                                }
+                                return out;
                             }
-                            out.push('"');
-                            i = v + 1;
-                            continue;
-                        } else {
-                            unclosed_eof = true;
-                        }
-                    } else if val_pos < bytes.len() && bytes[val_pos] == b'[' {
-                        let mut k = val_pos;
-                        out.push_str(&input[i..=val_pos]);
-                        k += 1;
-                        while k < bytes.len() {
-                            let ws_end = skip_json_ws(bytes, k);
-                            out.push_str(&input[k..ws_end]);
-                            k = ws_end;
-                            if k >= bytes.len() {
-                                break;
-                            }
-                            if bytes[k] == b']' {
-                                out.push(']');
-                                k += 1;
-                                break;
-                            }
-                            if bytes[k] == b'"' {
-                                if let Some(elem_end) = scan_json_string_end(bytes, k) {
-                                    out.push('"');
-                                    if elem_end > k + 1 {
-                                        out.push_str("REDACTED");
-                                    }
-                                    out.push('"');
-                                    k = elem_end + 1;
-                                    let after_elem = skip_json_ws(bytes, k);
-                                    out.push_str(&input[k..after_elem]);
-                                    k = after_elem;
-                                    if k < bytes.len() && bytes[k] == b',' {
-                                        out.push(',');
-                                        k += 1;
-                                        continue;
-                                    }
-                                    continue;
-                                } else {
-                                    unclosed_eof = true;
+                        } else if val_pos < bytes.len() && bytes[val_pos] == b'[' {
+                            let mut k = val_pos;
+                            out.push_str(&input[i..=val_pos]);
+                            k += 1;
+                            while k < bytes.len() {
+                                let ws_end = skip_json_ws(bytes, k);
+                                out.push_str(&input[k..ws_end]);
+                                k = ws_end;
+                                if k >= bytes.len() {
                                     break;
                                 }
+                                if bytes[k] == b']' {
+                                    out.push(']');
+                                    k += 1;
+                                    break;
+                                }
+                                if match_json_quote(bytes, k) == Some((escaped, q_len)) {
+                                    let elem_val_start = k + q_len;
+                                    if let Some(elem_end) =
+                                        scan_json_string_end_mode(bytes, k, escaped)
+                                    {
+                                        out.push_str(&input[k..elem_val_start]);
+                                        if elem_end > elem_val_start {
+                                            out.push_str("REDACTED");
+                                        }
+                                        out.push_str(&input[elem_end..elem_end + q_len]);
+                                        k = elem_end + q_len;
+                                        let after_elem = skip_json_ws(bytes, k);
+                                        out.push_str(&input[k..after_elem]);
+                                        k = after_elem;
+                                        if k < bytes.len() && bytes[k] == b',' {
+                                            out.push(',');
+                                            k += 1;
+                                            continue;
+                                        }
+                                        continue;
+                                    } else {
+                                        out.push_str(&input[k..elem_val_start]);
+                                        if elem_val_start < bytes.len() {
+                                            out.push_str("REDACTED");
+                                        }
+                                        return out;
+                                    }
+                                }
+                                break;
                             }
-                            break;
+                            i = k;
+                            continue;
                         }
-                        i = k;
-                        continue;
                     }
                 }
             }
-            out.push_str(&input[i..=j]);
-            i = j + 1;
+            out.push_str(&input[i..i + q_len]);
+            i += q_len;
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -284,13 +349,16 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
             if starts_with_known_scheme {
                 continue;
             }
-            let starts_with_mediabrowser = (after.len() >= 13
-                && after.is_char_boundary(13)
-                && after[..13].eq_ignore_ascii_case("mediabrowser "))
-                || (after.len() >= 5
-                    && after.is_char_boundary(5)
-                    && after[..5].eq_ignore_ascii_case("emby "));
-            if starts_with_mediabrowser {
+            let is_param_auth_scheme = |s: &str| {
+                ["mediabrowser ", "emby ", "digest ", "oauth "]
+                    .iter()
+                    .any(|p| {
+                        s.len() >= p.len()
+                            && s.is_char_boundary(p.len())
+                            && s[..p.len()].eq_ignore_ascii_case(p)
+                    })
+            };
+            if is_param_auth_scheme(after) {
                 let tok_start = i;
                 while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n' | b';' | b'}' | b']') {
                     if bytes[i] == b'"' {
@@ -299,6 +367,10 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                             && bytes[i] != b'"'
                             && !matches!(bytes[i], b'\r' | b'\n')
                         {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
                             i += 1;
                         }
                         if i < bytes.len() && bytes[i] == b'"' {
@@ -310,6 +382,64 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 }
                 if i > tok_start {
                     out.push_str("REDACTED");
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'"' {
+                out.push_str("\\\"");
+                i += 2;
+                let tok_start = i;
+                let after_esc = &json_redacted[i..];
+                if is_param_auth_scheme(after_esc) {
+                    // Single-escaped inner quotes (`Authorization: \"MediaBrowser Client=\"...\"\"`):
+                    // scrub the full parameter list until line/header/container delimiter.
+                    while i < bytes.len()
+                        && !matches!(bytes[i], b'\r' | b'\n' | b';' | b'}' | b']')
+                    {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            if i + 3 < bytes.len()
+                                && bytes[i + 1] == b'\\'
+                                && bytes[i + 2] == b'\\'
+                                && matches!(bytes[i + 3], b'\\' | b'"')
+                            {
+                                i += 4;
+                                continue;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if i > tok_start {
+                        out.push_str("REDACTED");
+                    }
+                    if bytes[..i].ends_with(b"\\\"") && i >= tok_start + 2 {
+                        out.push_str("\\\"");
+                    }
+                } else {
+                    while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            if i + 3 < bytes.len()
+                                && bytes[i + 1] == b'\\'
+                                && bytes[i + 2] == b'\\'
+                                && matches!(bytes[i + 3], b'\\' | b'"')
+                            {
+                                i += 4;
+                                continue;
+                            }
+                            if bytes[i + 1] == b'"' {
+                                break;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if i > tok_start {
+                        out.push_str("REDACTED");
+                    }
+                    if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'"' {
+                        out.push_str("\\\"");
+                        i += 2;
+                    }
                 }
             } else if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
                 let quote = bytes[i];
@@ -327,6 +457,10 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 }
                 let tok_start = i;
                 while i < bytes.len() && bytes[i] != quote && !matches!(bytes[i], b'\r' | b'\n') {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
                 }
                 if i > tok_start {
@@ -370,8 +504,25 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 let tok_start = i;
                 while i < bytes.len()
                     && !matches!(bytes[i], b'\r' | b'\n' | b';' | b',' | b')' | b'}' | b']')
-                    && quote.map_or(!matches!(bytes[i], b'"' | b'\''), |q| bytes[i] != q)
+                    && quote.map_or(bytes[i] != b'\'', |q| bytes[i] != q)
                 {
+                    if quote.is_none() && bytes[i] == b'"' {
+                        i += 1;
+                        while i < bytes.len()
+                            && bytes[i] != b'"'
+                            && !matches!(bytes[i], b'\r' | b'\n')
+                        {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                        }
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                        }
+                        continue;
+                    }
                     i += 1;
                 }
                 let seg = &json_redacted[tok_start..i];
@@ -383,6 +534,47 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                     }
                 } else if !seg.trim().is_empty() {
                     out.push_str("REDACTED");
+                }
+                if i < bytes.len() && bytes[i] == b';' {
+                    let mut attr_found_next = None;
+                    let attr_start = i;
+                    while i < bytes.len()
+                        && !matches!(bytes[i], b'\r' | b'\n' | b')' | b'}' | b']')
+                        && quote.map_or(!matches!(bytes[i], b'"' | b'\''), |q| bytes[i] != q)
+                    {
+                        if bytes[i] == b',' {
+                            let mut look = i + 1;
+                            while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                                look += 1;
+                            }
+                            let mut scan = look;
+                            let mut saw_eq = false;
+                            while scan < bytes.len()
+                                && !matches!(
+                                    bytes[scan],
+                                    b'\r' | b'\n' | b';' | b',' | b' ' | b'\t'
+                                )
+                            {
+                                if bytes[scan] == b'=' {
+                                    saw_eq = true;
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            if saw_eq {
+                                attr_found_next = Some(look);
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    if let Some(next_start) = attr_found_next {
+                        out.push_str(&json_redacted[attr_start..next_start]);
+                        i = next_start;
+                        continue;
+                    }
+                    out.push_str(&json_redacted[attr_start..i]);
+                    break;
                 }
                 if i < bytes.len() && bytes[i] == b',' {
                     let mut look = i + 1;
@@ -441,11 +633,28 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
             } else {
                 let tok_start = i;
                 while i < bytes.len()
-                    && !matches!(
-                        bytes[i],
-                        b'\r' | b'\n' | b',' | b'"' | b'\'' | b')' | b'}' | b']'
-                    )
+                    && !matches!(bytes[i], b'\r' | b'\n' | b',' | b')' | b'}' | b']')
                 {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        while i < bytes.len()
+                            && bytes[i] != b'"'
+                            && !matches!(bytes[i], b'\r' | b'\n')
+                        {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                        }
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        break;
+                    }
                     i += 1;
                 }
                 out.push_str(&redact_cookie_pairs(&json_redacted[tok_start..i]));
@@ -509,32 +718,25 @@ fn redact_invite_paths_in_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &raw[i..];
-        let matched = ["/auth/invites/", "/invite/"].iter().find_map(|prefix| {
-            let plen = prefix.len();
-            (rest.len() >= plen
-                && rest.is_char_boundary(plen)
-                && rest[..plen].eq_ignore_ascii_case(prefix))
-            .then_some(plen)
-        });
-        if let Some(plen) = matched {
-            out.push_str(&rest[..plen]);
-            i += plen;
-            let seg_start = i;
+        if bytes[i] == b'/' {
+            let start = i;
             while i < bytes.len()
                 && !bytes[i].is_ascii_whitespace()
                 && !matches!(
                     bytes[i],
-                    b'/' | b'?' | b'#' | b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
+                    b'?' | b'#' | b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
                 )
             {
                 i += 1;
             }
-            if i > seg_start {
-                out.push_str("REDACTED");
+            let token = &raw[start..i];
+            if token.contains('%') || token.to_ascii_lowercase().contains("invite") {
+                out.push_str(&super::url::redact_http_path_secrets(token));
+            } else {
+                out.push_str(token);
             }
         } else {
-            let ch = rest.chars().next().unwrap();
+            let ch = raw[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }

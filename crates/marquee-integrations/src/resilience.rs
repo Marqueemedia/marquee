@@ -230,6 +230,7 @@ impl HttpResilience {
         retry_max_delay: Duration,
         retry_max_times: usize,
     ) -> Self {
+        let retry_max_delay = retry_max_delay.max(retry_min_delay);
         let rate_limiters = Cache::builder()
             .max_capacity(2048)
             .time_to_idle(Duration::from_secs(1800))
@@ -262,12 +263,43 @@ impl HttpResilience {
         self
     }
 
+    /// Non-mutating check whether `origin`'s circuit breaker is open or has an active probe lease.
+    async fn check_circuit_open_peek(&self, origin: &str) -> anyhow::Result<()> {
+        let now = Instant::now();
+        match self.circuit_breakers.get(origin).await {
+            Some(CircuitBreakerState::Open { open_until }) if now < open_until => {
+                Err(CircuitBreakerOpenError {
+                    origin: origin.to_string(),
+                    remaining: open_until.saturating_duration_since(now),
+                }
+                .into())
+            }
+            Some(CircuitBreakerState::HalfOpen { probe_lease_until })
+                if now < probe_lease_until =>
+            {
+                Err(CircuitBreakerOpenError {
+                    origin: origin.to_string(),
+                    remaining: probe_lease_until.saturating_duration_since(now),
+                }
+                .into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Check whether the circuit breaker for `origin` currently allows a request.
     ///
     /// Atomically transitions `Open -> HalfOpen` when `open_until` expires, admitting exactly
     /// **one** probe request for `half_open_probe_lease` while concurrent peers fail fast with
     /// [`CircuitBreakerOpenError`].
     pub async fn check_circuit(&self, origin: &str) -> anyhow::Result<()> {
+        self.try_claim_circuit_attempt(origin).await.map(|_| ())
+    }
+
+    /// Same atomic check as [`Self::check_circuit`], returning `Some(probe_lease_until)` when
+    /// this caller claimed a `HalfOpen` probe lease so it can release or resolve *only its own*
+    /// lease on cancellation/429/SSRF without stomping a newer probe.
+    async fn try_claim_circuit_attempt(&self, origin: &str) -> anyhow::Result<Option<Instant>> {
         let now = Instant::now();
         let lease = self.half_open_probe_lease;
         let res = self
@@ -309,10 +341,54 @@ impl HttpResilience {
                     }
                     .into())
                 }
-                CircuitBreakerState::Closed { .. } => Ok(()),
+                CircuitBreakerState::Closed { .. } => Ok(None),
             },
-            CompResult::Inserted(_) | CompResult::ReplacedWith(_) | CompResult::StillNone(_) | CompResult::Removed(_) => Ok(()),
+            CompResult::ReplacedWith(entry) => match entry.into_value() {
+                CircuitBreakerState::HalfOpen { probe_lease_until } => Ok(Some(probe_lease_until)),
+                _ => Ok(None),
+            },
+            CompResult::Inserted(_) | CompResult::StillNone(_) | CompResult::Removed(_) => Ok(None),
         }
+    }
+
+    /// Close a `HalfOpen` circuit only if it still holds `claimed_lease`, without disturbing
+    /// `Closed` consecutive-failure counts or a newer probe's lease.
+    async fn close_circuit_if_half_open(&self, origin: &str, claimed_lease: Instant) {
+        let _ = self
+            .circuit_breakers
+            .entry(origin.to_string())
+            .and_compute_with(|maybe_entry| async move {
+                match maybe_entry.map(|e| e.into_value()) {
+                    Some(CircuitBreakerState::HalfOpen { probe_lease_until })
+                        if probe_lease_until == claimed_lease =>
+                    {
+                        Op::Remove
+                    }
+                    _ => Op::Nop,
+                }
+            })
+            .await;
+    }
+
+    /// Release an aborted/cancelled/SSRF-blocked `HalfOpen` probe lease immediately only if it
+    /// still matches `claimed_lease`, so peers do not stall and newer probes are never stomped.
+    async fn release_half_open_probe(&self, origin: &str, claimed_lease: Instant) {
+        let _ = self
+            .circuit_breakers
+            .entry(origin.to_string())
+            .and_compute_with(|maybe_entry| async move {
+                match maybe_entry.map(|e| e.into_value()) {
+                    Some(CircuitBreakerState::HalfOpen { probe_lease_until })
+                        if probe_lease_until == claimed_lease =>
+                    {
+                        Op::Put(CircuitBreakerState::Open {
+                            open_until: Instant::now(),
+                        })
+                    }
+                    _ => Op::Nop,
+                }
+            })
+            .await;
     }
 
     /// Record a successful response for `origin`, closing/resetting any open or degraded circuit.
@@ -514,6 +590,11 @@ impl HttpResilience {
         let inline_cap = self.retry_max_delay.max(Duration::from_secs(5));
         let retry_after_cap = inline_cap.as_secs().max(MAX_RETRY_AFTER_SECS);
         for attempt in 0..total_attempts {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(GatedRetryError::Http(anyhow::anyhow!(
+                    "{provider_label} HTTP request cancelled"
+                )));
+            }
             let (client, req_res) = make_req().build_split();
             let req = match req_res {
                 Ok(r) => r,
@@ -537,7 +618,7 @@ impl HttpResilience {
                 }
             };
 
-            if let Err(cb_err) = self.check_circuit(&origin).await {
+            if let Err(cb_err) = self.check_circuit_open_peek(&origin).await {
                 tracing::warn!(
                     provider = provider_label,
                     origin = %origin,
@@ -550,13 +631,50 @@ impl HttpResilience {
             if let Err(err) = gate().await {
                 return Err(GatedRetryError::Gate(err));
             }
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(GatedRetryError::Http(anyhow::anyhow!(
+                    "{provider_label} HTTP request cancelled"
+                )));
+            }
 
-            match client.execute(req).await {
+            let claimed_half_open = match self.try_claim_circuit_attempt(&origin).await {
+                Ok(claimed) => claimed,
+                Err(cb_err) => {
+                    tracing::warn!(
+                        provider = provider_label,
+                        origin = %origin,
+                        error = %cb_err,
+                        "circuit breaker open; failing fast"
+                    );
+                    return Err(GatedRetryError::Http(cb_err));
+                }
+            };
+
+            let send_res = match cancel {
+                Some(tok) => tokio::select! {
+                    _ = tok.cancelled() => {
+                        if let Some(lease) = claimed_half_open {
+                            self.release_half_open_probe(&origin, lease).await;
+                        }
+                        return Err(GatedRetryError::Http(anyhow::anyhow!(
+                            "{provider_label} HTTP request cancelled"
+                        )));
+                    }
+                    res = client.execute(req) => res,
+                },
+                None => client.execute(req).await,
+            };
+
+            match send_res {
                 Ok(res) => {
                     let status = res.status();
                     if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
                         self.record_circuit_failure(&origin).await;
-                    } else if status != StatusCode::TOO_MANY_REQUESTS {
+                    } else if status == StatusCode::TOO_MANY_REQUESTS {
+                        if let Some(lease) = claimed_half_open {
+                            self.close_circuit_if_half_open(&origin, lease).await;
+                        }
+                    } else {
                         self.record_circuit_success(&origin).await;
                     }
 
@@ -613,6 +731,9 @@ impl HttpResilience {
                 Err(err) => {
                     let clean = err.without_url();
                     if is_ssrf_blocked_error(&clean) {
+                        if let Some(lease) = claimed_half_open {
+                            self.release_half_open_probe(&origin, lease).await;
+                        }
                         return Err(GatedRetryError::Http(
                             anyhow::Error::new(clean)
                                 .context("Blocked outbound request targeting restricted address"),
