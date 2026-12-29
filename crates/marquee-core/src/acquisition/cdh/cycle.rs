@@ -228,7 +228,7 @@ impl AcquisitionService {
                 };
                 self.events.publish(DomainEvent::RequestProgressUpdated {
                     version_target_id: VersionTargetId::new(vt_id),
-                    episode_id: (td_eps.len() == 1).then_some(td_eps[0]),
+                    episode_id: (td_eps.len() == 1).then(|| td_eps[0]),
                     stage: stage.to_string(),
                     progress_pct: live.progress_pct.clamp(0.0, 100.0),
                     eta_secs: live.eta_seconds,
