@@ -301,9 +301,7 @@ impl ImportListService {
 
         let min_avail = MinimumAvailability::from_str(&lib.default_minimum_availability)
             .unwrap_or(MinimumAvailability::Released);
-        let quality_profile_id = list
-            .quality_profile_id
-            .or_else(|| lib.default_quality_profile_id.map(QualityProfileId::new));
+        let quality_profile_id = list.quality_profile_id;
 
         Ok((
             LibraryId::new(lib.id),

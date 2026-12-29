@@ -70,6 +70,7 @@ pub(super) async fn create_library_with_root(
             name: name.to_string(),
             media_type,
             default_quality_profile_id: default_profile,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,

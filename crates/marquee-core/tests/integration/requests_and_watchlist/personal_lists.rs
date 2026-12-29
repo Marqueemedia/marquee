@@ -696,6 +696,7 @@ async fn import_list_sync_level_reconciles_safely_with_provenance_and_empty_fetc
             name: "Movies".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: ScanLabelMode::Auto,

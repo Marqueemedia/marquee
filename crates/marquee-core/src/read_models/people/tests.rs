@@ -125,6 +125,7 @@ async fn credits_sync_person_search_detail_and_library_browse_filter() {
             name: "Movies".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,

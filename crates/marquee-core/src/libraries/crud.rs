@@ -78,6 +78,15 @@ impl LibraryService {
             ));
         }
 
+        if input.default_daily_quality_profile_id.is_some()
+            && input.media_type != MediaType::Series
+        {
+            return Err(CoreError::validation(
+                "default_daily_quality_profile_id is only supported for 'series' libraries",
+                Some("default_daily_quality_profile_id"),
+            ));
+        }
+
         if input.scan_quality_profile_mode == ScanProfileMode::Explicit
             && input.scan_quality_profile_id.is_none()
         {
@@ -182,6 +191,13 @@ impl LibraryService {
                     .await?;
                     ensure_quality_profile_exists(
                         tx,
+                        input.default_daily_quality_profile_id,
+                        MediaType::Series,
+                        "default_daily_quality_profile_id",
+                    )
+                    .await?;
+                    ensure_quality_profile_exists(
+                        tx,
                         input.scan_quality_profile_id,
                         input.media_type,
                         "scan_quality_profile_id",
@@ -233,6 +249,9 @@ impl LibraryService {
                         media_type: Set(media_type_str.to_string()),
                         default_quality_profile_id: Set(input
                             .default_quality_profile_id
+                            .map(QualityProfileId::as_i64)),
+                        default_daily_quality_profile_id: Set(input
+                            .default_daily_quality_profile_id
                             .map(QualityProfileId::as_i64)),
                         scan_quality_profile_mode: Set(input
                             .scan_quality_profile_mode
@@ -443,6 +462,23 @@ impl LibraryService {
                         )
                         .await?;
                         active.default_quality_profile_id = Set(qp.map(QualityProfileId::as_i64));
+                    }
+                    if let Some(qp) = input.default_daily_quality_profile_id {
+                        if qp.is_some() && lib_media_type != MediaType::Series {
+                            return Err(CoreError::validation(
+                                "default_daily_quality_profile_id is only supported for 'series' libraries",
+                                Some("default_daily_quality_profile_id"),
+                            ));
+                        }
+                        ensure_quality_profile_exists(
+                            tx,
+                            qp,
+                            MediaType::Series,
+                            "default_daily_quality_profile_id",
+                        )
+                        .await?;
+                        active.default_daily_quality_profile_id =
+                            Set(qp.map(QualityProfileId::as_i64));
                     }
                     if let Some(mode) = input.scan_quality_profile_mode {
                         active.scan_quality_profile_mode = Set(mode.as_str().to_string());

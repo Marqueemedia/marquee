@@ -343,6 +343,7 @@ async fn tvdb_only_series_scan_lookup_refresh_unmatched_rematch_and_job() {
             name: "TV Shows".to_string(),
             media_type: MediaType::Series,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: ScanLabelMode::Auto,

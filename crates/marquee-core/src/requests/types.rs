@@ -164,6 +164,8 @@ pub struct GrantedProfileOption {
     pub already_requested: bool,
     pub existing_request_status: Option<RequestStatus>,
     pub existing_target_id: Option<VersionTargetId>,
+    #[serde(default)]
+    pub is_daily_preset: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

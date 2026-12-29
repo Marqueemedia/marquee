@@ -184,6 +184,8 @@ pub struct GrantedProfileOptionResponse {
     pub already_requested: bool,
     pub existing_request_status: Option<RequestStatus>,
     pub existing_target_id: Option<VersionTargetId>,
+    #[serde(default)]
+    pub is_daily_preset: bool,
 }
 
 impl From<GrantedProfileOption> for GrantedProfileOptionResponse {
@@ -196,6 +198,7 @@ impl From<GrantedProfileOption> for GrantedProfileOptionResponse {
             already_requested: v.already_requested,
             existing_request_status: v.existing_request_status,
             existing_target_id: v.existing_target_id,
+            is_daily_preset: v.is_daily_preset,
         }
     }
 }

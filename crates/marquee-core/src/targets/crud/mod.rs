@@ -205,7 +205,18 @@ impl TargetService {
                                 _ => None, // "none": keep existing files without assigning a profile
                             }
                         } else {
-                            lib.default_quality_profile_id.map(QualityProfileId::new)
+                            let series_type = if item.media_type == "series" {
+                                marquee_db::entities::series_details::Entity::find_by_id(item.id)
+                                    .one(tx)
+                                    .await?
+                                    .map(|sd| sd.series_type)
+                            } else {
+                                None
+                            };
+                            crate::libraries::resolve_library_default_profile_id(
+                                &lib,
+                                series_type.as_deref(),
+                            )
                         }
                     } else {
                         None

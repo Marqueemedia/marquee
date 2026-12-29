@@ -2705,5 +2705,184 @@ async fn wave8b_migration_downs_handle_populated_m0030_m0018_and_m0016_rows() {
     assert!(fk_rows.is_empty(), "zero FK violations after wave8b down/up");
 }
 
+#[tokio::test]
+async fn m0033_library_daily_quality_profile_down_up_preserves_tables() {
+    use marquee_db::entities::quality_profiles;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0033_daily_qp.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    let (weekly_id, daily_id, lib_id, rf_id, vt_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let weekly = quality_profiles::ActiveModel {
+                    name: Set("TV Weekly".to_string()),
+                    media_type: Set("series".to_string()),
+                    language: Set("any".to_string()),
+                    mode: Set("simple".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEBDL-1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("simple".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let daily = quality_profiles::ActiveModel {
+                    name: Set("TV Daily".to_string()),
+                    media_type: Set("series".to_string()),
+                    language: Set("any".to_string()),
+                    mode: Set("simple".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEBDL-1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("simple".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let lib = libraries::ActiveModel {
+                    name: Set("TV Shows".to_string()),
+                    media_type: Set("series".to_string()),
+                    default_quality_profile_id: Set(Some(weekly.id)),
+                    default_daily_quality_profile_id: Set(Some(daily.id)),
+                    scan_quality_profile_mode: Set("library_default".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/tv-m0033".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Late Show".to_string()),
+                    sort_title: Set("late show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Late Show".to_string()),
+                    quality_profile_id: Set(Some(daily.id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((weekly.id, daily.id, lib.id, rf.id, vt.id))
+            })
+        })
+        .await
+        .expect("seed m0033 FK rows");
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("quality_profiles", 2),
+            ("libraries", 1),
+            ("root_folders", 1),
+            ("media_items", 1),
+            ("version_targets", 1),
+        ],
+    )
+    .await;
+
+    // Verify preserved library and child FK rows plus recreated indexes.
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, SqlxSqliteConnector, Statement};
+    use std::str::FromStr;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let lib_after = libraries::Entity::find_by_id(lib_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("library preserved");
+    assert_eq!(lib_after.default_quality_profile_id, Some(weekly_id));
+    assert!(lib_after.is_default);
+    assert!(root_folders::Entity::find_by_id(rf_id).one(&conn).await.unwrap().is_some());
+    let vt_after = version_targets::Entity::find_by_id(vt_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("version_target preserved");
+    assert_eq!(vt_after.quality_profile_id, Some(daily_id));
+
+    let indexes: Vec<String> = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'libraries'"
+                .to_string(),
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| r.try_get_by_index::<String>(0).ok())
+        .collect();
+    for expected in [
+        "idx_libraries_default_qp",
+        "idx_libraries_scan_qp",
+        "idx_libraries_default_daily_qp",
+        "uq_libraries_default_per_media_type",
+    ] {
+        assert!(
+            indexes.iter().any(|idx| idx == expected),
+            "missing recreated index {expected}; got {indexes:?}"
+        );
+    }
+}
+
+
 
 

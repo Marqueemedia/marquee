@@ -39,6 +39,7 @@ async fn duplicate_target_label_conflicts_and_deletes_emit_outbox_events() {
             name: "Movies".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -200,6 +201,7 @@ async fn bulk_update_targets_chunks_rollups_across_multiple_batches() {
             name: "Bulk Movies".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -294,6 +296,7 @@ async fn bulk_update_targets_batches_tags_and_deduplicates_media_events() {
             name: "Bulk Tags".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -426,6 +429,7 @@ async fn create_target_backfills_unassigned_collection_and_rejects_duplicate_tar
             name: "Movies Backfill".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -580,4 +584,378 @@ async fn create_target_backfills_unassigned_collection_and_rejects_duplicate_tar
         })
         .await;
     assert!(matches!(dup_other, Err(CoreError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn default_daily_quality_profile_validates_and_auto_routes_daily_series() {
+    use crate::catalog::UpsertSeriesInput;
+    use crate::libraries::UpdateLibraryInput;
+    use marquee_domain::{EpisodeOrdering, SeriesType};
+
+    let (dir, rt) = setup_runtime().await;
+    let tv_dir = dir.path().join("tv");
+    let movie_dir = dir.path().join("movies");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    std::fs::create_dir_all(&movie_dir).unwrap();
+
+    let profiles = rt.quality.list_profiles().await.unwrap();
+    let weekly_pid = profiles
+        .iter()
+        .find(|p| p.name == "TV — Weekly 1080p")
+        .unwrap()
+        .id;
+    let daily_pid = profiles
+        .iter()
+        .find(|p| p.name == "TV — Daily & Broadcast")
+        .unwrap()
+        .id;
+    let movie_pid = profiles
+        .iter()
+        .find(|p| p.name == "Movies — 1080p")
+        .unwrap()
+        .id;
+
+    // 1. Non-existent profile ID -> Validation error.
+    let bad_missing = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Bad Missing Daily".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(weekly_pid),
+            default_daily_quality_profile_id: Some(QualityProfileId::new(999_999_999)),
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(bad_missing, Err(CoreError::Validation { .. }) | Err(CoreError::NotFound(_))),
+        "expected validation/not-found for missing profile, got {bad_missing:?}"
+    );
+
+    // 2. Movie profile on a Series library -> Validation error.
+    let bad_compat = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Bad Movie On TV".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(weekly_pid),
+            default_daily_quality_profile_id: Some(movie_pid),
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(bad_compat, Err(CoreError::Validation { .. })),
+        "expected validation for movie profile on series library, got {bad_compat:?}"
+    );
+
+    // 3. Setting default_daily_quality_profile_id on a Movie library -> Validation error.
+    let bad_lib_type = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Bad Daily On Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_pid),
+            default_daily_quality_profile_id: Some(daily_pid),
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movie_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(bad_lib_type, Err(CoreError::Validation { .. })),
+        "expected validation for daily profile on movie library, got {bad_lib_type:?}"
+    );
+
+    // 4. Valid Series library routes Daily -> daily_pid and Weekly -> weekly_pid,
+    // blocks narrowing daily_pid away from series/any, and allows PATCH clearing to None.
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Shows".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(weekly_pid),
+            default_daily_quality_profile_id: Some(daily_pid),
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![tv_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    let daily_show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "The Daily Show".to_string(),
+            year: Some(1996),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Daily,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let weekly_show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    let t_daily = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: daily_show.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "The Daily Show (1996)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let t_weekly = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: weekly_show.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Severance (2022)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(t_daily.summary.quality_profile_id, Some(daily_pid));
+    assert_eq!(t_weekly.summary.quality_profile_id, Some(weekly_pid));
+
+    // Narrowing daily_pid away from 'series' while referenced by lib.default_daily_quality_profile_id must 409.
+    let daily_view = rt.quality.get_profile(daily_pid).await.unwrap();
+    let narrow_res = rt
+        .quality
+        .update_profile(
+            daily_pid,
+            crate::quality::SaveQualityProfileInput {
+                name: daily_view.name,
+                media_type: marquee_domain::VirtualMediaType::Movie,
+                language: daily_view.language,
+                mode: daily_view.mode,
+                upgrade_allowed: daily_view.upgrade_allowed,
+                cutoff_quality: daily_view.cutoff_quality,
+                min_format_score: daily_view.min_format_score,
+                cutoff_format_score: daily_view.cutoff_format_score,
+                min_upgrade_increment: daily_view.min_upgrade_increment,
+                qualities: daily_view.qualities,
+                format_scores: daily_view.format_scores,
+                simple_config: daily_view.simple_config,
+            },
+        )
+        .await;
+    assert!(
+        matches!(narrow_res, Err(CoreError::Conflict(_))),
+        "expected Conflict narrowing referenced daily profile, got {narrow_res:?}"
+    );
+
+    // Clearing default_daily_quality_profile_id via PATCH works cleanly.
+    let cleared = rt
+        .libraries
+        .update(
+            lib.id,
+            UpdateLibraryInput {
+                default_daily_quality_profile_id: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.default_daily_quality_profile_id, None);
+}
+
+#[tokio::test]
+async fn pg_concurrent_daily_profile_update_and_delete_lock_ordering() {
+    use crate::libraries::UpdateLibraryInput;
+
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = crate::connect_migrate_and_bootstrap(&pg_url).await.unwrap();
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let rt = Arc::new(AppRuntime::new(db, key));
+
+    let tmp = TempDir::new().unwrap();
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let root = tmp.path().join(format!("tv_daily_{tag}"));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let template = rt
+        .quality
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "TV — Daily & Broadcast")
+        .unwrap();
+    let daily_temp = rt
+        .quality
+        .create_profile(crate::quality::SaveQualityProfileInput {
+            name: format!("PG Daily {tag}"),
+            media_type: marquee_domain::VirtualMediaType::Series,
+            language: "any".to_string(),
+            mode: template.mode,
+            upgrade_allowed: true,
+            cutoff_quality: template.cutoff_quality,
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: template.qualities,
+            format_scores: template.format_scores,
+            simple_config: template.simple_config,
+        })
+        .await
+        .unwrap();
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: format!("PG TV Daily {tag}"),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: Some(daily_temp.id),
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let rt1 = Arc::clone(&rt);
+    let rt2 = Arc::clone(&rt);
+    let lib_id = lib.id;
+    let pid = daily_temp.id;
+    let (r_upd, r_del) = tokio::join!(
+        async move {
+            rt1.libraries
+                .update(
+                    lib_id,
+                    UpdateLibraryInput {
+                        default_daily_quality_profile_id: Some(None),
+                        ..Default::default()
+                    },
+                )
+                .await
+        },
+        async move { rt2.quality.delete_profile(pid).await }
+    );
+    assert!(r_upd.is_ok(), "library update failed: {r_upd:?}");
+    assert!(r_del.is_ok(), "profile delete failed: {r_del:?}");
 }

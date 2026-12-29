@@ -28,6 +28,7 @@ async fn make_lib(
             name: name.to_string(),
             media_type,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,

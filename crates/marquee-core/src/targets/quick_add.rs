@@ -290,7 +290,19 @@ impl AppRuntime {
                         .or(routed_label)
                         .unwrap_or_else(|| "Default".to_string()),
                     folder_path,
-                    quality_profile_id: input.quality_profile_id.or(lib.default_quality_profile_id),
+                    quality_profile_id: input.quality_profile_id.or_else(|| {
+                        let is_daily = input.series_type == Some(SeriesType::Daily)
+                            || media_item
+                                .series_details
+                                .as_ref()
+                                .is_some_and(|sd| sd.series_type == SeriesType::Daily);
+                        if is_daily {
+                            lib.default_daily_quality_profile_id
+                                .or(lib.default_quality_profile_id)
+                        } else {
+                            lib.default_quality_profile_id
+                        }
+                    }),
                     monitored: input.monitored,
                     monitor_preset: input.monitor_preset.unwrap_or(lib.default_monitor_preset),
                     monitor_new_items: input.monitor_new_items.unwrap_or(MonitorNewItems::All),

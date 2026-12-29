@@ -846,6 +846,7 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
                 name: "Scoped Movies".to_string(),
                 media_type: marquee_domain::MediaType::Movie,
                 default_quality_profile_id: None,
+                default_daily_quality_profile_id: None,
                 scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
                 scan_quality_profile_id: None,
                 scan_label_mode: marquee_domain::ScanLabelMode::Auto,

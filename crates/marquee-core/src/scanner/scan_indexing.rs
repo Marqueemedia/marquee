@@ -9,9 +9,7 @@
 
 use marquee_db::entities::{libraries, media_files, media_items, version_targets};
 use marquee_domain::parser::parse_release_name;
-use marquee_domain::{
-    LibraryId, MediaItemId, MediaType, QualityProfileId, SourceKind, VersionTargetId,
-};
+use marquee_domain::{LibraryId, MediaItemId, MediaType, SourceKind, VersionTargetId};
 use marquee_integrations::metadata::{TmdbClient, TvdbClient};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use tokio_util::sync::CancellationToken;
@@ -290,15 +288,25 @@ impl ScannerService {
             })
             .collect();
 
+        let series_type = if media_type == MediaType::Series {
+            marquee_db::entities::series_details::Entity::find_by_id(media_item_id.as_i64())
+                .one(self.db.read().conn())
+                .await
+                .ok()
+                .flatten()
+                .map(|sd| sd.series_type)
+        } else {
+            None
+        };
+        let fallback_profile_id =
+            crate::libraries::resolve_library_default_profile_id(library, series_type.as_deref());
         if let Some(matched_pid) = marquee_domain::quality::select_best_matching_simple_profile(
             media_type.as_str(),
             &match_files,
             &best_match_ctx.simple_profiles,
             &best_match_ctx.ruleset,
             &best_match_ctx.bad_groups,
-            library
-                .default_quality_profile_id
-                .map(QualityProfileId::new),
+            fallback_profile_id,
         ) && let Err(err) = self
             .targets
             .update_target(

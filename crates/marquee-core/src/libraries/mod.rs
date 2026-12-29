@@ -53,12 +53,31 @@ pub struct RootFolderView {
     pub created_at: DateTime<Utc>,
 }
 
+/// Resolves the inherited default quality profile for a library given a series' `series_type`.
+///
+/// For `SeriesType::Daily` (`"daily"`), prefers `default_daily_quality_profile_id` before falling
+/// back to `default_quality_profile_id`.
+pub(crate) fn resolve_library_default_profile_id(
+    lib: &libraries::Model,
+    series_type: Option<&str>,
+) -> Option<QualityProfileId> {
+    let is_daily = series_type.is_some_and(|st| st.trim().eq_ignore_ascii_case("daily"));
+    if is_daily {
+        lib.default_daily_quality_profile_id
+            .or(lib.default_quality_profile_id)
+            .map(QualityProfileId::new)
+    } else {
+        lib.default_quality_profile_id.map(QualityProfileId::new)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryView {
     pub id: LibraryId,
     pub name: String,
     pub media_type: MediaType,
     pub default_quality_profile_id: Option<QualityProfileId>,
+    pub default_daily_quality_profile_id: Option<QualityProfileId>,
     pub scan_quality_profile_mode: ScanProfileMode,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: ScanLabelMode,
@@ -80,6 +99,7 @@ pub struct CreateLibraryInput {
     pub name: String,
     pub media_type: MediaType,
     pub default_quality_profile_id: Option<QualityProfileId>,
+    pub default_daily_quality_profile_id: Option<QualityProfileId>,
     pub scan_quality_profile_mode: ScanProfileMode,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: ScanLabelMode,
@@ -98,6 +118,7 @@ pub struct CreateLibraryInput {
 pub struct UpdateLibraryInput {
     pub name: Option<String>,
     pub default_quality_profile_id: Option<Option<QualityProfileId>>,
+    pub default_daily_quality_profile_id: Option<Option<QualityProfileId>>,
     pub scan_quality_profile_mode: Option<ScanProfileMode>,
     pub scan_quality_profile_id: Option<Option<QualityProfileId>>,
     pub scan_label_mode: Option<ScanLabelMode>,
@@ -230,6 +251,9 @@ pub(super) async fn hydrate_libraries<C: ConnectionTrait>(
             name: l.name,
             media_type: l.media_type.parse()?,
             default_quality_profile_id: l.default_quality_profile_id.map(QualityProfileId::new),
+            default_daily_quality_profile_id: l
+                .default_daily_quality_profile_id
+                .map(QualityProfileId::new),
             scan_quality_profile_mode: l.scan_quality_profile_mode.parse()?,
             scan_quality_profile_id: l.scan_quality_profile_id.map(QualityProfileId::new),
             scan_label_mode: l.scan_label_mode.parse()?,

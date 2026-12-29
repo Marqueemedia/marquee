@@ -268,6 +268,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
             media_type: MediaType::Movie,
             root_folders: vec![],
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,

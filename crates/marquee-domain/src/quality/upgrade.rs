@@ -281,8 +281,8 @@ pub fn select_best_matching_simple_profile(
         usize,
         usize,
         Reverse<usize>,
-        i64,
         Reverse<usize>,
+        i64,
         bool,
         Reverse<i64>,
     );
@@ -390,8 +390,8 @@ pub fn select_best_matching_simple_profile(
             cutoff_met_count,
             exact_cutoff_count,
             Reverse(total_cutoff_distance),
-            total_cf_score,
             Reverse(allowed_tier_count),
+            total_cf_score,
             is_preferred,
             Reverse(profile.id.as_i64()),
         );
@@ -573,6 +573,89 @@ mod tests {
         assert_eq!(
             select_best_matching_simple_profile("movie", &files, &mixed, &ruleset, &[], None),
             Some(QualityProfileId::new(20))
+        );
+    }
+
+    #[test]
+    fn select_best_matching_simple_profile_prefers_tight_tier_set_over_catch_all() {
+        let mut watch_asap_tiers = default_all_tiers(false);
+        for t in &mut watch_asap_tiers {
+            if matches!(
+                t.name.as_str(),
+                "WEBDL-1080p"
+                    | "WEBRip-1080p"
+                    | "Bluray-720p"
+                    | "WEBDL-720p"
+                    | "WEBRip-720p"
+                    | "HDTV-720p"
+                    | "SD"
+                    | "Telesync"
+                    | "CAM"
+            ) {
+                t.allowed = true;
+            }
+        }
+        let watch_asap = QualityProfile {
+            id: QualityProfileId::new(3),
+            name: "Watch ASAP (Movies)".to_string(),
+            media_type: "movie".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: watch_asap_tiers,
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: crate::quality::SimpleProfileConfig::for_starter_preset("movie_asap"),
+        };
+
+        let mut tight_tiers = default_all_tiers(false);
+        for t in &mut tight_tiers {
+            if matches!(
+                t.name.as_str(),
+                "WEBDL-1080p" | "WEBRip-1080p" | "WEBDL-720p" | "WEBRip-720p"
+            ) {
+                t.allowed = true;
+            }
+        }
+        let tight = QualityProfile {
+            id: QualityProfileId::new(6),
+            name: "Simple 1080p WEB".to_string(),
+            media_type: "movie".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: tight_tiers,
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(crate::quality::SimpleProfileConfig::default()),
+        };
+
+        let ruleset = CompiledRuleset::default();
+        let files = [ProfileMatchFile {
+            release_name: "Dune.2021.1080p.WEBRip.DDP5.1.H.264-GRP.mkv",
+            quality_tier: Some("WEBRip-1080p"),
+            size_bytes: None,
+            runtime_mins: None,
+            original_language: None,
+        }];
+        assert_eq!(
+            select_best_matching_simple_profile(
+                "movie",
+                &files,
+                &[watch_asap, tight],
+                &ruleset,
+                &[],
+                None,
+            ),
+            Some(QualityProfileId::new(6))
         );
     }
 }

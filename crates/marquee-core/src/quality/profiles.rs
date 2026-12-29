@@ -166,6 +166,10 @@ impl QualityService {
                         .filter(
                             sea_orm::Condition::any()
                                 .add(libraries::Column::DefaultQualityProfileId.eq(id.as_i64()))
+                                .add(
+                                    libraries::Column::DefaultDailyQualityProfileId
+                                        .eq(id.as_i64()),
+                                )
                                 .add(libraries::Column::ScanQualityProfileId.eq(id.as_i64())),
                         )
                         .order_by_asc(libraries::Column::Id)
@@ -241,6 +245,10 @@ impl QualityService {
                         .filter(
                             sea_orm::Condition::any()
                                 .add(libraries::Column::DefaultQualityProfileId.eq(id.as_i64()))
+                                .add(
+                                    libraries::Column::DefaultDailyQualityProfileId
+                                        .eq(id.as_i64()),
+                                )
                                 .add(libraries::Column::ScanQualityProfileId.eq(id.as_i64())),
                         )
                         .order_by_asc(libraries::Column::Id)
@@ -368,6 +376,7 @@ pub(super) async fn find_incompatible_profile_ref_tx(
         .filter(
             sea_orm::Condition::any()
                 .add(libraries::Column::DefaultQualityProfileId.eq(profile_id))
+                .add(libraries::Column::DefaultDailyQualityProfileId.eq(profile_id))
                 .add(libraries::Column::ScanQualityProfileId.eq(profile_id)),
         )
         .filter(libraries::Column::MediaType.ne(new_media.as_str()))

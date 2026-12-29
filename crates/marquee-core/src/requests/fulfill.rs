@@ -704,7 +704,9 @@ impl RequestService {
                 routing_mode: RoutingMode::Auto,
                 routed_by_rule_id: None,
             };
-            if lib.default_quality_profile_id == Some(quality_profile_id.as_i64()) {
+            if lib.default_quality_profile_id == Some(quality_profile_id.as_i64())
+                || lib.default_daily_quality_profile_id == Some(quality_profile_id.as_i64())
+            {
                 preferred_match = Some(res);
                 break;
             }

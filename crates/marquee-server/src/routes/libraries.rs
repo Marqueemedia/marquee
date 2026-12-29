@@ -82,6 +82,7 @@ pub struct LibraryResponse {
     pub name: String,
     pub media_type: MediaType,
     pub default_quality_profile_id: Option<QualityProfileId>,
+    pub default_daily_quality_profile_id: Option<QualityProfileId>,
     pub scan_quality_profile_mode: ScanProfileMode,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: ScanLabelMode,
@@ -105,6 +106,7 @@ impl From<LibraryView> for LibraryResponse {
             name: v.name,
             media_type: v.media_type,
             default_quality_profile_id: v.default_quality_profile_id,
+            default_daily_quality_profile_id: v.default_daily_quality_profile_id,
             scan_quality_profile_mode: v.scan_quality_profile_mode,
             scan_quality_profile_id: v.scan_quality_profile_id,
             scan_label_mode: v.scan_label_mode,
@@ -143,6 +145,7 @@ pub struct CreateLibraryBody {
     pub name: String,
     pub media_type: MediaType,
     pub default_quality_profile_id: Option<QualityProfileId>,
+    pub default_daily_quality_profile_id: Option<QualityProfileId>,
     pub scan_quality_profile_mode: Option<ScanProfileMode>,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: Option<ScanLabelMode>,
@@ -169,6 +172,9 @@ pub struct UpdateLibraryBody {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<QualityProfileId>)]
     pub default_quality_profile_id: Option<Option<QualityProfileId>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<QualityProfileId>)]
+    pub default_daily_quality_profile_id: Option<Option<QualityProfileId>>,
     pub scan_quality_profile_mode: Option<ScanProfileMode>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<QualityProfileId>)]
@@ -256,6 +262,7 @@ async fn create_library(
             name: body.name,
             media_type: body.media_type,
             default_quality_profile_id: body.default_quality_profile_id,
+            default_daily_quality_profile_id: body.default_daily_quality_profile_id,
             scan_quality_profile_mode: body
                 .scan_quality_profile_mode
                 .unwrap_or(ScanProfileMode::None),
@@ -383,6 +390,7 @@ async fn update_library(
             UpdateLibraryInput {
                 name: body.name,
                 default_quality_profile_id: body.default_quality_profile_id,
+                default_daily_quality_profile_id: body.default_daily_quality_profile_id,
                 scan_quality_profile_mode: body.scan_quality_profile_mode,
                 scan_quality_profile_id: body.scan_quality_profile_id,
                 scan_label_mode: body.scan_label_mode,

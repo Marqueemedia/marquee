@@ -1843,6 +1843,7 @@ async fn wave9d_media_management_validation_dedup_and_rbac_order() {
             name: "Movies9D".to_string(),
             media_type: marquee_domain::MediaType::Movie,
             default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,

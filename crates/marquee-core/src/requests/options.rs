@@ -128,6 +128,44 @@ impl RequestService {
             }
         }
 
+        let daily_profile_ids: HashSet<i64> = if media_type == MediaType::Series && !grants.is_empty()
+        {
+            let grant_ids: Vec<i64> = grants
+                .iter()
+                .map(|g| g.quality_profile_id.as_i64())
+                .collect();
+            let mut set: HashSet<i64> = marquee_db::entities::libraries::Entity::find()
+                .filter(marquee_db::entities::libraries::Column::MediaType.eq("series"))
+                .all(conn)
+                .await?
+                .into_iter()
+                .filter_map(|l| l.default_daily_quality_profile_id)
+                .collect();
+            let qps = marquee_db::entities::quality_profiles::Entity::find()
+                .filter(marquee_db::entities::quality_profiles::Column::Id.is_in(grant_ids))
+                .all(conn)
+                .await?;
+            for qp in qps {
+                if qp.mode.eq_ignore_ascii_case("simple")
+                    && qp
+                        .simple_config_json
+                        .as_deref()
+                        .and_then(|raw| {
+                            serde_json::from_str::<marquee_domain::quality::SimpleProfileConfig>(
+                                raw,
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"))
+                {
+                    set.insert(qp.id);
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
+
         // Build per-profile options, checking ALL targets matching each quality profile.
         let mut profile_options = Vec::with_capacity(grants.len());
         for g in &grants {
@@ -159,6 +197,7 @@ impl RequestService {
                 already_requested: existing_req.is_some(),
                 existing_request_status,
                 existing_target_id: primary_target.map(|t| VersionTargetId::new(t.id)),
+                is_daily_preset: daily_profile_ids.contains(&pid),
             });
         }
 

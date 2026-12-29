@@ -262,6 +262,7 @@ mod tests {
                 media_type: MediaType::Movie,
                 root_folders: vec![movies_dir.to_string_lossy().to_string()],
                 default_quality_profile_id: None,
+                default_daily_quality_profile_id: None,
                 default_monitor_preset: MonitorPreset::All,
                 default_minimum_availability: MinimumAvailability::Released,
                 default_use_season_folders: false,

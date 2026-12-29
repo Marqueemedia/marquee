@@ -10,6 +10,7 @@ pub struct Model {
     pub name: String,
     pub media_type: String,
     pub default_quality_profile_id: Option<i64>,
+    pub default_daily_quality_profile_id: Option<i64>,
     pub scan_quality_profile_mode: String,
     pub scan_quality_profile_id: Option<i64>,
     pub scan_label_mode: String,

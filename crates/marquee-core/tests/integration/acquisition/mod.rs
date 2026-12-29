@@ -121,6 +121,7 @@ pub(super) async fn setup_movie_target(
             name: "Movies".to_string(),
             media_type: MediaType::Movie,
             default_quality_profile_id: Some(prof.id),
+            default_daily_quality_profile_id: None,
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
