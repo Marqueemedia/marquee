@@ -54,11 +54,16 @@ struct TargetSearchSpec {
     target_id: VersionTargetId,
     season: Option<i32>,
     episode: Option<i32>,
+    force_replace: bool,
 }
 
 fn parse_target_search_specs(payload: &Value) -> Result<Vec<TargetSearchSpec>, anyhow::Error> {
     let default_season = payload.get("season").and_then(parse_i32_value);
     let default_episode = payload.get("episode").and_then(parse_i32_value);
+    let default_force_replace = payload
+        .get("force_replace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     if let Some(arr) = payload.get("search_targets").and_then(Value::as_array) {
         let mut specs = Vec::with_capacity(arr.len());
@@ -77,10 +82,15 @@ fn parse_target_search_specs(payload: &Value) -> Result<Vec<TargetSearchSpec>, a
                 .get("episode")
                 .and_then(parse_i32_value)
                 .or(default_episode);
+            let force_replace = entry
+                .get("force_replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_force_replace);
             specs.push(TargetSearchSpec {
                 target_id: VersionTargetId::new(raw_tid),
                 season,
                 episode,
+                force_replace,
             });
         }
         if !specs.is_empty() {
@@ -102,6 +112,7 @@ fn parse_target_search_specs(payload: &Value) -> Result<Vec<TargetSearchSpec>, a
                 target_id: VersionTargetId::new(raw_tid),
                 season: default_season,
                 episode: default_episode,
+                force_replace: default_force_replace,
             });
         }
         if !specs.is_empty() {
@@ -118,6 +129,7 @@ fn parse_target_search_specs(payload: &Value) -> Result<Vec<TargetSearchSpec>, a
         target_id: VersionTargetId::new(raw_target_id),
         season: default_season,
         episode: default_episode,
+        force_replace: default_force_replace,
     }])
 }
 
@@ -187,7 +199,13 @@ async fn run_single_target_search(
         r = ctx
             .runtime
             .acquisition
-            .auto_search_and_grab_detailed(spec.target_id, spec.season, spec.episode) => r?,
+            .auto_search_and_grab_detailed_with_force(
+                spec.target_id,
+                spec.season,
+                spec.episode,
+                false,
+                spec.force_replace,
+            ) => r?,
     };
     let acceptable = outcome.search.releases.iter().filter(|r| r.accepted).count();
     let releases_found = outcome.search.releases.len();

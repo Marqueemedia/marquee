@@ -149,6 +149,15 @@ pub(super) async fn hydrate_issue_views_conn<C: ConnectionTrait>(
             .remove(&r.id)
             .unwrap_or_default()
             .into_iter()
+            .filter(|c| {
+                if is_staff {
+                    return true;
+                }
+                let is_system = c.author_user_id.is_none();
+                let is_self_author = c.author_user_id.as_deref() == Some(actor_uid.as_str());
+                // Non-staff callers see only system events, staff public updates, and their own comments.
+                is_system || c.is_staff_author || is_self_author
+            })
             .map(|c| {
                 let is_system = c.author_user_id.is_none();
                 let is_self_author = c.author_user_id.as_deref() == Some(actor_uid.as_str());
@@ -221,7 +230,12 @@ pub(super) async fn hydrate_issue_views_conn<C: ConnectionTrait>(
             category: MediaIssueCategory::parse(&r.category).unwrap_or(MediaIssueCategory::Other),
             status: MediaIssueStatus::parse(&r.status).unwrap_or(MediaIssueStatus::Open),
             remediation_kind: r.remediation_kind,
-            description: r.description,
+            // Never expose another household user's free-text description to non-staff callers.
+            description: if is_staff || is_reporter {
+                r.description
+            } else {
+                String::new()
+            },
             resolution_note: r.resolution_note,
             resolved_by_username,
             watcher_count: watcher_counts.get(&r.id).copied().unwrap_or(0),
@@ -254,6 +268,8 @@ impl RequestService {
         let mut cond = Condition::all();
         if let Some(status) = filter.status {
             cond = cond.add(media_issues::Column::Status.eq(status.as_str()));
+        } else if filter.active_only {
+            cond = cond.add(media_issues::Column::Status.is_in(["open", "remediating"]));
         }
         if let Some(cat) = filter.category {
             cond = cond.add(media_issues::Column::Category.eq(cat.as_str()));

@@ -6,7 +6,7 @@
  * Delegates data loading to `useMediaDetail.ts`, actions to `useMediaActions.ts`, watchlist
  * membership/toggle to `useMediaWatchlist.ts`, and status banners to `MediaDetailStatusBanners.vue`.
  */
-import { computed, ref, toRef, watch } from 'vue';
+import { computed, onUnmounted, ref, toRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { AlertCircle, CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
@@ -57,6 +57,7 @@ const requestPreselectedSeason = ref<number | null>(null);
 const reportIssueOpen = ref(false);
 const activeIssues = ref<MediaIssueResponse[]>([]);
 const issueWatchBusyIds = ref<Set<number>>(new Set());
+let issuesLoadSeq = 0;
 
 // Drawers & Modals
 const releasePickerOpen = ref(false);
@@ -131,6 +132,7 @@ const {
     removeTargetId.value = null;
     manualImportOpen.value = false;
     reportIssueOpen.value = false;
+    issuesLoadSeq += 1;
     activeIssues.value = [];
     resetActionsFn?.();
   },
@@ -325,7 +327,9 @@ const canReportIssue = computed(
   () => auth.hasPermission('library.view') && hasAvailableFiles.value,
 );
 
-let issuesLoadSeq = 0;
+onUnmounted(() => {
+  issuesLoadSeq += 1;
+});
 async function loadActiveIssues(): Promise<void> {
   if (!auth.hasPermission('library.view') || !props.id) return;
   const seq = ++issuesLoadSeq;

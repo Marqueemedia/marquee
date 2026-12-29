@@ -26,7 +26,7 @@ use marquee_domain::{EpisodeId, JobId, MediaFileId, MediaItemId, UserId, Version
 use crate::error::ApiError;
 use crate::extractors::JsonObject;
 use crate::middleware::{
-    RequireLibraryView, RequireRequestsManage, ServerState,
+    RequireLibraryView, RequireLibraryViewOrRequestsManage, RequireRequestsManage, ServerState,
     SessionRequestsManageLibraryDeleteQueueManage,
 };
 use crate::proxy::RequestContext;
@@ -34,6 +34,7 @@ use crate::proxy::RequestContext;
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListIssuesQuery {
     pub status: Option<MediaIssueStatus>,
+    pub active_only: Option<bool>,
     pub category: Option<MediaIssueCategory>,
     pub media_item_id: Option<MediaItemId>,
     pub limit: Option<u64>,
@@ -229,7 +230,7 @@ pub struct ResolveMediaIssueBody {
 )]
 async fn list_issues(
     State(state): State<Arc<ServerState>>,
-    RequireLibraryView(principal): RequireLibraryView,
+    RequireLibraryViewOrRequestsManage(principal): RequireLibraryViewOrRequestsManage,
     Query(q): Query<ListIssuesQuery>,
 ) -> Result<Json<Vec<MediaIssueResponse>>, ApiError> {
     let items = state
@@ -239,6 +240,7 @@ async fn list_issues(
             &principal,
             MediaIssueListFilter {
                 status: q.status,
+                active_only: q.active_only.unwrap_or(false),
                 category: q.category,
                 media_item_id: q.media_item_id,
                 limit: q.limit,
@@ -257,7 +259,7 @@ async fn list_issues(
 )]
 async fn get_issue_summary(
     State(state): State<Arc<ServerState>>,
-    RequireLibraryView(principal): RequireLibraryView,
+    RequireLibraryViewOrRequestsManage(principal): RequireLibraryViewOrRequestsManage,
 ) -> Result<Json<MediaIssueSummaryResponse>, ApiError> {
     let summary = state.runtime.requests.get_issue_summary(&principal).await?;
     Ok(Json(summary.into()))

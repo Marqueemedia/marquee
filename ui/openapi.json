@@ -11249,6 +11249,17 @@
             }
           },
           {
+            "name": "active_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "category",
             "in": "query",
             "required": false,

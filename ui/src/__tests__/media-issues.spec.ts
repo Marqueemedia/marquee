@@ -202,6 +202,12 @@ describe('Media Issues UI & Time-to-Couch SSE', () => {
       global: { plugins: [i18n, router], stubs: { teleport: true } },
     });
     await flushPromises();
+    expect(mockListIssues).toHaveBeenCalledWith({
+      status: undefined,
+      active_only: true,
+      category: undefined,
+      limit: 100,
+    });
     expect(modWrapper.text()).not.toContain('Replace Release');
     expect(modWrapper.text()).toContain('Resolve');
 
@@ -277,7 +283,7 @@ describe('Media Issues UI & Time-to-Couch SSE', () => {
 
     for (const fn of sseHandlers.get('request.progress') ?? []) {
       fn({
-        type: 'request_progress',
+        type: 'request_progress_updated',
         version_target_id: '100',
         episode_id: null,
         stage: 'downloading',

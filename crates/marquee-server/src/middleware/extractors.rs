@@ -455,6 +455,26 @@ impl FromRequestParts<Arc<ServerState>> for RequireDiscoverView {
         Ok(Self(principal))
     }
 }
+
+/// Authenticated principal with `library.view` OR `requests.manage`, enforced before Query extraction.
+pub struct RequireLibraryViewOrRequestsManage(pub AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireLibraryViewOrRequestsManage {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.view")
+            && !principal.has_permission("requests.manage")
+        {
+            principal.require_permission("library.view")?;
+        }
+        Ok(Self(principal))
+    }
+}
 define_perm_extractor!(
     /// Authenticated principal with `library.manage` + `system.settings`, enforced before JSON body extraction.
     pub struct RequireLibraryManageAndSystemSettings(AuthUser, ["library.manage", "system.settings"]);

@@ -9,6 +9,7 @@ pub struct Model {
     pub issue_id: i64,
     pub author_user_id: Option<String>,
     pub is_staff_only: bool,
+    pub is_staff_author: bool,
     pub body: String,
     pub created_at: DateTimeWithTimeZone,
 }

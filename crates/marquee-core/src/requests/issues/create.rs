@@ -1,14 +1,17 @@
 //! Media issue reporting, duplicate-ticket watcher coalescing, watch toggling, and comments.
 //!
 //! Owns `RequestService::{report_issue, set_issue_watch, add_issue_comment}`.
-//! Invariants: requires available files on the reported media/episode; coalesces duplicates by
-//! `(media_item_id, episode_id, category)` into `media_issue_watchers`; caps non-staff callers at
-//! `MAX_OPEN_ISSUES_PER_NON_STAFF_USER` active reports; forces `is_staff_only = false` for non-staff.
+//! Invariants: requires available files on the reported version target / episode; coalesces
+//! duplicates by `(media_item_id, season_number, episode_id, category)` into
+//! `media_issue_watchers`; serializes per-item creation with `lock_exclusive_pg` on `media_items`;
+//! caps non-staff callers at `MAX_OPEN_ISSUES_PER_NON_STAFF_USER` active reports; rejects watching
+//! or non-staff commenting on closed tickets; forces `is_staff_only = false` for non-staff.
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     episodes, media_file_episodes, media_files, media_issue_comments, media_issue_watchers,
-    media_issues, media_items, version_targets,
+    media_issues, media_items, seasons, version_targets,
 };
 use marquee_domain::MediaItemId;
 use sea_orm::sea_query::OnConflict;
@@ -32,7 +35,8 @@ use super::{
 
 impl RequestService {
     /// Opens a media issue against an available movie/version or episode, or coalesces onto an
-    /// existing active issue matching `(media_item_id, episode_id, category)` as a watcher.
+    /// existing active issue matching `(media_item_id, season_number, episode_id, category)` as a
+    /// watcher.
     pub async fn report_issue(
         &self,
         actor: &AuthPrincipal,
@@ -45,7 +49,10 @@ impl RequestService {
                 Some("description"),
             ));
         }
-        if description.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        if description
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
             return Err(CoreError::validation(
                 "description contains invalid control characters",
                 Some("description"),
@@ -66,7 +73,9 @@ impl RequestService {
                 let actor_username = actor_username.clone();
                 let category_str = category_str.clone();
                 Box::pin(async move {
+                    // Canonical PG lock: serialize duplicate coalescing & non-staff cap checks per item.
                     let item = media_items::Entity::find_by_id(input.media_item_id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -75,6 +84,14 @@ impl RequestService {
                                 input.media_item_id.as_i64()
                             ))
                         })?;
+
+                    let is_movie = item.media_type == "movie";
+                    if is_movie && (input.season_number.is_some() || input.episode_id.is_some()) {
+                        return Err(CoreError::validation(
+                            "season_number and episode_id are not valid for movies",
+                            Some("season_number"),
+                        ));
+                    }
 
                     let targets = version_targets::Entity::find()
                         .filter(version_targets::Column::MediaItemId.eq(item.id))
@@ -88,7 +105,7 @@ impl RequestService {
                         ));
                     }
 
-                    let resolved_target_id: Option<i64> =
+                    let mut resolved_target_id: Option<i64> =
                         if let Some(vt) = input.version_target_id {
                             let found = targets.iter().find(|t| t.id == vt.as_i64()).ok_or_else(
                                 || {
@@ -98,6 +115,12 @@ impl RequestService {
                                     )
                                 },
                             )?;
+                            if found.file_count <= 0 {
+                                return Err(CoreError::validation(
+                                    "Issues can only be reported on a version target with downloaded files",
+                                    Some("version_target_id"),
+                                ));
+                            }
                             Some(found.id)
                         } else if targets.len() == 1 {
                             Some(targets[0].id)
@@ -122,10 +145,41 @@ impl RequestService {
                                 Some("episode_id"),
                             ));
                         }
+                        if let Some(sn) = input.season_number
+                            && sn != ep.season_number
+                        {
+                            return Err(CoreError::validation(
+                                "season_number does not match episode_id",
+                                Some("season_number"),
+                            ));
+                        }
                         resolved_season = Some(ep.season_number);
                         Some(ep.id)
                     } else {
+                        if let Some(sn) = input.season_number {
+                            let season_exists = seasons::Entity::find()
+                                .filter(seasons::Column::MediaItemId.eq(item.id))
+                                .filter(seasons::Column::SeasonNumber.eq(sn))
+                                .one(tx)
+                                .await?
+                                .is_some();
+                            if !season_exists {
+                                return Err(CoreError::validation(
+                                    "season_number does not exist for this media item",
+                                    Some("season_number"),
+                                ));
+                            }
+                        }
                         None
+                    };
+
+                    let candidate_target_ids: Vec<i64> = match resolved_target_id {
+                        Some(tid) => vec![tid],
+                        None => targets
+                            .iter()
+                            .filter(|t| t.file_count > 0)
+                            .map(|t| t.id)
+                            .collect(),
                     };
 
                     let resolved_file_id: Option<i64> = if let Some(fid) = input.media_file_id {
@@ -144,13 +198,63 @@ impl RequestService {
                                 Some("media_file_id"),
                             ));
                         }
+                        if let Some(tid) = resolved_target_id {
+                            if mf.version_target_id != tid {
+                                return Err(CoreError::validation(
+                                    "media_file_id does not belong to the specified version_target_id",
+                                    Some("media_file_id"),
+                                ));
+                            }
+                        } else {
+                            resolved_target_id = Some(mf.version_target_id);
+                        }
+                        if let Some(ep_id) = resolved_episode_id {
+                            let links_ep = media_file_episodes::Entity::find()
+                                .filter(media_file_episodes::Column::MediaFileId.eq(mf.id))
+                                .filter(media_file_episodes::Column::EpisodeId.eq(ep_id))
+                                .one(tx)
+                                .await?
+                                .is_some();
+                            if !links_ep {
+                                return Err(CoreError::validation(
+                                    "media_file_id does not contain the specified episode_id",
+                                    Some("media_file_id"),
+                                ));
+                            }
+                        }
                         Some(mf.id)
                     } else if let Some(ep_id) = resolved_episode_id {
-                        let join = media_file_episodes::Entity::find()
+                        let target_file_ids: Vec<i64> = media_files::Entity::find()
+                            .filter(
+                                media_files::Column::VersionTargetId
+                                    .is_in(candidate_target_ids.clone()),
+                            )
+                            .order_by_asc(media_files::Column::Id)
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|f| f.id)
+                            .collect();
+                        if target_file_ids.is_empty() {
+                            return Err(CoreError::validation(
+                                "Issues can only be reported on episodes with downloaded files",
+                                Some("episode_id"),
+                            ));
+                        }
+                        let matched_join = media_file_episodes::Entity::find()
                             .filter(media_file_episodes::Column::EpisodeId.eq(ep_id))
+                            .filter(
+                                media_file_episodes::Column::MediaFileId.is_in(target_file_ids),
+                            )
                             .one(tx)
-                            .await?;
-                        join.map(|j| j.media_file_id)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::validation(
+                                    "Issues can only be reported on episodes with downloaded files",
+                                    Some("episode_id"),
+                                )
+                            })?;
+                        Some(matched_join.media_file_id)
                     } else if let Some(tid) = resolved_target_id {
                         media_files::Entity::find()
                             .filter(media_files::Column::VersionTargetId.eq(tid))
@@ -167,9 +271,14 @@ impl RequestService {
                         .filter(media_issues::Column::MediaItemId.eq(item.id))
                         .filter(media_issues::Column::Category.eq(&category_str))
                         .filter(media_issues::Column::Status.is_in(["open", "remediating"]));
-                    dup_query = match resolved_episode_id {
-                        Some(eid) => dup_query.filter(media_issues::Column::EpisodeId.eq(eid)),
-                        None => dup_query.filter(media_issues::Column::EpisodeId.is_null()),
+                    dup_query = match (resolved_episode_id, resolved_season) {
+                        (Some(eid), _) => dup_query.filter(media_issues::Column::EpisodeId.eq(eid)),
+                        (None, Some(sn)) => dup_query
+                            .filter(media_issues::Column::EpisodeId.is_null())
+                            .filter(media_issues::Column::SeasonNumber.eq(sn)),
+                        (None, None) => dup_query
+                            .filter(media_issues::Column::EpisodeId.is_null())
+                            .filter(media_issues::Column::SeasonNumber.is_null()),
                     };
                     if let Some(existing) = dup_query.one(tx).await? {
                         let _ = media_issue_watchers::Entity::insert(
@@ -235,7 +344,10 @@ impl RequestService {
                     .await?;
 
                     let summary_msg = if description.is_empty() {
-                        format!("{actor_username} reported a {category_str} issue on '{}'", item.title)
+                        format!(
+                            "{actor_username} reported a {category_str} issue on '{}'",
+                            item.title
+                        )
                     } else {
                         format!(
                             "{actor_username} reported a {category_str} issue on '{}': {description}",
@@ -279,12 +391,14 @@ impl RequestService {
     }
 
     /// Subscribes or unsubscribes `actor` as a watcher on an existing media issue.
+    /// Rejects watching closed tickets and blocks non-staff IDOR probes via `watching: false`.
     pub async fn set_issue_watch(
         &self,
         actor: &AuthPrincipal,
         issue_id: i64,
         watching: bool,
     ) -> Result<MediaIssueView, CoreError> {
+        let is_staff = actor.has_permission("requests.manage");
         let uid_str = actor.user_id.to_string();
         let now = Utc::now().fixed_offset();
         let issue = self
@@ -296,7 +410,13 @@ impl RequestService {
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))?;
+                    let is_active = matches!(row.status.as_str(), "open" | "remediating");
                     if watching {
+                        if !is_active {
+                            return Err(CoreError::Conflict(
+                                "Cannot watch a resolved or dismissed issue".into(),
+                            ));
+                        }
                         let _ = media_issue_watchers::Entity::insert(
                             media_issue_watchers::ActiveModel {
                                 issue_id: Set(issue_id),
@@ -315,11 +435,17 @@ impl RequestService {
                         .exec_without_returning(tx)
                         .await;
                     } else {
-                        media_issue_watchers::Entity::delete_many()
+                        let res = media_issue_watchers::Entity::delete_many()
                             .filter(media_issue_watchers::Column::IssueId.eq(issue_id))
                             .filter(media_issue_watchers::Column::UserId.eq(&uid_str))
                             .exec(tx)
                             .await?;
+                        let is_reporter = row.reported_by_user_id.as_deref() == Some(&uid_str);
+                        if !is_staff && !is_reporter && res.rows_affected == 0 {
+                            return Err(CoreError::NotFound(format!(
+                                "Issue {issue_id} not found"
+                            )));
+                        }
                     }
                     Ok::<_, CoreError>(row)
                 })
@@ -334,8 +460,8 @@ impl RequestService {
             .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))
     }
 
-    /// Appends a comment to an issue. Non-staff callers may only comment on issues they reported
-    /// or watch, and `is_staff_only` is forced to `false`.
+    /// Appends a comment to an issue. Non-staff callers may only comment on active issues they
+    /// reported or watch, and `is_staff_only` is forced to `false`.
     pub async fn add_issue_comment(
         &self,
         actor: &AuthPrincipal,
@@ -366,6 +492,11 @@ impl RequestService {
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))?;
                     if !is_staff {
+                        if !matches!(row.status.as_str(), "open" | "remediating") {
+                            return Err(CoreError::Conflict(
+                                "Cannot comment on a resolved or dismissed issue".into(),
+                            ));
+                        }
                         let is_reporter = row.reported_by_user_id.as_deref() == Some(&uid_str);
                         let is_watcher = media_issue_watchers::Entity::find()
                             .filter(media_issue_watchers::Column::IssueId.eq(issue_id))
@@ -383,6 +514,7 @@ impl RequestService {
                         issue_id: Set(issue_id),
                         author_user_id: Set(Some(uid_str)),
                         is_staff_only: Set(is_staff_only),
+                        is_staff_author: Set(is_staff),
                         body: Set(body),
                         created_at: Set(now),
                         ..Default::default()

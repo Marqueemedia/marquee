@@ -76,6 +76,7 @@ enum MediaIssueComments {
     IssueId,
     AuthorUserId,
     IsStaffOnly,
+    IsStaffAuthor,
     Body,
     CreatedAt,
 }
@@ -252,6 +253,36 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .if_not_exists()
+                    .name("idx_media_issues_version_target")
+                    .table(MediaIssues::Table)
+                    .col(MediaIssues::VersionTargetId)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .if_not_exists()
+                    .name("idx_media_issues_episode")
+                    .table(MediaIssues::Table)
+                    .col(MediaIssues::EpisodeId)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .if_not_exists()
+                    .name("idx_media_issues_media_file")
+                    .table(MediaIssues::Table)
+                    .col(MediaIssues::MediaFileId)
+                    .to_owned(),
+            )
+            .await?;
 
         manager
             .create_table(
@@ -320,6 +351,12 @@ impl MigrationTrait for Migration {
                     )
                     .col(
                         ColumnDef::new(MediaIssueComments::IsStaffOnly)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .col(
+                        ColumnDef::new(MediaIssueComments::IsStaffAuthor)
                             .boolean()
                             .not_null()
                             .default(false),

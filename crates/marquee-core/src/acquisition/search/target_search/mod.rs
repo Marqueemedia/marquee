@@ -88,6 +88,7 @@ pub(super) struct TargetEvalEnv<'a> {
     pub(super) episode: Option<i32>,
     pub(super) interactive: bool,
     pub(super) is_custom_query: bool,
+    pub(super) force_replace: bool,
 }
 
 impl AcquisitionService {
@@ -112,8 +113,36 @@ impl AcquisitionService {
         episode: Option<i32>,
         interactive: bool,
     ) -> Result<TargetSearchResult, CoreError> {
-        self.search_target_with_query_inner(target_id, season, episode, interactive, None, false)
-            .await
+        self.search_target_with_query_inner(
+            target_id,
+            season,
+            episode,
+            interactive,
+            None,
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn search_target_with_force(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+        interactive: bool,
+        force_replace: bool,
+    ) -> Result<TargetSearchResult, CoreError> {
+        self.search_target_with_query_inner(
+            target_id,
+            season,
+            episode,
+            interactive,
+            None,
+            true,
+            force_replace,
+        )
+        .await
     }
 
     /// Queries enabled indexers for `target_id` (optionally scoped to a season, episode, or
@@ -134,10 +163,12 @@ impl AcquisitionService {
             interactive,
             query_override,
             true,
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_target_with_query_inner(
         &self,
         target_id: VersionTargetId,
@@ -146,6 +177,7 @@ impl AcquisitionService {
         interactive: bool,
         query_override: Option<&str>,
         persist_telemetry: bool,
+        force_replace: bool,
     ) -> Result<TargetSearchResult, CoreError> {
         if episode.is_some() && season.is_none() {
             return Err(CoreError::validation(
@@ -319,6 +351,7 @@ impl AcquisitionService {
             episode,
             interactive,
             is_custom_query: custom_query.is_some(),
+            force_replace,
         };
 
         let mut evaluated = Vec::with_capacity(raw_hits.len());

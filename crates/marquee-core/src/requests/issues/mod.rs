@@ -51,6 +51,7 @@ pub struct ReplaceIssueReleaseInput {
 #[derive(Debug, Clone, Default)]
 pub struct MediaIssueListFilter {
     pub status: Option<MediaIssueStatus>,
+    pub active_only: bool,
     pub category: Option<MediaIssueCategory>,
     pub media_item_id: Option<MediaItemId>,
     pub limit: Option<u64>,

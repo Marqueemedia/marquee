@@ -3108,4 +3108,88 @@ async fn media_issues_rbac_coalescing_and_replace_session_guards() {
     .await;
     assert_eq!(st, StatusCode::OK, "admin replace failed: {rep_body}");
     assert_eq!(rep_body["issue"]["status"], "remediating");
+
+    // 6. Closed-issue watch/comment guards & IDOR prevention.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/resolve"),
+        &admin_session_hdr_refs,
+        Some(json!({ "status": "resolved", "resolution_note": "Fixed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Viewer cannot watch or comment on a resolved issue -> 409 Conflict.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/watch"),
+        &viewer_hdr_refs,
+        Some(json!({ "watching": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/comments"),
+        &viewer_hdr_refs,
+        Some(json!({ "body": "Commenting after close" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // Non-staff caller who is neither reporter nor watcher cannot probe via watching: false -> 404.
+    let peer = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "peer_viewer".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!".to_string())),
+                disabled: false,
+                role_ids: vec![v_role.id],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, peer_cookie) = rt
+        .auth
+        .issue_session_for_user(peer.id, "local", None, None, None)
+        .await
+        .unwrap();
+    let peer_headers = [
+        ("Cookie", format!("marquee_v2_session={peer_cookie}")),
+        ("X-Requested-With", "Marquee".to_string()),
+    ];
+    let peer_hdr_refs: Vec<(&str, &str)> = peer_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/watch"),
+        &peer_hdr_refs,
+        Some(json!({ "watching": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 7. Reject movie issue with season_number -> 400 BadRequest.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        &viewer_hdr_refs,
+        Some(json!({
+            "media_item_id": media_item_id,
+            "season_number": 1,
+            "category": "video",
+            "description": "Invalid season on movie"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

@@ -18398,6 +18398,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: components["schemas"]["MediaIssueStatus"] | null;
+                active_only?: boolean | null;
                 category?: components["schemas"]["MediaIssueCategory"] | null;
                 media_item_id?: components["schemas"]["MediaItemId"] | null;
                 limit?: number | null;

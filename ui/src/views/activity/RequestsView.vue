@@ -57,7 +57,10 @@ interface LiveProgressState {
   stage: string;
   progress_pct: number;
   eta_secs: number | null;
+  updatedAt: number;
 }
+
+const PROGRESS_TTL_MS = 90_000;
 
 const auth = useAuthStore();
 const shell = useShellStore();
@@ -114,20 +117,25 @@ const activeIssueCount = computed(
   () => (issueSummary.value?.open ?? 0) + (issueSummary.value?.remediating ?? 0),
 );
 
+const canViewIssues = computed(() => canViewLibrary.value || canManage.value);
+
 const tabs = computed<PageTabItem[]>(() => {
   if (!auth.hasPermission('requests.manage')) {
-    return [
+    const base: PageTabItem[] = [
       {
         id: 'mine',
         label: 'My Requests',
         count: summary.value?.my_total ?? undefined,
       },
-      {
+    ];
+    if (canViewIssues.value) {
+      base.push({
         id: 'issues',
         label: 'Issues',
         count: activeIssueCount.value || undefined,
-      },
-    ];
+      });
+    }
+    return base;
   }
   return [
     {
@@ -154,7 +162,7 @@ const tabs = computed<PageTabItem[]>(() => {
 });
 
 async function refreshIssueSummary(): Promise<void> {
-  if (!canViewLibrary.value) return;
+  if (!canViewIssues.value) return;
   try {
     issueSummary.value = await getIssueSummary();
   } catch {
@@ -228,7 +236,15 @@ function scheduleSseReload(): void {
 }
 
 useSseEvent('request.created', scheduleSseReload);
-useSseEvent('request.updated', scheduleSseReload);
+useSseEvent('request.updated', (payload) => {
+  const matched = items.value.find((i) => String(i.id) === String(payload.request_id));
+  if (matched?.version_target_id && payload.status !== 'processing' && payload.status !== 'approved' && payload.status !== 'partially_available') {
+    const next = { ...liveProgress.value };
+    delete next[String(matched.version_target_id)];
+    liveProgress.value = next;
+  }
+  scheduleSseReload();
+});
 useSseEvent('issue.updated', () => {
   void refreshIssueSummary();
 });
@@ -239,16 +255,24 @@ useSseEvent('request.progress', (payload) => {
       stage: payload.stage,
       progress_pct: payload.progress_pct,
       eta_secs: payload.eta_secs,
+      updatedAt: Date.now(),
     },
   };
 });
 
 function progressForRequest(req: MediaRequestResponse): LiveProgressState | null {
   if (!req.version_target_id) return null;
-  if (req.status === 'available' || req.status === 'declined' || req.status === 'cancelled') {
+  if (
+    req.status !== 'approved' &&
+    req.status !== 'processing' &&
+    req.status !== 'partially_available'
+  ) {
     return null;
   }
-  return liveProgress.value[String(req.version_target_id)] ?? null;
+  const entry = liveProgress.value[String(req.version_target_id)];
+  if (!entry) return null;
+  if (Date.now() - entry.updatedAt > PROGRESS_TTL_MS) return null;
+  return entry;
 }
 
 function formatEta(secs: number | null): string {

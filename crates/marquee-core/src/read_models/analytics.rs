@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use marquee_db::entities::{libraries, media_files, version_targets};
 use marquee_domain::{LibraryId, MediaFileId, MediaItemId, VersionTargetId};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -113,7 +113,7 @@ fn is_legacy_video_codec(norm: &str) -> bool {
 
 fn normalize_hdr_format(raw: Option<&str>) -> &'static str {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "SDR";
+        return "Unknown";
     };
     let lower = s.to_ascii_lowercase();
     if lower.contains("dolby") || lower.contains("dovi") || lower == "dv" {
@@ -127,7 +127,7 @@ fn normalize_hdr_format(raw: Option<&str>) -> &'static str {
     } else if lower.contains("sdr") {
         "SDR"
     } else {
-        "HDR10"
+        "Other"
     }
 }
 
@@ -279,20 +279,6 @@ impl ReadModelService {
         let targets_by_id: HashMap<i64, version_targets::Model> =
             targets.into_iter().map(|t| (t.id, t)).collect();
 
-        let mut files: Vec<media_files::Model> = Vec::new();
-        if library_id.is_some() {
-            let target_ids: Vec<i64> = targets_by_id.keys().copied().collect();
-            for chunk in target_ids.chunks(super::IN_CHUNK_SIZE) {
-                let mut rows = media_files::Entity::find()
-                    .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
-                    .all(conn)
-                    .await?;
-                files.append(&mut rows);
-            }
-        } else {
-            files = media_files::Entity::find().all(conn).await?;
-        }
-
         let mut total_files = 0u64;
         let mut total_size_bytes = 0u64;
         let mut targets_with_files: HashSet<i64> = HashSet::new();
@@ -308,11 +294,16 @@ impl ReadModelService {
         let mut audio_map: HashMap<&'static str, (u64, u64)> = HashMap::new();
         let mut lib_storage: HashMap<i64, (u64, u64)> = HashMap::new();
 
-        struct CandidateFile<'a> {
-            file: &'a media_files::Model,
-            target: &'a version_targets::Model,
+        // Store compact scalar summaries (dropping `media_info_json` blobs immediately per chunk).
+        struct CandidateFile {
+            file_id: i64,
+            version_target_id: i64,
+            media_item_id: i64,
+            library_id: i64,
+            relative_path: String,
             size_bytes: u64,
             duration_secs: Option<u64>,
+            mb_per_minute: Option<f64>,
             norm_video: &'static str,
             norm_hdr: &'static str,
             norm_res: &'static str,
@@ -321,135 +312,188 @@ impl ReadModelService {
             is_unprobed: bool,
         }
 
-        let mut candidates: Vec<CandidateFile<'_>> = Vec::with_capacity(files.len());
-        let mut needed_media_item_ids: HashSet<i64> = HashSet::new();
+        let mut candidates: Vec<CandidateFile> = Vec::new();
+        let mut movie_item_ids: HashSet<i64> = HashSet::new();
 
-        for f in &files {
-            let Some(target) = targets_by_id.get(&f.version_target_id) else {
-                continue;
-            };
-            let size_bytes = f.size_bytes.max(0) as u64;
-            total_files = total_files.saturating_add(1);
-            total_size_bytes = total_size_bytes.saturating_add(size_bytes);
-            targets_with_files.insert(target.id);
+        const FILE_PAGE_SIZE: u64 = 500;
+        let mut process_batch = |rows: Vec<media_files::Model>| {
+            for f in rows {
+                let Some(target) = targets_by_id.get(&f.version_target_id) else {
+                    continue;
+                };
+                let size_bytes = f.size_bytes.max(0) as u64;
+                total_files = total_files.saturating_add(1);
+                total_size_bytes = total_size_bytes.saturating_add(size_bytes);
+                targets_with_files.insert(target.id);
 
-            let norm_video = normalize_video_codec(f.video_codec.as_deref());
-            let norm_hdr = normalize_hdr_format(f.hdr_format.as_deref());
-            let norm_res = normalize_resolution(f.resolution.as_deref());
-            let norm_audio = normalize_audio_codec(f.audio_codec.as_deref());
-            let is_legacy = is_legacy_video_codec(norm_video);
-            let is_unprobed = f.video_codec.is_none() && f.media_info_json.is_none();
+                let norm_video = normalize_video_codec(f.video_codec.as_deref());
+                let norm_hdr = normalize_hdr_format(f.hdr_format.as_deref());
+                let norm_res = normalize_resolution(f.resolution.as_deref());
+                let norm_audio = normalize_audio_codec(f.audio_codec.as_deref());
+                let is_legacy = is_legacy_video_codec(norm_video);
+                let is_unprobed = f.video_codec.is_none() && f.media_info_json.is_none();
 
-            if is_legacy {
-                legacy_codec_files = legacy_codec_files.saturating_add(1);
-                legacy_codec_bytes = legacy_codec_bytes.saturating_add(size_bytes);
+                if is_legacy {
+                    legacy_codec_files = legacy_codec_files.saturating_add(1);
+                    legacy_codec_bytes = legacy_codec_bytes.saturating_add(size_bytes);
+                }
+                if !has_non_empty_language_field(f.subtitle_languages.as_deref()) {
+                    missing_subtitle_files = missing_subtitle_files.saturating_add(1);
+                }
+                if !has_non_empty_language_field(f.audio_languages.as_deref()) {
+                    missing_audio_lang_files = missing_audio_lang_files.saturating_add(1);
+                }
+                if is_unprobed {
+                    unprobed_files = unprobed_files.saturating_add(1);
+                }
+
+                add_bucket(&mut video_map, norm_video, size_bytes);
+                add_bucket(&mut hdr_map, norm_hdr, size_bytes);
+                add_bucket(&mut res_map, norm_res, size_bytes);
+                add_bucket(&mut audio_map, norm_audio, size_bytes);
+
+                let lib_entry = lib_storage.entry(target.library_id).or_insert((0, 0));
+                lib_entry.0 = lib_entry.0.saturating_add(1);
+                lib_entry.1 = lib_entry.1.saturating_add(size_bytes);
+
+                let duration_secs =
+                    extract_duration_secs_from_media_info(f.media_info_json.as_deref());
+                if duration_secs.is_none() {
+                    movie_item_ids.insert(target.media_item_id);
+                }
+                let mb_per_minute = compute_mb_per_minute(size_bytes, duration_secs);
+                candidates.push(CandidateFile {
+                    file_id: f.id,
+                    version_target_id: target.id,
+                    media_item_id: target.media_item_id,
+                    library_id: target.library_id,
+                    relative_path: f.relative_path,
+                    size_bytes,
+                    duration_secs,
+                    mb_per_minute,
+                    norm_video,
+                    norm_hdr,
+                    norm_res,
+                    norm_audio,
+                    is_legacy,
+                    is_unprobed,
+                });
             }
-            if !has_non_empty_language_field(f.subtitle_languages.as_deref()) {
-                missing_subtitle_files = missing_subtitle_files.saturating_add(1);
-            }
-            if !has_non_empty_language_field(f.audio_languages.as_deref()) {
-                missing_audio_lang_files = missing_audio_lang_files.saturating_add(1);
-            }
-            if is_unprobed {
-                unprobed_files = unprobed_files.saturating_add(1);
-            }
+        };
 
-            add_bucket(&mut video_map, norm_video, size_bytes);
-            add_bucket(&mut hdr_map, norm_hdr, size_bytes);
-            add_bucket(&mut res_map, norm_res, size_bytes);
-            add_bucket(&mut audio_map, norm_audio, size_bytes);
-
-            let lib_entry = lib_storage.entry(target.library_id).or_insert((0, 0));
-            lib_entry.0 = lib_entry.0.saturating_add(1);
-            lib_entry.1 = lib_entry.1.saturating_add(size_bytes);
-
-            let duration_secs = extract_duration_secs_from_media_info(f.media_info_json.as_deref());
-            needed_media_item_ids.insert(target.media_item_id);
-            candidates.push(CandidateFile {
-                file: f,
-                target,
-                size_bytes,
-                duration_secs,
-                norm_video,
-                norm_hdr,
-                norm_res,
-                norm_audio,
-                is_legacy,
-                is_unprobed,
-            });
+        if library_id.is_some() {
+            let target_ids: Vec<i64> = targets_by_id.keys().copied().collect();
+            for chunk in target_ids.chunks(super::IN_CHUNK_SIZE) {
+                let rows = media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?;
+                process_batch(rows);
+            }
+        } else {
+            let mut paginator = media_files::Entity::find()
+                .order_by_asc(media_files::Column::Id)
+                .paginate(conn, FILE_PAGE_SIZE);
+            while let Some(page) = paginator.fetch_and_next().await? {
+                process_batch(page);
+            }
         }
 
-        let item_ids_vec: Vec<i64> = needed_media_item_ids.into_iter().collect();
-        let items_by_id = fetch_media_items_by_ids(conn, &item_ids_vec).await?;
+        // Backfill missing duration_secs for movies before sorting bitrate outliers.
+        let missing_dur_ids: Vec<i64> = movie_item_ids.into_iter().collect();
+        let mut items_by_id = if missing_dur_ids.is_empty() {
+            HashMap::new()
+        } else {
+            fetch_media_items_by_ids(conn, &missing_dur_ids).await?
+        };
+        for c in &mut candidates {
+            if c.duration_secs.is_none()
+                && let Some(item) = items_by_id.get(&c.media_item_id)
+                && item.media_type == "movie"
+                && let Some(mins) = item.runtime_mins.filter(|&m| m > 0)
+            {
+                let d = (mins as u64) * 60;
+                c.duration_secs = Some(d);
+                c.mb_per_minute = compute_mb_per_minute(c.size_bytes, Some(d));
+            }
+        }
 
-        let build_row = |c: &CandidateFile<'_>| -> AnalyticsOutlierRow {
-            let item = items_by_id.get(&c.target.media_item_id);
-            let lib = libs_by_id.get(&c.target.library_id);
-            let duration_secs = c.duration_secs.or_else(|| {
-                item.filter(|m| m.media_type == "movie")
-                    .and_then(|m| m.runtime_mins)
-                    .filter(|&mins| mins > 0)
-                    .map(|mins| (mins as u64) * 60)
-            });
-            let mb_per_minute = compute_mb_per_minute(c.size_bytes, duration_secs);
+        let mut largest_idx: Vec<usize> = (0..candidates.len()).collect();
+        largest_idx.sort_by(|&a, &b| {
+            candidates[b]
+                .size_bytes
+                .cmp(&candidates[a].size_bytes)
+                .then_with(|| candidates[a].file_id.cmp(&candidates[b].file_id))
+        });
+        largest_idx.truncate(limit);
+
+        let mut bitrate_idx: Vec<usize> = (0..candidates.len())
+            .filter(|&i| candidates[i].mb_per_minute.is_some())
+            .collect();
+        bitrate_idx.sort_by(|&a, &b| {
+            candidates[b]
+                .mb_per_minute
+                .unwrap_or(0.0)
+                .partial_cmp(&candidates[a].mb_per_minute.unwrap_or(0.0))
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| candidates[b].size_bytes.cmp(&candidates[a].size_bytes))
+        });
+        bitrate_idx.truncate(limit);
+
+        let mut unprobed_idx: Vec<usize> = (0..candidates.len())
+            .filter(|&i| candidates[i].is_unprobed)
+            .collect();
+        unprobed_idx.sort_by_key(|&i| std::cmp::Reverse(candidates[i].size_bytes));
+        unprobed_idx.truncate(limit);
+
+        let outlier_item_ids: Vec<i64> = largest_idx
+            .iter()
+            .chain(bitrate_idx.iter())
+            .chain(unprobed_idx.iter())
+            .map(|&i| candidates[i].media_item_id)
+            .filter(|id| !items_by_id.contains_key(id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !outlier_item_ids.is_empty() {
+            items_by_id.extend(fetch_media_items_by_ids(conn, &outlier_item_ids).await?);
+        }
+
+        let build_row = |i: usize| -> AnalyticsOutlierRow {
+            let c = &candidates[i];
+            let item = items_by_id.get(&c.media_item_id);
+            let lib = libs_by_id.get(&c.library_id);
             AnalyticsOutlierRow {
-                media_file_id: MediaFileId::new(c.file.id),
-                media_item_id: MediaItemId::new(c.target.media_item_id),
-                version_target_id: VersionTargetId::new(c.target.id),
-                library_id: LibraryId::new(c.target.library_id),
+                media_file_id: MediaFileId::new(c.file_id),
+                media_item_id: MediaItemId::new(c.media_item_id),
+                version_target_id: VersionTargetId::new(c.version_target_id),
+                library_id: LibraryId::new(c.library_id),
                 library_name: lib
                     .map(|l| l.name.clone())
-                    .unwrap_or_else(|| format!("Library #{}", c.target.library_id)),
+                    .unwrap_or_else(|| format!("Library #{}", c.library_id)),
                 media_type: item
                     .map(|m| m.media_type.clone())
                     .unwrap_or_else(|| "movie".to_string()),
                 title: item
                     .map(|m| m.title.clone())
-                    .unwrap_or_else(|| format!("Media #{}", c.target.media_item_id)),
+                    .unwrap_or_else(|| format!("Media #{}", c.media_item_id)),
                 year: item.and_then(|m| m.year),
-                relative_path: c.file.relative_path.clone(),
+                relative_path: c.relative_path.clone(),
                 size_bytes: c.size_bytes,
                 resolution: Some(c.norm_res.to_string()).filter(|s| s != "Unknown"),
                 video_codec: Some(c.norm_video.to_string()).filter(|s| s != "Unknown"),
-                hdr_format: Some(c.norm_hdr.to_string()),
+                hdr_format: Some(c.norm_hdr.to_string()).filter(|s| s != "Unknown"),
                 audio_codec: Some(c.norm_audio.to_string()).filter(|s| s != "Unknown"),
-                duration_secs,
-                mb_per_minute,
+                duration_secs: c.duration_secs,
+                mb_per_minute: c.mb_per_minute,
                 is_legacy_codec: c.is_legacy,
             }
         };
 
-        let mut largest_refs: Vec<&CandidateFile<'_>> = candidates.iter().collect();
-        largest_refs.sort_by(|a, b| {
-            b.size_bytes
-                .cmp(&a.size_bytes)
-                .then_with(|| a.file.id.cmp(&b.file.id))
-        });
-        let largest_files: Vec<AnalyticsOutlierRow> =
-            largest_refs.into_iter().take(limit).map(build_row).collect();
-
-        let mut bitrate_rows: Vec<AnalyticsOutlierRow> = candidates
-            .iter()
-            .map(build_row)
-            .filter(|r| r.mb_per_minute.is_some())
-            .collect();
-        bitrate_rows.sort_by(|a, b| {
-            b.mb_per_minute
-                .unwrap_or(0.0)
-                .partial_cmp(&a.mb_per_minute.unwrap_or(0.0))
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-        });
-        bitrate_rows.truncate(limit);
-
-        let mut unprobed_refs: Vec<&CandidateFile<'_>> =
-            candidates.iter().filter(|c| c.is_unprobed).collect();
-        unprobed_refs.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
-        let unprobed_sample: Vec<AnalyticsOutlierRow> = unprobed_refs
-            .into_iter()
-            .take(limit)
-            .map(build_row)
-            .collect();
+        let largest_files: Vec<AnalyticsOutlierRow> = largest_idx.into_iter().map(build_row).collect();
+        let bitrate_rows: Vec<AnalyticsOutlierRow> = bitrate_idx.into_iter().map(build_row).collect();
+        let unprobed_sample: Vec<AnalyticsOutlierRow> =
+            unprobed_idx.into_iter().map(build_row).collect();
 
         let mut library_summaries: Vec<LibraryStorageSummary> = all_libs
             .into_iter()
@@ -511,7 +555,8 @@ mod tests {
         assert!(is_legacy_video_codec("H.264 / AVC"));
         assert!(!is_legacy_video_codec("HEVC / H.265"));
         assert_eq!(normalize_hdr_format(Some("Dolby Vision Profile 8")), "Dolby Vision");
-        assert_eq!(normalize_hdr_format(None), "SDR");
+        assert_eq!(normalize_hdr_format(None), "Unknown");
+        assert_eq!(normalize_hdr_format(Some("BT.709")), "Other");
         assert_eq!(normalize_resolution(Some("2160p")), "2160p");
         assert_eq!(normalize_audio_codec(Some("TrueHD Atmos")), "TrueHD Atmos");
         assert_eq!(normalize_audio_codec(Some("DTS-HD MA 7.1")), "DTS-HD MA");

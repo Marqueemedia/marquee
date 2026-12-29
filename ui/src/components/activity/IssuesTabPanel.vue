@@ -36,6 +36,7 @@ import {
   type MediaIssueResponse,
   type MediaIssueStatus,
 } from '@/api/issues';
+import { listTargets } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
@@ -73,6 +74,9 @@ const postingCommentIds = ref<Set<number>>(new Set());
 
 // 1-Click Replace Release modal state
 const replaceTarget = ref<MediaIssueResponse | null>(null);
+const replaceVersionTargetId = ref('');
+const replaceTargetOptions = ref<Array<{ value: string; label: string }>>([]);
+const loadingReplaceTargets = ref(false);
 const recycleImmediately = ref(false);
 const replacing = ref(false);
 
@@ -109,20 +113,16 @@ function setBusy(id: number, busy: boolean): void {
   busyIds.value = next;
 }
 
-const filteredIssues = computed(() => {
-  if (statusFilter.value === 'active') {
-    return issues.value.filter((i) => i.status === 'open' || i.status === 'remediating');
-  }
-  return issues.value;
-});
+const filteredIssues = computed(() => issues.value);
 
 async function loadIssues(): Promise<void> {
   const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   try {
+    const isActiveOnly = statusFilter.value === 'active';
     const queryStatus: MediaIssueStatus | undefined =
-      statusFilter.value && statusFilter.value !== 'active'
+      statusFilter.value && !isActiveOnly
         ? (statusFilter.value as MediaIssueStatus)
         : undefined;
     const queryCategory: MediaIssueCategory | undefined = categoryFilter.value
@@ -130,6 +130,7 @@ async function loadIssues(): Promise<void> {
       : undefined;
     const rows = await listIssues({
       status: queryStatus,
+      active_only: isActiveOnly ? true : undefined,
       category: queryCategory,
       limit: 100,
     });
@@ -274,19 +275,48 @@ async function submitComment(issue: MediaIssueResponse): Promise<void> {
   }
 }
 
-function openReplaceModal(issue: MediaIssueResponse): void {
+async function openReplaceModal(issue: MediaIssueResponse): Promise<void> {
   replaceTarget.value = issue;
   recycleImmediately.value = false;
+  replaceVersionTargetId.value = issue.version_target_id ? String(issue.version_target_id) : '';
+  replaceTargetOptions.value = [];
+  if (!issue.version_target_id) {
+    loadingReplaceTargets.value = true;
+    try {
+      const page = await listTargets({
+        media_item_id: Number(issue.media_item_id),
+        page_size: 50,
+      });
+      replaceTargetOptions.value = page.items.map((t) => ({
+        value: String(t.id),
+        label: t.best_resolution ? `${t.label} (${t.best_resolution})` : t.label,
+      }));
+      if (replaceTargetOptions.value.length === 1) {
+        replaceVersionTargetId.value = replaceTargetOptions.value[0]!.value;
+      }
+    } catch {
+      replaceTargetOptions.value = [];
+    } finally {
+      loadingReplaceTargets.value = false;
+    }
+  }
 }
 
 async function confirmReplace(): Promise<void> {
   if (!replaceTarget.value || replacing.value) return;
   const target = replaceTarget.value;
+  const resolvedVt = target.version_target_id
+    ? String(target.version_target_id)
+    : replaceVersionTargetId.value || null;
+  if (!resolvedVt) {
+    actionError.value = 'Select a version target before starting replacement.';
+    return;
+  }
   replacing.value = true;
   actionError.value = '';
   try {
     const res = await replaceIssueRelease(target.id, {
-      version_target_id: target.version_target_id ?? null,
+      version_target_id: resolvedVt,
       recycle_immediately: recycleImmediately.value,
     });
     replaceTarget.value = null;
@@ -610,6 +640,16 @@ async function confirmResolve(): Promise<void> {
           <strong>remediating</strong>, and enqueue a scoped replacement search. The issue
           automatically resolves and notifies watchers when the replacement imports.
         </p>
+        <div v-if="replaceTarget && !replaceTarget.version_target_id" class="space-y-1.5">
+          <label class="block text-xs font-medium text-fg">Version target to replace</label>
+          <p v-if="loadingReplaceTargets" class="text-[11px] text-muted">Loading versions…</p>
+          <UiSelect
+            v-else
+            v-model="replaceVersionTargetId"
+            :options="replaceTargetOptions"
+            aria-label="Select version target to replace"
+          />
+        </div>
         <label class="flex items-start gap-2 rounded-md border border-border bg-obi/60 p-2.5 cursor-pointer">
           <input
             v-model="recycleImmediately"
@@ -638,7 +678,7 @@ async function confirmResolve(): Promise<void> {
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-sm font-medium text-accent-fg hover:opacity-90 disabled:opacity-50 cursor-pointer"
-            :disabled="replacing"
+            :disabled="replacing || (!replaceTarget?.version_target_id && !replaceVersionTargetId)"
             @click="confirmReplace"
           >
             <Loader2 v-if="replacing" class="h-4 w-4 animate-spin" />

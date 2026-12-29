@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     activity_history, download_blocklist, download_blocklist_episodes, episodes,
     media_file_episodes, media_files, media_issue_comments, media_issue_watchers, media_issues,
@@ -124,10 +125,44 @@ impl FileLifecycleHook for RequestFileLifecycleHook {
         let now = Utc::now().fixed_offset();
         let mut events = Vec::new();
         for issue in candidates {
-            if let Some(ep_id) = issue.episode_id
-                && !imported_ep_ids.contains(&ep_id)
-            {
-                continue;
+            if let Some(ep_id) = issue.episode_id {
+                if !imported_ep_ids.contains(&ep_id) {
+                    continue;
+                }
+            } else if let Some(season_num) = issue.season_number {
+                // Whole-season issue: only auto-resolve when the imported file covers that season
+                // AND all monitored episodes in that season for this target now have files.
+                let season_ep_ids: HashSet<i64> = episodes::Entity::find()
+                    .filter(episodes::Column::MediaItemId.eq(issue.media_item_id))
+                    .filter(episodes::Column::SeasonNumber.eq(season_num))
+                    .all(tx)
+                    .await?
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                if !imported_ep_ids.iter().any(|id| season_ep_ids.contains(id)) {
+                    continue;
+                }
+                let monitored_rows = version_target_episodes::Entity::find()
+                    .filter(
+                        version_target_episodes::Column::VersionTargetId
+                            .eq(version_target_id.as_i64()),
+                    )
+                    .filter(
+                        version_target_episodes::Column::EpisodeId.is_in(
+                            season_ep_ids.iter().copied().collect::<Vec<_>>(),
+                        ),
+                    )
+                    .all(tx)
+                    .await?;
+                let all_present = monitored_rows.is_empty()
+                    || monitored_rows
+                        .iter()
+                        .filter(|vte| vte.monitored)
+                        .all(|vte| vte.has_file || imported_ep_ids.contains(&vte.episode_id));
+                if !all_present {
+                    continue;
+                }
             }
             let title = media_items::Entity::find_by_id(issue.media_item_id)
                 .one(tx)
@@ -146,6 +181,7 @@ impl FileLifecycleHook for RequestFileLifecycleHook {
                 issue_id: Set(issue.id),
                 author_user_id: Set(None),
                 is_staff_only: Set(false),
+                is_staff_author: Set(true),
                 body: Set(note.to_string()),
                 created_at: Set(now),
                 ..Default::default()
@@ -175,6 +211,15 @@ impl RequestService {
         issue_id: i64,
         input: ReplaceIssueReleaseInput,
     ) -> Result<MediaIssueReplaceResult, CoreError> {
+        if input.recycle_immediately {
+            let mm_cfg = crate::media_fs::load_media_management_config(&self.config_store).await?;
+            if mm_cfg.read_only_mode {
+                return Err(CoreError::Forbidden(
+                    "Read-Only Safe Mode is enabled; recycling broken files is blocked".into(),
+                ));
+            }
+        }
+
         let actor_id = actor.user_id;
         let now = Utc::now().fixed_offset();
 
@@ -194,24 +239,19 @@ impl RequestService {
                             ));
                         }
 
-                        let issue = media_issues::Entity::find_by_id(issue_id)
+                        // Resolve target_id first so we lock parent `version_targets` before child
+                        // `media_issues` (matching `ImportService::commit_import_tx` lock order).
+                        let issue_peek = media_issues::Entity::find_by_id(issue_id)
                             .one(tx)
                             .await?
                             .ok_or_else(|| {
                                 CoreError::NotFound(format!("Issue {issue_id} not found"))
                             })?;
-                        if !matches!(issue.status.as_str(), "open" | "remediating") {
-                            return Err(CoreError::Conflict(
-                                "Only open or remediating issues can trigger replacement".into(),
-                            ));
-                        }
-
-                        let resolved_file_id = issue.media_file_id;
                         let target_id = if let Some(vt) = req_vt {
                             vt.as_i64()
-                        } else if let Some(vt) = issue.version_target_id {
+                        } else if let Some(vt) = issue_peek.version_target_id {
                             vt
-                        } else if let Some(fid) = resolved_file_id {
+                        } else if let Some(fid) = issue_peek.media_file_id {
                             media_files::Entity::find_by_id(fid)
                                 .one(tx)
                                 .await?
@@ -230,16 +270,60 @@ impl RequestService {
                         };
 
                         let target = version_targets::Entity::find_by_id(target_id)
+                            .lock_exclusive_pg(tx)
                             .one(tx)
                             .await?
                             .ok_or_else(|| {
                                 CoreError::NotFound(format!("Version target {target_id} not found"))
+                            })?;
+                        let issue = media_issues::Entity::find_by_id(issue_id)
+                            .lock_exclusive_pg(tx)
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::NotFound(format!("Issue {issue_id} not found"))
                             })?;
                         if target.media_item_id != issue.media_item_id {
                             return Err(CoreError::validation(
                                 "version_target_id does not belong to this issue's media item",
                                 Some("version_target_id"),
                             ));
+                        }
+                        if !matches!(issue.status.as_str(), "open" | "remediating") {
+                            return Err(CoreError::Conflict(
+                                "Only open or remediating issues can trigger replacement".into(),
+                            ));
+                        }
+
+                        // Resolve the file to recycle strictly inside `target_id` (never delete a sibling target's file).
+                        let mut resolved_file_id: Option<i64> = None;
+                        if let Some(fid) = issue.media_file_id
+                            && let Some(mf) = media_files::Entity::find_by_id(fid).one(tx).await?
+                            && mf.version_target_id == target_id
+                        {
+                            resolved_file_id = Some(mf.id);
+                        }
+                        if resolved_file_id.is_none() {
+                            let target_files = media_files::Entity::find()
+                                .filter(media_files::Column::VersionTargetId.eq(target_id))
+                                .order_by_asc(media_files::Column::Id)
+                                .all(tx)
+                                .await?;
+                            if let Some(ep_id) = issue.episode_id {
+                                let tf_ids: Vec<i64> = target_files.iter().map(|f| f.id).collect();
+                                if !tf_ids.is_empty() {
+                                    resolved_file_id = media_file_episodes::Entity::find()
+                                        .filter(media_file_episodes::Column::EpisodeId.eq(ep_id))
+                                        .filter(
+                                            media_file_episodes::Column::MediaFileId.is_in(tf_ids),
+                                        )
+                                        .one(tx)
+                                        .await?
+                                        .map(|j| j.media_file_id);
+                                }
+                            } else {
+                                resolved_file_id = target_files.into_iter().next().map(|f| f.id);
+                            }
                         }
 
                         // Best-effort blocklist from most recent grabbed/imported activity_history row.
@@ -331,32 +415,36 @@ impl RequestService {
                         am.updated_at = Set(now);
                         let saved = am.update(tx).await?;
 
-                        let note = match (blocklisted_title.as_deref(), input.recycle_immediately) {
-                            (Some(t), true) => format!(
-                                "Started 1-click release replacement: blocklisted '{t}', recycling broken file, and queued search."
-                            ),
-                            (Some(t), false) => format!(
-                                "Started zero-gap release replacement: blocklisted '{t}' and queued replacement search."
-                            ),
-                            (None, true) => {
-                                "Started 1-click release replacement: recycling broken file and queued search."
-                                    .to_string()
-                            }
-                            (None, false) => {
-                                "Started zero-gap release replacement: queued replacement search."
-                                    .to_string()
-                            }
+                        let public_note = if input.recycle_immediately {
+                            "Started release replacement: recycling broken file and queued replacement search."
+                        } else {
+                            "Started zero-gap release replacement and queued replacement search."
                         };
                         media_issue_comments::ActiveModel {
                             issue_id: Set(issue_id),
                             author_user_id: Set(None),
                             is_staff_only: Set(false),
-                            body: Set(note),
+                            is_staff_author: Set(true),
+                            body: Set(public_note.to_string()),
                             created_at: Set(now),
                             ..Default::default()
                         }
                         .insert(tx)
                         .await?;
+                        // Never expose raw release titles to non-staff household users.
+                        if let Some(ref t) = blocklisted_title {
+                            media_issue_comments::ActiveModel {
+                                issue_id: Set(issue_id),
+                                author_user_id: Set(None),
+                                is_staff_only: Set(true),
+                                is_staff_author: Set(true),
+                                body: Set(format!("Blocklisted release: '{t}'")),
+                                created_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
 
                         Ok::<_, CoreError>((
                             saved,
@@ -370,46 +458,16 @@ impl RequestService {
                 })
                 .await?;
 
-        // Post-commit disk recycle (when explicitly requested) + re-monitor safety guard.
+        // Post-commit disk recycle (when explicitly requested); treat 404 as already removed.
         let mut recycled_file = false;
         if input.recycle_immediately
             && let Some(fid) = file_id_opt
         {
-            self.targets.remove_media_file(MediaFileId::new(fid)).await?;
-            recycled_file = true;
-            // Ensure unmonitor_deleted_media does not suppress replacement searching.
-            let issue_ep = updated_issue.episode_id;
-            let _ = self
-                .db
-                .write_tx_retry(|tx| {
-                    Box::pin(async move {
-                        if let Some(t) = version_targets::Entity::find_by_id(target_id)
-                            .one(tx)
-                            .await?
-                            && !t.monitored
-                        {
-                            let mut tm: version_targets::ActiveModel = t.into();
-                            tm.monitored = Set(true);
-                            tm.updated_at = Set(Utc::now().fixed_offset());
-                            tm.update(tx).await?;
-                        }
-                        if let Some(eid) = issue_ep {
-                            let _ = version_target_episodes::Entity::update_many()
-                                .col_expr(
-                                    version_target_episodes::Column::Monitored,
-                                    sea_orm::sea_query::Expr::value(true),
-                                )
-                                .filter(
-                                    version_target_episodes::Column::VersionTargetId.eq(target_id),
-                                )
-                                .filter(version_target_episodes::Column::EpisodeId.eq(eid))
-                                .exec(tx)
-                                .await?;
-                        }
-                        Ok::<_, CoreError>(())
-                    })
-                })
-                .await;
+            match self.targets.remove_media_file(MediaFileId::new(fid)).await {
+                Ok(_) => recycled_file = true,
+                Err(CoreError::NotFound(_)) => recycled_file = false,
+                Err(err) => return Err(err),
+            }
         }
 
         let mut payload = json!({
@@ -503,6 +561,7 @@ impl RequestService {
                         ));
                     }
                     let issue = media_issues::Entity::find_by_id(issue_id)
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -532,6 +591,7 @@ impl RequestService {
                         issue_id: Set(issue_id),
                         author_user_id: Set(None),
                         is_staff_only: Set(false),
+                        is_staff_author: Set(true),
                         body: Set(comment_body),
                         created_at: Set(now),
                         ..Default::default()

@@ -269,7 +269,11 @@ impl AcquisitionService {
             target_media_type: env.target_media_type,
             matched_ep_ids: &matched_eps,
             ep_runtime_by_id: &env.ep_runtime_by_id,
-            existing_files: &env.ctx.existing_files,
+            existing_files: if env.force_replace {
+                &[]
+            } else {
+                &env.ctx.existing_files
+            },
             file_ep_map: &env.ctx.file_ep_map,
             target_ep_mon: &env.ctx.target_ep_mon,
             profile: env.profile,

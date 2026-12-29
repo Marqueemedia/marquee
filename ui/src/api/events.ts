@@ -41,7 +41,7 @@ export interface SseEventMap {
     status: string;
   };
   'request.progress': {
-    type: 'request_progress';
+    type: 'request_progress_updated';
     version_target_id: string;
     episode_id: string | null;
     stage: string;

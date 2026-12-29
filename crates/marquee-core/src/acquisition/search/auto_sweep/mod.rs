@@ -148,6 +148,24 @@ impl AcquisitionService {
         episode: Option<i32>,
         fallback_triggered: bool,
     ) -> Result<AutoSearchOutcome, CoreError> {
+        self.auto_search_and_grab_detailed_with_force(
+            target_id,
+            season,
+            episode,
+            fallback_triggered,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn auto_search_and_grab_detailed_with_force(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+        fallback_triggered: bool,
+        force_replace: bool,
+    ) -> Result<AutoSearchOutcome, CoreError> {
         const MAX_WHOLE_SERIES_AUTO_SEASONS: usize = 12;
 
         if season.is_none() && episode.is_none() {
@@ -181,6 +199,7 @@ impl AcquisitionService {
                             Some(s),
                             None,
                             fallback_triggered,
+                            force_replace,
                             &mut covered_episodes,
                             &mut proto_failures,
                         )
@@ -245,6 +264,7 @@ impl AcquisitionService {
                 season,
                 episode,
                 fallback_triggered,
+                force_replace,
                 &mut covered_episodes,
                 &mut proto_failures,
             )
@@ -324,12 +344,14 @@ impl AcquisitionService {
         Ok((seasons, wanted_ep_ids_by_season))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn auto_search_and_grab_single_scope(
         &self,
         target_id: VersionTargetId,
         season: Option<i32>,
         episode: Option<i32>,
         fallback_triggered: bool,
+        force_replace: bool,
         covered_episodes: &mut HashSet<EpisodeId>,
         proto_failures: &mut HashMap<DownloadProtocol, usize>,
     ) -> Result<(AutoSearchOutcome, bool), CoreError> {
@@ -345,7 +367,9 @@ impl AcquisitionService {
             .await
             .unwrap_or_default();
         let now = Utc::now();
-        let search_res = self.search_target(target_id, season, episode, false).await?;
+        let search_res = self
+            .search_target_with_force(target_id, season, episode, false, force_replace)
+            .await?;
 
         let (movie_pre_air, pre_air_episode_ids) = if auto_cfg.broadcast_pre_air_guard_enabled {
             self.load_pre_air_guard_for_target(target_id, now, media_cfg.availability_delay_days)
