@@ -220,7 +220,17 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
         quality_tier_override: None,
-        ..Default::default()
+        is_anime_content: seadex_match.is_some()
+            || profile.media_type.eq_ignore_ascii_case("anime")
+            || profile
+                .simple_config
+                .as_ref()
+                .is_some_and(|c| c.archetype.starts_with("anime")),
+        is_daily_series: profile
+            .simple_config
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
+        languages_explicit: false,
     };
     let mut eval = score_release_with_context(raw_title, profile, ruleset, &ctx);
     eval.accepted = base_eval.accepted;
@@ -238,6 +248,7 @@ fn score_media_file(
     seadex_entry: Option<&SeaDexEntry>,
     seadex_best_bonus: Option<i32>,
     seadex_preferred_bonus: Option<i32>,
+    is_mapped_anime: bool,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -275,7 +286,21 @@ fn score_media_file(
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
         quality_tier_override,
-        ..Default::default()
+        is_anime_content: is_mapped_anime
+            || seadex_match.is_some()
+            || profile.media_type.eq_ignore_ascii_case("anime")
+            || profile
+                .simple_config
+                .as_ref()
+                .is_some_and(|c| c.archetype.starts_with("anime")),
+        is_daily_series: profile
+            .simple_config
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
+        languages_explicit: f
+            .audio_languages
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
     };
     score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx)
 }
@@ -314,6 +339,7 @@ pub(crate) struct UpgradeTargetContext<'a> {
     pub seadex_entry: Option<&'a SeaDexEntry>,
     pub seadex_best_bonus: Option<i32>,
     pub seadex_preferred_bonus: Option<i32>,
+    pub is_mapped_anime: bool,
     pub profile: &'a QualityProfile,
     pub ruleset: &'a marquee_domain::quality::CompiledRuleset,
     pub propers_repacks_policy: PropersRepacksPolicy,
@@ -365,6 +391,7 @@ pub(crate) fn evaluate_upgrade_over_target(
                     seadex_entry,
                     seadex_best_bonus,
                     seadex_preferred_bonus,
+                    target_ctx.is_mapped_anime,
                     profile,
                     ruleset,
                 )
@@ -421,6 +448,7 @@ pub(crate) fn evaluate_upgrade_over_target(
                         seadex_entry,
                         seadex_best_bonus,
                         seadex_preferred_bonus,
+                        target_ctx.is_mapped_anime,
                         profile,
                         ruleset,
                     ),

@@ -115,7 +115,7 @@ pub async fn load_domain_quality_profile_in_tx(
         None
     };
 
-    Ok(Some(QualityProfile {
+    let profile = QualityProfile {
         id: QualityProfileId::new(row.id),
         name: row.name,
         media_type: row.media_type,
@@ -130,5 +130,19 @@ pub async fn load_domain_quality_profile_in_tx(
         source: row.source,
         external_id: row.external_id,
         simple_config,
-    }))
+    };
+    let resolved = if profile
+        .simple_config
+        .as_ref()
+        .is_some_and(|c| c.enabled && !c.size_strategy.trim().eq_ignore_ascii_case("inherit"))
+    {
+        let empty_global = marquee_domain::quality::GlobalSizeLimits {
+            preset: String::new(),
+            tiers: Vec::new(),
+        };
+        profile.with_resolved_size_limits(&empty_global)
+    } else {
+        profile
+    };
+    Ok(Some(resolved))
 }

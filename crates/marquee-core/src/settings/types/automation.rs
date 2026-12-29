@@ -88,10 +88,10 @@ fn default_max_downloads() -> i32 {
     0
 }
 fn default_seadex_preferred() -> i32 {
-    1000
+    1500
 }
 fn default_seadex_best() -> i32 {
-    2000
+    3000
 }
 fn default_max_stalled_mins() -> i32 {
     180

@@ -12,7 +12,7 @@ use marquee_domain::QualityProfileId;
 use marquee_domain::quality::{
     BadGroupsFeed, CompiledRuleset, CustomFormat, FALLBACK_BAD_GROUPS, QualityProfile,
     ReleaseEvaluation, ScoreContext, SeaDexMatch, SimulationResponse as DomainSimulationResponse,
-    score_release_with_context, simulate_profile_with_ruleset,
+    score_release_with_context, simulate_profile_with_scenario,
 };
 
 use super::{BAD_GROUPS_SCHEMA_VERSION, CONFIG_KEY_BAD_GROUPS_FEED, QualityService};
@@ -248,6 +248,7 @@ impl QualityService {
         custom_release_title: Option<&str>,
         custom_size_gb: Option<f64>,
         runtime_mins: Option<i32>,
+        scenario: Option<&str>,
     ) -> Result<DomainSimulationResponse, CoreError> {
         // Reuse the already-cached `CompiledRuleset` instead of calling `list_custom_formats()`
         // and recompiling all regexes on every simulation call.
@@ -261,7 +262,8 @@ impl QualityService {
             .global_size_limits_for_media_type(&draft.media_type)
             .await?;
         let bad_groups = self.active_bad_groups().await;
-        // Pass `0` when caller omits runtime so `simulate_profile_with_ruleset` applies the
+        let (seadex_best_bonus, seadex_preferred_bonus) = self.active_seadex_bonuses().await;
+        // Pass `0` when caller omits runtime so `simulate_profile_with_scenario` applies the
         // media-type default (24m anime / 45m series / 120m movie) without hijacking explicit 120m.
         let runtime = runtime_mins.map(|m| m.clamp(1, 10_000)).unwrap_or(0);
         let safe_size_gb = custom_size_gb
@@ -273,8 +275,9 @@ impl QualityService {
             super::validation::validate_and_normalize_simple_config(cfg)?;
         }
         let custom_title_owned = custom_release_title.map(str::to_string);
+        let scenario_owned = scenario.map(str::to_string);
         tokio::task::spawn_blocking(move || {
-            simulate_profile_with_ruleset(
+            simulate_profile_with_scenario(
                 &draft_owned,
                 &formats,
                 &ruleset,
@@ -283,6 +286,9 @@ impl QualityService {
                 safe_size_gb,
                 runtime,
                 &bad_groups,
+                scenario_owned.as_deref(),
+                seadex_best_bonus,
+                seadex_preferred_bonus,
             )
         })
         .await
@@ -498,6 +504,7 @@ mod tests {
                 Some("Show.S01E01.1080p.WEB-DL.x264-NTb"),
                 Some(2.0),
                 Some(60),
+                None,
             )
             .await
             .unwrap();
@@ -514,6 +521,7 @@ mod tests {
                 Some("Movie.2025.1080p.WEB-DL.x264-NTb"),
                 Some(2.0),
                 Some(60),
+                None,
             )
             .await
             .unwrap();

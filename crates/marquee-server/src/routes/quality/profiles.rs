@@ -420,9 +420,54 @@ async fn clone_profile_to_advanced(
     Ok((StatusCode::CREATED, Json(cloned.into())))
 }
 
+#[utoipa::path(
+    post,
+    path = "/quality/profiles/seed-anime",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Recommended Anime Simple profiles seeded (idempotent) and returned", body = [QualityProfileResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
+)]
+async fn seed_anime_profiles(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+) -> Result<Json<Vec<QualityProfileResponse>>, ApiError> {
+    state
+        .check_interactive_rate_limit("quality.seed_anime", principal.user_id)
+        .await?;
+    marquee_core::seed_anime_profiles_if_needed(&state.runtime.db)
+        .await
+        .map_err(ApiError::from)?;
+    let rows: Vec<QualityProfileResponse> = state
+        .runtime
+        .quality
+        .list_profiles()
+        .await?
+        .into_iter()
+        .filter(|p| p.media_type == VirtualMediaType::Anime)
+        .map(Into::into)
+        .collect();
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.anime_profiles_seeded",
+            None,
+            &ctx,
+            json!({ "anime_profile_count": rows.len() }),
+        )
+        .await;
+    Ok(Json(rows))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_simple_catalog))
+        .routes(routes!(seed_anime_profiles))
         .routes(routes!(list_profiles, create_profile))
         .routes(routes!(get_profile, update_profile, delete_profile))
         .routes(routes!(clone_profile_to_advanced))

@@ -486,7 +486,7 @@ impl AcquisitionService {
             .await?;
         let mut seadex_by_item: HashMap<
             i64,
-            Option<marquee_integrations::quality_sync::SeaDexEntry>,
+            (bool, Option<marquee_integrations::quality_sync::SeaDexEntry>),
         > = HashMap::new();
 
         let mut outcomes = Vec::with_capacity(matched_monitored.len());

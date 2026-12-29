@@ -77,7 +77,7 @@ impl QualityService {
         let global = self
             .global_size_limits_for_media_type(&profile.media_type)
             .await?;
-        Ok(profile.with_global_size_limits(&global))
+        Ok(profile.with_resolved_size_limits(&global))
     }
 
     pub async fn list_simple_domain_profiles_for_media_type(

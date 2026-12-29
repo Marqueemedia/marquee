@@ -59,6 +59,7 @@ pub(super) struct TargetReleaseEvalInput<'a> {
     pub(super) seadex_entry: Option<&'a SeaDexEntry>,
     pub(super) seadex_best_bonus: Option<i32>,
     pub(super) seadex_preferred_bonus: Option<i32>,
+    pub(super) is_mapped_anime: bool,
     pub(super) propers_repacks_policy: PropersRepacksPolicy,
     pub(super) require_profile: bool,
 }
@@ -91,6 +92,24 @@ pub(super) fn evaluate_release_for_target(
     let effective_profile = input.profile.map(|prof| {
         effective_profile_for_target_language(prof, input.target.preferred_language.as_deref())
     });
+    let is_anime_content = input.is_mapped_anime
+        || input.item.media_type == MediaType::Anime.as_str()
+        || input.target_media_type == Some(MediaType::Anime)
+        || input.seadex_entry.is_some()
+        || effective_profile.as_deref().is_some_and(|p| {
+            p.media_type.eq_ignore_ascii_case("anime")
+                || p.simple_config.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.archetype.trim().to_ascii_lowercase().as_str(),
+                        "anime_series" | "anime_movie"
+                    )
+                })
+        });
+    let is_daily_series = effective_profile.as_deref().is_some_and(|p| {
+        p.simple_config
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"))
+    });
 
     let (eval, mut rejections) = if let Some(ref eff_prof) = effective_profile {
         let score_ctx = ScoreContext {
@@ -105,7 +124,9 @@ pub(super) fn evaluate_release_for_target(
             seadex_preferred_bonus: input.seadex_preferred_bonus,
             skip_unscored_cfs: true,
             quality_tier_override: None,
-            ..Default::default()
+            is_anime_content,
+            is_daily_series,
+            languages_explicit: false,
         };
         let mut e =
             score_release_with_context(input.release_title, eff_prof.as_ref(), input.ruleset, &score_ctx);
@@ -224,6 +245,7 @@ pub(super) fn evaluate_release_for_target(
                 seadex_entry: input.seadex_entry,
                 seadex_best_bonus: input.seadex_best_bonus,
                 seadex_preferred_bonus: input.seadex_preferred_bonus,
+                is_mapped_anime: input.is_mapped_anime,
                 profile: eff_prof.as_ref(),
                 ruleset: input.ruleset,
                 propers_repacks_policy: input.propers_repacks_policy,

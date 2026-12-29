@@ -38,7 +38,10 @@ impl AcquisitionService {
         target: &version_targets::Model,
         ctx: &PushReleaseContext,
         eval_state: &PushEvalState,
-        seadex_by_item: &mut HashMap<i64, Option<marquee_integrations::quality_sync::SeaDexEntry>>,
+        seadex_by_item: &mut HashMap<
+            i64,
+            (bool, Option<marquee_integrations::quality_sync::SeaDexEntry>),
+        >,
     ) -> Result<PushReleaseOutcome, CoreError> {
         let empty_fmap: HashMap<i64, Vec<i64>> = HashMap::new();
         let empty_mon: HashMap<i64, bool> = HashMap::new();
@@ -150,15 +153,22 @@ impl AcquisitionService {
             (eps, sp)
         };
 
-        let seadex_entry = if ctx.auto_cfg.seadex_enabled && item.media_type == "anime" {
-            if let std::collections::hash_map::Entry::Vacant(e) = seadex_by_item.entry(item.id) {
-                let fetched = self.resolve_seadex_entry_for_item(item, None).await;
-                e.insert(fetched);
-            }
-            seadex_by_item.get(&item.id).and_then(|opt| opt.as_ref())
-        } else {
-            None
-        };
+        let (is_mapped_anime, seadex_entry) =
+            if matches!(item.media_type.as_str(), "anime" | "movie") {
+                if let std::collections::hash_map::Entry::Vacant(e) = seadex_by_item.entry(item.id)
+                {
+                    let fetched = self
+                        .resolve_anime_and_seadex_for_item(item, None, ctx.auto_cfg.seadex_enabled)
+                        .await;
+                    e.insert(fetched);
+                }
+                seadex_by_item
+                    .get(&item.id)
+                    .map(|(mapped, opt)| (*mapped, opt.as_ref()))
+                    .unwrap_or((false, None))
+            } else {
+                (false, None)
+            };
 
         let target_files = eval_state
             .existing_by_target
@@ -211,6 +221,7 @@ impl AcquisitionService {
             seadex_entry,
             seadex_best_bonus: Some(ctx.auto_cfg.seadex_best_bonus),
             seadex_preferred_bonus: Some(ctx.auto_cfg.seadex_preferred_bonus),
+            is_mapped_anime,
             propers_repacks_policy: ctx.auto_cfg.propers_repacks_policy,
             require_profile: true,
         });

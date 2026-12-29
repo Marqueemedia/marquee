@@ -15,7 +15,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_domain::quality::{
     ProfileOutcomeSummary, QualityProfile, QualityTierConfig, ReleaseEvaluation, ScoreContext,
-    SimpleProfileConfig, SimulatedReleaseVerdict,
+    SimpleProfileConfig, SimulatedJourneyStep, SimulatedReleaseVerdict,
 };
 use marquee_domain::{CustomFormatId, ProfileMode, QualityProfileId, VirtualMediaType};
 
@@ -88,6 +88,8 @@ pub struct SimulateProfileBody {
     pub custom_release_title: Option<String>,
     pub custom_size_gb: Option<f64>,
     pub runtime_mins: Option<i32>,
+    #[serde(default)]
+    pub scenario: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -96,6 +98,8 @@ pub struct SimulationResponse {
     pub best_pick: Option<SimulatedReleaseVerdict>,
     pub releases: Vec<SimulatedReleaseVerdict>,
     pub effective_cutoff_format_score: i32,
+    #[serde(default)]
+    pub upgrade_journey: Vec<SimulatedJourneyStep>,
 }
 
 #[utoipa::path(
@@ -240,6 +244,19 @@ async fn simulate_profile(
         external_id: None,
         simple_config,
     };
+    let scenario_opt = match body.scenario.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let norm = raw.to_ascii_lowercase();
+            if !matches!(norm.as_str(), "standard" | "daily" | "foreign" | "anime_movie") {
+                return Err(ApiError::validation(
+                    "scenario",
+                    "scenario must be one of standard, daily, foreign, anime_movie",
+                ));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
     let effective_cutoff_format_score = domain_profile.effective_cutoff_format_score();
     let sim = state
         .runtime
@@ -249,6 +266,7 @@ async fn simulate_profile(
             body.custom_release_title.as_deref(),
             body.custom_size_gb,
             body.runtime_mins,
+            scenario_opt.as_deref(),
         )
         .await?;
     Ok(Json(SimulationResponse {
@@ -256,6 +274,7 @@ async fn simulate_profile(
         best_pick: sim.best_pick,
         releases: sim.releases,
         effective_cutoff_format_score,
+        upgrade_journey: sim.upgrade_journey,
     }))
 }
 

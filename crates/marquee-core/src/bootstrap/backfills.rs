@@ -14,7 +14,9 @@ use marquee_db::entities::{
 };
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 use marquee_domain::permissions::{ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER};
-use marquee_domain::quality::{CompiledRuleset, simple_stage_group_for_tier};
+use marquee_domain::quality::{
+    CompiledRuleset, SimpleProfileConfig, is_remux_tier, simple_stage_group_for_profile,
+};
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
@@ -86,6 +88,11 @@ pub(super) async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) 
 
     let empty_ruleset = CompiledRuleset::default();
     for prof in simple_profiles {
+        let simple_cfg = prof
+            .simple_config_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<SimpleProfileConfig>(raw).ok());
+        let include_remux = simple_cfg.as_ref().is_some_and(|c| c.include_remux);
         let items = quality_profile_items::Entity::find()
             .filter(quality_profile_items::Column::QualityProfileId.eq(prof.id))
             .all(tx)
@@ -94,18 +101,28 @@ pub(super) async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) 
         let allowed_groups: Vec<String> = items
             .iter()
             .filter(|item| item.allowed)
-            .filter_map(|item| simple_stage_group_for_tier(&prof.media_type, &item.quality_name))
+            .filter_map(|item| {
+                simple_stage_group_for_profile(
+                    &prof.media_type,
+                    simple_cfg.as_ref(),
+                    &item.quality_name,
+                )
+            })
             .map(str::to_ascii_lowercase)
             .collect();
 
         for item in items {
-            let expected_group =
-                simple_stage_group_for_tier(&prof.media_type, &item.quality_name)
-                    .map(str::to_string);
-            let expected_allowed = item.allowed
-                || expected_group
+            let expected_group = simple_stage_group_for_profile(
+                &prof.media_type,
+                simple_cfg.as_ref(),
+                &item.quality_name,
+            )
+            .map(str::to_string);
+            let sibling_allowed = (!is_remux_tier(&item.quality_name) || include_remux)
+                && expected_group
                     .as_deref()
                     .is_some_and(|g| allowed_groups.iter().any(|ag| ag == &g.to_ascii_lowercase()));
+            let expected_allowed = item.allowed || sibling_allowed;
 
             if item.group_name != expected_group || item.allowed != expected_allowed {
                 let mut active: quality_profile_items::ActiveModel = item.into();

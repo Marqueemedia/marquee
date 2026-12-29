@@ -109,6 +109,15 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         })
         .collect();
 
+    let effective_language = p
+        .simple_config
+        .as_ref()
+        .filter(|c| c.enabled && c.foreign_audio_policy.eq_ignore_ascii_case("require_primary"))
+        .map(|c| c.primary_language.as_str())
+        .unwrap_or(p.language.as_str());
+    let effective_cutoff_score = marquee_core::quality::profile_view_to_domain(p)
+        .effective_cutoff_format_score_with_seadex(false);
+
     json!({
         "id": p.id.as_i64(),
         "name": p.name,
@@ -116,10 +125,10 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         "cutoff": cutoff_id,
         "items": items,
         "minFormatScore": p.min_format_score,
-        "cutoffFormatScore": p.cutoff_format_score,
+        "cutoffFormatScore": effective_cutoff_score,
         "minUpgradeFormatScore": p.min_upgrade_increment,
         "formatItems": format_items,
-        "language": arr_language_json(&p.language),
+        "language": arr_language_json(effective_language),
     })
 }
 

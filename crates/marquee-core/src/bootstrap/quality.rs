@@ -18,7 +18,7 @@ use marquee_db::pools::DbPools;
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, CompiledRuleset, FormatCondition, SimpleProfileConfig,
-    anime_simple_presets, simple_stage_group_for_tier,
+    anime_simple_presets, is_remux_tier, simple_stage_group_for_profile,
 };
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
@@ -137,112 +137,28 @@ pub(super) async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<
         cf_ids.insert(*name, cf_id);
     }
 
-    let mut scores_1080: Vec<(i64, i32)> = Vec::new();
-    if let Some(&id) = cf_ids.get("TrueHD Atmos") {
-        scores_1080.push((id, 500));
-    }
-    if let Some(&id) = cf_ids.get("LQ / Cam / Telesync") {
-        scores_1080.push((id, -10_000));
-    }
-    if let Some(&id) = cf_ids.get("3D") {
-        scores_1080.push((id, -10_000));
-    }
-
-    let mut scores_4k = scores_1080.clone();
-    if let Some(&id) = cf_ids.get("Dolby Vision + HDR10") {
-        scores_4k.push((id, 1500));
-    }
-    if let Some(&id) = cf_ids.get("HDR10+") {
-        scores_4k.push((id, 600));
-    }
-
-    type AdvancedProfileSpec<'a> = (
-        &'a str,
-        &'a str,
-        &'a str,
-        i32,
-        &'a [&'a str],
-        &'a [(i64, i32)],
-    );
-    let advanced_specs: &[AdvancedProfileSpec<'_>] = &[
+    // Fresh installs seed Simple-first starter profiles only; the 5 built-in Custom Formats remain
+    // available for users who opt into Advanced Mode or Community Sync.
+    let _ = cf_ids;
+    let simple_specs: &[(&str, &str, &str, &str, &[&str])] = &[
         (
-            "HD-1080p",
-            "any",
+            "Movies — 1080p",
+            "movie",
+            "movie_1080p",
             "Bluray-1080p",
-            500,
-            &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p", "HDTV-1080p"],
-            &scores_1080,
+            &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
         ),
         (
-            "Ultra-HD (4K HDR)",
-            "any",
+            "Movies — 4K HDR",
+            "movie",
+            "movie_4k_living",
             "Bluray-2160p",
-            2000,
-            &["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p"],
-            &scores_4k,
-        ),
-        (
-            "Remux 2160p",
-            "movie",
-            "Remux-2160p",
-            2000,
-            &["Remux-2160p", "Bluray-2160p", "WEBDL-2160p"],
-            &scores_4k,
-        ),
-        (
-            "Any (720p/1080p)",
-            "any",
-            "Bluray-1080p",
-            500,
-            &[
-                "Bluray-1080p",
-                "WEBDL-1080p",
-                "WEBRip-1080p",
-                "Bluray-720p",
-                "WEBDL-720p",
-                "WEBRip-720p",
-                "HDTV-1080p",
-                "HDTV-720p",
-            ],
-            &scores_1080,
-        ),
-    ];
-
-    for &(name, media_type, cutoff, cutoff_format_score, allowed, scores) in advanced_specs {
-        insert_seeded_profile_tx(
-            tx,
-            name,
-            media_type,
-            "advanced",
-            cutoff,
-            cutoff_format_score,
-            allowed,
-            scores,
-            None,
-            "builtin",
-            &format!("builtin:{}", name.to_ascii_lowercase().replace(' ', "-")),
-            now,
-        )
-        .await?;
-    }
-
-    let simple_cfg_json = serde_json::to_string(&SimpleProfileConfig::default())?;
-    let simple_specs: &[(&str, &str, &str, &[&str])] = &[
-        (
-            "1080p Movies",
-            "movie",
-            "Bluray-1080p",
-            &["Remux-1080p", "Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
-        ),
-        (
-            "4K Movies",
-            "movie",
-            "Bluray-2160p",
-            &["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p"],
+            &["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p", "WEBDL-1080p", "WEBRip-1080p"],
         ),
         (
             "Watch ASAP (Movies)",
             "movie",
+            "movie_asap",
             "WEBDL-1080p",
             &[
                 "WEBDL-1080p",
@@ -257,22 +173,32 @@ pub(super) async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<
             ],
         ),
         (
-            "TV Air-Night (1080p)",
+            "TV — Weekly 1080p",
             "series",
+            "tv_1080p_stream",
+            "WEBDL-1080p",
+            &["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p", "WEBRip-720p"],
+        ),
+        (
+            "TV — Daily & Broadcast",
+            "series",
+            "tv_daily",
             "WEBDL-1080p",
             &[
                 "WEBDL-1080p",
                 "WEBRip-1080p",
-                "HDTV-1080p",
                 "Bluray-720p",
                 "WEBDL-720p",
                 "WEBRip-720p",
+                "HDTV-1080p",
+                "HDTV-720p",
             ],
         ),
     ];
 
-    for &(name, media_type, cutoff, allowed) in simple_specs {
-        let slug = name.to_ascii_lowercase().replace([' ', '(', ')'], "-");
+    for &(name, media_type, preset_id, cutoff, allowed) in simple_specs {
+        let cfg = SimpleProfileConfig::for_starter_preset(preset_id).unwrap_or_default();
+        let cfg_json = serde_json::to_string(&cfg)?;
         insert_seeded_profile_tx(
             tx,
             name,
@@ -282,9 +208,9 @@ pub(super) async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<
             0,
             allowed,
             &[],
-            Some(simple_cfg_json.clone()),
+            Some(cfg_json),
             "simple",
-            &format!("simple:{slug}"),
+            &format!("simple:{preset_id}"),
             now,
         )
         .await?;
@@ -323,7 +249,9 @@ pub async fn seed_anime_profiles_if_needed(pools: &DbPools) -> Result<()> {
                 for preset in anime_simple_presets() {
                     let allowed: &[&str] = match preset.id {
                         "subbed_fast" => &["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p"],
-                        "dual_audio" => &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
+                        "dual_audio" | "dub_only" => {
+                            &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"]
+                        }
                         _ => &["Remux-1080p", "Bluray-1080p", "WEBDL-1080p"],
                     };
                     let cfg_json = serde_json::to_string(&preset.config)?;
@@ -376,6 +304,14 @@ async fn insert_seeded_profile_tx(
     external_id: &str,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<()> {
+    let is_simple = mode.eq_ignore_ascii_case("simple");
+    let parsed_simple_cfg: Option<SimpleProfileConfig> = if is_simple {
+        simple_config_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<SimpleProfileConfig>(raw).ok())
+    } else {
+        None
+    };
     let inserted = quality_profiles::Entity::insert(quality_profiles::ActiveModel {
         name: Set(name.to_string()),
         media_type: Set(media_type.to_string()),
@@ -405,11 +341,15 @@ async fn insert_seeded_profile_tx(
         return Ok(());
     };
 
-    let is_simple = mode.eq_ignore_ascii_case("simple");
+    let include_remux = parsed_simple_cfg
+        .as_ref()
+        .is_some_and(|c| c.include_remux);
     let allowed_simple_groups: HashSet<String> = if is_simple {
         allowed_tiers
             .iter()
-            .filter_map(|&qname| simple_stage_group_for_tier(media_type, qname))
+            .filter_map(|&qname| {
+                simple_stage_group_for_profile(media_type, parsed_simple_cfg.as_ref(), qname)
+            })
             .map(str::to_ascii_lowercase)
             .collect()
     } else {
@@ -421,14 +361,17 @@ async fn insert_seeded_profile_tx(
         .enumerate()
         .map(|(pos, &qname)| {
             let group_name = if is_simple {
-                simple_stage_group_for_tier(media_type, qname).map(str::to_string)
+                simple_stage_group_for_profile(media_type, parsed_simple_cfg.as_ref(), qname)
+                    .map(str::to_string)
             } else {
                 None
             };
-            let allowed = allowed_tiers.contains(&qname)
-                || group_name
+            // Never force-enable lossless Remux siblings unless explicitly listed or opted in.
+            let sibling_allowed = (!is_remux_tier(qname) || include_remux)
+                && group_name
                     .as_deref()
                     .is_some_and(|g| allowed_simple_groups.contains(&g.to_ascii_lowercase()));
+            let allowed = allowed_tiers.contains(&qname) || sibling_allowed;
             quality_profile_items::ActiveModel {
                 quality_profile_id: Set(profile_id),
                 position: Set(pos as i32),
@@ -506,7 +449,7 @@ pub(super) async fn seed_quality_definitions_tx(tx: &DatabaseTransaction) -> Res
 }
 
 /// Idempotent startup repair that keeps `group_name` on `mode = 'simple'` quality profiles
-/// aligned with `simple_stage_group_for_tier` without ever modifying user `allowed` flags.
+/// aligned with `simple_stage_group_for_profile` without ever modifying user `allowed` flags.
 /// Batch-loads profile items in a single query to avoid N+1 round trips on every boot.
 pub(super) async fn repair_simple_profile_stage_groups_tx(tx: &DatabaseTransaction) -> Result<()> {
     let simple_profiles = quality_profiles::Entity::find()
@@ -518,9 +461,15 @@ pub(super) async fn repair_simple_profile_stage_groups_tx(tx: &DatabaseTransacti
     }
 
     let profile_ids: Vec<i64> = simple_profiles.iter().map(|p| p.id).collect();
-    let media_types: HashMap<i64, String> = simple_profiles
+    let profile_meta: HashMap<i64, (String, Option<SimpleProfileConfig>)> = simple_profiles
         .into_iter()
-        .map(|p| (p.id, p.media_type))
+        .map(|p| {
+            let cfg = p
+                .simple_config_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<SimpleProfileConfig>(raw).ok());
+            (p.id, (p.media_type, cfg))
+        })
         .collect();
     let all_items = quality_profile_items::Entity::find()
         .filter(quality_profile_items::Column::QualityProfileId.is_in(profile_ids))
@@ -529,11 +478,12 @@ pub(super) async fn repair_simple_profile_stage_groups_tx(tx: &DatabaseTransacti
 
     let mut changed_profile_ids: HashSet<i64> = HashSet::new();
     for item in all_items {
-        let Some(media_type) = media_types.get(&item.quality_profile_id) else {
+        let Some((media_type, simple_cfg)) = profile_meta.get(&item.quality_profile_id) else {
             continue;
         };
         let expected_group =
-            simple_stage_group_for_tier(media_type, &item.quality_name).map(str::to_string);
+            simple_stage_group_for_profile(media_type, simple_cfg.as_ref(), &item.quality_name)
+                .map(str::to_string);
         if item.group_name != expected_group {
             let pid = item.quality_profile_id;
             let mut active: quality_profile_items::ActiveModel = item.into();

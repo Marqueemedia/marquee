@@ -201,17 +201,23 @@ impl AcquisitionService {
                     (eps, sp)
                 };
 
-                let seadex_entry = if state.seadex_enabled && item.media_type == "anime" {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        lazy.seadex_by_item.entry(item.id)
-                    {
-                        let fetched = self.resolve_seadex_entry_for_item(item, None).await;
-                        e.insert(fetched);
-                    }
-                    lazy.seadex_by_item.get(&item.id).and_then(|opt| opt.as_ref())
-                } else {
-                    None
-                };
+                let (is_mapped_anime, seadex_entry) =
+                    if matches!(item.media_type.as_str(), "anime" | "movie") {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            lazy.seadex_by_item.entry(item.id)
+                        {
+                            let fetched = self
+                                .resolve_anime_and_seadex_for_item(item, None, state.seadex_enabled)
+                                .await;
+                            e.insert(fetched);
+                        }
+                        lazy.seadex_by_item
+                            .get(&item.id)
+                            .map(|(mapped, opt)| (*mapped, opt.as_ref()))
+                            .unwrap_or((false, None))
+                    } else {
+                        (false, None)
+                    };
 
                 let target_files = lazy
                     .existing_by_target
@@ -257,6 +263,7 @@ impl AcquisitionService {
                     seadex_entry,
                     seadex_best_bonus: Some(state.seadex_best_bonus),
                     seadex_preferred_bonus: Some(state.seadex_preferred_bonus),
+                    is_mapped_anime,
                     propers_repacks_policy: state.propers_repacks_policy,
                     require_profile: true,
                 });

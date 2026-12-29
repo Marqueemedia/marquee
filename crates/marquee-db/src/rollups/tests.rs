@@ -106,6 +106,7 @@ fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
         None,
         &[],
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        true,
     ));
 
     let dual_audio = QualityProfile {
@@ -128,6 +129,7 @@ fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
         None,
         &[],
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        true,
     ));
     let dual_bd = make_file(
         "[Judas] Frieren - 01 [1080p BluRay Dual Audio 10bit].mkv",
@@ -143,6 +145,7 @@ fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
         None,
         &[],
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        true,
     ));
 }
 
@@ -190,6 +193,7 @@ fn simple_rollup_self_heals_disallowed_cutoff_and_ignores_stale_negative_cf_scor
         None,
         &[],
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        false,
     ));
 }
 
@@ -227,6 +231,7 @@ fn advanced_cutoff_clamps_unreachable_trash_default_and_enforces_language_gate()
             None,
             &[],
             DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            false,
         ),
         "Advanced profile with no positive CFs must clamp unreachable cutoff 10000 to 0 offline"
     );
@@ -246,6 +251,7 @@ fn advanced_cutoff_clamps_unreachable_trash_default_and_enforces_language_gate()
             None,
             &[],
             DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            false,
         ),
         "Advanced profile language gate must reject wrong-language files in rollup cutoff check"
     );
@@ -311,6 +317,7 @@ fn multi_episode_file_normalizes_size_for_cutoff_check() {
         Some(&ruleset),
         &[],
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        false,
     ));
     // With normalization (covered_ep_count=2), 2 GiB/ep matches the +100 CF => cutoff MET.
     assert!(file_meets_cutoff(
@@ -322,6 +329,7 @@ fn multi_episode_file_normalizes_size_for_cutoff_check() {
         Some(&ruleset),
         &[],
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        false,
     ));
 }
 
@@ -337,7 +345,8 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
         foreign_audio_policy: "require_primary".to_string(),
         ..SimpleProfileConfig::default()
     };
-    let (_score_only, accepted_only) = evaluate_file_simple(&eng_file, Some("en"), &eng_only, &[]);
+    let (_score_only, accepted_only) =
+        evaluate_file_simple(&eng_file, Some("en"), &eng_only, &[], false);
     assert!(
         accepted_only,
         "probed 'eng' audio must not be rejected under Simple Mode english_only"
@@ -349,10 +358,10 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
         ..SimpleProfileConfig::default()
     };
     let (score_prefer, accepted_prefer) =
-        evaluate_file_simple(&eng_file, Some("en"), &eng_prefer, &[]);
+        evaluate_file_simple(&eng_file, Some("en"), &eng_prefer, &[], false);
     let mut unprobed = make_file("Movie.2024.2160p.Remux.mkv", "Remux-2160p", None);
     unprobed.audio_languages = None;
-    let (score_unprobed, _) = evaluate_file_simple(&unprobed, Some("en"), &eng_prefer, &[]);
+    let (score_unprobed, _) = evaluate_file_simple(&unprobed, Some("en"), &eng_prefer, &[], false);
     assert!(accepted_prefer);
     assert_eq!(
         score_prefer, score_unprobed,
@@ -384,10 +393,11 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
         ..SimpleProfileConfig::default()
     };
     let (dual_score, dual_accepted) =
-        evaluate_file_simple(&dual_file, Some("ja"), &original_cfg, &[]);
+        evaluate_file_simple(&dual_file, Some("ja"), &original_cfg, &[], false);
     let mut eng_dub_only = make_file("Anime.2024.1080p.BluRay.mkv", "Bluray-1080p", None);
     eng_dub_only.audio_languages = Some("eng".to_string());
-    let (eng_dub_score, _) = evaluate_file_simple(&eng_dub_only, Some("ja"), &original_cfg, &[]);
+    let (eng_dub_score, _) =
+        evaluate_file_simple(&eng_dub_only, Some("ja"), &original_cfg, &[], false);
     assert!(dual_accepted);
     assert_eq!(
         dual_score - eng_dub_score,

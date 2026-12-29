@@ -279,6 +279,7 @@ impl AcquisitionService {
             seadex_entry: env.seadex_entry.as_ref(),
             seadex_best_bonus: env.seadex_best_bonus,
             seadex_preferred_bonus: env.seadex_preferred_bonus,
+            is_mapped_anime: env.is_mapped_anime,
             propers_repacks_policy: env.propers_repacks_policy,
             require_profile: false,
         });

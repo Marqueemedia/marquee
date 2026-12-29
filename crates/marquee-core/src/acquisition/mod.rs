@@ -202,16 +202,19 @@ impl AcquisitionService {
         Ok(found.is_some())
     }
 
-    /// Best-effort SeaDex lookup for an anime `media_items` row using its AniList external ID
-    /// (falling back to `anime_id_mappings` by TMDB/TVDB ID). Never fails searches or grabs if
-    /// SeaDex is unreachable.
-    pub(crate) async fn resolve_seadex_entry_for_item(
+    /// Resolves whether `item` is anime content (`media_type == "anime"`, `anilist` external ID,
+    /// or `anime_id_mappings` match) and, when `fetch_seadex` is `true`, performs a best-effort
+    /// SeaDex lookup. Never fails searches or grabs if SeaDex is unreachable.
+    pub(crate) async fn resolve_anime_and_seadex_for_item(
         &self,
         item: &media_items::Model,
         ext_ids: Option<&[media_external_ids::Model]>,
-    ) -> Option<SeaDexEntry> {
-        if item.media_type != MediaType::Anime.as_str() {
-            return None;
+        fetch_seadex: bool,
+    ) -> (bool, Option<SeaDexEntry>) {
+        if item.media_type != MediaType::Anime.as_str()
+            && item.media_type != MediaType::Movie.as_str()
+        {
+            return (false, None);
         }
         let conn = self.db.read().conn();
         let owned_ext;
@@ -277,8 +280,12 @@ impl AcquisitionService {
             }
         }
 
-        let al_id = anilist_id?;
-        match self.seadex.fetch_entry(al_id).await {
+        let is_mapped_anime =
+            item.media_type == MediaType::Anime.as_str() || anilist_id.is_some();
+        let Some(al_id) = anilist_id.filter(|_| fetch_seadex) else {
+            return (is_mapped_anime, None);
+        };
+        let entry = match self.seadex.fetch_entry(al_id).await {
             Ok(entry) => entry,
             Err(err) => {
                 tracing::debug!(
@@ -289,7 +296,8 @@ impl AcquisitionService {
                 );
                 None
             }
-        }
+        };
+        (true, entry)
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {

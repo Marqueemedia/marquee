@@ -22,8 +22,8 @@ use marquee_domain::quality::{
 use marquee_domain::VersionTargetId;
 
 use crate::entities::{
-    episodes, media_file_episodes, media_files, media_items, version_target_episodes,
-    version_targets,
+    anime_id_mappings, episodes, media_external_ids, media_file_episodes, media_files,
+    media_items, series_details, version_target_episodes, version_targets,
 };
 
 use self::profile_loader::load_bad_groups_in_tx;
@@ -37,6 +37,68 @@ use self::scoring::{
 /// Default score delta above offline Simple scoring that indicates a persisted SeaDex bonus
 /// (`+1500` Alt / `+3000` Best) when rescoring without live SeaDex metadata.
 pub const DEFAULT_SEADEX_MIN_BONUS_DELTA: i32 = 1500;
+
+async fn is_item_anime_content_in_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    media_type: &str,
+) -> Result<bool, DbErr> {
+    if media_type.eq_ignore_ascii_case("anime") {
+        return Ok(true);
+    }
+    if media_type != "movie"
+        && let Some(sd) = series_details::Entity::find_by_id(media_item_id)
+            .one(tx)
+            .await?
+        && sd.series_type.eq_ignore_ascii_case("anime")
+    {
+        return Ok(true);
+    }
+    let ext_rows = media_external_ids::Entity::find()
+        .filter(media_external_ids::Column::MediaItemId.eq(media_item_id))
+        .all(tx)
+        .await?;
+    if ext_rows
+        .iter()
+        .any(|r| r.provider.eq_ignore_ascii_case("anilist"))
+    {
+        return Ok(true);
+    }
+    let tmdb_id = ext_rows
+        .iter()
+        .find(|r| {
+            r.provider.eq_ignore_ascii_case("tmdb_movie")
+                || r.provider.eq_ignore_ascii_case("tmdb_tv")
+        })
+        .and_then(|r| r.external_id.trim().parse::<i32>().ok())
+        .filter(|&id| id > 0);
+    let tvdb_id = ext_rows
+        .iter()
+        .find(|r| r.provider.eq_ignore_ascii_case("tvdb"))
+        .and_then(|r| r.external_id.trim().parse::<i32>().ok())
+        .filter(|&id| id > 0);
+    if tmdb_id.is_none() && tvdb_id.is_none() {
+        return Ok(false);
+    }
+    let mut id_cond = sea_orm::Condition::any();
+    if let Some(id) = tmdb_id {
+        id_cond = id_cond.add(anime_id_mappings::Column::TmdbId.eq(id));
+    }
+    if let Some(id) = tvdb_id {
+        id_cond = id_cond.add(anime_id_mappings::Column::TvdbId.eq(id));
+    }
+    let media_type_filter = if media_type == "movie" {
+        anime_id_mappings::Column::MediaType.eq("movie")
+    } else {
+        anime_id_mappings::Column::MediaType.ne("movie")
+    };
+    let found = anime_id_mappings::Entity::find()
+        .filter(media_type_filter)
+        .filter(id_cond)
+        .one(tx)
+        .await?;
+    Ok(found.is_some())
+}
 
 /// Policy inputs resolved by `marquee-core` and injected into rollup/cutoff evaluation.
 ///
@@ -142,6 +204,7 @@ pub async fn recompute_target_rollups_with_policy(
         .unwrap_or("movie");
     let runtime_mins = item.as_ref().and_then(|m| m.runtime_mins);
     let original_language = item.as_ref().and_then(|m| m.original_language.as_deref());
+    let is_anime_content = is_item_anime_content_in_tx(tx, target.media_item_id, media_type).await?;
     let effective_profile = profile
         .map(|p| effective_profile_for_target_language(p, target.preferred_language.as_deref()));
     let profile = effective_profile.as_deref();
@@ -201,6 +264,7 @@ pub async fn recompute_target_rollups_with_policy(
                         original_language,
                         simple_cfg,
                         &community_bad_groups,
+                        is_anime_content,
                     );
                     if simple_cfg.prefer_seadex
                         && seadex_min_bonus_delta > 0
@@ -299,6 +363,7 @@ pub async fn recompute_target_rollups_with_policy(
                 ruleset,
                 &community_bad_groups,
                 seadex_min_bonus_delta,
+                is_anime_content,
             ),
         );
     }

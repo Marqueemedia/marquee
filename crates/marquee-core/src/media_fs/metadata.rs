@@ -159,6 +159,7 @@ pub fn extract_file_metadata_with_context(
                 original_language,
                 indexer_flags,
                 release_year,
+                languages_explicit: !audio_languages.is_empty(),
                 ..Default::default()
             };
             let eval = score_parsed_release_with_context(parse_input, &parsed, prof, rs, &ctx);

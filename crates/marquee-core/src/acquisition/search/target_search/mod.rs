@@ -78,6 +78,7 @@ pub(super) struct TargetEvalEnv<'a> {
     pub(super) prefer_freeleech_map: HashMap<i64, FreeleechMode>,
     pub(super) bad_groups: Vec<String>,
     pub(super) seadex_entry: Option<marquee_integrations::quality_sync::SeaDexEntry>,
+    pub(super) is_mapped_anime: bool,
     pub(super) seadex_best_bonus: Option<i32>,
     pub(super) seadex_preferred_bonus: Option<i32>,
     pub(super) propers_repacks_policy: PropersRepacksPolicy,
@@ -289,12 +290,9 @@ impl AcquisitionService {
                 _ => ProtocolRanking::None,
             },
         };
-        let seadex_entry = if auto_cfg.seadex_enabled {
-            self.resolve_seadex_entry_for_item(&ctx.item, Some(&ctx.ext_ids))
-                .await
-        } else {
-            None
-        };
+        let (is_mapped_anime, seadex_entry) = self
+            .resolve_anime_and_seadex_for_item(&ctx.item, Some(&ctx.ext_ids), auto_cfg.seadex_enabled)
+            .await;
 
         let eval_env = TargetEvalEnv {
             ctx: &ctx,
@@ -311,6 +309,7 @@ impl AcquisitionService {
             prefer_freeleech_map: prefer_freeleech_map.clone(),
             bad_groups: self.quality.active_bad_groups().await,
             seadex_entry,
+            is_mapped_anime,
             seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
             seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
             propers_repacks_policy: auto_cfg.propers_repacks_policy,

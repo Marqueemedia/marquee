@@ -165,6 +165,7 @@ pub(super) fn evaluate_file_simple(
     original_language: Option<&str>,
     simple_cfg: &SimpleProfileConfig,
     community_bad_groups: &[String],
+    is_anime_content: bool,
 ) -> (i32, bool) {
     let source_name = file_source_name(file);
     let parsed = parse_file_with_metadata(file);
@@ -172,13 +173,15 @@ pub(super) fn evaluate_file_simple(
         .audio_languages
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let is_anime_content = matches!(
-        simple_cfg.archetype.trim().to_ascii_lowercase().as_str(),
-        "anime_series" | "anime_movie"
-    ) || simple_cfg
-        .anime_preset
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty());
+    let anime = is_anime_content
+        || matches!(
+            simple_cfg.archetype.trim().to_ascii_lowercase().as_str(),
+            "anime_series" | "anime_movie"
+        )
+        || simple_cfg
+            .anime_preset
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
     let (score, _matched, rejections) = evaluate_simple_rules_with_context(
         source_name,
         &parsed,
@@ -188,7 +191,7 @@ pub(super) fn evaluate_file_simple(
         None,
         3000,
         1500,
-        is_anime_content,
+        anime,
         languages_explicit,
     );
     (score, rejections.is_empty())
@@ -239,6 +242,7 @@ pub(super) fn file_meets_cutoff(
     ruleset: Option<&CompiledRuleset>,
     community_bad_groups: &[String],
     seadex_min_bonus_delta: i32,
+    is_anime_content: bool,
 ) -> bool {
     let Some(profile) = profile else {
         return true;
@@ -281,8 +285,13 @@ pub(super) fn file_meets_cutoff(
     }
 
     if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
-        let (computed_score, accepted) =
-            evaluate_file_simple(file, original_language, simple_cfg, community_bad_groups);
+        let (computed_score, accepted) = evaluate_file_simple(
+            file,
+            original_language,
+            simple_cfg,
+            community_bad_groups,
+            is_anime_content,
+        );
         if !accepted {
             return false;
         }

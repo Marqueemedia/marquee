@@ -62,7 +62,7 @@ pub(super) struct RssLazyCache {
     pub(super) file_ep_by_target: HashMap<i64, HashMap<i64, Vec<i64>>>,
     pub(super) ep_mon_by_target: HashMap<i64, HashMap<i64, bool>>,
     pub(super) seadex_by_item:
-        HashMap<i64, Option<marquee_integrations::quality_sync::SeaDexEntry>>,
+        HashMap<i64, (bool, Option<marquee_integrations::quality_sync::SeaDexEntry>)>,
 }
 
 impl AcquisitionService {

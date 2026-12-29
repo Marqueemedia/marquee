@@ -10,12 +10,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::Utc;
 use marquee_db::entities::{custom_formats, quality_profiles};
 use marquee_domain::quality::compiled::MAX_REGEX_PATTERN_BYTES;
-use marquee_domain::quality::{FormatCondition, SimpleProfileConfig};
+use marquee_domain::quality::{
+    FormatCondition, SimpleProfileConfig, is_compact_safe_group_exempt,
+};
 use marquee_domain::{CustomFormatId, ProfileMode, QualityProfileId};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 use super::QualityService;
-use super::profiles::replace_profile_children;
+use super::profiles::{profile_view_to_domain, replace_profile_children};
 use super::types::QualityProfileView;
 use crate::error::CoreError;
 
@@ -36,22 +38,28 @@ impl QualityService {
             ));
         }
         let simple_cfg = existing.simple_config.clone().unwrap_or_default();
-        let bad_groups = if simple_cfg.block_known_bad_groups {
-            self.active_bad_groups().await
+        let bad_groups: Vec<String> = if simple_cfg.block_known_bad_groups {
+            self.active_bad_groups()
+                .await
+                .into_iter()
+                .filter(|g| !is_compact_safe_group_exempt(&simple_cfg, g))
+                .collect()
         } else {
             Vec::new()
         };
 
+        let mut domain_prof = profile_view_to_domain(&existing);
+        if !simple_cfg.size_strategy.trim().eq_ignore_ascii_case("inherit") {
+            let global = self
+                .global_size_limits_for_media_type(&domain_prof.media_type)
+                .await?;
+            domain_prof = domain_prof.with_resolved_size_limits(&global);
+        }
+        let cloned_qualities = domain_prof.qualities.clone();
+        let cutoff_format_score = domain_prof.effective_cutoff_format_score_with_seadex(false);
+        let min_upgrade_increment = domain_prof.effective_min_upgrade_increment().max(1);
+
         let translated_cfs = build_simple_translation_specs(&existing, &simple_cfg, &bad_groups);
-        let cutoff_format_score = if simple_cfg
-            .anime_preset
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
-        {
-            2000
-        } else {
-            0
-        };
 
         let base_name = requested_name
             .as_deref()
@@ -129,7 +137,7 @@ impl QualityService {
                         cutoff_quality: Set(existing.cutoff_quality.clone()),
                         min_format_score: Set(0),
                         cutoff_format_score: Set(cutoff_format_score),
-                        min_upgrade_increment: Set(existing.min_upgrade_increment.max(1)),
+                        min_upgrade_increment: Set(min_upgrade_increment),
                         simple_config_json: Set(None),
                         source: Set("custom".to_string()),
                         external_id: Set(None),
@@ -141,8 +149,13 @@ impl QualityService {
                     .insert(tx)
                     .await?;
 
-                    replace_profile_children(tx, inserted.id, &existing.qualities, &format_scores)
-                        .await?;
+                    replace_profile_children(
+                        tx,
+                        inserted.id,
+                        &cloned_qualities,
+                        &format_scores,
+                    )
+                    .await?;
                     Ok::<_, CoreError>(QualityProfileId::new(inserted.id))
                 })
             })
@@ -278,6 +291,40 @@ fn build_simple_translation_specs(
         required: true,
     };
 
+    // 1. Source & streaming masters (matching Simple Profiles 2.0 tie-break hierarchy).
+    specs.push(TranslatedCfSpec {
+        external_id: "marquee-simple:webdl".to_string(),
+        name: "Simple: WEB-DL".to_string(),
+        description: "Prefers untouched WEB-DL releases over re-encoded WEBRip".to_string(),
+        conditions: vec![cond("WEB-DL Source", "source", r"WEB-?DL", false)],
+        score: 100,
+    });
+    specs.push(TranslatedCfSpec {
+        external_id: "marquee-simple:streaming-tier-1".to_string(),
+        name: "Simple: Streaming Masters Tier 1 (ATVP / MA / BCORE)".to_string(),
+        description: "High-bitrate streaming service tie-breaker".to_string(),
+        conditions: vec![cond(
+            "Tier 1 Streaming Service",
+            "release_title",
+            r"\b(ATVP|MA|BCORE)\b",
+            false,
+        )],
+        score: 35,
+    });
+    specs.push(TranslatedCfSpec {
+        external_id: "marquee-simple:streaming-tier-2".to_string(),
+        name: "Simple: Streaming Masters Tier 2 (AMZN / NF / CR)".to_string(),
+        description: "Solid streaming service tie-breaker".to_string(),
+        conditions: vec![cond(
+            "Tier 2 Streaming Service",
+            "release_title",
+            r"\b(AMZN|NF|CR)\b",
+            false,
+        )],
+        score: 25,
+    });
+
+    // 2. 4-way HDR / SDR (non-overlapping so DV+HDR10 is never double-counted with HDR10+).
     match cfg.hdr_mode.trim().to_ascii_lowercase().as_str() {
         "prefer_dv_hdr10_fallback" => {
             specs.push(TranslatedCfSpec {
@@ -289,6 +336,28 @@ fn build_simple_translation_specs(
                     cond("HDR10", "hdr", r"HDR10", false),
                 ],
                 score: 250,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:hdr10-plus-only".to_string(),
+                name: "Simple: HDR10+".to_string(),
+                description: "Translated from Simple Mode HDR10+ preference (excluding DV hybrids)"
+                    .to_string(),
+                conditions: vec![
+                    cond("HDR10+", "hdr", r"HDR10\+", false),
+                    cond("Not DV", "hdr", r"Dolby|DV", true),
+                ],
+                score: 220,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:hdr10-hlg-only".to_string(),
+                name: "Simple: HDR10 / HLG".to_string(),
+                description: "Translated from Simple Mode HDR10/HLG fallback preference".to_string(),
+                conditions: vec![
+                    cond("HDR10 or HLG", "hdr", r"HDR10|HLG", false),
+                    cond("Not DV", "hdr", r"Dolby|DV", true),
+                    cond("Not HDR10+", "hdr", r"HDR10\+", true),
+                ],
+                score: 180,
             });
             specs.push(TranslatedCfSpec {
                 external_id: "marquee-simple:block-dv-only".to_string(),
@@ -303,11 +372,32 @@ fn build_simple_translation_specs(
         }
         "prefer_any_hdr" => {
             specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:hdr".to_string(),
-                name: "Simple: Prefer HDR".to_string(),
+                external_id: "marquee-simple:hdr-any-dv".to_string(),
+                name: "Simple: Dolby Vision".to_string(),
                 description: "Translated from Simple Mode Prefer Any HDR".to_string(),
-                conditions: vec![cond("HDR Format", "hdr", r"HDR|DV|Dolby|HLG", false)],
-                score: 200,
+                conditions: vec![cond("Dolby Vision", "hdr", r"Dolby|DV", false)],
+                score: 250,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:hdr10-plus-only".to_string(),
+                name: "Simple: HDR10+".to_string(),
+                description: "Translated from Simple Mode HDR10+ preference".to_string(),
+                conditions: vec![
+                    cond("HDR10+", "hdr", r"HDR10\+", false),
+                    cond("Not DV", "hdr", r"Dolby|DV", true),
+                ],
+                score: 220,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:hdr10-hlg-only".to_string(),
+                name: "Simple: HDR10 / HLG".to_string(),
+                description: "Translated from Simple Mode HDR10/HLG fallback preference".to_string(),
+                conditions: vec![
+                    cond("HDR10 or HLG", "hdr", r"HDR10|HLG", false),
+                    cond("Not DV", "hdr", r"Dolby|DV", true),
+                    cond("Not HDR10+", "hdr", r"HDR10\+", true),
+                ],
+                score: 180,
             });
         }
         "sdr_only" => {
@@ -321,21 +411,151 @@ fn build_simple_translation_specs(
         }
         _ => {}
     }
-    if cfg.audio_mode != "any" {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:surround-v2".to_string(),
-            name: "Simple: Prefer Surround / Atmos".to_string(),
-            description: "Translated from Simple Mode audio setup".to_string(),
-            conditions: vec![cond(
-                "Surround Audio",
-                "audio_codec",
-                r"Atmos|TrueHD|DTS-HD|DTS:X|DTS-X|DDP|EAC3|DTS|AC3",
-                false,
-            )],
-            score: if cfg.audio_mode == "stereo_safe" { -300 } else { 150 },
-        });
+
+    // 3. 4-way Audio with stereo guard (`audio_channels` required on non-object codecs).
+    match cfg.audio_mode.trim().to_ascii_lowercase().as_str() {
+        "home_theater_lossless" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-ht-object".to_string(),
+                name: "Simple: Lossless Object Audio (TrueHD Atmos / DTS:X)".to_string(),
+                description: "Home theater lossless object audio".to_string(),
+                conditions: vec![cond(
+                    "TrueHD Atmos or DTS:X",
+                    "audio_codec",
+                    r"TrueHD\s*Atmos|DTS[:\-]?X",
+                    false,
+                )],
+                score: 250,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-ht-lossless".to_string(),
+                name: "Simple: Lossless Audio (TrueHD / DTS-HD MA / PCM)".to_string(),
+                description: "Home theater lossless audio without object layer".to_string(),
+                conditions: vec![
+                    cond(
+                        "Lossless Codec",
+                        "audio_codec",
+                        r"TrueHD|DTS-HD|PCM|LPCM",
+                        false,
+                    ),
+                    cond(
+                        "Not Atmos/DTS:X",
+                        "audio_codec",
+                        r"TrueHD\s*Atmos|DTS[:\-]?X",
+                        true,
+                    ),
+                ],
+                score: 200,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-ht-ddp-atmos".to_string(),
+                name: "Simple: DDP Atmos".to_string(),
+                description: "Lossy Atmos object audio".to_string(),
+                conditions: vec![cond("DDP Atmos", "audio_codec", r"DDP\s*Atmos|E-?AC-?3\s*Atmos", false)],
+                score: 150,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-surround-51-71".to_string(),
+                name: "Simple: Surround 5.1 / 7.1".to_string(),
+                description: "Channel-guarded surround sound (excludes stereo DDP 2.0)".to_string(),
+                conditions: vec![
+                    cond("Surround Channels", "audio_channels", r"5\.1|7\.1", false),
+                    cond(
+                        "Not Object/Lossless",
+                        "audio_codec",
+                        r"Atmos|TrueHD|DTS-HD|DTS[:\-]?X|PCM|LPCM",
+                        true,
+                    ),
+                ],
+                score: 100,
+            });
+        }
+        "streaming_surround" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-atmos".to_string(),
+                name: "Simple: Atmos Object Audio".to_string(),
+                description: "Streaming or lossless Atmos audio".to_string(),
+                conditions: vec![cond("Atmos", "audio_codec", r"Atmos", false)],
+                score: 180,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-surround-51-71".to_string(),
+                name: "Simple: Surround 5.1 / 7.1".to_string(),
+                description: "Channel-guarded surround sound (excludes stereo DDP 2.0)".to_string(),
+                conditions: vec![
+                    cond("Surround Channels", "audio_channels", r"5\.1|7\.1", false),
+                    cond("Not Atmos", "audio_codec", r"Atmos", true),
+                ],
+                score: 140,
+            });
+        }
+        "stereo_safe" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-avoid-passthrough".to_string(),
+                name: "Simple: Avoid AVR-Only Lossless Audio".to_string(),
+                description: "Penalizes TrueHD / DTS-HD / DTS:X on stereo/TV speakers".to_string(),
+                conditions: vec![cond(
+                    "Lossless Passthrough",
+                    "audio_codec",
+                    r"TrueHD|DTS-HD|DTS[:\-]?X",
+                    false,
+                )],
+                score: -300,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:audio-stereo-safe-codecs".to_string(),
+                name: "Simple: Direct-Play Friendly Audio (AAC / AC3 / DDP)".to_string(),
+                description: "Prefers broadly compatible audio codecs".to_string(),
+                conditions: vec![cond("AAC / AC3 / DDP", "audio_codec", r"AAC|AC3|DDP|EAC3", false)],
+                score: 100,
+            });
+        }
+        _ => {}
     }
+
+    // 4. Video codec rules (including Smart Codec resolution split).
+    let is_anime_archetype = matches!(
+        cfg.archetype.trim().to_ascii_lowercase().as_str(),
+        "anime_series" | "anime_movie"
+    ) || cfg
+        .anime_preset
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
     match cfg.codec.to_ascii_lowercase().as_str() {
+        "smart" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:smart-codec-hd-h264".to_string(),
+                name: "Simple: Smart Codec — 1080p/720p H.264".to_string(),
+                description: "Prefers H.264 for 1080p/720p direct play".to_string(),
+                conditions: vec![
+                    cond("HD Resolution", "resolution", r"720p|1080p", false),
+                    cond("H.264", "video_codec", r"264|AVC", false),
+                ],
+                score: 150,
+            });
+            if !is_anime_archetype {
+                specs.push(TranslatedCfSpec {
+                    external_id: "marquee-simple:smart-codec-hd-hevc".to_string(),
+                    name: "Simple: Smart Codec — Penalize 1080p/720p HEVC".to_string(),
+                    description: "Avoids compressed live-action 1080p HEVC re-encodes".to_string(),
+                    conditions: vec![
+                        cond("HD Resolution", "resolution", r"720p|1080p", false),
+                        cond("HEVC", "video_codec", r"265|HEVC", false),
+                    ],
+                    score: -100,
+                });
+            }
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:smart-codec-4k-hevc".to_string(),
+                name: "Simple: Smart Codec — 4K HEVC".to_string(),
+                description: "Prefers HEVC/x265 for 2160p releases".to_string(),
+                conditions: vec![
+                    cond("4K Resolution", "resolution", r"2160p", false),
+                    cond("HEVC", "video_codec", r"265|HEVC", false),
+                ],
+                score: 150,
+            });
+        }
         "h264" => specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:h264".to_string(),
             name: "Simple: Prefer H.264".to_string(),
@@ -377,16 +597,30 @@ fn build_simple_translation_specs(
             score: -10_000,
         });
     }
+
+    // 5. Household Primary Language + Foreign Audio Policy (slugged per language).
+    let lang_slug: String = cfg
+        .primary_language
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     match cfg.foreign_audio_policy.trim().to_ascii_lowercase().as_str() {
         "prefer_dub" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:english".to_string(),
+            external_id: format!("marquee-simple:lang-prefer-{lang_slug}"),
             name: format!("Simple: Prefer {}", cfg.primary_language),
             description: "Translated from Simple Mode household language preference".to_string(),
-            conditions: vec![cond(&cfg.primary_language, "language", &cfg.primary_language, false)],
+            conditions: vec![cond(
+                &cfg.primary_language,
+                "language",
+                &cfg.primary_language,
+                false,
+            )],
             score: 100,
         }),
         "require_primary" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:not-english".to_string(),
+            external_id: format!("marquee-simple:lang-require-{lang_slug}"),
             name: format!("Simple: Require {}", cfg.primary_language),
             description: "Translated from Simple Mode required household language rule".to_string(),
             conditions: vec![cond(
@@ -406,6 +640,119 @@ fn build_simple_translation_specs(
         }),
         _ => {}
     }
+
+    // 6. Movie Edition preference.
+    match cfg.edition_preference.trim().to_ascii_lowercase().as_str() {
+        "prefer_special" => specs.push(TranslatedCfSpec {
+            external_id: "marquee-simple:edition-special".to_string(),
+            name: "Simple: Prefer Special / Director's Editions".to_string(),
+            description: "Prefers IMAX, Director's Cut, Extended, Criterion, and Open Matte cuts"
+                .to_string(),
+            conditions: vec![cond(
+                "Special Edition",
+                "edition",
+                r"IMAX|Director'?s?\s*Cut|Extended|Criterion|Open\s*Matte|Unrated",
+                false,
+            )],
+            score: 150,
+        }),
+        "prefer_theatrical" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:edition-theatrical".to_string(),
+                name: "Simple: Prefer Theatrical Cut".to_string(),
+                description: "Prefers theatrical releases".to_string(),
+                conditions: vec![cond("Theatrical", "edition", r"Theatrical", false)],
+                score: 150,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:edition-avoid-special".to_string(),
+                name: "Simple: Penalize Non-Theatrical Editions".to_string(),
+                description: "Deprioritizes Extended / Director's Cut releases".to_string(),
+                conditions: vec![cond(
+                    "Non-Theatrical",
+                    "edition",
+                    r"Extended|Director'?s?\s*Cut|Unrated|Special\s*Edition",
+                    false,
+                )],
+                score: -100,
+            });
+        }
+        _ => {}
+    }
+
+    // 7. Anime presets (all 4 presets + `[RAW]` block).
+    if is_anime_archetype && cfg.block_junk {
+        specs.push(TranslatedCfSpec {
+            external_id: "marquee-simple:anime-block-raw".to_string(),
+            name: "Simple: Anime Block RAW / NOSUB".to_string(),
+            description: "Rejects unsubbed anime RAW releases".to_string(),
+            conditions: vec![cond(
+                "RAW / NOSUB",
+                "release_title",
+                r"(\[RAW\]|\bRAWS?\b|\bNOSUB\b)",
+                false,
+            )],
+            score: -10_000,
+        });
+    }
+    match cfg
+        .anime_preset
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("subbed_fast") => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-block-dub-only".to_string(),
+                name: "Simple: Anime Subbed Only (Block Dub-Only)".to_string(),
+                description: "Rejects single-language dub-only anime releases".to_string(),
+                conditions: vec![
+                    cond("Dub Token", "release_title", r"(\[DUB\]|\bDUBBED\b|\bENGLISH[\s._-]DUB\b)", false),
+                    cond("Not Dual Audio", "release_title", r"\bDual[\s._-]?Audio\b|\bMULTI\b", true),
+                ],
+                score: -10_000,
+            });
+        }
+        Some("dual_audio") => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-dual-audio".to_string(),
+                name: "Simple: Anime Dual Audio".to_string(),
+                description: "Translated from Simple Mode Anime Dual Audio preset".to_string(),
+                conditions: vec![cond(
+                    "Dual Audio",
+                    "release_title",
+                    r"\bDual[\s._-]?Audio\b",
+                    false,
+                )],
+                score: 2000,
+            });
+        }
+        Some("archival_bd") => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-10bit".to_string(),
+                name: "Simple: Anime 10-bit".to_string(),
+                description: "Prefers 10-bit anime encodes".to_string(),
+                conditions: vec![cond("10-bit", "release_title", r"\b(10-?bit|HI10P?)\b", false)],
+                score: 100,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-flac".to_string(),
+                name: "Simple: Anime FLAC Audio".to_string(),
+                description: "Prefers lossless FLAC audio on archival Blu-ray releases".to_string(),
+                conditions: vec![cond("FLAC", "audio_codec", r"FLAC", false)],
+                score: 150,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:anime-uncensored".to_string(),
+                name: "Simple: Anime Uncensored".to_string(),
+                description: "Prefers uncensored Blu-ray editions".to_string(),
+                conditions: vec![cond("Uncensored", "release_title", r"\bUNCENSORED\b", false)],
+                score: 100,
+            });
+        }
+        _ => {}
+    }
+
     if cfg.block_junk {
         specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:block-junk".to_string(),
@@ -466,24 +813,7 @@ fn build_simple_translation_specs(
             });
         }
     }
-    if cfg
-        .anime_preset
-        .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
-    {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:anime-dual-audio".to_string(),
-            name: "Simple: Anime Dual Audio".to_string(),
-            description: "Translated from Simple Mode Anime Dual Audio preset".to_string(),
-            conditions: vec![cond(
-                "Dual Audio",
-                "release_title",
-                r"\bDual[\s._-]?Audio\b",
-                false,
-            )],
-            score: 2000,
-        });
-    }
+    // Group lists (avoid / preferred / community bad groups) handled below.
 
     specs
 }

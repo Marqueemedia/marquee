@@ -34,16 +34,62 @@ async fn bootstrap_sets_achievable_advanced_cutoffs_housekeeping_and_staggered_d
         .all(pools.read().conn())
         .await
         .unwrap();
-    let cutoff_of = |name: &str| {
+    let mode_of = |name: &str| {
         profiles
             .iter()
             .find(|p| p.name == name)
-            .map(|p| p.cutoff_format_score)
+            .map(|p| p.mode.as_str())
     };
-    assert_eq!(cutoff_of("HD-1080p"), Some(500));
-    assert_eq!(cutoff_of("Any (720p/1080p)"), Some(500));
-    assert_eq!(cutoff_of("Ultra-HD (4K HDR)"), Some(2000));
-    assert_eq!(cutoff_of("Remux 2160p"), Some(2000));
+    assert_eq!(mode_of("Movies — 1080p"), Some("simple"));
+    assert_eq!(mode_of("Movies — 4K HDR"), Some("simple"));
+    assert_eq!(mode_of("Watch ASAP (Movies)"), Some("simple"));
+    assert_eq!(mode_of("TV — Weekly 1080p"), Some("simple"));
+    assert_eq!(mode_of("TV — Daily & Broadcast"), Some("simple"));
+    // Legacy Advanced profiles must not be seeded on fresh installs.
+    assert!(mode_of("HD-1080p").is_none());
+    assert!(mode_of("Ultra-HD (4K HDR)").is_none());
+
+    // Confirm Movies — 1080p keeps Remux-1080p disabled and TV — Daily & Broadcast uses Fast HD.
+    let movies_1080p = profiles.iter().find(|p| p.name == "Movies — 1080p").unwrap();
+    let m_items = quality_profile_items::Entity::find()
+        .filter(quality_profile_items::Column::QualityProfileId.eq(movies_1080p.id))
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert!(
+        !m_items
+            .iter()
+            .find(|i| i.quality_name == "Remux-1080p")
+            .unwrap()
+            .allowed,
+        "Movies — 1080p must keep Remux-1080p unchecked by default"
+    );
+
+    let tv_daily = profiles
+        .iter()
+        .find(|p| p.name == "TV — Daily & Broadcast")
+        .unwrap();
+    let d_items = quality_profile_items::Entity::find()
+        .filter(quality_profile_items::Column::QualityProfileId.eq(tv_daily.id))
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(
+        d_items
+            .iter()
+            .find(|i| i.quality_name == "HDTV-720p")
+            .and_then(|i| i.group_name.as_deref()),
+        Some("Fast HD"),
+        "TV — Daily & Broadcast must preserve Fast HD stage group after bootstrap repair"
+    );
+    assert_eq!(
+        d_items
+            .iter()
+            .find(|i| i.quality_name == "Bluray-720p")
+            .and_then(|i| i.group_name.as_deref()),
+        Some("Fast HD"),
+        "TV — Daily & Broadcast Fast HD group must remain contiguous across Bluray-720p"
+    );
 
     let schedules = job_schedules::Entity::find()
         .all(pools.read().conn())

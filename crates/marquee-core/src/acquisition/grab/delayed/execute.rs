@@ -408,11 +408,13 @@ impl AcquisitionService {
             .flatten()
             .map(|(_, v)| v)
             .unwrap_or_default();
-        let seadex_entry = if auto_cfg.seadex_enabled && item.media_type == "anime" {
-            self.resolve_seadex_entry_for_item(&item, None).await
-        } else {
-            None
-        };
+        let (is_mapped_anime, seadex_entry) =
+            if matches!(item.media_type.as_str(), "anime" | "movie") {
+                self.resolve_anime_and_seadex_for_item(&item, None, auto_cfg.seadex_enabled)
+                    .await
+            } else {
+                (false, None)
+            };
         let seadex_match = seadex_entry.as_ref().and_then(|entry| {
             let parsed = marquee_domain::parser::parse_release_name(&row.release_title);
             marquee_integrations::quality_sync::match_release_to_seadex(
@@ -432,6 +434,18 @@ impl AcquisitionService {
                     b
                 }
             });
+        let is_anime_content = is_mapped_anime
+            || item.media_type == "anime"
+            || seadex_entry.is_some()
+            || eff_profile.media_type.eq_ignore_ascii_case("anime")
+            || eff_profile
+                .simple_config
+                .as_ref()
+                .is_some_and(|c| c.archetype.starts_with("anime"));
+        let is_daily_series = eff_profile
+            .simple_config
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"));
         let cand_ctx = marquee_domain::quality::ScoreContext {
             size_bytes: cand_size,
             runtime_mins: item.runtime_mins,
@@ -444,7 +458,9 @@ impl AcquisitionService {
             seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
             skip_unscored_cfs: true,
             quality_tier_override: None,
-            ..Default::default()
+            is_anime_content,
+            is_daily_series,
+            languages_explicit: false,
         };
         let cand_eval = marquee_domain::quality::score_release_with_context(
             &row.release_title,
@@ -510,6 +526,7 @@ impl AcquisitionService {
                 seadex_entry: seadex_entry.as_ref(),
                 seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
                 seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
+                is_mapped_anime,
                 profile: eff_profile.as_ref(),
                 ruleset: &ruleset,
                 propers_repacks_policy: auto_cfg.propers_repacks_policy,

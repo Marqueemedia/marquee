@@ -183,6 +183,23 @@ impl AcquisitionService {
             .bypass_if_above_cf_score
             .is_some_and(|threshold| cf_score >= threshold);
 
+        let is_daily_item = if item.media_type != MediaType::Movie.as_str() {
+            marquee_db::entities::series_details::Entity::find_by_id(item.id)
+                .one(self.db.read().conn())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily"))
+        } else {
+            false
+        };
+        let daily_fast_bypass = is_daily_item
+            || domain_prof.as_ref().is_some_and(|p| {
+                p.simple_config
+                    .as_ref()
+                    .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"))
+            });
+
         let auto_cfg: AutomationSettings = self
             .config_store
             .get_json(CONFIG_KEY_AUTOMATION)
@@ -198,7 +215,7 @@ impl AcquisitionService {
             dp,
             req.protocol,
             global_override,
-            highest_quality_bypass || cf_bypass,
+            highest_quality_bypass || cf_bypass || daily_fast_bypass,
         );
 
         let now = Utc::now();
