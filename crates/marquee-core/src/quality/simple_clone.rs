@@ -278,27 +278,61 @@ fn build_simple_translation_specs(
         required: true,
     };
 
-    if cfg.prefer_hdr {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:hdr".to_string(),
-            name: "Simple: Prefer HDR".to_string(),
-            description: "Translated from Simple Mode Prefer HDR toggle".to_string(),
-            conditions: vec![cond("HDR Format", "hdr", r"HDR|DV|Dolby|HLG", false)],
-            score: 200,
-        });
+    match cfg.hdr_mode.trim().to_ascii_lowercase().as_str() {
+        "prefer_dv_hdr10_fallback" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:hdr-dv-fallback".to_string(),
+                name: "Simple: Hybrid DV + HDR10".to_string(),
+                description: "Translated from Simple Mode DV/HDR10 fallback preference".to_string(),
+                conditions: vec![
+                    cond("Dolby Vision", "hdr", r"Dolby|DV", false),
+                    cond("HDR10", "hdr", r"HDR10", false),
+                ],
+                score: 250,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:block-dv-only".to_string(),
+                name: "Simple: Block DV Without HDR10".to_string(),
+                description: "Translated from Simple Mode compatibility protection".to_string(),
+                conditions: vec![
+                    cond("Dolby Vision", "hdr", r"Dolby|DV", false),
+                    cond("No HDR10 Fallback", "hdr", r"HDR10", true),
+                ],
+                score: -10_000,
+            });
+        }
+        "prefer_any_hdr" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:hdr".to_string(),
+                name: "Simple: Prefer HDR".to_string(),
+                description: "Translated from Simple Mode Prefer Any HDR".to_string(),
+                conditions: vec![cond("HDR Format", "hdr", r"HDR|DV|Dolby|HLG", false)],
+                score: 200,
+            });
+        }
+        "sdr_only" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:sdr-only".to_string(),
+                name: "Simple: SDR Only (Block HDR/DV)".to_string(),
+                description: "Translated from Simple Mode SDR Only rule".to_string(),
+                conditions: vec![cond("HDR Format", "hdr", r"HDR|DV|Dolby|HLG", false)],
+                score: -10_000,
+            });
+        }
+        _ => {}
     }
-    if cfg.prefer_surround {
+    if cfg.audio_mode != "any" {
         specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:surround-v2".to_string(),
             name: "Simple: Prefer Surround / Atmos".to_string(),
-            description: "Translated from Simple Mode Prefer Surround / Atmos toggle".to_string(),
+            description: "Translated from Simple Mode audio setup".to_string(),
             conditions: vec![cond(
                 "Surround Audio",
                 "audio_codec",
                 r"Atmos|TrueHD|DTS-HD|DTS:X|DTS-X|DDP|EAC3|DTS|AC3",
                 false,
             )],
-            score: 150,
+            score: if cfg.audio_mode == "stereo_safe" { -300 } else { 150 },
         });
     }
     match cfg.codec.to_ascii_lowercase().as_str() {
@@ -334,7 +368,7 @@ fn build_simple_translation_specs(
         }
         _ => {}
     }
-    if cfg.avoid_incompatible {
+    if cfg.block_av1 {
         specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:block-av1".to_string(),
             name: "Simple: Block AV1".to_string(),
@@ -342,33 +376,28 @@ fn build_simple_translation_specs(
             conditions: vec![cond("AV1", "video_codec", r"AV1", false)],
             score: -10_000,
         });
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:block-dv-only".to_string(),
-            name: "Simple: Block DV Without HDR10".to_string(),
-            description: "Translated from Simple Mode compatibility protection".to_string(),
-            conditions: vec![
-                cond("Dolby Vision", "hdr", r"Dolby|DV", false),
-                cond("No HDR10 Fallback", "hdr", r"HDR10", true),
-            ],
-            score: -10_000,
-        });
     }
-    match cfg.language.to_ascii_lowercase().as_str() {
-        "english_prefer" => specs.push(TranslatedCfSpec {
+    match cfg.foreign_audio_policy.trim().to_ascii_lowercase().as_str() {
+        "prefer_dub" => specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:english".to_string(),
-            name: "Simple: Prefer English".to_string(),
-            description: "Translated from Simple Mode English preference".to_string(),
-            conditions: vec![cond("English", "language", "English", false)],
+            name: format!("Simple: Prefer {}", cfg.primary_language),
+            description: "Translated from Simple Mode household language preference".to_string(),
+            conditions: vec![cond(&cfg.primary_language, "language", &cfg.primary_language, false)],
             score: 100,
         }),
-        "english_only" => specs.push(TranslatedCfSpec {
+        "require_primary" => specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:not-english".to_string(),
-            name: "Simple: Block Non-English".to_string(),
-            description: "Translated from Simple Mode English-only rule".to_string(),
-            conditions: vec![cond("Not English", "language", "English", true)],
+            name: format!("Simple: Require {}", cfg.primary_language),
+            description: "Translated from Simple Mode required household language rule".to_string(),
+            conditions: vec![cond(
+                "Missing Primary Language",
+                "language",
+                &cfg.primary_language,
+                true,
+            )],
             score: -10_000,
         }),
-        "original" => specs.push(TranslatedCfSpec {
+        "original_with_subs" => specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:original-lang".to_string(),
             name: "Simple: Original Language".to_string(),
             description: "Translated from Simple Mode Original Language preference".to_string(),

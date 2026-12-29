@@ -105,6 +105,7 @@ pub(super) fn evaluate_release_for_target(
             seadex_preferred_bonus: input.seadex_preferred_bonus,
             skip_unscored_cfs: true,
             quality_tier_override: None,
+            ..Default::default()
         };
         let mut e =
             score_release_with_context(input.release_title, eff_prof.as_ref(), input.ruleset, &score_ctx);

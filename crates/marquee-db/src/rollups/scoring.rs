@@ -11,7 +11,7 @@ use chrono::Utc;
 use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::{
     CompiledRuleset, QualityProfile, ScoreContext, SimpleProfileConfig, effective_cutoff_rank,
-    effective_quality_rank, evaluate_simple_rules, release_matches_profile_language,
+    effective_quality_rank, evaluate_simple_rules_with_context, release_matches_profile_language,
     resolve_quality_name, score_parsed_release_with_context,
 };
 
@@ -168,13 +168,28 @@ pub(super) fn evaluate_file_simple(
 ) -> (i32, bool) {
     let source_name = file_source_name(file);
     let parsed = parse_file_with_metadata(file);
-    let (score, _matched, rejections) = evaluate_simple_rules(
+    let languages_explicit = file
+        .audio_languages
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_anime_content = matches!(
+        simple_cfg.archetype.trim().to_ascii_lowercase().as_str(),
+        "anime_series" | "anime_movie"
+    ) || simple_cfg
+        .anime_preset
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let (score, _matched, rejections) = evaluate_simple_rules_with_context(
         source_name,
         &parsed,
         simple_cfg,
         community_bad_groups,
         original_language,
         None,
+        3000,
+        1500,
+        is_anime_content,
+        languages_explicit,
     );
     (score, rejections.is_empty())
 }

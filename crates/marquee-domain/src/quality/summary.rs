@@ -52,13 +52,23 @@ pub fn build_profile_summary(
     let mut preferred: Vec<(i32, String)> = Vec::new();
     let mut hard_blocked: Vec<(i32, String)> = Vec::new();
     if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
-        if simple_cfg.prefer_hdr {
-            preferred.push((200, "HDR".to_string()));
+        match simple_cfg.hdr_mode.trim().to_ascii_lowercase().as_str() {
+            "prefer_dv_hdr10_fallback" => {
+                preferred.push((250, "Hybrid DV/HDR10+".to_string()));
+                hard_blocked.push((-10000, "DV-only (no HDR10 fallback)".to_string()));
+            }
+            "prefer_any_hdr" => preferred.push((250, "HDR / DV".to_string())),
+            "sdr_only" => hard_blocked.push((-10000, "HDR & Dolby Vision".to_string())),
+            _ => {}
         }
-        if simple_cfg.prefer_surround {
-            preferred.push((150, "Surround / Atmos".to_string()));
+        match simple_cfg.audio_mode.trim().to_ascii_lowercase().as_str() {
+            "streaming_surround" => preferred.push((180, "Surround / DD+ Atmos".to_string())),
+            "home_theater_lossless" => preferred.push((250, "TrueHD Atmos / DTS:X".to_string())),
+            "stereo_safe" => preferred.push((100, "Direct-Play Safe Audio".to_string())),
+            _ => {}
         }
-        match simple_cfg.codec.as_str() {
+        match simple_cfg.codec.trim().to_ascii_lowercase().as_str() {
+            "smart" => preferred.push((150, "Smart Codec (H.264 ≤1080p, HEVC 4K)".to_string())),
             "h264" => preferred.push((150, "H.264".to_string())),
             "h265" => preferred.push((150, "H.265 / HEVC".to_string())),
             "h264_only" => {
@@ -67,8 +77,8 @@ pub fn build_profile_summary(
             }
             _ => {}
         }
-        if simple_cfg.avoid_incompatible {
-            hard_blocked.push((-10000, "AV1 & DV-only".to_string()));
+        if simple_cfg.block_av1 {
+            hard_blocked.push((-10000, "AV1".to_string()));
         }
         if simple_cfg.block_junk {
             hard_blocked.push((-10000, "Hardcoded subs & 3D".to_string()));
@@ -82,10 +92,30 @@ pub fn build_profile_summary(
                 format!("{} custom avoided group(s)", simple_cfg.avoid_groups.len()),
             ));
         }
-        if simple_cfg.language.eq_ignore_ascii_case("english_only") {
-            hard_blocked.push((-10000, "Foreign-only releases".to_string()));
-        } else if simple_cfg.language.eq_ignore_ascii_case("original") {
-            preferred.push((150, "Original Language / Dual Audio".to_string()));
+        match simple_cfg
+            .foreign_audio_policy
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "require_primary" => {
+                hard_blocked.push((
+                    -10000,
+                    format!("Non-{} audio", simple_cfg.primary_language),
+                ));
+            }
+            "original_with_subs" => {
+                preferred.push((150, "Original Language / Dual Audio".to_string()));
+                hard_blocked.push((-10000, "3rd-language dubs".to_string()));
+            }
+            "prefer_dub" => {
+                preferred.push((
+                    250,
+                    format!("{} Dub / Multi-Audio", simple_cfg.primary_language),
+                ));
+                hard_blocked.push((-10000, "3rd-language dubs".to_string()));
+            }
+            _ => {}
         }
         if !simple_cfg.prefer_groups.is_empty() {
             preferred.push((
@@ -104,8 +134,12 @@ pub fn build_profile_summary(
         {
             match preset.to_ascii_lowercase().as_str() {
                 "dual_audio" => preferred.push((2000, "Anime Dual Audio".to_string())),
+                "dub_only" => hard_blocked.push((-10000, "JP-only simulcasts".to_string())),
                 "archival_bd" => preferred.push((250, "10-bit & Archival BD".to_string())),
-                "subbed_fast" => preferred.push((100, "10-bit Subbed".to_string())),
+                "subbed_fast" => {
+                    preferred.push((100, "10-bit Subbed".to_string()));
+                    hard_blocked.push((-10000, "Dub-only releases".to_string()));
+                }
                 _ => {}
             }
         }

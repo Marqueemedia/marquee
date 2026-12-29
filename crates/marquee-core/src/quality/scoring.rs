@@ -57,6 +57,7 @@ fn evaluate_candidates_sync(
                 seadex_preferred_bonus: cand.seadex_preferred_bonus,
                 skip_unscored_cfs: true,
                 quality_tier_override: None,
+                ..Default::default()
             };
             score_release_with_context(&cand.raw_title, profile, ruleset, &ctx)
         })
@@ -152,6 +153,9 @@ impl QualityService {
         let seadex_preferred_bonus = ctx.seadex_preferred_bonus.or(cfg_pref);
         let skip_unscored_cfs = ctx.skip_unscored_cfs;
         let quality_tier_override = ctx.quality_tier_override.map(str::to_string);
+        let is_anime_content = ctx.is_anime_content;
+        let is_daily_series = ctx.is_daily_series;
+        let languages_explicit = ctx.languages_explicit;
 
         tokio::task::spawn_blocking(move || {
             let effective_ctx = ScoreContext {
@@ -166,6 +170,9 @@ impl QualityService {
                 seadex_preferred_bonus,
                 skip_unscored_cfs,
                 quality_tier_override: quality_tier_override.as_deref(),
+                is_anime_content,
+                is_daily_series,
+                languages_explicit,
             };
             score_release_with_context(&raw_title_owned, &profile, &ruleset, &effective_ctx)
         })

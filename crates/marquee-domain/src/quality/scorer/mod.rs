@@ -44,6 +44,15 @@ pub struct ScoreContext<'a> {
     /// place of `resolve_quality_name(&parsed)` so allow-list, rank, and MB/min size checks all
     /// evaluate against the overridden tier consistently.
     pub quality_tier_override: Option<&'a str>,
+    /// True for anime series, anime movies, or Movie items mapped to AniList/SeaDex.
+    pub is_anime_content: bool,
+    /// True for `SeriesType::Daily` shows (enables missing-runtime floor fallback and skips max
+    /// ceiling rejections when `runtime_mins` is unavailable on air night).
+    pub is_daily_series: bool,
+    /// True when `parsed.languages` came from probed `media_files.audio_languages` metadata rather
+    /// than parser fallback defaults, preventing foreign-title untagged heuristics from overriding
+    /// known single-language dubs.
+    pub languages_explicit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
@@ -102,6 +111,9 @@ pub fn score_release_with_bad_groups(
         seadex_preferred_bonus: None,
         skip_unscored_cfs: false,
         quality_tier_override: None,
+        is_anime_content: false,
+        is_daily_series: false,
+        languages_explicit: false,
     };
     score_release_with_context(raw_title, profile, ruleset, &ctx)
 }
@@ -161,7 +173,19 @@ fn score_parsed_release_owned(
                 ));
             }
             let mut pref_delta = None;
-            if let (Some(bytes), Some(mins)) = (ctx.size_bytes, ctx.runtime_mins)
+            let is_daily_ctx = ctx.is_daily_series
+                || profile.simple_config.as_ref().is_some_and(|c| {
+                    c.enabled && c.archetype.trim().eq_ignore_ascii_case("tv_daily")
+                });
+            let unknown_runtime = ctx.runtime_mins.is_none_or(|m| m <= 0);
+            let eff_runtime = if !unknown_runtime {
+                ctx.runtime_mins
+            } else if is_daily_ctx {
+                Some(45)
+            } else {
+                None
+            };
+            if let (Some(bytes), Some(mins)) = (ctx.size_bytes, eff_runtime)
                 && mins > 0
             {
                 let mb_per_min = (bytes as f64 / (1024.0 * 1024.0)) / (mins as f64);
@@ -173,7 +197,9 @@ fn score_parsed_release_owned(
                         "Size {mb_per_min:.1} MB/min is below minimum {min_mb:.1} MB/min for {quality}"
                     ));
                 }
-                if let Some(max_mb) = tier.max_mb_per_min
+                let skip_max = is_daily_ctx && unknown_runtime;
+                if !skip_max
+                    && let Some(max_mb) = tier.max_mb_per_min
                     && max_mb.is_finite()
                     && max_mb > 0.0
                     && mb_per_min > max_mb
@@ -216,16 +242,30 @@ fn score_parsed_release_owned(
     let seadex_preferred_bonus = ctx.seadex_preferred_bonus.unwrap_or(1500);
 
     if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
-        let (s_score, s_matched, s_rejections) = super::simple::evaluate_simple_rules_with_bonuses(
-            raw_title,
-            &parsed,
-            simple_cfg,
-            ctx.community_bad_groups,
-            ctx.original_language,
-            ctx.seadex_match,
-            seadex_best_bonus,
-            seadex_preferred_bonus,
-        );
+        let is_anime_content = ctx.is_anime_content
+            || profile.media_type.eq_ignore_ascii_case("anime")
+            || matches!(
+                simple_cfg.archetype.trim().to_ascii_lowercase().as_str(),
+                "anime_series" | "anime_movie"
+            )
+            || simple_cfg
+                .anime_preset
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            || ctx.seadex_match.is_some();
+        let (s_score, s_matched, s_rejections) =
+            super::simple::evaluate_simple_rules_with_context(
+                raw_title,
+                &parsed,
+                simple_cfg,
+                ctx.community_bad_groups,
+                ctx.original_language,
+                ctx.seadex_match,
+                seadex_best_bonus,
+                seadex_preferred_bonus,
+                is_anime_content,
+                ctx.languages_explicit,
+            );
         custom_format_score = s_score;
         matched_formats = s_matched;
         rejection_reasons.extend(s_rejections);

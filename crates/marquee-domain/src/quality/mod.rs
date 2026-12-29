@@ -32,13 +32,16 @@ pub use scorer::{
     score_release_with_context, select_best_matching_simple_profile,
 };
 pub use simple::{
-    AnimeSimplePreset, BadGroupsFeed, FALLBACK_BAD_GROUPS, SimpleProfileConfig,
-    anime_simple_presets, apply_simple_stage_groups, effective_profile_for_target_language,
-    evaluate_simple_rules, simple_stage_group_for_tier,
+    AnimeSimplePreset, BadGroupsFeed, COMPACT_SAFE_ENCODER_GROUPS, FALLBACK_BAD_GROUPS,
+    SimpleProfileConfig, anime_simple_presets, apply_simple_stage_groups,
+    apply_simple_stage_groups_for_profile, effective_profile_for_target_language,
+    evaluate_simple_rules, evaluate_simple_rules_with_context, is_compact_safe_group_exempt,
+    is_remux_tier, simple_stage_group_for_profile, simple_stage_group_for_tier,
 };
 pub use simulator::{
-    SimulatedReleaseVerdict, SimulationResponse, simulate_profile,
+    SimulatedJourneyStep, SimulatedReleaseVerdict, SimulationResponse, simulate_profile,
     simulate_profile_with_bad_groups, simulate_profile_with_ruleset,
+    simulate_profile_with_scenario,
 };
 pub use summary::{ProfileOutcomeSummary, build_profile_summary};
 pub use types::{
@@ -46,7 +49,7 @@ pub use types::{
     QualityTierConfig, SeaDexMatch, TierSizeLimit, default_all_tiers,
     effective_cutoff_quality_name, effective_cutoff_rank, effective_quality_rank,
     effective_tier_rank, highest_allowed_quality_name, is_cutoff_allowed, preset_size_limits,
-    preset_size_limits_for_media_type,
+    preset_size_limits_for_media_type, preset_size_limits_for_scope,
 };
 
 #[cfg(test)]

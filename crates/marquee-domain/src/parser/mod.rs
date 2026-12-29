@@ -264,6 +264,9 @@ fn narrow_tv_metadata_start(
                 | "MAX"
                 | "SUBFRENCH"
                 | "VOSTFR"
+                | "DUB"
+                | "DUBBED"
+                | "SUBBED"
         )
     };
     let is_all_caps_in_stem = |tok: TokenSpan<'_>| {

@@ -334,7 +334,7 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
 
     let eng_only = SimpleProfileConfig {
         enabled: true,
-        language: "english_only".to_string(),
+        foreign_audio_policy: "require_primary".to_string(),
         ..SimpleProfileConfig::default()
     };
     let (_score_only, accepted_only) = evaluate_file_simple(&eng_file, Some("en"), &eng_only, &[]);
@@ -345,7 +345,7 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
 
     let eng_prefer = SimpleProfileConfig {
         enabled: true,
-        language: "english_prefer".to_string(),
+        foreign_audio_policy: "prefer_dub".to_string(),
         ..SimpleProfileConfig::default()
     };
     let (score_prefer, accepted_prefer) =
@@ -380,7 +380,7 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
     );
     let original_cfg = SimpleProfileConfig {
         enabled: true,
-        language: "original".to_string(),
+        foreign_audio_policy: "original_with_subs".to_string(),
         ..SimpleProfileConfig::default()
     };
     let (dual_score, dual_accepted) =
@@ -391,7 +391,7 @@ fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
     assert!(dual_accepted);
     assert_eq!(
         dual_score - eng_dub_score,
-        150,
-        "probed eng+jpn must earn +150 Dual/Multi Audio bonus under original vs eng-only dub"
+        100,
+        "probed eng+jpn (+150 Dual/Multi) must outscore eng-only dub (+50) by +100 under original_with_subs"
     );
 }

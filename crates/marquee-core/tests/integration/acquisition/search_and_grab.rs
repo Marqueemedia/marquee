@@ -1947,7 +1947,8 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
             mode: ProfileMode::Simple,
             simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
                 enabled: true,
-                language: "english_only".to_string(),
+                primary_language: "English".to_string(),
+                foreign_audio_policy: "require_primary".to_string(),
                 ..Default::default()
             }),
         })

@@ -649,10 +649,10 @@ mod tests {
                 qualities: tiers,
                 format_scores: BTreeMap::new(),
                 simple_config: Some(SimpleProfileConfig {
-                    prefer_hdr: true,
-                    prefer_surround: true,
+                    hdr_mode: "prefer_dv_hdr10_fallback".to_string(),
+                    audio_mode: "streaming_surround".to_string(),
                     codec: "h265".to_string(),
-                    avoid_incompatible: true,
+                    block_av1: true,
                     block_junk: true,
                     block_known_bad_groups: true,
                     prefer_groups: vec!["FLUX".to_string()],

@@ -331,7 +331,11 @@ mod tests {
             external_id: None,
             simple_config: Some(SimpleProfileConfig {
                 enabled: true,
-                language: lang.to_string(),
+                foreign_audio_policy: if lang.eq_ignore_ascii_case("english_only") {
+                    "require_primary".to_string()
+                } else {
+                    "prefer_dub".to_string()
+                },
                 ..Default::default()
             }),
         };

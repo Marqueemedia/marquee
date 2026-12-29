@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use marquee_domain::ProfileMode;
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, QualityTierConfig, SimpleProfileConfig, effective_cutoff_quality_name,
-    effective_quality_rank, is_cutoff_allowed, simple_stage_group_for_tier,
+    effective_quality_rank, is_cutoff_allowed, simple_stage_group_for_profile,
 };
 
 use super::super::types::SaveQualityProfileInput;
@@ -163,9 +163,15 @@ pub(in crate::quality) fn validate_profile_input(
     input.qualities = clean_qualities;
 
     if input.mode == ProfileMode::Simple {
+        let cfg = input
+            .simple_config
+            .get_or_insert_with(SimpleProfileConfig::default);
+        cfg.enabled = true;
+        validate_and_normalize_simple_config(cfg)?;
         let media_type = input.media_type.as_str();
         for tier in &mut input.qualities {
-            tier.group = simple_stage_group_for_tier(media_type, &tier.name).map(str::to_string);
+            tier.group = simple_stage_group_for_profile(media_type, Some(cfg), &tier.name)
+                .map(str::to_string);
         }
         input.qualities.sort_by_key(|tier| {
             CANONICAL_QUALITIES
@@ -173,6 +179,8 @@ pub(in crate::quality) fn validate_profile_input(
                 .position(|c| c.eq_ignore_ascii_case(&tier.name))
                 .unwrap_or(CANONICAL_QUALITIES.len())
         });
+    } else {
+        input.simple_config = None;
     }
 
     validate_contiguous_groups(&input.qualities)?;
@@ -198,16 +206,6 @@ pub(in crate::quality) fn validate_profile_input(
                 ));
             }
         }
-    }
-
-    if input.mode == ProfileMode::Simple {
-        let cfg = input
-            .simple_config
-            .get_or_insert_with(SimpleProfileConfig::default);
-        cfg.enabled = true;
-        validate_and_normalize_simple_config(cfg)?;
-    } else {
-        input.simple_config = None;
     }
 
     Ok(input)
@@ -283,21 +281,97 @@ fn normalize_group_chips(raw: Vec<String>, field: &str) -> Result<Vec<String>, C
 pub(in crate::quality) fn validate_and_normalize_simple_config(
     cfg: &mut SimpleProfileConfig,
 ) -> Result<(), CoreError> {
-    cfg.codec = cfg.codec.trim().to_ascii_lowercase();
-    if !matches!(cfg.codec.as_str(), "any" | "h264" | "h265" | "h264_only") {
+    cfg.archetype = cfg.archetype.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.archetype.as_str(),
+        "movie" | "anime_movie" | "tv_weekly" | "tv_daily" | "anime_series" | "kids_family"
+    ) {
         return Err(CoreError::validation(
-            "simple_config.codec must be 'any', 'h264', 'h265', or 'h264_only'",
+            "simple_config.archetype must be 'movie', 'anime_movie', 'tv_weekly', 'tv_daily', 'anime_series', or 'kids_family'",
+            Some("simple_config.archetype"),
+        ));
+    }
+    cfg.size_strategy = cfg.size_strategy.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.size_strategy.as_str(),
+        "trash" | "balanced" | "compact" | "relaxed" | "inherit"
+    ) {
+        return Err(CoreError::validation(
+            "simple_config.size_strategy must be 'trash', 'balanced', 'compact', 'relaxed', or 'inherit'",
+            Some("simple_config.size_strategy"),
+        ));
+    }
+    cfg.preference_upgrade_mode = cfg.preference_upgrade_mode.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.preference_upgrade_mode.as_str(),
+        "major_improvements" | "tiebreak_only"
+    ) {
+        return Err(CoreError::validation(
+            "simple_config.preference_upgrade_mode must be 'major_improvements' or 'tiebreak_only'",
+            Some("simple_config.preference_upgrade_mode"),
+        ));
+    }
+    cfg.codec = cfg.codec.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.codec.as_str(),
+        "smart" | "any" | "h264" | "h265" | "h264_only"
+    ) {
+        return Err(CoreError::validation(
+            "simple_config.codec must be 'smart', 'any', 'h264', 'h265', or 'h264_only'",
             Some("simple_config.codec"),
         ));
     }
-    cfg.language = cfg.language.trim().to_ascii_lowercase();
+    cfg.hdr_mode = cfg.hdr_mode.trim().to_ascii_lowercase();
     if !matches!(
-        cfg.language.as_str(),
-        "english_prefer" | "english_only" | "original" | "any"
+        cfg.hdr_mode.as_str(),
+        "prefer_dv_hdr10_fallback" | "prefer_any_hdr" | "neutral" | "sdr_only"
     ) {
         return Err(CoreError::validation(
-            "simple_config.language must be 'english_prefer', 'english_only', 'original', or 'any'",
-            Some("simple_config.language"),
+            "simple_config.hdr_mode must be 'prefer_dv_hdr10_fallback', 'prefer_any_hdr', 'neutral', or 'sdr_only'",
+            Some("simple_config.hdr_mode"),
+        ));
+    }
+    cfg.audio_mode = cfg.audio_mode.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.audio_mode.as_str(),
+        "any" | "streaming_surround" | "home_theater_lossless" | "stereo_safe"
+    ) {
+        return Err(CoreError::validation(
+            "simple_config.audio_mode must be 'any', 'streaming_surround', 'home_theater_lossless', or 'stereo_safe'",
+            Some("simple_config.audio_mode"),
+        ));
+    }
+    cfg.primary_language = cfg.primary_language.trim().to_string();
+    if cfg.primary_language.is_empty()
+        || cfg.primary_language.len() > 64
+        || cfg.primary_language.chars().any(char::is_control)
+    {
+        return Err(CoreError::validation(
+            "simple_config.primary_language must be between 1 and 64 characters without control characters",
+            Some("simple_config.primary_language"),
+        ));
+    }
+    if let Some(canon) = marquee_domain::quality::normalize_language_code_or_name(&cfg.primary_language) {
+        cfg.primary_language = canon.to_string();
+    }
+    cfg.foreign_audio_policy = cfg.foreign_audio_policy.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.foreign_audio_policy.as_str(),
+        "original_with_subs" | "prefer_dub" | "require_primary" | "any"
+    ) {
+        return Err(CoreError::validation(
+            "simple_config.foreign_audio_policy must be 'original_with_subs', 'prefer_dub', 'require_primary', or 'any'",
+            Some("simple_config.foreign_audio_policy"),
+        ));
+    }
+    cfg.edition_preference = cfg.edition_preference.trim().to_ascii_lowercase();
+    if !matches!(
+        cfg.edition_preference.as_str(),
+        "any" | "prefer_special" | "prefer_theatrical"
+    ) {
+        return Err(CoreError::validation(
+            "simple_config.edition_preference must be 'any', 'prefer_special', or 'prefer_theatrical'",
+            Some("simple_config.edition_preference"),
         ));
     }
     cfg.anime_preset = cfg
@@ -307,10 +381,13 @@ pub(in crate::quality) fn validate_and_normalize_simple_config(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
     if let Some(ref preset) = cfg.anime_preset
-        && !matches!(preset.as_str(), "subbed_fast" | "dual_audio" | "archival_bd")
+        && !matches!(
+            preset.as_str(),
+            "subbed_fast" | "dual_audio" | "dub_only" | "archival_bd"
+        )
     {
         return Err(CoreError::validation(
-            "simple_config.anime_preset must be 'subbed_fast', 'dual_audio', or 'archival_bd'",
+            "simple_config.anime_preset must be 'subbed_fast', 'dual_audio', 'dub_only', or 'archival_bd'",
             Some("simple_config.anime_preset"),
         ));
     }

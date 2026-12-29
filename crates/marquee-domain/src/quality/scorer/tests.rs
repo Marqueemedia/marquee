@@ -833,7 +833,7 @@ use crate::quality::{CustomFormat, FormatCondition, default_all_tiers};
             source: "simple".to_string(),
             external_id: None,
             simple_config: Some(SimpleProfileConfig {
-                language: "english_only".to_string(),
+                foreign_audio_policy: "require_primary".to_string(),
                 ..dual_cfg
             }),
         };

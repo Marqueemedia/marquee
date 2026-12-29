@@ -82,52 +82,39 @@ pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
     }
 }
 
-/// Returns preset MB/min file size limits calibrated for `media_type` (`"movie"` vs `"series"`).
-/// Ensures `"HDTV-2160p"` is always included for both media types.
-pub fn preset_size_limits_for_media_type(preset: &str, media_type: &str) -> GlobalSizeLimits {
-    let mut limits = preset_size_limits(preset);
-    let is_series = matches!(
-        media_type.trim().to_ascii_lowercase().as_str(),
-        "series" | "tv" | "anime"
-    );
+/// Returns preset MB/min file size limits calibrated for an explicit scope key
+/// (`"movie"`, `"tv_weekly"`, `"tv_daily"`, or `"anime"`) straight from `simple_catalog.json`.
+pub fn preset_size_limits_for_scope(preset: &str, scope: &str) -> GlobalSizeLimits {
+    let normalized = match preset.trim().to_ascii_lowercase().as_str() {
+        "balanced" => "balanced",
+        "compact" | "space_saver" => "compact",
+        "relaxed" | "dictionarry" | "permissive" => "relaxed",
+        _ => "trash",
+    };
 
-    if is_series {
-        for tier in &mut limits.tiers {
-            // TV/Anime Sonarr-calibrated ceilings are tighter than movie BluRay/Remux ceilings.
-            let scale = match tier.name.as_str() {
-                "Remux-2160p" | "Bluray-2160p" | "Remux-1080p" | "Bluray-1080p" => 0.6,
-                "WEBDL-2160p" | "WEBRip-2160p" | "WEBDL-1080p" | "WEBRip-1080p" => 0.75,
-                _ => 0.85,
-            };
-            tier.min_mb_per_min = (tier.min_mb_per_min * scale * 10.0).round() / 10.0;
-            tier.max_mb_per_min = tier
-                .max_mb_per_min
-                .map(|m| ((m * scale * 10.0).round() / 10.0).max(tier.min_mb_per_min));
-            tier.preferred_mb_per_min = tier
-                .preferred_mb_per_min
-                .map(|p| ((p * scale * 10.0).round() / 10.0).max(tier.min_mb_per_min));
-        }
-    }
-
-    if !limits
-        .tiers
+    let strategies = &super::simple::simple_catalog().size_strategies;
+    let strategy = strategies
         .iter()
-        .any(|t| t.name.eq_ignore_ascii_case("HDTV-2160p"))
-    {
-        let (min, max) = if is_series {
-            (24.0, 210.0)
-        } else {
-            (40.0, 350.0)
-        };
-        limits.tiers.push(TierSizeLimit {
-            name: "HDTV-2160p".to_string(),
-            min_mb_per_min: min,
-            max_mb_per_min: Some(max),
-            preferred_mb_per_min: None,
-        });
-    }
+        .find(|s| s.key.eq_ignore_ascii_case(normalized))
+        .or_else(|| strategies.iter().find(|s| s.key.eq_ignore_ascii_case("trash")))
+        .or_else(|| strategies.first())
+        .expect("embedded simple_catalog.json must define at least one size strategy");
 
-    limits
+    GlobalSizeLimits {
+        preset: strategy.key.clone(),
+        tiers: strategy.tiers_by_scope.for_scope(scope).to_vec(),
+    }
+}
+
+/// Returns preset MB/min file size limits calibrated for `media_type` (`"movie"`, `"series"`, or
+/// `"anime"`). Reads calibrated curves directly from `simple_catalog.json` `tiers_by_scope`.
+pub fn preset_size_limits_for_media_type(preset: &str, media_type: &str) -> GlobalSizeLimits {
+    let scope = match media_type.trim().to_ascii_lowercase().as_str() {
+        "anime" => "anime",
+        "series" | "tv" => "tv_weekly",
+        _ => "movie",
+    };
+    preset_size_limits_for_scope(preset, scope)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
@@ -359,6 +346,21 @@ impl QualityProfile {
         self.effective_cutoff_format_score_with_seadex_bonus(seadex_active, None)
     }
 
+    /// Effective minimum format-score increment for same-stage upgrades. Simple profiles using
+    /// `"major_improvements"` enforce a floor of `100` so minor `+25..+35` streaming-master
+    /// tie-breakers never cause upgrade churn.
+    pub fn effective_min_upgrade_increment(&self) -> i32 {
+        if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled)
+            && simple_cfg
+                .preference_upgrade_mode
+                .trim()
+                .eq_ignore_ascii_case("major_improvements")
+        {
+            return self.min_upgrade_increment.max(100);
+        }
+        self.min_upgrade_increment.max(1)
+    }
+
     /// Variant of [`Self::effective_cutoff_format_score_with_seadex`] honoring an operator-configured
     /// `seadex_best_bonus` (defaulting to `3000`).
     pub fn effective_cutoff_format_score_with_seadex_bonus(
@@ -370,18 +372,45 @@ impl QualityProfile {
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
             let preset = simple_cfg.anime_preset.as_deref().map(str::trim);
             let is_dual_audio = preset.is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"));
-            if seadex_active && simple_cfg.prefer_seadex {
-                let seadex_target = best_bonus.max(0);
-                return if is_dual_audio {
-                    2000 + seadex_target
-                } else {
-                    seadex_target
-                };
+            let mut base = 0i32;
+
+            if simple_cfg
+                .preference_upgrade_mode
+                .trim()
+                .eq_ignore_ascii_case("major_improvements")
+            {
+                let eff_cutoff = effective_cutoff_quality_name(&self.qualities, &self.cutoff_quality)
+                    .unwrap_or(&self.cutoff_quality);
+                let cutoff_low = eff_cutoff.to_ascii_lowercase();
+                if cutoff_low.contains("webdl") || cutoff_low.contains("webrip") || cutoff_low.contains("web ") {
+                    base += 100;
+                }
+                if cutoff_low.contains("2160p")
+                    && matches!(
+                        simple_cfg.hdr_mode.trim().to_ascii_lowercase().as_str(),
+                        "prefer_dv_hdr10_fallback" | "prefer_any_hdr"
+                    )
+                {
+                    base += 180;
+                }
+                match simple_cfg.audio_mode.trim().to_ascii_lowercase().as_str() {
+                    "streaming_surround" => base += 140,
+                    "home_theater_lossless" => base += 150,
+                    _ => {}
+                }
             }
+
             if is_dual_audio {
-                return 2000;
+                base = base.max(2000);
+                if seadex_active && simple_cfg.prefer_seadex {
+                    return 2000 + best_bonus.max(0);
+                }
+                return base;
             }
-            return 0;
+            if seadex_active && simple_cfg.prefer_seadex {
+                return best_bonus.max(base);
+            }
+            return base;
         }
         // In Advanced mode, only bypass the unreachable positive cutoff clamp when live SeaDex
         // matching is active on an anime profile (or an explicit SeaDex bonus was passed).
@@ -395,6 +424,20 @@ impl QualityProfile {
             return 0;
         }
         self.cutoff_format_score
+    }
+
+    /// Resolve per-profile MB/min size limits: if Simple Mode specifies an explicit
+    /// `size_strategy` (`!= "inherit"`), applies its calibrated archetype curve; otherwise merges
+    /// `global`.
+    pub fn with_resolved_size_limits(&self, global: &GlobalSizeLimits) -> Self {
+        if let Some(cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
+            let strat = cfg.size_strategy.trim().to_ascii_lowercase();
+            if !strat.is_empty() && strat != "inherit" {
+                let scoped = preset_size_limits_for_scope(&strat, cfg.size_scope_key(&self.media_type));
+                return self.with_global_size_limits(&scoped);
+            }
+        }
+        self.with_global_size_limits(global)
     }
 
     /// Return a copy of this profile where any tier missing an explicit min/max/preferred MB/min

@@ -191,7 +191,7 @@ pub fn is_upgrade_with_policy(
             };
         }
 
-        let min_inc = profile.min_upgrade_increment.max(1);
+        let min_inc = profile.effective_min_upgrade_increment();
         let delta = candidate
             .custom_format_score
             .saturating_sub(current.custom_format_score);

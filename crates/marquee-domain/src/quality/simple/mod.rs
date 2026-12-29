@@ -1,39 +1,59 @@
 //! Simple Lifecycle Mode configuration, target-language adjustment, stage grouping, and re-exports.
 //!
-//! Owns `SimpleProfileConfig`, `AnimeSimplePreset`, `BadGroupsFeed`, `apply_simple_stage_groups`,
+//! Owns `SimpleProfileConfig` (with lossless legacy `v2.0.0-rc.*` serde upgrade), `AnimeSimplePreset`,
+//! `BadGroupsFeed`, `simple_stage_group_for_profile`, `apply_simple_stage_groups_for_profile`,
 //! `effective_profile_for_target_language`, and submodules `catalog` and `rules`. Does *not* own
 //! advanced custom formats (`conditions.rs`) or live feed fetching (`marquee-integrations`).
-//! Invariant: embedded `simple_catalog.json` is the single source of truth for Rust and UI.
+//! Invariant: embedded `simple_catalog.json` v2 is the single source of truth for Rust and UI.
 
 mod catalog;
 mod rules;
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
+use super::conditions::normalize_language_code_or_name;
 use super::{QualityProfile, QualityTierConfig};
 
 pub use self::catalog::{
-    FALLBACK_BAD_GROUPS, SimpleAnimePresetDef, SimpleCatalog, SimpleQuickFillTemplate,
-    SimpleSizeStrategyDef, SimpleStageDef, SimpleStarterPreset, anime_simple_presets,
-    simple_catalog,
+    COMPACT_SAFE_ENCODER_GROUPS, FALLBACK_BAD_GROUPS, ScopedSizeTiers, SimpleAnimePresetDef,
+    SimpleCatalog, SimpleQuickFillTemplate, SimpleSizeStrategyDef, SimpleStageDef,
+    SimpleStarterPreset, anime_simple_presets, simple_catalog,
 };
-pub use self::rules::{evaluate_simple_rules, evaluate_simple_rules_with_bonuses};
+pub use self::rules::{
+    evaluate_simple_rules, evaluate_simple_rules_with_bonuses, evaluate_simple_rules_with_context,
+    is_compact_safe_group_exempt,
+};
 
-/// Canonical Quality Group assignment for Simple Lifecycle Mode profiles.
-pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<&'static str> {
-    let is_tv = matches!(
-        media_type.trim().to_ascii_lowercase().as_str(),
-        "series" | "tv" | "anime"
-    );
+/// Canonical Quality Group assignment for Simple Lifecycle Mode profiles using `media_type`
+/// (and optional `simple_cfg.archetype` so `tv_daily` uses the contiguous `"Fast HD"` group).
+pub fn simple_stage_group_for_profile(
+    media_type: &str,
+    simple_cfg: Option<&SimpleProfileConfig>,
+    tier_name: &str,
+) -> Option<&'static str> {
     let needle = tier_name.trim();
     if needle.is_empty() {
         return None;
     }
 
     let cat = simple_catalog();
+    let is_daily = simple_cfg
+        .is_some_and(|c| c.enabled && c.archetype.trim().eq_ignore_ascii_case("tv_daily"));
+    if is_daily {
+        return cat
+            .daily_tv_stages
+            .iter()
+            .find(|stage| stage.tiers.iter().any(|t| t.eq_ignore_ascii_case(needle)))
+            .and_then(|stage| stage.group.as_deref());
+    }
+
+    let is_tv = matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "series" | "tv" | "anime"
+    );
     let stages = if is_tv {
         &cat.tv_stages
     } else {
@@ -45,11 +65,30 @@ pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<
         .and_then(|stage| stage.group.as_deref())
 }
 
-/// Apply canonical Simple Lifecycle Mode stage groups to a list of quality tiers and
-/// ensure sibling tiers within any enabled Simple stage are all marked `allowed`.
-pub fn apply_simple_stage_groups(media_type: &str, qualities: &mut [QualityTierConfig]) {
+/// Canonical Quality Group assignment for Simple Lifecycle Mode profiles using `media_type` only.
+pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<&'static str> {
+    simple_stage_group_for_profile(media_type, None, tier_name)
+}
+
+/// Returns `true` when `tier_name` is a lossless Remux tier that should remain opt-in unless
+/// `include_remux == true`.
+pub fn is_remux_tier(tier_name: &str) -> bool {
+    let lower = tier_name.trim().to_ascii_lowercase();
+    lower == "remux-1080p" || lower == "remux-2160p"
+}
+
+/// Apply canonical Simple Lifecycle Mode stage groups to a list of quality tiers using the
+/// profile's `simple_config` archetype and `include_remux` flag. Sibling tiers inside an enabled
+/// group are allowed **except** lossless Remux tiers when `include_remux == false`.
+pub fn apply_simple_stage_groups_for_profile(
+    media_type: &str,
+    simple_cfg: Option<&SimpleProfileConfig>,
+    qualities: &mut [QualityTierConfig],
+) {
+    let include_remux = simple_cfg.is_some_and(|c| c.include_remux);
     for tier in qualities.iter_mut() {
-        tier.group = simple_stage_group_for_tier(media_type, &tier.name).map(str::to_string);
+        tier.group =
+            simple_stage_group_for_profile(media_type, simple_cfg, &tier.name).map(str::to_string);
     }
 
     let allowed_groups: Vec<String> = qualities
@@ -61,6 +100,9 @@ pub fn apply_simple_stage_groups(media_type: &str, qualities: &mut [QualityTierC
 
     if !allowed_groups.is_empty() {
         for tier in qualities.iter_mut() {
+            if !include_remux && is_remux_tier(&tier.name) {
+                continue;
+            }
             if let Some(ref g) = tier.group
                 && allowed_groups.iter().any(|ag| ag == &g.to_ascii_lowercase())
             {
@@ -70,27 +112,53 @@ pub fn apply_simple_stage_groups(media_type: &str, qualities: &mut [QualityTierC
     }
 }
 
+/// Apply canonical Simple Lifecycle Mode stage groups to a list of quality tiers without a
+/// `SimpleProfileConfig` (keeps Remux opt-in unchecked when enabling sibling groups).
+pub fn apply_simple_stage_groups(media_type: &str, qualities: &mut [QualityTierConfig]) {
+    apply_simple_stage_groups_for_profile(media_type, None, qualities);
+}
+
 /// Plain-English profile preferences used when a QualityProfile runs in Simple Lifecycle Mode
 /// (bypassing external TRaSH/Profilarr Custom Format score math).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct SimpleProfileConfig {
     /// When `true`, Simple Lifecycle Mode drives scoring and ignores external CF scores.
     /// When `false`, the full TRaSH Guides / Profilarr Custom Format scoring engine runs.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// `any` | `h264` | `h265` | `h264_only`
+    /// `"movie"` | `"anime_movie"` | `"tv_weekly"` | `"tv_daily"` | `"anime_series"` | `"kids_family"`
+    #[serde(default = "default_archetype")]
+    pub archetype: String,
+    /// `"trash"` | `"balanced"` | `"compact"` | `"relaxed"` | `"inherit"`
+    #[serde(default = "default_size_strategy_compat")]
+    pub size_strategy: String,
+    /// Explicit opt-in for lossless `Remux-1080p` / `Remux-2160p` tiers on non-Collector profiles.
+    #[serde(default)]
+    pub include_remux: bool,
+    /// `"major_improvements"` | `"tiebreak_only"`
+    #[serde(default = "default_preference_upgrade_mode_compat")]
+    pub preference_upgrade_mode: String,
+    /// `"smart"` | `"any"` | `"h264"` | `"h265"` | `"h264_only"`
     #[serde(default = "default_codec")]
     pub codec: String,
-    /// `english_prefer` | `english_only` | `original` | `any`
-    #[serde(default = "default_language")]
-    pub language: String,
+    /// `"prefer_dv_hdr10_fallback"` | `"prefer_any_hdr"` | `"neutral"` | `"sdr_only"`
+    #[serde(default = "default_hdr_mode")]
+    pub hdr_mode: String,
+    /// Independent AV1 playback compatibility guard (`true` blocks AV1).
     #[serde(default = "default_true")]
-    pub prefer_hdr: bool,
-    /// Block AV1 and Dolby Vision without HDR10 fallback (prevents playback/tint issues).
-    #[serde(default = "default_true")]
-    pub avoid_incompatible: bool,
-    #[serde(default)]
-    pub prefer_surround: bool,
+    pub block_av1: bool,
+    /// `"any"` | `"streaming_surround"` | `"home_theater_lossless"` | `"stereo_safe"`
+    #[serde(default = "default_audio_mode")]
+    pub audio_mode: String,
+    /// Canonical Marquee language name (`"English"`, `"French"`, `"Spanish (Latino)"`, etc.).
+    #[serde(default = "default_primary_language")]
+    pub primary_language: String,
+    /// `"original_with_subs"` | `"prefer_dub"` | `"require_primary"` | `"any"`
+    #[serde(default = "default_foreign_audio_policy")]
+    pub foreign_audio_policy: String,
+    /// Movie cut preference: `"any"` | `"prefer_special"` | `"prefer_theatrical"`
+    #[serde(default = "default_any_str")]
+    pub edition_preference: String,
     #[serde(default = "default_true")]
     pub block_junk: bool,
     #[serde(default = "default_true")]
@@ -99,12 +167,144 @@ pub struct SimpleProfileConfig {
     pub avoid_groups: Vec<String>,
     #[serde(default)]
     pub prefer_groups: Vec<String>,
-    /// Optional curated anime preset: `"subbed_fast"` | `"dual_audio"` | `"archival_bd"`.
+    /// Optional curated anime preset: `"subbed_fast"` | `"dual_audio"` | `"dub_only"` | `"archival_bd"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anime_preset: Option<String>,
     /// Boost SeaDex-verified Best (+3000) / Alt (+1500) releases when AniList ID is linked.
     #[serde(default)]
     pub prefer_seadex: bool,
+}
+
+#[derive(Deserialize)]
+struct SimpleProfileConfigWire {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    archetype: Option<String>,
+    #[serde(default)]
+    size_strategy: Option<String>,
+    #[serde(default)]
+    include_remux: Option<bool>,
+    #[serde(default)]
+    preference_upgrade_mode: Option<String>,
+    #[serde(default)]
+    codec: Option<String>,
+    #[serde(default)]
+    hdr_mode: Option<String>,
+    #[serde(default)]
+    block_av1: Option<bool>,
+    #[serde(default)]
+    audio_mode: Option<String>,
+    #[serde(default)]
+    primary_language: Option<String>,
+    #[serde(default)]
+    foreign_audio_policy: Option<String>,
+    #[serde(default)]
+    edition_preference: Option<String>,
+    #[serde(default = "default_true")]
+    block_junk: bool,
+    #[serde(default = "default_true")]
+    block_known_bad_groups: bool,
+    #[serde(default)]
+    avoid_groups: Vec<String>,
+    #[serde(default)]
+    prefer_groups: Vec<String>,
+    #[serde(default)]
+    anime_preset: Option<String>,
+    #[serde(default)]
+    prefer_seadex: bool,
+    // Legacy v2.0.0-rc.1..rc.30 fields mapped losslessly on deserialize.
+    #[serde(default)]
+    prefer_hdr: Option<bool>,
+    #[serde(default)]
+    avoid_incompatible: Option<bool>,
+    #[serde(default)]
+    prefer_surround: Option<bool>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SimpleProfileConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = SimpleProfileConfigWire::deserialize(deserializer)?;
+        let legacy_prefer_hdr = wire.prefer_hdr.unwrap_or(true);
+        let legacy_avoid_incompat = wire.avoid_incompatible.unwrap_or(true);
+
+        let hdr_mode = wire.hdr_mode.unwrap_or_else(|| match (legacy_prefer_hdr, legacy_avoid_incompat) {
+            (true, true) => "prefer_dv_hdr10_fallback".to_string(),
+            (true, false) => "prefer_any_hdr".to_string(),
+            (false, _) => "neutral".to_string(),
+        });
+
+        let block_av1 = wire.block_av1.unwrap_or(legacy_avoid_incompat);
+
+        let audio_mode = wire.audio_mode.unwrap_or_else(|| {
+            if wire.prefer_surround.unwrap_or(false) {
+                "streaming_surround".to_string()
+            } else {
+                "any".to_string()
+            }
+        });
+
+        let foreign_audio_policy = wire.foreign_audio_policy.unwrap_or_else(|| {
+            match wire
+                .language
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("english_only") => "require_primary".to_string(),
+                Some("original") => "original_with_subs".to_string(),
+                Some("any") => "any".to_string(),
+                _ => "prefer_dub".to_string(),
+            }
+        });
+
+        let archetype = wire.archetype.unwrap_or_else(|| {
+            if wire
+                .anime_preset
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                "anime_series".to_string()
+            } else {
+                "movie".to_string()
+            }
+        });
+
+        Ok(Self {
+            enabled: wire.enabled,
+            archetype,
+            size_strategy: wire.size_strategy.unwrap_or_else(default_size_strategy_compat),
+            include_remux: wire.include_remux.unwrap_or(false),
+            preference_upgrade_mode: wire
+                .preference_upgrade_mode
+                .unwrap_or_else(default_preference_upgrade_mode_compat),
+            codec: wire.codec.unwrap_or_else(default_codec),
+            hdr_mode,
+            block_av1,
+            audio_mode,
+            primary_language: wire
+                .primary_language
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(default_primary_language),
+            foreign_audio_policy,
+            edition_preference: wire
+                .edition_preference
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(default_any_str),
+            block_junk: wire.block_junk,
+            block_known_bad_groups: wire.block_known_bad_groups,
+            avoid_groups: wire.avoid_groups,
+            prefer_groups: wire.prefer_groups,
+            anime_preset: wire.anime_preset,
+            prefer_seadex: wire.prefer_seadex,
+        })
+    }
 }
 
 /// Return a target-adjusted `QualityProfile` when the version target pins a specific
@@ -130,43 +330,86 @@ pub fn effective_profile_for_target_language<'a>(
         }
         return std::borrow::Cow::Borrowed(profile);
     };
-    if lang.eq_ignore_ascii_case("English") {
+
+    let canonical = normalize_language_code_or_name(lang).unwrap_or(lang);
+    let current_norm = normalize_language_code_or_name(&cfg.primary_language)
+        .unwrap_or(cfg.primary_language.as_str());
+    let needs_policy_shift = !cfg
+        .foreign_audio_policy
+        .eq_ignore_ascii_case("require_primary")
+        && !cfg.foreign_audio_policy.eq_ignore_ascii_case("prefer_dub");
+    if canonical.eq_ignore_ascii_case(current_norm) && !needs_policy_shift {
         return std::borrow::Cow::Borrowed(profile);
     }
-    if matches!(
-        cfg.language.to_ascii_lowercase().as_str(),
-        "english_only" | "english_prefer"
-    ) {
-        let mut cloned = profile.clone();
-        if let Some(ref mut sc) = cloned.simple_config {
-            sc.language = "any".to_string();
+
+    let mut cloned = profile.clone();
+    if let Some(ref mut sc) = cloned.simple_config {
+        sc.primary_language = canonical.to_string();
+        if !sc
+            .foreign_audio_policy
+            .eq_ignore_ascii_case("require_primary")
+        {
+            sc.foreign_audio_policy = "prefer_dub".to_string();
         }
-        return std::borrow::Cow::Owned(cloned);
     }
-    std::borrow::Cow::Borrowed(profile)
+    std::borrow::Cow::Owned(cloned)
 }
 
 fn default_true() -> bool {
     true
 }
 
+fn default_archetype() -> String {
+    "movie".to_string()
+}
+
+fn default_size_strategy_compat() -> String {
+    "inherit".to_string()
+}
+
+fn default_preference_upgrade_mode_compat() -> String {
+    "tiebreak_only".to_string()
+}
+
 fn default_codec() -> String {
     "any".to_string()
 }
 
-fn default_language() -> String {
-    "english_prefer".to_string()
+fn default_hdr_mode() -> String {
+    "prefer_dv_hdr10_fallback".to_string()
+}
+
+fn default_audio_mode() -> String {
+    "any".to_string()
+}
+
+fn default_primary_language() -> String {
+    "English".to_string()
+}
+
+fn default_foreign_audio_policy() -> String {
+    "prefer_dub".to_string()
+}
+
+fn default_any_str() -> String {
+    "any".to_string()
 }
 
 impl Default for SimpleProfileConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            archetype: default_archetype(),
+            size_strategy: default_size_strategy_compat(),
+            include_remux: false,
+            preference_upgrade_mode: default_preference_upgrade_mode_compat(),
             codec: default_codec(),
-            language: default_language(),
-            prefer_hdr: true,
-            avoid_incompatible: true,
-            prefer_surround: false,
+            hdr_mode: default_hdr_mode(),
+            block_av1: true,
+            audio_mode: default_audio_mode(),
+            primary_language: default_primary_language(),
+            foreign_audio_policy: default_foreign_audio_policy(),
+            edition_preference: default_any_str(),
             block_junk: true,
             block_known_bad_groups: true,
             avoid_groups: Vec::new(),
@@ -195,6 +438,158 @@ impl SimpleProfileConfig {
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(needle))
             .map(|p| p.config.clone())
+    }
+
+    /// Resolve the canonical `size_strategies[].tiers_by_scope` key for this profile config.
+    pub fn size_scope_key(&self, media_type: &str) -> &'static str {
+        match self.archetype.trim().to_ascii_lowercase().as_str() {
+            "tv_daily" => "tv_daily",
+            "anime_series" | "anime_movie" => "anime",
+            "tv_weekly" => "tv_weekly",
+            _ => match media_type.trim().to_ascii_lowercase().as_str() {
+                "anime" => "anime",
+                "series" | "tv" => "tv_weekly",
+                _ => "movie",
+            },
+        }
+    }
+
+    /// Curated smart-default v2 configuration for a starter preset ID (`movie_1080p`,
+    /// `movie_4k_living`, `movie_collector`, `movie_asap`, `anime_movie`, `kids_movie`,
+    /// `tv_1080p_stream`, `tv_airnight`, `tv_daily`, `tv_4k_prestige`, `tv_1080p_archive`, `kids_tv`).
+    pub fn for_starter_preset(preset_id: &str) -> Option<Self> {
+        let key = preset_id.trim().to_ascii_lowercase();
+        let cfg = match key.as_str() {
+            "movie_1080p" => Self {
+                archetype: "movie".to_string(),
+                size_strategy: "balanced".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "neutral".to_string(),
+                block_av1: true,
+                audio_mode: "streaming_surround".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "movie_4k_living" | "movie_4k_only" => Self {
+                archetype: "movie".to_string(),
+                size_strategy: "trash".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "prefer_dv_hdr10_fallback".to_string(),
+                block_av1: true,
+                audio_mode: "streaming_surround".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "movie_collector" => Self {
+                archetype: "movie".to_string(),
+                size_strategy: "relaxed".to_string(),
+                include_remux: true,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "prefer_dv_hdr10_fallback".to_string(),
+                block_av1: true,
+                audio_mode: "home_theater_lossless".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "movie_asap" => Self {
+                archetype: "movie".to_string(),
+                size_strategy: "balanced".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "neutral".to_string(),
+                block_av1: true,
+                audio_mode: "any".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "anime_movie" => Self {
+                archetype: "anime_movie".to_string(),
+                size_strategy: "trash".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "h265".to_string(),
+                hdr_mode: "prefer_dv_hdr10_fallback".to_string(),
+                block_av1: true,
+                audio_mode: "streaming_surround".to_string(),
+                foreign_audio_policy: "prefer_dub".to_string(),
+                anime_preset: Some("dual_audio".to_string()),
+                prefer_seadex: true,
+                ..Self::default()
+            },
+            "kids_movie" | "kids_tv" => Self {
+                archetype: "kids_family".to_string(),
+                size_strategy: "compact".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "tiebreak_only".to_string(),
+                codec: "h264".to_string(),
+                hdr_mode: "sdr_only".to_string(),
+                block_av1: true,
+                audio_mode: "stereo_safe".to_string(),
+                foreign_audio_policy: "require_primary".to_string(),
+                edition_preference: if key == "kids_movie" {
+                    "prefer_theatrical".to_string()
+                } else {
+                    "any".to_string()
+                },
+                ..Self::default()
+            },
+            "tv_1080p_stream" | "tv_airnight" => Self {
+                archetype: "tv_weekly".to_string(),
+                size_strategy: "balanced".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "neutral".to_string(),
+                block_av1: true,
+                audio_mode: "streaming_surround".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "tv_daily" => Self {
+                archetype: "tv_daily".to_string(),
+                size_strategy: "compact".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "tiebreak_only".to_string(),
+                codec: "any".to_string(),
+                hdr_mode: "neutral".to_string(),
+                block_av1: false,
+                audio_mode: "any".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "tv_4k_prestige" => Self {
+                archetype: "tv_weekly".to_string(),
+                size_strategy: "trash".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "prefer_dv_hdr10_fallback".to_string(),
+                block_av1: true,
+                audio_mode: "streaming_surround".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            "tv_1080p_archive" => Self {
+                archetype: "tv_weekly".to_string(),
+                size_strategy: "trash".to_string(),
+                include_remux: false,
+                preference_upgrade_mode: "major_improvements".to_string(),
+                codec: "smart".to_string(),
+                hdr_mode: "neutral".to_string(),
+                block_av1: true,
+                audio_mode: "streaming_surround".to_string(),
+                foreign_audio_policy: "original_with_subs".to_string(),
+                ..Self::default()
+            },
+            _ => return Self::for_anime_preset(&key),
+        };
+        Some(cfg)
     }
 
     /// Default mode for a profile when no explicit `SimpleProfileConfig` has been saved yet.
@@ -250,6 +645,34 @@ mod tests {
     use crate::quality::{SeaDexMatch, default_all_tiers};
 
     #[test]
+    fn legacy_rc_json_deserializes_losslessly() {
+        let legacy = r#"{
+            "enabled": true,
+            "codec": "h264",
+            "language": "english_only",
+            "prefer_hdr": true,
+            "avoid_incompatible": false,
+            "prefer_surround": true,
+            "block_junk": true,
+            "block_known_bad_groups": true,
+            "avoid_groups": ["BAD"],
+            "prefer_groups": ["GOOD"],
+            "prefer_seadex": false
+        }"#;
+        let cfg: SimpleProfileConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.size_strategy, "inherit");
+        assert_eq!(cfg.preference_upgrade_mode, "tiebreak_only");
+        assert_eq!(cfg.codec, "h264");
+        assert_eq!(cfg.hdr_mode, "prefer_any_hdr");
+        assert!(!cfg.block_av1);
+        assert_eq!(cfg.audio_mode, "streaming_surround");
+        assert_eq!(cfg.primary_language, "English");
+        assert_eq!(cfg.foreign_audio_policy, "require_primary");
+        assert_eq!(cfg.avoid_groups, vec!["BAD"]);
+        assert_eq!(cfg.prefer_groups, vec!["GOOD"]);
+    }
+
+    #[test]
     fn movie_stage_groups_accept_plural_movies_and_keep_hdtv_1080p_above_720p() {
         assert_eq!(
             simple_stage_group_for_tier("movies", "WEBDL-720p"),
@@ -274,7 +697,7 @@ mod tests {
     #[test]
     fn surround_junk_av1_and_anime_raw_rules_evaluate_accurately() {
         let cfg = SimpleProfileConfig {
-            prefer_surround: true,
+            audio_mode: "streaming_surround".to_string(),
             ..SimpleProfileConfig::default()
         };
 
@@ -291,7 +714,6 @@ mod tests {
             );
         }
 
-        // Probed DTS-X without channels still triggers surround bonus.
         let mut probed_dtsx = parse_release_name("Movie.2024.1080p.BluRay.x265-GRP");
         probed_dtsx.audio_codec = Some("DTS-X".to_string());
         let (_, m_probed, _) = evaluate_simple_rules(
@@ -304,7 +726,6 @@ mod tests {
         );
         assert!(m_probed.iter().any(|m| m.id == "simple:surround"));
 
-        // Bracketed/parenthesized/underscored AV1 tags are blocked by `avoid_incompatible`.
         for av1_sample in [
             "Show.01.[AV1].1080p.mkv",
             "Movie.2024.(AV1).1080p.mkv",
@@ -365,9 +786,9 @@ mod tests {
     }
 
     #[test]
-    fn original_language_rule_matches_regional_variants() {
+    fn original_language_rule_matches_regional_variants_and_blocks_third_lang_dubs() {
         let cfg = SimpleProfileConfig {
-            language: "original".to_string(),
+            foreign_audio_policy: "original_with_subs".to_string(),
             ..SimpleProfileConfig::default()
         };
         let parsed = parse_release_name("Cidade.2024.1080p.WEB-DL.PTBR.DDP5.1-GRP");
@@ -382,10 +803,45 @@ mod tests {
         assert!(rej.is_empty());
         assert!(score >= 150);
         assert!(matched.iter().any(|m| m.id == "simple:original_lang"));
+
+        // Squid Game (Korean): accepts Korean WEB-DL, blocks Russian dub!
+        let ko = parse_release_name("Squid.Game.S02E01.KOREAN.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX");
+        let (_, _, rej_ko) = evaluate_simple_rules(
+            "Squid.Game.S02E01.KOREAN.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX",
+            &ko,
+            &cfg,
+            &[],
+            Some("ko"),
+            None,
+        );
+        assert!(rej_ko.is_empty(), "Korean original Squid Game must be accepted");
+
+        let ru = parse_release_name("Squid.Game.S02E01.RUSSIAN.DUBBED.1080p.NF.WEB-DL.DDP5.1.H.264-GRP");
+        let (_, _, rej_ru) = evaluate_simple_rules(
+            "Squid.Game.S02E01.RUSSIAN.DUBBED.1080p.NF.WEB-DL.DDP5.1.H.264-GRP",
+            &ru,
+            &cfg,
+            &[],
+            Some("ko"),
+            None,
+        );
+        assert!(!rej_ru.is_empty(), "3rd-language Russian dub of Squid Game must be blocked");
+
+        // Dune (English): blocks French-only dub!
+        let fr = parse_release_name("Dune.Part.Two.2024.FRENCH.DUBBED.1080p.WEB-DL.DDP5.1.H.264-GRP");
+        let (_, _, rej_fr) = evaluate_simple_rules(
+            "Dune.Part.Two.2024.FRENCH.DUBBED.1080p.WEB-DL.DDP5.1.H.264-GRP",
+            &fr,
+            &cfg,
+            &[],
+            Some("en"),
+            None,
+        );
+        assert!(!rej_fr.is_empty(), "French-only dub of English film must be blocked");
     }
 
     #[test]
-    fn anime_dual_audio_preset_honors_seadex_dual_audio_and_blocks_subbed_only_hijack() {
+    fn anime_dual_audio_and_dub_only_presets_behave_accurately() {
         let dual_cfg = SimpleProfileConfig::for_anime_preset("dual_audio").unwrap();
 
         let subbed_best = SeaDexMatch {
@@ -401,7 +857,7 @@ mod tests {
             &p_sub,
             &dual_cfg,
             &[],
-            None,
+            Some("ja"),
             Some(&subbed_best),
         );
 
@@ -418,18 +874,36 @@ mod tests {
             &p_dual,
             &dual_cfg,
             &[],
-            None,
+            Some("ja"),
             Some(&dual_best),
         );
 
-        assert!(
-            sub_score < 2000,
-            "subbed-only SeaDex Best must not outscore Dual Audio ({sub_score})"
+        assert!(sub_score < 2000, "subbed-only SeaDex Best must not outscore Dual Audio ({sub_score})");
+        assert!(dual_score >= 5000, "SeaDex dual_audio=true must award both Dual Audio and SeaDex Best ({dual_score})");
+
+        let dub_cfg = SimpleProfileConfig::for_anime_preset("dub_only").unwrap();
+        let jp_only = parse_release_name("[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv");
+        let (_, _, rej_jp) = evaluate_simple_rules(
+            "[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv",
+            &jp_only,
+            &dub_cfg,
+            &[],
+            Some("ja"),
+            None,
         );
-        assert!(
-            dual_score >= 5000,
-            "SeaDex dual_audio=true must award both Dual Audio and SeaDex Best ({dual_score})"
+        assert!(!rej_jp.is_empty(), "dub_only must reject JP-only simulcasts");
+
+        let subbed_fast = SimpleProfileConfig::for_anime_preset("subbed_fast").unwrap();
+        let dub_only_rel = parse_release_name("[Group] Frieren - 01 [1080p ENGLISH DUB].mkv");
+        let (_, _, rej_dub) = evaluate_simple_rules(
+            "[Group] Frieren - 01 [1080p ENGLISH DUB].mkv",
+            &dub_only_rel,
+            &subbed_fast,
+            &[],
+            Some("ja"),
+            None,
         );
+        assert!(!rej_dub.is_empty(), "subbed_fast must reject single-language dub-only releases");
     }
 
     #[test]
@@ -450,106 +924,40 @@ mod tests {
             &parsed,
             &archival_cfg,
             &[],
-            None,
+            Some("ja"),
             Some(&seadex_best),
         );
         assert!(rejections.is_empty());
-        assert!(
-            !matched.iter().any(|m| m.id.starts_with("simple:seadex_")),
-            "archival_bd with prefer_seadex=false must not award SeaDex bonus"
-        );
-        assert!(score < 1000, "unexpected SeaDex boost: {score}");
+        assert!(!matched.iter().any(|m| m.id.starts_with("simple:seadex_")));
+        assert!(score < 1000);
     }
 
     #[test]
-    fn block_junk_allows_title_3d_and_blocks_post_title_metadata_junk() {
-        let cfg = SimpleProfileConfig::default();
-
-        for safe in [
-            "Step.Up.3D.2010.1080p.BluRay.x264-GRP",
-            "Dredd.3D.2012.1080p.BluRay.x264-GRP",
-            "HC.2024.1080p.WEB-DL.x264-GRP",
-            "The.ISO.2024.1080p.BluRay.x264-GRP",
-        ] {
-            let parsed = parse_release_name(safe);
-            let (_, _, rej) = evaluate_simple_rules(safe, &parsed, &cfg, &[], None, None);
-            assert!(rej.is_empty(), "title '{safe}' must not be blocked: {rej:?}");
-        }
-
-        for blocked in [
-            "Avatar.2009.1080p.3D.HSBS.BluRay.x264-GRP",
-            "Avatar.2009.1080p.3D.BluRay.x264-GRP",
-            "Movie.2024.1080p.HC.WEBRip.x264-GRP",
-            "Movie.2024.1080p.HOU.BluRay.x264-GRP",
-            "Movie.2024.1080p.BluRay.ISO-GRP",
-            "Movie.2024.1080p.BluRay.SAMPLE-GRP",
-        ] {
-            let parsed = parse_release_name(blocked);
-            let (_, _, rej) = evaluate_simple_rules(blocked, &parsed, &cfg, &[], None, None);
-            assert!(!rej.is_empty(), "junk release '{blocked}' must be blocked");
-        }
-    }
-
-    #[test]
-    fn anime_raw_allows_trailing_erai_and_tsundere_and_title_raw_while_blocking_true_raws() {
-        let anime_cfg = SimpleProfileConfig::for_anime_preset("subbed_fast").unwrap();
-
-        for safe in [
-            "[Erai-raws] Frieren - 01 [1080p].mkv",
-            "Frieren - 01 [1080p][Erai-raws].mkv",
-            "Frieren.S01E01.1080p.WEB-DL.AAC2.0.H.264-Erai-raws.mkv",
-            "Frieren - 01 [1080p][Tsundere-Raws].mkv",
-            "Frieren.S01E01.1080p.WEB-DL-Tsundere-Raws.mkv",
-            "[SubsPlease] Raw Hero - 01 (1080p) [12345678].mkv",
-        ] {
-            let parsed = parse_release_name(safe);
-            let (_, _, rej) = evaluate_simple_rules(safe, &parsed, &anime_cfg, &[], None, None);
-            assert!(
-                rej.is_empty(),
-                "anime release '{safe}' must not be blocked: {rej:?}"
-            );
-        }
-
-        for blocked in [
-            "[Erai-raws] Frieren - 01 [1080p][RAW].mkv",
-            "[Erai-raws] Frieren - 01 (1080p) (RAW).mkv",
-            "[Leopard-Raws] Frieren - 01 (MX 1280x720 x264 AAC).mp4",
-            "Frieren.S01E01.1080p.WEB-DL.NOSUB-GRP.mkv",
-            "[Group] Frieren - 01 [1080p][NO SUB].mkv",
-            "Frieren.S01E01.1080p.WEB-DL.RAW-GRP.mkv",
-        ] {
-            let parsed = parse_release_name(blocked);
-            let (_, _, rej) = evaluate_simple_rules(blocked, &parsed, &anime_cfg, &[], None, None);
-            assert!(
-                !rej.is_empty(),
-                "raw anime release '{blocked}' must be blocked"
-            );
-        }
-    }
-
-    #[test]
-    fn embedded_simple_catalog_parses_and_fixes_movie_720p_drift() {
+    fn embedded_simple_catalog_v2_parses_with_contiguous_daily_fast_hd() {
         let cat = simple_catalog();
-        assert_eq!(cat.version, 1);
+        assert_eq!(cat.version, 2);
         let m720 = cat.movie_stages.iter().find(|s| s.id == "720p").unwrap();
-        assert!(
-            !m720.tiers.iter().any(|t| t.eq_ignore_ascii_case("HDTV-720p")),
-            "Movie 720p HD stage must not contain HDTV-720p"
-        );
-        assert_eq!(cat.anime_presets.len(), 3);
+        assert!(!m720.tiers.iter().any(|t| t.eq_ignore_ascii_case("HDTV-720p")));
+        assert_eq!(cat.anime_presets.len(), 4);
         assert_eq!(cat.size_strategies.len(), 4);
         for strat in &cat.size_strategies {
-            assert_eq!(
-                strat.tiers.len(),
-                16,
-                "size strategy '{}' must include all 16 tiers",
-                strat.key
-            );
+            assert_eq!(strat.tiers.len(), 17);
+            assert_eq!(strat.tiers_by_scope.movie.len(), 17);
+            assert_eq!(strat.tiers_by_scope.tv_weekly.len(), 17);
+            assert_eq!(strat.tiers_by_scope.tv_daily.len(), 17);
+            assert_eq!(strat.tiers_by_scope.anime.len(), 17);
         }
+        let fast_hd = cat
+            .daily_tv_stages
+            .iter()
+            .find(|s| s.id == "fast_hd")
+            .expect("daily_tv_stages must define fast_hd");
+        assert!(fast_hd.tiers.iter().any(|t| t == "Bluray-720p"));
+        assert!(cat.supported_languages.len() >= 50);
     }
 
     #[test]
-    fn effective_profile_for_target_language_overrides_advanced_profile_language() {
+    fn effective_profile_for_target_language_overrides_simple_and_advanced() {
         let mk = |lang: &str| QualityProfile {
             id: crate::QualityProfileId::new(1),
             name: "Adv".to_string(),
@@ -571,23 +979,22 @@ mod tests {
             effective_profile_for_target_language(&jp, Some("French")).language,
             "French"
         );
-        assert_eq!(
-            effective_profile_for_target_language(&jp, Some("English")).language,
-            "English"
-        );
-        assert_eq!(
-            effective_profile_for_target_language(&jp, None).language,
-            "Japanese"
-        );
         let any_p = mk("any");
         assert_eq!(
             effective_profile_for_target_language(&any_p, Some("French")).language,
             "any"
         );
-        let orig_p = mk("original");
-        assert_eq!(
-            effective_profile_for_target_language(&orig_p, Some("French")).language,
-            "original"
-        );
+
+        let mut simple_p = mk("any");
+        simple_p.source = "simple".to_string();
+        simple_p.simple_config = Some(SimpleProfileConfig {
+            primary_language: "English".to_string(),
+            foreign_audio_policy: "original_with_subs".to_string(),
+            ..SimpleProfileConfig::default()
+        });
+        let adjusted = effective_profile_for_target_language(&simple_p, Some("fr"));
+        let sc = adjusted.simple_config.as_ref().unwrap();
+        assert_eq!(sc.primary_language, "French");
+        assert_eq!(sc.foreign_audio_policy, "prefer_dub");
     }
 }

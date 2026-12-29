@@ -220,6 +220,7 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
         quality_tier_override: None,
+        ..Default::default()
     };
     let mut eval = score_release_with_context(raw_title, profile, ruleset, &ctx);
     eval.accepted = base_eval.accepted;
@@ -274,6 +275,7 @@ fn score_media_file(
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
         quality_tier_override,
+        ..Default::default()
     };
     score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx)
 }
