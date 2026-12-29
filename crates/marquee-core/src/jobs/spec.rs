@@ -533,7 +533,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 21);
+        assert_eq!(scheduled_count, 22);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));
