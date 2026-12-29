@@ -145,7 +145,18 @@ impl TargetService {
                     } else {
                         (None, None, Vec::new())
                     };
+                    let season_ids: Vec<i64> = marquee_db::entities::seasons::Entity::find()
+                        .select_only()
+                        .column(marquee_db::entities::seasons::Column::Id)
+                        .filter(marquee_db::entities::seasons::Column::MediaItemId.eq(item.id))
+                        .into_tuple::<i64>()
+                        .all(tx)
+                        .await?;
                     advisory_keys.push(format!("catalog:media:{}", item.id));
+                    advisory_keys.push(crate::artwork::media_artwork_lock_key(item.id));
+                    for sid in season_ids {
+                        advisory_keys.push(crate::artwork::season_artwork_lock_key(sid));
+                    }
                     for path_str in precomputed_refresh_paths.values() {
                         let dk = hash_dedup_key("ms_refresh:delete", path_str);
                         if let Some(lk) = OutboxDispatcher::dedup_lock_key(
@@ -344,7 +355,23 @@ impl TargetService {
                     } else {
                         (None, None, Vec::new())
                     };
+                    let season_ids: Vec<i64> = marquee_db::entities::seasons::Entity::find()
+                        .select_only()
+                        .column(marquee_db::entities::seasons::Column::Id)
+                        .filter(
+                            marquee_db::entities::seasons::Column::MediaItemId
+                                .eq(target_peek.media_item_id),
+                        )
+                        .into_tuple::<i64>()
+                        .all(tx)
+                        .await?;
                     advisory_keys.push(format!("catalog:media:{}", target_peek.media_item_id));
+                    advisory_keys.push(crate::artwork::media_artwork_lock_key(
+                        target_peek.media_item_id,
+                    ));
+                    for sid in season_ids {
+                        advisory_keys.push(crate::artwork::season_artwork_lock_key(sid));
+                    }
                     if let Some(ref path_str) = refresh_path {
                         let dk = hash_dedup_key("ms_refresh:delete", path_str);
                         if let Some(lk) = OutboxDispatcher::dedup_lock_key(

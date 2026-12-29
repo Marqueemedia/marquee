@@ -1362,3 +1362,116 @@ async fn postgres_parity_http_metadata_cache_etag_and_prune() {
 
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_parity_artwork_stats_clear_and_eviction() {
+    use marquee_db::entities::media_artwork;
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let Some(env) = boot_admin_env_on_postgres_when_configured("art_stats").await else {
+        return;
+    };
+
+    let movie = env
+        .runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "PG Artwork Stats Film".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: Some("https://img.example/pg-poster.jpg".to_string()),
+            backdrop_url: Some("https://img.example/pg-fanart.jpg".to_string()),
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "998812".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie");
+
+    let now = chrono::Utc::now().fixed_offset();
+    env.runtime
+        .db
+        .write_tx_retry(|tx| {
+            let mid = movie.id.as_i64();
+            Box::pin(async move {
+                let p = media_artwork::Entity::find()
+                    .filter(media_artwork::Column::MediaItemId.eq(mid))
+                    .filter(media_artwork::Column::Kind.eq("poster"))
+                    .one(tx)
+                    .await?
+                    .expect("poster slot");
+                let mut pa: media_artwork::ActiveModel = p.into();
+                pa.state = Set("cached".to_string());
+                pa.content_hash = Set(Some("deadbeef".to_string()));
+                pa.byte_size = Set(2048);
+                pa.cached_at = Set(Some(now));
+                pa.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .expect("seed cached artwork row");
+
+    // C1 regression: SUM(BIGINT) on PostgreSQL returns NUMERIC unless cast to BIGINT.
+    let stats = env.runtime.artwork.stats().await.expect("artwork stats on PG");
+    assert_eq!(stats.cached_items, 1);
+    assert_eq!(stats.pending_items, 1);
+    assert_eq!(stats.total_bytes, 2048);
+
+    // Verify DB-first enforce_soft_max_mb on live PostgreSQL 17.
+    env.runtime
+        .db
+        .write_tx_retry(|tx| {
+            let mid = movie.id.as_i64();
+            Box::pin(async move {
+                let p = media_artwork::Entity::find()
+                    .filter(media_artwork::Column::MediaItemId.eq(mid))
+                    .filter(media_artwork::Column::Kind.eq("poster"))
+                    .one(tx)
+                    .await?
+                    .expect("poster slot");
+                let mut pa: media_artwork::ActiveModel = p.into();
+                pa.byte_size = Set(2 * 1024 * 1024);
+                pa.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .expect("inflate byte_size");
+    let evicted = env
+        .runtime
+        .artwork
+        .enforce_soft_max_mb(1, &CancellationToken::new())
+        .await
+        .expect("enforce_soft_max_mb on PG");
+    assert_eq!(evicted, 1);
+
+    // Chunked clear_cache resets rows cleanly on PG 17.
+    let cleared = env
+        .runtime
+        .artwork
+        .clear_cache()
+        .await
+        .expect("clear_cache on PG");
+    assert_eq!(cleared, 2);
+    let stats_after = env
+        .runtime
+        .artwork
+        .stats()
+        .await
+        .expect("artwork stats after clear");
+    assert_eq!(stats_after.cached_items, 0);
+    assert_eq!(stats_after.pending_items, 2);
+    assert_eq!(stats_after.total_bytes, 0);
+
+    env.cleanup().await;
+}

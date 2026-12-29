@@ -31,8 +31,8 @@ use marquee_db::entities::{collections, media_artwork, media_items, seasons};
 use marquee_domain::{ArtworkFormat, ArtworkKind, ArtworkVariant, short_revision_from_hash};
 use marquee_integrations::{HttpClientFactory, HttpResilience};
 use moka::future::Cache;
-use sea_orm::sea_query::{Expr, Func};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::sea_query::{Alias, Expr, Func};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::Serialize;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -74,11 +74,55 @@ pub(super) enum ArtworkOwnerKey {
     Collection(i64),
 }
 
+pub(super) struct InFlightGuard {
+    in_flight: Arc<Mutex<InFlightPrefetchMap>>,
+    key: Option<String>,
+}
+
+impl InFlightGuard {
+    pub(super) fn new(in_flight: Arc<Mutex<InFlightPrefetchMap>>, key: String) -> Self {
+        Self {
+            in_flight,
+            key: Some(key),
+        }
+    }
+
+    pub(super) fn finish(&mut self, result: Result<(), String>) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let tx = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if let Some(tx) = tx {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let tx = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if let Some(tx) = tx {
+            let _ = tx.send(Err("Artwork prefetch aborted".to_string()));
+        }
+    }
+}
+
 pub(super) struct PrefetchRequest {
-    pub(super) key: String,
     pub(super) owner: ArtworkOwnerKey,
     pub(super) kind: ArtworkKind,
     pub(super) source_url: String,
+    pub(super) guard: InFlightGuard,
 }
 
 /// Cached revision metadata returned alongside catalog/collection summaries.
@@ -139,7 +183,7 @@ pub(super) struct ArtworkServiceInner {
     pub(super) decode_semaphore: Arc<Semaphore>,
     pub(super) pending_notify: Arc<Notify>,
     pub(super) in_flight: Arc<Mutex<InFlightPrefetchMap>>,
-    pub(super) active_row_ids: Arc<Mutex<HashSet<i64>>>,
+    pub(super) active_slots: Arc<Mutex<HashSet<(PathBuf, ArtworkKind)>>>,
     pub(super) cache_epoch: Arc<AtomicU64>,
     pub(super) allow_local_fetch_for_tests: AtomicBool,
     pub(super) proxy_cache: Cache<String, Arc<ServedArtwork>>,
@@ -192,7 +236,7 @@ impl ArtworkService {
                 decode_semaphore: Arc::new(Semaphore::new(DECODE_CONCURRENCY)),
                 pending_notify: Arc::new(Notify::new()),
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
-                active_row_ids: Arc::new(Mutex::new(HashSet::new())),
+                active_slots: Arc::new(Mutex::new(HashSet::new())),
                 cache_epoch: Arc::new(AtomicU64::new(0)),
                 allow_local_fetch_for_tests: AtomicBool::new(false),
                 proxy_cache,
@@ -575,25 +619,21 @@ impl ArtworkService {
             }
         };
 
-        if should_enqueue
-            && self
+        if should_enqueue {
+            let guard = InFlightGuard::new(self.inner.in_flight.clone(), key);
+            if self
                 .inner
                 .prefetch_tx
                 .try_send(PrefetchRequest {
-                    key: key.clone(),
                     owner,
                     kind,
                     source_url,
+                    guard,
                 })
                 .is_err()
-        {
-            let mut map = self
-                .inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-            return false;
+            {
+                return false;
+            }
         }
 
         matches!(
@@ -614,10 +654,11 @@ impl ArtworkService {
                 "cnt",
             )
             .expr_as(
-                Func::coalesce([
+                Expr::expr(Func::coalesce([
                     Expr::col(media_artwork::Column::ByteSize).sum(),
                     Expr::value(0i64),
-                ]),
+                ]))
+                .cast_as(Alias::new("BIGINT")),
                 "bytes",
             )
             .group_by(media_artwork::Column::State)
@@ -654,9 +695,11 @@ impl ArtworkService {
     }
 
     /// Clears all cached files under `media_cover/`, invalidates `proxy_cache`, bumps
-    /// `cache_epoch` to discard in-flight writes, resets `media_artwork` rows to `pending`, and
-    /// notifies the worker to re-sync if local caching is enabled.
+    /// `cache_epoch` both before and after disk removal to discard in-flight writes, resets
+    /// `media_artwork` rows to `pending` in ascending-ID chunks, and notifies the worker if enabled.
     pub async fn clear_cache(&self) -> Result<u64, CoreError> {
+        use marquee_db::PgLockExt;
+
         self.inner.cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.proxy_cache.invalidate_all();
 
@@ -665,71 +708,111 @@ impl ArtworkService {
             .await
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Artwork clear panicked: {e}")))??;
 
+        // Second epoch bump after clearing disk closes the window for workers that captured
+        // the first bumped epoch right before `rename` removed `media/`.
+        self.inner.cache_epoch.fetch_add(1, Ordering::AcqRel);
+
         let now = Utc::now().fixed_offset();
-        let cleared_rows = self
-            .inner
-            .db
-            .write_tx_retry(|tx| {
-                Box::pin(async move {
-                    let res = media_artwork::Entity::update_many()
-                        .col_expr(
-                            media_artwork::Column::State,
-                            sea_orm::sea_query::Expr::value("pending"),
-                        )
-                        .col_expr(
-                            media_artwork::Column::ContentHash,
-                            sea_orm::sea_query::Expr::value(Option::<String>::None),
-                        )
-                        .col_expr(
-                            media_artwork::Column::Format,
-                            sea_orm::sea_query::Expr::value(Option::<String>::None),
-                        )
-                        .col_expr(
-                            media_artwork::Column::Width,
-                            sea_orm::sea_query::Expr::value(Option::<i32>::None),
-                        )
-                        .col_expr(
-                            media_artwork::Column::Height,
-                            sea_orm::sea_query::Expr::value(Option::<i32>::None),
-                        )
-                        .col_expr(
-                            media_artwork::Column::ByteSize,
-                            sea_orm::sea_query::Expr::value(0i64),
-                        )
-                        .col_expr(
-                            media_artwork::Column::VariantsMask,
-                            sea_orm::sea_query::Expr::value(0i32),
-                        )
-                        .col_expr(
-                            media_artwork::Column::FailureCount,
-                            sea_orm::sea_query::Expr::value(0i32),
-                        )
-                        .col_expr(
-                            media_artwork::Column::LastError,
-                            sea_orm::sea_query::Expr::value(Option::<String>::None),
-                        )
-                        .col_expr(
-                            media_artwork::Column::NextRetryAt,
-                            sea_orm::sea_query::Expr::value(
-                                Option::<DateTime<chrono::FixedOffset>>::None,
-                            ),
-                        )
-                        .col_expr(
-                            media_artwork::Column::CachedAt,
-                            sea_orm::sea_query::Expr::value(
-                                Option::<DateTime<chrono::FixedOffset>>::None,
-                            ),
-                        )
-                        .col_expr(
-                            media_artwork::Column::UpdatedAt,
-                            sea_orm::sea_query::Expr::value(now),
-                        )
-                        .exec(tx)
-                        .await?;
-                    Ok::<u64, CoreError>(res.rows_affected)
+        let mut last_id = 0i64;
+        let mut cleared_rows = 0u64;
+        loop {
+            let chunk_ids: Vec<i64> = media_artwork::Entity::find()
+                .select_only()
+                .column(media_artwork::Column::Id)
+                .filter(media_artwork::Column::Id.gt(last_id))
+                .order_by_asc(media_artwork::Column::Id)
+                .limit(500)
+                .into_tuple::<i64>()
+                .all(self.inner.db.read().conn())
+                .await?;
+            if chunk_ids.is_empty() {
+                break;
+            }
+            last_id = *chunk_ids.last().unwrap();
+            let chunk_len = chunk_ids.len();
+            let updated = self
+                .inner
+                .db
+                .write_tx_retry(|tx| {
+                    let chunk_ids = chunk_ids.clone();
+                    Box::pin(async move {
+                        let locked_ids: Vec<i64> = media_artwork::Entity::find()
+                            .select_only()
+                            .column(media_artwork::Column::Id)
+                            .filter(media_artwork::Column::Id.is_in(chunk_ids))
+                            .order_by_asc(media_artwork::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        if locked_ids.is_empty() {
+                            return Ok::<u64, CoreError>(0);
+                        }
+                        let res = media_artwork::Entity::update_many()
+                            .col_expr(
+                                media_artwork::Column::State,
+                                sea_orm::sea_query::Expr::value("pending"),
+                            )
+                            .col_expr(
+                                media_artwork::Column::ContentHash,
+                                sea_orm::sea_query::Expr::value(Option::<String>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::Format,
+                                sea_orm::sea_query::Expr::value(Option::<String>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::Width,
+                                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::Height,
+                                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::ByteSize,
+                                sea_orm::sea_query::Expr::value(0i64),
+                            )
+                            .col_expr(
+                                media_artwork::Column::VariantsMask,
+                                sea_orm::sea_query::Expr::value(0i32),
+                            )
+                            .col_expr(
+                                media_artwork::Column::FailureCount,
+                                sea_orm::sea_query::Expr::value(0i32),
+                            )
+                            .col_expr(
+                                media_artwork::Column::LastError,
+                                sea_orm::sea_query::Expr::value(Option::<String>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::NextRetryAt,
+                                sea_orm::sea_query::Expr::value(
+                                    Option::<DateTime<chrono::FixedOffset>>::None,
+                                ),
+                            )
+                            .col_expr(
+                                media_artwork::Column::CachedAt,
+                                sea_orm::sea_query::Expr::value(
+                                    Option::<DateTime<chrono::FixedOffset>>::None,
+                                ),
+                            )
+                            .col_expr(
+                                media_artwork::Column::UpdatedAt,
+                                sea_orm::sea_query::Expr::value(now),
+                            )
+                            .filter(media_artwork::Column::Id.is_in(locked_ids))
+                            .exec(tx)
+                            .await?;
+                        Ok::<u64, CoreError>(res.rows_affected)
+                    })
                 })
-            })
-            .await?;
+                .await?;
+            cleared_rows += updated;
+            if chunk_len < 500 {
+                break;
+            }
+        }
 
         if self.is_cache_enabled().await {
             self.notify_pending();

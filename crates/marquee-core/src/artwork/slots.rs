@@ -202,11 +202,13 @@ pub(crate) async fn sync_season_artwork_unlocked_tx(
 
 /// Synchronizes `media_artwork` for a single `(owner, kind)` slot inside the caller's write TX
 /// without touching sibling artwork slots (used by single-flight miss prefetch).
+/// Re-verifies the live parent row and URLs inside `tx` so concurrent deletes/rematches never
+/// trigger FK violations or resurrect stale URLs.
 pub(super) async fn sync_single_artwork_slot_in_tx(
     tx: &DatabaseTransaction,
     owner: ArtworkOwnerKey,
     kind: ArtworkKind,
-    url: &str,
+    _url: &str,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
     let (media_item_id, season_id, collection_id) = match owner {
@@ -217,33 +219,54 @@ pub(super) async fn sync_single_artwork_slot_in_tx(
     let lock_key = owner_lock_key(media_item_id, season_id, collection_id);
     acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
 
-    let existing = match owner {
+    let (effective_kind, live_url_opt, existing) = match owner {
         ArtworkOwnerKey::Media(mid) => {
-            media_artwork::Entity::find()
+            let Some(item) = media_items::Entity::find_by_id(mid).one(tx).await? else {
+                return Ok(false);
+            };
+            let existing = media_artwork::Entity::find()
                 .filter(media_artwork::Column::MediaItemId.eq(mid))
                 .filter(media_artwork::Column::Kind.eq(kind.as_str()))
                 .one(tx)
-                .await?
+                .await?;
+            let live_url = match kind {
+                ArtworkKind::Poster => item.poster_url,
+                ArtworkKind::Fanart => item.backdrop_url,
+                ArtworkKind::Banner | ArtworkKind::Clearlogo => {
+                    // Extra artwork URLs live in `media_artwork` itself; never re-insert a
+                    // deleted slot or clobber a newer `source_url_hash` from a stale prefetch.
+                    return Ok(existing.is_some_and(|r| r.state == "pending"));
+                }
+            };
+            (kind, live_url, existing)
         }
         ArtworkOwnerKey::Season { season_id: sid, .. } => {
-            media_artwork::Entity::find()
+            let Some(season) = seasons::Entity::find_by_id(sid).one(tx).await? else {
+                return Ok(false);
+            };
+            let existing = media_artwork::Entity::find()
                 .filter(media_artwork::Column::SeasonId.eq(sid))
                 .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
                 .one(tx)
-                .await?
+                .await?;
+            (ArtworkKind::Poster, season.poster_url, existing)
         }
         ArtworkOwnerKey::Collection(cid) => {
-            media_artwork::Entity::find()
+            let Some(col) = collections::Entity::find_by_id(cid).one(tx).await? else {
+                return Ok(false);
+            };
+            let existing = media_artwork::Entity::find()
                 .filter(media_artwork::Column::CollectionId.eq(cid))
                 .filter(media_artwork::Column::Kind.eq(kind.as_str()))
                 .one(tx)
-                .await?
+                .await?;
+            let live_url = match kind {
+                ArtworkKind::Poster => col.poster_url,
+                ArtworkKind::Fanart => col.backdrop_url,
+                _ => return Ok(false),
+            };
+            (kind, live_url, existing)
         }
-    };
-    let effective_kind = if season_id.is_some() {
-        ArtworkKind::Poster
-    } else {
-        kind
     };
     upsert_or_delete_slot_in_tx(
         tx,
@@ -252,7 +275,7 @@ pub(super) async fn sync_single_artwork_slot_in_tx(
         season_id,
         collection_id,
         effective_kind,
-        Some(url),
+        live_url_opt.as_deref(),
         now,
     )
     .await
@@ -448,8 +471,20 @@ impl ArtworkService {
                             let lock_refs: Vec<&str> =
                                 lock_keys.iter().map(String::as_str).collect();
                             acquire_tx_advisory_locks(tx, &lock_refs).await?;
+                            let chunk_ids: Vec<i64> = chunk_vec.iter().map(|(id, _, _)| *id).collect();
+                            let live_items: Vec<(i64, Option<String>, Option<String>)> =
+                                media_items::Entity::find()
+                                    .select_only()
+                                    .column(media_items::Column::Id)
+                                    .column(media_items::Column::PosterUrl)
+                                    .column(media_items::Column::BackdropUrl)
+                                    .filter(media_items::Column::Id.is_in(chunk_ids))
+                                    .order_by_asc(media_items::Column::Id)
+                                    .into_tuple()
+                                    .all(tx)
+                                    .await?;
                             let mut c = 0u64;
-                            for (id, poster, backdrop) in chunk_vec {
+                            for (id, poster, backdrop) in live_items {
                                 if sync_media_item_artwork_unlocked_tx(
                                     tx,
                                     id,
@@ -527,8 +562,20 @@ impl ArtworkService {
                                 let lock_refs: Vec<&str> =
                                     lock_keys.iter().map(String::as_str).collect();
                                 acquire_tx_advisory_locks(tx, &lock_refs).await?;
+                                let chunk_ids: Vec<i64> =
+                                    chunk_vec.iter().map(|(sid, _)| *sid).collect();
+                                let live_seasons: Vec<(i64, Option<String>)> =
+                                    seasons::Entity::find()
+                                        .select_only()
+                                        .column(seasons::Column::Id)
+                                        .column(seasons::Column::PosterUrl)
+                                        .filter(seasons::Column::Id.is_in(chunk_ids))
+                                        .order_by_asc(seasons::Column::Id)
+                                        .into_tuple()
+                                        .all(tx)
+                                        .await?;
                                 let mut c = 0u64;
-                                for (sid, poster) in chunk_vec {
+                                for (sid, poster) in live_seasons {
                                     if sync_season_artwork_unlocked_tx(
                                         tx,
                                         sid,
@@ -613,8 +660,21 @@ impl ArtworkService {
                             let lock_refs: Vec<&str> =
                                 lock_keys.iter().map(String::as_str).collect();
                             acquire_tx_advisory_locks(tx, &lock_refs).await?;
+                            let chunk_ids: Vec<i64> =
+                                chunk_vec.iter().map(|(cid, _, _)| *cid).collect();
+                            let live_cols: Vec<(i64, Option<String>, Option<String>)> =
+                                collections::Entity::find()
+                                    .select_only()
+                                    .column(collections::Column::Id)
+                                    .column(collections::Column::PosterUrl)
+                                    .column(collections::Column::BackdropUrl)
+                                    .filter(collections::Column::Id.is_in(chunk_ids))
+                                    .order_by_asc(collections::Column::Id)
+                                    .into_tuple()
+                                    .all(tx)
+                                    .await?;
                             let mut c = 0u64;
-                            for (cid, poster, backdrop) in chunk_vec {
+                            for (cid, poster, backdrop) in live_cols {
                                 if sync_collection_artwork_unlocked_tx(
                                     tx,
                                     cid,

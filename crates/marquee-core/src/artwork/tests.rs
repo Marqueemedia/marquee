@@ -563,7 +563,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
     ro_cfg.read_only_mode = true;
     rt.importer.update_media_management_config(ro_cfg).await.unwrap();
     assert_eq!(
-        rt.artwork.process_artwork_row(poster_row, &cancel).await.unwrap(),
+        rt.artwork.process_artwork_row(poster_row, &cancel, true).await.unwrap(),
         sync::ProcessRowOutcome::Cached
     );
     assert!(!movie_folder.join("poster.jpg").exists(), "read_only_mode must block sidecar write");
@@ -577,7 +577,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
             .cloned()
             .expect("extra movie media_artwork row");
         assert_eq!(
-            rt.artwork.process_artwork_row(row, &cancel).await.unwrap(),
+            rt.artwork.process_artwork_row(row, &cancel, true).await.unwrap(),
             sync::ProcessRowOutcome::Cached
         );
     }
@@ -811,7 +811,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
     assert_eq!(tv_media_rows.len(), 4);
     for row in tv_media_rows {
         assert_eq!(
-            rt.artwork.process_artwork_row(row, &cancel).await.unwrap(),
+            rt.artwork.process_artwork_row(row, &cancel, true).await.unwrap(),
             sync::ProcessRowOutcome::Cached
         );
     }
@@ -831,7 +831,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
     assert_eq!(tv_season_rows.len(), 2);
     for row in tv_season_rows {
         assert_eq!(
-            rt.artwork.process_artwork_row(row, &cancel).await.unwrap(),
+            rt.artwork.process_artwork_row(row, &cancel, true).await.unwrap(),
             sync::ProcessRowOutcome::Cached
         );
     }
@@ -927,7 +927,7 @@ async fn public_only_blocks_loopback_and_eviction_backoff_backfill_requeue_work(
         .unwrap()
         .expect("backfilled poster row");
     assert_eq!(
-        rt.artwork.process_artwork_row(row.clone(), &cancel).await.unwrap(),
+        rt.artwork.process_artwork_row(row.clone(), &cancel, true).await.unwrap(),
         sync::ProcessRowOutcome::Cached
     );
 
@@ -950,7 +950,7 @@ async fn public_only_blocks_loopback_and_eviction_backoff_backfill_requeue_work(
 
     // Re-cache, inflate bytes above 1 MiB, and verify enforce_soft_max_mb transitions to 'evicted'.
     assert_eq!(
-        rt.artwork.process_artwork_row(after_requeue, &cancel).await.unwrap(),
+        rt.artwork.process_artwork_row(after_requeue, &cancel, true).await.unwrap(),
         sync::ProcessRowOutcome::Cached
     );
     let cached_row = media_artwork::Entity::find_by_id(row.id)
@@ -1174,6 +1174,162 @@ async fn sidecar_clamps_long_standalone_stem_and_rejects_symlink_root() {
         .expect_err("symlinked root_path must be rejected");
         assert!(err.to_string().contains("symlink"), "{err}");
     }
+
+    rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn requeue_detects_missing_resized_variant_skips_evicted_and_eviction_checks_hash() {
+    use sea_orm::{ActiveModelTrait, Set};
+    let (_dir, rt) = test_runtime_with_dir().await;
+    let movie = rt
+        .catalog
+        .upsert_movie(crate::catalog::UpsertMovieInput {
+            title: "Wave 12B2 Film".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: Some("https://img.example/poster1.jpg".to_string()),
+            backdrop_url: Some("https://img.example/fanart1.jpg".to_string()),
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(marquee_domain::ExternalIdProvider::TmdbMovie, "881202".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    // Seed Full + W500 + W250 on disk for Poster, and mark row cached.
+    let dir_rel = storage::owner_rel_dir_for_media(movie.id.as_i64());
+    storage::write_variants_atomic(
+        rt.artwork.cache_dir(),
+        &dir_rel,
+        ArtworkKind::Poster,
+        &ArtworkVariant::variants_for_kind(ArtworkKind::Poster)
+            .iter()
+            .map(|&variant| marquee_integrations::ProcessedArtworkVariant {
+                variant,
+                bytes: TINY_JPEG.to_vec(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let (poster_row_id, fanart_row_id) = rt
+        .db
+        .write_tx_retry(|tx| {
+            let mid = movie.id.as_i64();
+            Box::pin(async move {
+                let p = media_artwork::Entity::find()
+                    .filter(media_artwork::Column::MediaItemId.eq(mid))
+                    .filter(media_artwork::Column::Kind.eq("poster"))
+                    .one(tx)
+                    .await?
+                    .expect("poster slot");
+                let f = media_artwork::Entity::find()
+                    .filter(media_artwork::Column::MediaItemId.eq(mid))
+                    .filter(media_artwork::Column::Kind.eq("fanart"))
+                    .one(tx)
+                    .await?
+                    .expect("fanart slot");
+                let pid = p.id;
+                let fid = f.id;
+                let mut pa: media_artwork::ActiveModel = p.into();
+                pa.state = Set("cached".to_string());
+                pa.content_hash = Set(Some("abc123".to_string()));
+                pa.byte_size = Set(512);
+                pa.cached_at = Set(Some(now));
+                pa.update(tx).await?;
+                let mut fa: media_artwork::ActiveModel = f.into();
+                fa.state = Set("evicted".to_string());
+                fa.byte_size = Set(0);
+                fa.update(tx).await?;
+                Ok::<_, CoreError>((pid, fid))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Verify stats() succeeds and counts cached + byte_size accurately.
+    let stats = rt.artwork.stats().await.unwrap();
+    assert_eq!(stats.cached_items, 1);
+    assert_eq!(stats.total_bytes, 512);
+
+    // Delete ONLY the resized W250 variant (keep Full intact).
+    let w250_rel = storage::media_variant_rel(movie.id.as_i64(), ArtworkKind::Poster, ArtworkVariant::W250);
+    std::fs::remove_file(rt.artwork.cache_dir().join(w250_rel)).unwrap();
+
+    let requeued = rt
+        .artwork
+        .requeue_missing_files(&CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(requeued, 1, "missing resized variant must requeue cached row");
+
+    let poster_after = media_artwork::Entity::find_by_id(poster_row_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(poster_after.state, "pending");
+    assert_eq!(poster_after.byte_size, 0);
+    assert_eq!(poster_after.content_hash, None);
+
+    let fanart_after = media_artwork::Entity::find_by_id(fanart_row_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fanart_after.state, "evicted", "evicted rows must remain untouched");
+
+    // Verify enforce_soft_max_mb transitions over-budget cached rows to 'evicted' on DB first.
+    let evicted = rt
+        .db
+        .write_tx_retry(|tx| {
+            Box::pin(async move {
+                let p = media_artwork::Entity::find_by_id(poster_row_id)
+                    .one(tx)
+                    .await?
+                    .expect("poster row");
+                let mut pa: media_artwork::ActiveModel = p.into();
+                pa.state = Set("cached".to_string());
+                pa.content_hash = Set(Some("abc123".to_string()));
+                pa.byte_size = Set(2 * 1024 * 1024);
+                pa.cached_at = Set(Some(now));
+                pa.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await;
+    evicted.unwrap();
+    let evicted_cnt = rt
+        .artwork
+        .enforce_soft_max_mb(1, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(evicted_cnt, 1, "over-cap cached row must be evicted");
+    let poster_evicted = media_artwork::Entity::find_by_id(poster_row_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(poster_evicted.state, "evicted");
+    assert_eq!(poster_evicted.byte_size, 0);
+
+    // Verify chunked clear_cache resets rows cleanly and bumps cache_epoch twice.
+    let epoch_before = rt.artwork.inner.cache_epoch.load(std::sync::atomic::Ordering::Acquire);
+    let cleared = rt.artwork.clear_cache().await.unwrap();
+    let epoch_after = rt.artwork.inner.cache_epoch.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(cleared, 2);
+    assert!(epoch_after >= epoch_before + 2);
 
     rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
 }

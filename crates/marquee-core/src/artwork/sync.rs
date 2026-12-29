@@ -4,7 +4,7 @@
 //! and `resolve_variant_rel_path`. Does *not* own in-TX slot upserts (`artwork::slots`), read-only
 //! revision loaders (`artwork::revisions`), or job scheduling (`artwork::jobs`).
 //! Invariants: never holds DB write TXs across HTTP/decode/FS; guards per-row work with
-//! `active_row_ids`; checks `cache_epoch` and locks row (`lock_exclusive_pg`) before committing;
+//! `active_slots`; checks `cache_epoch` and locks row (`lock_exclusive_pg`) before committing;
 //! transitions evicted rows to `'evicted'` (never `'pending'`) to prevent re-download thrashing.
 
 use std::collections::HashMap;
@@ -85,21 +85,42 @@ pub(super) async fn batch_load_seasons(
     Ok(out)
 }
 
+pub(super) struct ResolvedOwnerSlot {
+    pub(super) rel_dir: PathBuf,
+    pub(super) season_key: Option<(i64, i32)>,
+}
+
+pub(super) async fn resolve_owner_slot(
+    conn: &DatabaseConnection,
+    row: &media_artwork::Model,
+) -> Result<Option<ResolvedOwnerSlot>, CoreError> {
+    if let Some(mid) = row.media_item_id {
+        return Ok(Some(ResolvedOwnerSlot {
+            rel_dir: owner_rel_dir_for_media(mid),
+            season_key: None,
+        }));
+    }
+    if let Some(sid) = row.season_id {
+        let season = seasons::Entity::find_by_id(sid).one(conn).await?;
+        return Ok(season.map(|s| ResolvedOwnerSlot {
+            rel_dir: owner_rel_dir_for_season(s.media_item_id, s.season_number),
+            season_key: Some((s.media_item_id, s.season_number)),
+        }));
+    }
+    if let Some(cid) = row.collection_id {
+        return Ok(Some(ResolvedOwnerSlot {
+            rel_dir: owner_rel_dir_for_collection(cid),
+            season_key: None,
+        }));
+    }
+    Ok(None)
+}
+
 pub(super) async fn resolve_owner_rel_dir(
     conn: &DatabaseConnection,
     row: &media_artwork::Model,
 ) -> Result<Option<PathBuf>, CoreError> {
-    if let Some(mid) = row.media_item_id {
-        return Ok(Some(owner_rel_dir_for_media(mid)));
-    }
-    if let Some(sid) = row.season_id {
-        let season = seasons::Entity::find_by_id(sid).one(conn).await?;
-        return Ok(season.map(|s| owner_rel_dir_for_season(s.media_item_id, s.season_number)));
-    }
-    if let Some(cid) = row.collection_id {
-        return Ok(Some(owner_rel_dir_for_collection(cid)));
-    }
-    Ok(None)
+    Ok(resolve_owner_slot(conn, row).await?.map(|s| s.rel_dir))
 }
 
 pub(super) fn resolve_variant_rel_path_from_map(
@@ -121,29 +142,91 @@ pub(super) fn resolve_variant_rel_path_from_map(
     None
 }
 
-struct ActiveRowGuard {
+struct ActiveSlotGuard {
     service: ArtworkService,
-    row_id: i64,
+    slot_key: (PathBuf, ArtworkKind),
 }
 
-impl Drop for ActiveRowGuard {
+impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
         self.service
             .inner
-            .active_row_ids
+            .active_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.row_id);
+            .remove(&self.slot_key);
     }
+}
+
+async fn has_other_cached_row_for_slot(
+    conn: &DatabaseConnection,
+    row: &media_artwork::Model,
+    kind: ArtworkKind,
+    season_key: Option<(i64, i32)>,
+) -> Result<bool, CoreError> {
+    if let Some(mid) = row.media_item_id {
+        let found = media_artwork::Entity::find()
+            .select_only()
+            .column(media_artwork::Column::Id)
+            .filter(media_artwork::Column::MediaItemId.eq(mid))
+            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+            .filter(media_artwork::Column::State.eq("cached"))
+            .filter(media_artwork::Column::Id.ne(row.id))
+            .one(conn)
+            .await?;
+        return Ok(found.is_some());
+    }
+    if let Some(cid) = row.collection_id {
+        let found = media_artwork::Entity::find()
+            .select_only()
+            .column(media_artwork::Column::Id)
+            .filter(media_artwork::Column::CollectionId.eq(cid))
+            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+            .filter(media_artwork::Column::State.eq("cached"))
+            .filter(media_artwork::Column::Id.ne(row.id))
+            .one(conn)
+            .await?;
+        return Ok(found.is_some());
+    }
+    if row.season_id.is_some() {
+        let Some((media_item_id, season_number)) = season_key else {
+            return Ok(false);
+        };
+        let sibling_season_ids: Vec<i64> = seasons::Entity::find()
+            .select_only()
+            .column(seasons::Column::Id)
+            .filter(seasons::Column::MediaItemId.eq(media_item_id))
+            .filter(seasons::Column::SeasonNumber.eq(season_number))
+            .into_tuple::<i64>()
+            .all(conn)
+            .await?;
+        if sibling_season_ids.is_empty() {
+            return Ok(false);
+        }
+        let found = media_artwork::Entity::find()
+            .select_only()
+            .column(media_artwork::Column::Id)
+            .filter(media_artwork::Column::SeasonId.is_in(sibling_season_ids))
+            .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
+            .filter(media_artwork::Column::State.eq("cached"))
+            .filter(media_artwork::Column::Id.ne(row.id))
+            .one(conn)
+            .await?;
+        return Ok(found.is_some());
+    }
+    Ok(false)
 }
 
 impl ArtworkService {
     /// Downloads, validates, encodes, atomically stores, and records the result for one
     /// `media_artwork` row. Never holds a DB write transaction open across HTTP or decoding.
+    /// Guards active disk writes by canonical `(owner_rel_dir, kind)` slot so recreated season
+    /// rows targeting the same disk path never overlap.
     pub(super) async fn process_artwork_row(
         &self,
         row: media_artwork::Model,
         cancel: &CancellationToken,
+        export_sidecar: bool,
     ) -> Result<ProcessRowOutcome, CoreError> {
         if cancel.is_cancelled() {
             return Ok(ProcessRowOutcome::Cancelled);
@@ -151,23 +234,24 @@ impl ArtworkService {
         let Ok(kind) = row.kind.parse::<ArtworkKind>() else {
             return Ok(ProcessRowOutcome::Skipped);
         };
+        let Some(owner_slot) = resolve_owner_slot(self.inner.db.read().conn(), &row).await? else {
+            return Ok(ProcessRowOutcome::Skipped);
+        };
+        let owner_rel_dir = owner_slot.rel_dir;
+        let owner_season_key = owner_slot.season_key;
+        let slot_key = (owner_rel_dir.clone(), kind);
         let acquired = self
             .inner
-            .active_row_ids
+            .active_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(row.id);
+            .insert(slot_key.clone());
         if !acquired {
             return Ok(ProcessRowOutcome::AlreadyActive);
         }
-        let _guard = ActiveRowGuard {
+        let _guard = ActiveSlotGuard {
             service: self.clone(),
-            row_id: row.id,
-        };
-
-        let Some(owner_rel_dir) = resolve_owner_rel_dir(self.inner.db.read().conn(), &row).await?
-        else {
-            return Ok(ProcessRowOutcome::Skipped);
+            slot_key,
         };
 
         let epoch_at_start = self.inner.cache_epoch.load(Ordering::Acquire);
@@ -276,15 +360,27 @@ impl ArtworkService {
                     })
                     .await?;
                 if committed {
-                    self.export_sidecars_for_cached_row(&row, kind).await;
+                    if export_sidecar {
+                        self.export_sidecars_for_cached_row(&row, kind).await;
+                    }
                     Ok(ProcessRowOutcome::Cached)
                 } else {
-                    // Clean up freshly written files when owner vanished or cache was cleared mid-flight.
-                    let root = self.inner.media_cover_dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        remove_kind_variants(&root, &owner_rel_dir, kind);
-                    })
-                    .await;
+                    // Only delete disk files if no other live row owns this slot path as `cached`.
+                    let other_cached = has_other_cached_row_for_slot(
+                        self.inner.db.read().conn(),
+                        &row,
+                        kind,
+                        owner_season_key,
+                    )
+                    .await
+                    .unwrap_or(true);
+                    if !other_cached {
+                        let root = self.inner.media_cover_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_kind_variants(&root, &owner_rel_dir, kind);
+                        })
+                        .await;
+                    }
                     Ok(ProcessRowOutcome::Skipped)
                 }
             }
@@ -294,12 +390,17 @@ impl ArtworkService {
                 let redacted = err.redacted_message();
                 let row_id = row.id;
                 let source_hash = row.source_url_hash.clone();
+                let epoch_ref = self.inner.cache_epoch.clone();
                 self.inner
                     .db
                     .write_tx_retry(|tx| {
                         let source_hash = source_hash.clone();
                         let redacted = redacted.clone();
+                        let epoch_ref = epoch_ref.clone();
                         Box::pin(async move {
+                            if epoch_ref.load(Ordering::Acquire) != epoch_at_start {
+                                return Ok::<(), CoreError>(());
+                            }
                             let Some(current) = media_artwork::Entity::find_by_id(row_id)
                                 .lock_exclusive_pg(tx)
                                 .one(tx)
@@ -330,8 +431,10 @@ impl ArtworkService {
     }
 
     /// Evicts oldest cached entries when `artwork_cache_max_mb > 0` and total cached bytes exceed
-    /// the configured soft cap. Marks evicted rows `'evicted'` so scheduled syncs do not thrash.
-    pub(super) async fn enforce_soft_max_mb(
+    /// the configured soft cap. Processes in bounded chunks: acquires slot guards, commits
+    /// `state = 'evicted'` FIRST (verifying `state = 'cached'`, `cached_at`, and `source_url_hash`
+    /// under `ORDER BY id ASC FOR UPDATE`), then deletes disk files strictly for transitioned rows.
+    pub async fn enforce_soft_max_mb(
         &self,
         max_mb: u64,
         cancel: &CancellationToken,
@@ -341,7 +444,16 @@ impl ArtworkService {
         }
         let max_bytes = max_mb.saturating_mul(1024 * 1024);
         let conn = self.inner.db.read().conn();
-        type EvictionCandidateRow = (i64, Option<i64>, Option<i64>, Option<i64>, String, i64);
+        type EvictionCandidateRow = (
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            String,
+            i64,
+            Option<DateTime<chrono::FixedOffset>>,
+            String,
+        );
         let rows: Vec<EvictionCandidateRow> =
             media_artwork::Entity::find()
                 .select_only()
@@ -351,6 +463,8 @@ impl ArtworkService {
                 .column(media_artwork::Column::CollectionId)
                 .column(media_artwork::Column::Kind)
                 .column(media_artwork::Column::ByteSize)
+                .column(media_artwork::Column::CachedAt)
+                .column(media_artwork::Column::SourceUrlHash)
                 .filter(media_artwork::Column::State.eq("cached"))
                 .order_by_asc(media_artwork::Column::CachedAt)
                 .order_by_asc(media_artwork::Column::Id)
@@ -380,47 +494,88 @@ impl ArtworkService {
         }
 
         let season_map = batch_load_seasons(conn, &season_ids).await?;
-        let mut targets = Vec::with_capacity(to_evict.len());
-        let mut evicted_ids = Vec::with_capacity(to_evict.len());
-        for (id, mid, sid, cid, kind_str, _) in to_evict {
-            evicted_ids.push(id);
-            if let Ok(kind) = kind_str.parse::<ArtworkKind>() {
-                let rel_dir = if let Some(m) = mid {
-                    Some(owner_rel_dir_for_media(m))
-                } else if let Some(s) = sid {
-                    season_map
-                        .get(&s)
-                        .map(|&(m, sn)| owner_rel_dir_for_season(m, sn))
-                } else {
-                    cid.map(owner_rel_dir_for_collection)
-                };
-                if let Some(dir) = rel_dir {
-                    targets.push((dir, kind));
-                }
+        let mut total_evicted = 0u64;
+        for chunk in to_evict.chunks(100) {
+            if cancel.is_cancelled() {
+                break;
             }
-        }
-
-        let root = self.inner.media_cover_dir.clone();
-        let cancel_fs = cancel.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for (dir, kind) in targets {
-                if cancel_fs.is_cancelled() {
-                    break;
+            type EvictionExpected = (
+                Option<DateTime<chrono::FixedOffset>>,
+                String,
+                Option<(PathBuf, ArtworkKind)>,
+            );
+            let mut guards = Vec::with_capacity(chunk.len());
+            let mut expected: HashMap<i64, EvictionExpected> = HashMap::with_capacity(chunk.len());
+            for (id, mid, sid, cid, kind_str, _, cached_at, url_hash) in chunk {
+                let slot_opt = kind_str.parse::<ArtworkKind>().ok().and_then(|kind| {
+                    let dir = if let Some(m) = mid {
+                        Some(owner_rel_dir_for_media(*m))
+                    } else if let Some(s) = sid {
+                        season_map
+                            .get(s)
+                            .map(|&(m, sn)| owner_rel_dir_for_season(m, sn))
+                    } else {
+                        cid.map(owner_rel_dir_for_collection)
+                    }?;
+                    Some((dir, kind))
+                });
+                if let Some(ref slot_key) = slot_opt {
+                    let acquired = self
+                        .inner
+                        .active_slots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(slot_key.clone());
+                    if !acquired {
+                        continue;
+                    }
+                    guards.push(ActiveSlotGuard {
+                        service: self.clone(),
+                        slot_key: slot_key.clone(),
+                    });
                 }
-                remove_kind_variants(&root, &dir, kind);
+                expected.insert(*id, (*cached_at, url_hash.clone(), slot_opt));
             }
-        })
-        .await;
+            if expected.is_empty() {
+                continue;
+            }
+            let mut candidate_ids: Vec<i64> = expected.keys().copied().collect();
+            candidate_ids.sort_unstable();
+            let now = Utc::now().fixed_offset();
 
-        let count = evicted_ids.len() as u64;
-        let now = Utc::now().fixed_offset();
-        for chunk in evicted_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            let ids = chunk.to_vec();
-            self.inner
+            let expected_for_tx: HashMap<i64, (Option<DateTime<chrono::FixedOffset>>, String)> =
+                expected
+                    .iter()
+                    .map(|(id, (ca, h, _))| (*id, (*ca, h.clone())))
+                    .collect();
+            let confirmed_ids: Vec<i64> = self
+                .inner
                 .db
                 .write_tx_retry(|tx| {
-                    let ids = ids.clone();
+                    let candidate_ids = candidate_ids.clone();
+                    let expected_for_tx = expected_for_tx.clone();
                     Box::pin(async move {
+                        let locked = media_artwork::Entity::find()
+                            .filter(media_artwork::Column::Id.is_in(candidate_ids))
+                            .order_by_asc(media_artwork::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .all(tx)
+                            .await?;
+                        let mut to_update = Vec::new();
+                        for row in locked {
+                            if row.state != "cached" {
+                                continue;
+                            }
+                            if let Some((exp_cached_at, exp_hash)) = expected_for_tx.get(&row.id)
+                                && row.cached_at == *exp_cached_at
+                                && row.source_url_hash == *exp_hash
+                            {
+                                to_update.push(row.id);
+                            }
+                        }
+                        if to_update.is_empty() {
+                            return Ok::<Vec<i64>, CoreError>(Vec::new());
+                        }
                         media_artwork::Entity::update_many()
                             .col_expr(
                                 media_artwork::Column::State,
@@ -460,15 +615,30 @@ impl ArtworkService {
                                 media_artwork::Column::UpdatedAt,
                                 sea_orm::sea_query::Expr::value(now),
                             )
-                            .filter(media_artwork::Column::Id.is_in(ids))
-                            .filter(media_artwork::Column::State.eq("cached"))
+                            .filter(media_artwork::Column::Id.is_in(to_update.clone()))
                             .exec(tx)
                             .await?;
-                        Ok::<(), CoreError>(())
+                        Ok(to_update)
                     })
                 })
                 .await?;
+
+            total_evicted += confirmed_ids.len() as u64;
+            let targets: Vec<(PathBuf, ArtworkKind)> = confirmed_ids
+                .into_iter()
+                .filter_map(|id| expected.remove(&id).and_then(|(_, _, slot)| slot))
+                .collect();
+            if !targets.is_empty() {
+                let root = self.inner.media_cover_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (dir, kind) in targets {
+                        remove_kind_variants(&root, &dir, kind);
+                    }
+                })
+                .await;
+            }
+            drop(guards);
         }
-        Ok(count)
+        Ok(total_evicted)
     }
 }

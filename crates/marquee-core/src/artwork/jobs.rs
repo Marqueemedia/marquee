@@ -13,6 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
+use marquee_db::PgLockExt;
 use marquee_db::entities::media_artwork;
 use marquee_domain::{ArtworkKind, ArtworkVariant};
 use marquee_integrations::http::redact_secrets_in_text;
@@ -26,7 +27,10 @@ use crate::jobs::{JobContext, JobHandler};
 use crate::runtime::AppRuntime;
 
 use super::storage::variant_exists;
-use super::sync::{ProcessRowOutcome, batch_load_seasons, resolve_variant_rel_path_from_map};
+use super::sync::{
+    ProcessRowOutcome, batch_load_seasons, resolve_owner_rel_dir,
+    resolve_variant_rel_path_from_map,
+};
 use super::{ArtworkOwnerKey, ArtworkService, PrefetchRequest};
 
 pub const JOB_ARTWORK_SYNC: &str = "artwork_sync";
@@ -135,24 +139,25 @@ impl ArtworkService {
                 let Ok(kind) = row.kind.parse::<ArtworkKind>() else {
                     continue;
                 };
-                if let Some(rel) = resolve_variant_rel_path_from_map(
-                    &row,
-                    kind,
-                    ArtworkVariant::Full,
-                    &season_map,
-                ) {
-                    checks.push((row.id, rel));
+                let rels: Vec<_> = ArtworkVariant::variants_for_kind(kind)
+                    .iter()
+                    .filter_map(|&variant| {
+                        resolve_variant_rel_path_from_map(&row, kind, variant, &season_map)
+                    })
+                    .collect();
+                if !rels.is_empty() {
+                    checks.push((row.id, rels));
                 }
             }
             let root = self.inner.media_cover_dir.clone();
             let cancel_fs = cancel.clone();
             let batch_missing = tokio::task::spawn_blocking(move || {
                 let mut miss = Vec::new();
-                for (id, rel) in checks {
+                for (id, rels) in checks {
                     if cancel_fs.is_cancelled() {
                         break;
                     }
-                    if !variant_exists(&root, &rel) {
+                    if rels.iter().any(|rel| !variant_exists(&root, rel)) {
                         miss.push(id);
                     }
                 }
@@ -166,33 +171,82 @@ impl ArtworkService {
         if missing_ids.is_empty() || cancel.is_cancelled() {
             return Ok(0);
         }
-        let count = missing_ids.len() as u64;
         let now = Utc::now().fixed_offset();
+        let mut requeued = 0u64;
         for chunk in missing_ids.chunks(500) {
-            let ids = chunk.to_vec();
-            self.inner
+            if cancel.is_cancelled() {
+                break;
+            }
+            let mut ids = chunk.to_vec();
+            ids.sort_unstable();
+            requeued += self
+                .inner
                 .db
                 .write_tx_retry(|tx| {
                     let ids = ids.clone();
                     Box::pin(async move {
+                        let locked_ids: Vec<i64> = media_artwork::Entity::find()
+                            .select_only()
+                            .column(media_artwork::Column::Id)
+                            .filter(media_artwork::Column::Id.is_in(ids))
+                            .filter(media_artwork::Column::State.eq("cached"))
+                            .order_by_asc(media_artwork::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        if locked_ids.is_empty() {
+                            return Ok::<u64, CoreError>(0);
+                        }
+                        let updated = locked_ids.len() as u64;
                         media_artwork::Entity::update_many()
                             .col_expr(
                                 media_artwork::Column::State,
                                 sea_orm::sea_query::Expr::value("pending"),
                             )
                             .col_expr(
+                                media_artwork::Column::ContentHash,
+                                sea_orm::sea_query::Expr::value(Option::<String>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::Format,
+                                sea_orm::sea_query::Expr::value(Option::<String>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::Width,
+                                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::Height,
+                                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+                            )
+                            .col_expr(
+                                media_artwork::Column::ByteSize,
+                                sea_orm::sea_query::Expr::value(0i64),
+                            )
+                            .col_expr(
+                                media_artwork::Column::VariantsMask,
+                                sea_orm::sea_query::Expr::value(0i32),
+                            )
+                            .col_expr(
+                                media_artwork::Column::CachedAt,
+                                sea_orm::sea_query::Expr::value(
+                                    Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                                ),
+                            )
+                            .col_expr(
                                 media_artwork::Column::UpdatedAt,
                                 sea_orm::sea_query::Expr::value(now),
                             )
-                            .filter(media_artwork::Column::Id.is_in(ids))
+                            .filter(media_artwork::Column::Id.is_in(locked_ids))
                             .exec(tx)
                             .await?;
-                        Ok::<(), CoreError>(())
+                        Ok(updated)
                     })
                 })
                 .await?;
         }
-        Ok(count)
+        Ok(requeued)
     }
 
     /// Keyset-paginated drain of `pending` rows (and optionally due `failed` rows, never
@@ -260,7 +314,7 @@ impl ArtworkService {
                         if cancel.is_cancelled() {
                             return ProcessRowOutcome::Cancelled;
                         }
-                        match svc.process_artwork_row(row, &cancel).await {
+                        match svc.process_artwork_row(row, &cancel, true).await {
                             Ok(outcome) => outcome,
                             Err(err) => {
                                 let safe = redact_secrets_in_text(&err.to_string());
@@ -299,21 +353,42 @@ impl ArtworkService {
         Ok((cached_ok, failed))
     }
 
-    async fn handle_prefetch_request(&self, req: PrefetchRequest, cancel: &CancellationToken) {
-        let result = self
+    async fn handle_prefetch_request(&self, mut req: PrefetchRequest, cancel: &CancellationToken) {
+        let (result, cached_row) = self
             .execute_prefetch(&req.owner, req.kind, &req.source_url, cancel)
             .await;
-        let msg = result.map_err(|e| e.to_string());
-        let tx = {
-            let mut map = self
-                .inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&req.key)
-        };
-        if let Some(tx) = tx {
-            let _ = tx.send(msg);
+        // Wake waiting HTTP GET handlers BEFORE best-effort sidecar export so slow NAS mounts
+        // never push on-demand artwork serves past PREFETCH_WAIT_TIMEOUT.
+        req.guard.finish(result.map_err(|e| e.to_string()));
+        if let Some(row) = cached_row {
+            self.export_sidecars_for_cached_row(&row, req.kind).await;
+        }
+    }
+
+    async fn find_owner_artwork_row<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        owner: ArtworkOwnerKey,
+        kind: ArtworkKind,
+    ) -> Result<Option<media_artwork::Model>, CoreError> {
+        match owner {
+            ArtworkOwnerKey::Media(mid) => media_artwork::Entity::find()
+                .filter(media_artwork::Column::MediaItemId.eq(mid))
+                .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+                .one(conn)
+                .await
+                .map_err(CoreError::from),
+            ArtworkOwnerKey::Season { season_id, .. } => media_artwork::Entity::find()
+                .filter(media_artwork::Column::SeasonId.eq(season_id))
+                .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
+                .one(conn)
+                .await
+                .map_err(CoreError::from),
+            ArtworkOwnerKey::Collection(cid) => media_artwork::Entity::find()
+                .filter(media_artwork::Column::CollectionId.eq(cid))
+                .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+                .one(conn)
+                .await
+                .map_err(CoreError::from),
         }
     }
 
@@ -323,87 +398,119 @@ impl ArtworkService {
         kind: ArtworkKind,
         source_url: &str,
         cancel: &CancellationToken,
-    ) -> Result<(), CoreError> {
-        let now = Utc::now().fixed_offset();
+    ) -> (Result<(), CoreError>, Option<media_artwork::Model>) {
         let owner_val = *owner;
-        let url_owned = source_url.to_string();
+        let requested_hash = super::slots::sha256_hex(source_url.trim());
+        let existing_read = match Self::find_owner_artwork_row(
+            self.inner.db.read().conn(),
+            owner_val,
+            kind,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return (Err(e), None),
+        };
 
-        let row = self
-            .inner
-            .db
-            .write_tx_retry(|tx| {
-                let url_owned = url_owned.clone();
-                Box::pin(async move {
-                    let _ = super::slots::sync_single_artwork_slot_in_tx(
-                        tx,
-                        owner_val,
-                        kind,
-                        url_owned.as_str(),
-                        now,
-                    )
-                    .await?;
-                    match owner_val {
-                        ArtworkOwnerKey::Media(mid) => media_artwork::Entity::find()
-                            .filter(media_artwork::Column::MediaItemId.eq(mid))
-                            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
-                            .one(tx)
-                            .await
-                            .map_err(CoreError::from),
-                        ArtworkOwnerKey::Season { season_id, .. } => media_artwork::Entity::find()
-                            .filter(media_artwork::Column::SeasonId.eq(season_id))
-                            .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
-                            .one(tx)
-                            .await
-                            .map_err(CoreError::from),
-                        ArtworkOwnerKey::Collection(cid) => media_artwork::Entity::find()
-                            .filter(media_artwork::Column::CollectionId.eq(cid))
-                            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
-                            .one(tx)
-                            .await
-                            .map_err(CoreError::from),
-                    }
+        let row = if let Some(r) = existing_read
+            && r.source_url_hash == requested_hash
+        {
+            Some(r)
+        } else {
+            let now = Utc::now().fixed_offset();
+            let url_owned = source_url.to_string();
+            match self
+                .inner
+                .db
+                .write_tx_retry(|tx| {
+                    let url_owned = url_owned.clone();
+                    Box::pin(async move {
+                        let _ = super::slots::sync_single_artwork_slot_in_tx(
+                            tx,
+                            owner_val,
+                            kind,
+                            url_owned.as_str(),
+                            now,
+                        )
+                        .await?;
+                        Self::find_owner_artwork_row(tx, owner_val, kind).await
+                    })
                 })
-            })
-            .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return (Err(e), None),
+            }
+        };
 
         let Some(row) = row else {
-            return Err(CoreError::NotFound("Artwork row missing".to_string()));
+            return (
+                Err(CoreError::NotFound("Artwork row missing".to_string())),
+                None,
+            );
         };
         if row.state == "failed"
             && row
                 .next_retry_at
                 .is_some_and(|next| next.with_timezone(&Utc) > Utc::now())
         {
-            return Err(CoreError::External(
-                "Artwork is in retry backoff".to_string(),
-            ));
+            return (
+                Err(CoreError::External(
+                    "Artwork is in retry backoff".to_string(),
+                )),
+                None,
+            );
         }
+        let owner_rel_dir = match resolve_owner_rel_dir(self.inner.db.read().conn(), &row).await {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return (
+                    Err(CoreError::NotFound("Artwork owner missing".to_string())),
+                    None,
+                );
+            }
+            Err(e) => return (Err(e), None),
+        };
         if row.state == "cached" {
-            return Ok(());
+            let root = self.inner.media_cover_dir.clone();
+            let rels: Vec<_> = ArtworkVariant::variants_for_kind(kind)
+                .iter()
+                .map(|&v| owner_rel_dir.join(ArtworkVariant::disk_filename(kind, v)))
+                .collect();
+            let all_present = tokio::task::spawn_blocking(move || {
+                rels.iter().all(|rel| variant_exists(&root, rel))
+            })
+            .await
+            .unwrap_or(false);
+            if all_present {
+                return (Ok(()), None);
+            }
+            // Fall through to self-heal missing variant file(s) on disk.
         }
         let row_id = row.id;
-        match self.process_artwork_row(row, cancel).await? {
-            ProcessRowOutcome::Cached => Ok(()),
-            ProcessRowOutcome::AlreadyActive => {
-                // Another worker (e.g. background drain) is currently downloading this row.
-                // Wait briefly for it to leave `active_row_ids`, then confirm cached state.
+        let row_for_sidecar = row.clone();
+        let slot_key = (owner_rel_dir, kind);
+        match self.process_artwork_row(row, cancel, false).await {
+            Ok(ProcessRowOutcome::Cached) => (Ok(()), Some(row_for_sidecar)),
+            Ok(ProcessRowOutcome::AlreadyActive) => {
+                // Another worker (e.g. background drain) is currently downloading this slot.
                 let deadline = tokio::time::Instant::now() + super::PREFETCH_WAIT_TIMEOUT;
                 while tokio::time::Instant::now() < deadline {
                     if cancel.is_cancelled() {
-                        return Err(CoreError::External("Artwork cancelled".into()));
+                        return (Err(CoreError::External("Artwork cancelled".into())), None);
                     }
                     let still_active = self
                         .inner
-                        .active_row_ids
+                        .active_slots
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .contains(&row_id);
+                        .contains(&slot_key);
                     if !still_active {
                         break;
                     }
                     tokio::select! {
                         () = cancel.cancelled() => {
-                            return Err(CoreError::External("Artwork cancelled".into()));
+                            return (Err(CoreError::External("Artwork cancelled".into())), None);
                         }
                         () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
                     }
@@ -413,15 +520,18 @@ impl ArtworkService {
                     .column(media_artwork::Column::State)
                     .into_tuple::<String>()
                     .one(self.inner.db.read().conn())
-                    .await?;
-                if state.as_deref() == Some("cached") {
-                    Ok(())
+                    .await;
+                if matches!(state, Ok(Some(ref s)) if s == "cached") {
+                    (Ok(()), None)
                 } else {
-                    Err(CoreError::External("Artwork fetch failed".to_string()))
+                    (Err(CoreError::External("Artwork fetch failed".to_string())), None)
                 }
             }
-            ProcessRowOutcome::Cancelled => Err(CoreError::External("Artwork cancelled".into())),
-            _ => Err(CoreError::External("Artwork fetch failed".to_string())),
+            Ok(ProcessRowOutcome::Cancelled) => {
+                (Err(CoreError::External("Artwork cancelled".into())), None)
+            }
+            Ok(_) => (Err(CoreError::External("Artwork fetch failed".to_string())), None),
+            Err(e) => (Err(e), None),
         }
     }
 
@@ -497,9 +607,17 @@ impl ArtworkService {
                         if !meta.artwork_cache_enabled {
                             continue;
                         }
-                        let _ = drain_svc
+                        if let Ok((cached_ok, _)) = drain_svc
                             .drain_due_rows(&drain_cancel, meta.artwork_cache_season_posters, false)
-                            .await;
+                            .await
+                            && cached_ok > 0
+                            && meta.artwork_cache_max_mb > 0
+                            && !drain_cancel.is_cancelled()
+                        {
+                            let _ = drain_svc
+                                .enforce_soft_max_mb(meta.artwork_cache_max_mb, &drain_cancel)
+                                .await;
+                        }
                     }
                 }
             }

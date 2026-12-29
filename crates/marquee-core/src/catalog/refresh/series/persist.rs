@@ -115,16 +115,9 @@ impl CatalogService {
                 let now_utc = input.now_utc;
                 let now = input.now;
                 Box::pin(async move {
-                    // Single upfront advisory lock batch covering `id`, its existing committed
-                    // season artwork slots, any candidate rematch merge owners, and any candidate
-                    // orphan-reclaim owners (preventing out-of-order/repeated locks on PG).
-                    let existing_season_ids: Vec<i64> = seasons::Entity::find()
-                        .select_only()
-                        .column(seasons::Column::Id)
-                        .filter(seasons::Column::MediaItemId.eq(id.as_i64()))
-                        .into_tuple::<i64>()
-                        .all(tx)
-                        .await?;
+                    // Single upfront advisory lock batch covering `id`, any candidate rematch
+                    // merge owners, any candidate orphan-reclaim owners, and all of their
+                    // existing committed season artwork slots (preventing out-of-order locks on PG).
                     let mut prelocked_media_ids = BTreeSet::new();
                     prelocked_media_ids.insert(id.as_i64());
                     if merge_if_exists {
@@ -145,20 +138,31 @@ impl CatalogService {
                             collect_primary_external_id_owners(tx, id.as_i64(), &ext_ids).await?,
                         );
                     }
+                    let all_media_ids_vec: Vec<i64> = prelocked_media_ids.iter().copied().collect();
+                    let all_season_rows: Vec<(i64, i64)> = seasons::Entity::find()
+                        .select_only()
+                        .column(seasons::Column::Id)
+                        .column(seasons::Column::MediaItemId)
+                        .filter(seasons::Column::MediaItemId.is_in(all_media_ids_vec))
+                        .into_tuple::<(i64, i64)>()
+                        .all(tx)
+                        .await?;
                     let mut advisory_keys =
-                        Vec::with_capacity(prelocked_media_ids.len() * 2 + existing_season_ids.len());
+                        Vec::with_capacity(prelocked_media_ids.len() * 2 + all_season_rows.len());
                     for &mid in &prelocked_media_ids {
                         advisory_keys.push(format!("catalog:media:{mid}"));
                         advisory_keys.push(crate::artwork::media_artwork_lock_key(mid));
                     }
-                    for &sid in &existing_season_ids {
+                    let mut prelocked_season_ids: HashSet<i64> = HashSet::new();
+                    for (sid, owner_mid) in all_season_rows {
                         advisory_keys.push(crate::artwork::season_artwork_lock_key(sid));
+                        if owner_mid == id.as_i64() {
+                            prelocked_season_ids.insert(sid);
+                        }
                     }
                     let advisory_refs: Vec<&str> =
                         advisory_keys.iter().map(String::as_str).collect();
                     marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
-                    let prelocked_season_ids: HashSet<i64> =
-                        existing_season_ids.into_iter().collect();
 
                     for (provider, ext_id) in rematch_merge_keys {
                         let allow_merge = merge_if_exists
