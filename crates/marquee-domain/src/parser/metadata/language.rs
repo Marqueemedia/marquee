@@ -2,8 +2,8 @@
 //!
 //! Owns `extract_languages` and `extract_languages_with_tokens`. Does *not* own target-language
 //! filtering (`target_match.rs`). Invariants: scans only `meta_start..meta_end`, skips subtitle-only
-//! markers (`SUBFRENCH`, `VOSTFR`) from audio language detection, and matches `DUAL AUDIO` via token
-//! adjacency (never substring `"DUAL.AUDIO"` inside `"INDIVIDUAL.AUDIO"`).
+//! markers (`SUBFRENCH`, `VOSTFR`, `<LANG> SUB/SUBS/SUBTITLES`) from audio language detection, and
+//! matches `DUAL AUDIO` via token adjacency (never substring `"DUAL.AUDIO"` inside `"INDIVIDUAL.AUDIO"`).
 
 use super::super::types::{TokenSpan, tokenize_alnum};
 
@@ -57,6 +57,18 @@ pub(in crate::parser) fn extract_languages_with_tokens(
                 ("ES", "LA") | ("ES", "419") | ("ES", "MX") => push_unique("Spanish (Latino)"),
                 _ => {}
             }
+        }
+
+        // Skip `<LANG> SUB` / `<LANG> SUBS` / `<LANG> SUBTITLES` pairs (e.g. `[ENG SUB]`,
+        // `KOREAN.ENGLISH.SUBS`) so subtitle-only tags are never misclassified as audio tracks.
+        if !matches!(tok.text, "MULTI" | "MULTILINGUAL" | "DUALAUDIO")
+            && tokens.get(i + 1).is_some_and(|next| {
+                next.start < meta_end
+                    && matches!(next.text, "SUB" | "SUBS" | "SUBTITLE" | "SUBTITLES")
+            })
+        {
+            i += 2;
+            continue;
         }
 
         // Single-token O(1) match table aligned with `conditions::normalize_language_code_or_name`.

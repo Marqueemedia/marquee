@@ -120,6 +120,11 @@ impl ScannerService {
         } else {
             self.quality.compiled_ruleset().await?
         };
+        let bad_groups = if let Some(ref bmc) = ctx.best_match_ctx {
+            bmc.bad_groups.clone()
+        } else {
+            self.quality.active_bad_groups().await
+        };
         let mut distinct_profile_ids: HashSet<i64> = ctx
             .targets
             .iter()
@@ -132,7 +137,7 @@ impl ScannerService {
         for pid in distinct_profile_ids {
             if let Ok(prof) = self
                 .quality
-                .get_domain_profile(QualityProfileId::new(pid))
+                .get_effective_domain_profile(QualityProfileId::new(pid))
                 .await
             {
                 profiles_by_id.insert(pid, prof);
@@ -151,6 +156,7 @@ impl ScannerService {
             cfg,
             ffprobe_ok,
             ruleset,
+            bad_groups,
             profiles_by_id,
             root_is_empty,
         };

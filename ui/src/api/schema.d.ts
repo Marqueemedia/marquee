@@ -8124,6 +8124,7 @@ export interface components {
         RequestOptionsResponse: {
             allow_requester_note: boolean;
             in_library: boolean;
+            is_daily_series?: boolean;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
             media_type: components["schemas"]["MediaType"];
             profiles: components["schemas"]["GrantedProfileOptionResponse"][];

@@ -308,7 +308,7 @@ All changes maintain RBAC parity (`RequireLibraryView` for read/simulate, `Requi
      }
      ```
 3. **`POST /api/v1/quality/profiles/seed-anime`:**
-   - Idempotent `RequireSystemSettings` endpoint invoking `seed_anime_profiles_if_needed(&state.db)` and returning the current `anime` profiles list, powering the 1-click *"Enable Recommended Anime Profiles"* CTA on the `Anime` tab even before an Anime library exists.
+   - Idempotent `RequireSystemSettings` endpoint invoking `seed_recommended_anime_profiles(&state.runtime.db)` and returning the current `anime` profiles list, powering the 1-click *"Enable Recommended Anime Profiles"* CTA on the `Anime` tab even before an Anime library exists or after presets were deleted.
 4. **`GET/POST/PATCH /api/v1/libraries*`:**
    - `LibraryResponse`, `CreateLibraryRequest`, and `UpdateLibraryRequest` include optional `default_daily_quality_profile_id: Option<String>`.
 

@@ -7,7 +7,7 @@
 //! Invariant: embedded `simple_catalog.json` v2 is the single source of truth for Rust and UI.
 
 mod catalog;
-mod rules;
+pub(crate) mod rules;
 
 use std::collections::BTreeMap;
 
@@ -1010,5 +1010,114 @@ mod tests {
         let sc = adjusted.simple_config.as_ref().unwrap();
         assert_eq!(sc.primary_language, "French");
         assert_eq!(sc.foreign_audio_policy, "prefer_dub");
+    }
+
+    #[test]
+    fn non_english_household_accepts_untagged_native_and_require_primary_blocks_eng_sub_spoofing() {
+        // 1. French household (`original_with_subs`) accepts untagged native French release,
+        //    awards +150 original_lang, and blocks unrelated 3rd-language Spanish dub.
+        let fr_orig_cfg = SimpleProfileConfig {
+            primary_language: "French".to_string(),
+            foreign_audio_policy: "original_with_subs".to_string(),
+            ..SimpleProfileConfig::default()
+        };
+        let untagged_fr = "Anatomie.d.une.chute.2023.1080p.BluRay.x264-GRP";
+        let p_untagged_fr = parse_release_name(untagged_fr);
+        let (_, matched_fr, rej_fr) = evaluate_simple_rules(
+            untagged_fr,
+            &p_untagged_fr,
+            &fr_orig_cfg,
+            &[],
+            Some("fr"),
+            None,
+        );
+        assert!(
+            rej_fr.is_empty(),
+            "French household must accept untagged native French release: {rej_fr:?}"
+        );
+        assert!(
+            matched_fr.iter().any(|m| m.id == "simple:primary_lang"),
+            "Untagged native French release in a French household must get French Audio credit: {matched_fr:?}"
+        );
+
+        let es_dub = "Anatomie.d.une.chute.2023.SPANISH.DUBBED.1080p.WEB-DL.H.264-GRP";
+        let p_es_dub = parse_release_name(es_dub);
+        let (_, _, rej_es) = evaluate_simple_rules(
+            es_dub,
+            &p_es_dub,
+            &fr_orig_cfg,
+            &[],
+            Some("fr"),
+            None,
+        );
+        assert!(
+            !rej_es.is_empty(),
+            "French household must block unrelated Spanish dub of French title"
+        );
+
+        // 2. French `require_primary` accepts untagged native French release, rejects untagged English.
+        let fr_req_cfg = SimpleProfileConfig {
+            primary_language: "French".to_string(),
+            foreign_audio_policy: "require_primary".to_string(),
+            ..SimpleProfileConfig::default()
+        };
+        let (_, _, rej_fr_req) = evaluate_simple_rules(
+            untagged_fr,
+            &p_untagged_fr,
+            &fr_req_cfg,
+            &[],
+            Some("fr"),
+            None,
+        );
+        assert!(
+            rej_fr_req.is_empty(),
+            "French require_primary must accept untagged native French release: {rej_fr_req:?}"
+        );
+        let untagged_en = "Toy.Story.1995.1080p.BluRay.x264-GRP";
+        let p_untagged_en = parse_release_name(untagged_en);
+        let (_, _, rej_en_on_fr) = evaluate_simple_rules(
+            untagged_en,
+            &p_untagged_en,
+            &fr_req_cfg,
+            &[],
+            Some("en"),
+            None,
+        );
+        assert!(
+            !rej_en_on_fr.is_empty(),
+            "French require_primary must reject untagged English-only release"
+        );
+
+        // 3. English `require_primary` blocks `[ENG SUB]` / `ENGLISH.SUBS` spoofing on foreign media
+        //    while accepting real `ENGLISH.DUBBED` and `MULTi` releases.
+        let en_req_cfg = SimpleProfileConfig {
+            primary_language: "English".to_string(),
+            foreign_audio_policy: "require_primary".to_string(),
+            ..SimpleProfileConfig::default()
+        };
+        for spoof in [
+            "[Group] Parasite.2019.1080p.BluRay.x264 [ENG SUB]",
+            "Parasite.2019.KOREAN.ENGLISH.SUBS.1080p.WEB-DL.H.264-GRP",
+        ] {
+            let p = parse_release_name(spoof);
+            let (_, _, rej) =
+                evaluate_simple_rules(spoof, &p, &en_req_cfg, &[], Some("ko"), None);
+            assert!(
+                !rej.is_empty(),
+                "require_primary must reject subtitle-only tag `{spoof}`"
+            );
+        }
+        for valid in [
+            "Parasite.2019.ENGLISH.DUBBED.1080p.WEB-DL.H.264-GRP",
+            "Parasite.2019.MULTi.1080p.BluRay.x264-GRP",
+        ] {
+            let p = parse_release_name(valid);
+            let (_, _, rej) =
+                evaluate_simple_rules(valid, &p, &en_req_cfg, &[], Some("ko"), None);
+            assert!(
+                rej.is_empty(),
+                "require_primary must accept dubbed/multi release `{valid}`: {rej:?}"
+            );
+        }
     }
 }

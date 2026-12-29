@@ -14,7 +14,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use marquee_db::entities::{
-    episodes, media_file_episodes, media_files, media_items, root_folders, version_targets,
+    episodes, media_file_episodes, media_files, media_items, root_folders, series_details,
+    version_targets,
 };
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::parser::{is_suspect_release_group, parse_release_name};
@@ -27,7 +28,9 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::media_fs::{extract_file_metadata_with_context, load_media_management_config};
+use crate::media_fs::{
+    FileScoreExtra, extract_file_metadata_with_extra, load_media_management_config,
+};
 
 use super::discovery::{
     discover_video_files_in_dir, extract_movie_part_number, match_episodes_for_file,
@@ -46,6 +49,8 @@ pub(super) struct TargetScanContext {
     pub(super) target: version_targets::Model,
     pub(super) root_folder: root_folders::Model,
     pub(super) media_item: media_items::Model,
+    pub(super) is_anime_content: bool,
+    pub(super) is_daily_series: bool,
     pub(super) existing_files: Vec<media_files::Model>,
     pub(super) file_ep_map: HashMap<i64, Vec<EpisodeId>>,
     pub(super) item_episodes: Vec<episodes::Model>,
@@ -101,7 +106,7 @@ impl ScannerService {
                 } else {
                     Some(
                         self.quality
-                            .get_domain_profile(QualityProfileId::new(pid))
+                            .get_effective_domain_profile(QualityProfileId::new(pid))
                             .await?,
                     )
                 }
@@ -112,6 +117,13 @@ impl ScannerService {
             Arc::clone(&s.ruleset)
         } else {
             self.quality.compiled_ruleset().await?
+        };
+        let owned_bad_groups;
+        let bad_groups: &[String] = if let Some(s) = session {
+            &s.bad_groups
+        } else {
+            owned_bad_groups = self.quality.active_bad_groups().await;
+            &owned_bad_groups
         };
 
         let mut report = TargetScanReport {
@@ -248,6 +260,7 @@ impl ScannerService {
                 ffprobe_ok,
                 profile.as_ref(),
                 ruleset.as_ref(),
+                bad_groups,
                 &cancel,
                 &mut report,
             )
@@ -377,10 +390,27 @@ impl ScannerService {
             }
         }
 
+        let is_anime_content = marquee_db::rollups::is_item_anime_content_conn(
+            conn,
+            media_item.id,
+            &media_item.media_type,
+        )
+        .await?;
+        let is_daily_series = if media_item.media_type != "movie" {
+            series_details::Entity::find_by_id(media_item.id)
+                .one(conn)
+                .await?
+                .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily"))
+        } else {
+            false
+        };
+
         Ok(TargetScanContext {
             target,
             root_folder,
             media_item,
+            is_anime_content,
+            is_daily_series,
             existing_files,
             file_ep_map,
             item_episodes,
@@ -399,6 +429,7 @@ impl ScannerService {
         ffprobe_ok: bool,
         profile: Option<&QualityProfile>,
         ruleset: &CompiledRuleset,
+        bad_groups: &[String],
         cancel: &CancellationToken,
         report: &mut TargetScanReport,
     ) -> Result<(Vec<PendingScanFile>, HashSet<String>), CoreError> {
@@ -561,7 +592,7 @@ impl ScannerService {
             let ep_count = (item.matched_episode_ids.len() as i64).max(1);
             let effective_size = item.file.size_bytes / ep_count;
 
-            let meta = extract_file_metadata_with_context(
+            let meta = extract_file_metadata_with_extra(
                 &item.file.relative_path,
                 Some(&item.source_name),
                 effective_size,
@@ -572,6 +603,11 @@ impl ScannerService {
                 probed.as_ref().or(preserved_probed.as_ref()),
                 eff_profile.as_deref(),
                 Some(ruleset),
+                FileScoreExtra {
+                    community_bad_groups: bad_groups,
+                    is_anime_content: ctx.is_anime_content,
+                    is_daily_series: ctx.is_daily_series,
+                },
             );
 
             let final_media_info_json = if probed.is_some() {

@@ -509,6 +509,7 @@ mod tests {
                 updated_at: now,
             },
             series_detail: None,
+            is_anime_content: false,
             collection_name: None,
             original_title: None,
             external_ids: vec![],

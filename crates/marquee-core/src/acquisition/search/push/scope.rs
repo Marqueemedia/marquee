@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use marquee_db::entities::{
     download_clients, episodes, indexer_tags, indexers, libraries, media_external_ids,
-    media_file_episodes, media_files, media_items, movie_details, version_target_episodes,
-    version_target_tags, version_targets,
+    media_file_episodes, media_files, media_items, movie_details, series_details,
+    version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{DownloadClientId, ExternalIdProvider, MediaType, TagId};
@@ -43,6 +43,7 @@ pub(super) struct PushEvalState {
     pub(super) blocklist: BlocklistLookup,
     pub(super) movie_details_by_item: HashMap<i64, movie_details::Model>,
     pub(super) episodes_by_item: HashMap<i64, Vec<episodes::Model>>,
+    pub(super) is_daily_by_item: HashMap<i64, bool>,
     pub(super) existing_by_target: HashMap<i64, Vec<media_files::Model>>,
     pub(super) file_ep_by_target: HashMap<i64, HashMap<i64, Vec<i64>>>,
     pub(super) ep_mon_by_target: HashMap<i64, HashMap<i64, bool>>,
@@ -287,6 +288,7 @@ impl AcquisitionService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let mut is_daily_by_item: HashMap<i64, bool> = HashMap::new();
         for chunk in episodic_item_ids.chunks(SQL_IN_CHUNK_SIZE) {
             for ep in episodes::Entity::find()
                 .filter(episodes::Column::MediaItemId.is_in(chunk.iter().copied()))
@@ -296,6 +298,16 @@ impl AcquisitionService {
                 .await?
             {
                 episodes_by_item.entry(ep.media_item_id).or_default().push(ep);
+            }
+            for sd in series_details::Entity::find()
+                .filter(series_details::Column::MediaItemId.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?
+            {
+                is_daily_by_item.insert(
+                    sd.media_item_id,
+                    sd.series_type.eq_ignore_ascii_case("daily"),
+                );
             }
         }
 
@@ -360,6 +372,7 @@ impl AcquisitionService {
             blocklist,
             movie_details_by_item,
             episodes_by_item,
+            is_daily_by_item,
             existing_by_target,
             file_ep_by_target,
             ep_mon_by_target,

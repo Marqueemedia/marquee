@@ -589,3 +589,43 @@ async fn repair_simple_profile_stage_groups_skips_corrupted_json_without_clobber
         "corrupted simple_config_json must skip repair instead of clobbering Fast HD group"
     );
 }
+
+#[tokio::test]
+async fn seed_recommended_anime_profiles_reseeds_deleted_presets_when_marker_exists() {
+    let pools = connect_migrate_and_bootstrap("sqlite::memory:")
+        .await
+        .unwrap();
+
+    // First automatic seed populates all 4 Anime presets and sets KEY_ANIME_QUALITY_SEEDED.
+    seed_anime_profiles_if_needed(&pools).await.unwrap();
+    let count_anime = || async {
+        quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::MediaType.eq("anime"))
+            .count(pools.read().conn())
+            .await
+            .unwrap()
+    };
+    assert_eq!(count_anime().await, 4);
+
+    // Simulate user deleting one preset earlier.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                quality_profiles::Entity::delete_many()
+                    .filter(quality_profiles::Column::Name.eq("Anime — Weekly Subbed"))
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(count_anime().await, 3);
+
+    // Automatic library-creation seed respects the one-time marker and does not re-add deleted presets.
+    seed_anime_profiles_if_needed(&pools).await.unwrap();
+    assert_eq!(count_anime().await, 3);
+
+    // Explicit 1-click CTA (`seed_recommended_anime_profiles`) restores missing presets without duplicates.
+    seed_recommended_anime_profiles(&pools).await.unwrap();
+    assert_eq!(count_anime().await, 4);
+}

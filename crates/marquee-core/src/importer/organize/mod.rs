@@ -188,14 +188,20 @@ impl ImportService {
         let profile = match ctx.target.quality_profile_id {
             Some(pid) => Some(
                 self.quality
-                    .get_domain_profile(QualityProfileId::new(pid))
+                    .get_effective_domain_profile(QualityProfileId::new(pid))
                     .await?,
             ),
             None => None,
         };
         let ruleset = self.quality.compiled_ruleset().await?;
-        let mut preview =
-            compute_organize_preview_items(&preview_cfg, &ctx, profile.as_ref(), ruleset.as_ref());
+        let bad_groups = self.quality.active_bad_groups().await;
+        let mut preview = compute_organize_preview_items(
+            &preview_cfg,
+            &ctx,
+            profile.as_ref(),
+            ruleset.as_ref(),
+            &bad_groups,
+        );
         if let Some(allowed) = file_ids {
             let existing_ids: HashSet<i64> = ctx.existing_files.iter().map(|f| f.id).collect();
             for fid in allowed {

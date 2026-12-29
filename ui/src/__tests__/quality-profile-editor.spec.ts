@@ -798,5 +798,10 @@ describe('QualityProfileEditor component', () => {
     expect(mockUpdateProfile).toHaveBeenCalledTimes(2);
     const [, siblingPayload] = mockUpdateProfile.mock.calls[1];
     expect(siblingPayload.cutoff_quality).toBe('WEBRip-1080p');
+    expect(mockSimulate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtime_mins: null,
+      }),
+    );
   });
 });

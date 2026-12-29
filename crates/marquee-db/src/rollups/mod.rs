@@ -40,8 +40,11 @@ use self::scoring::{
 /// (`+1500` Alt / `+3000` Best) when rescoring without live SeaDex metadata.
 pub const DEFAULT_SEADEX_MIN_BONUS_DELTA: i32 = 1500;
 
-async fn is_item_anime_content_in_tx(
-    tx: &DatabaseTransaction,
+/// Determines whether `media_item_id` should be evaluated under Anime-aware Simple Profile rules
+/// (`media_type == "anime"`, `series_details.series_type == "anime"`, an `anilist` external ID, or
+/// a mapped row in `anime_id_mappings` — including Anime Movies in standard `movie` libraries).
+pub async fn is_item_anime_content_conn<C: ConnectionTrait>(
+    conn: &C,
     media_item_id: i64,
     media_type: &str,
 ) -> Result<bool, DbErr> {
@@ -50,7 +53,7 @@ async fn is_item_anime_content_in_tx(
     }
     if media_type != "movie"
         && let Some(sd) = series_details::Entity::find_by_id(media_item_id)
-            .one(tx)
+            .one(conn)
             .await?
         && sd.series_type.eq_ignore_ascii_case("anime")
     {
@@ -58,7 +61,7 @@ async fn is_item_anime_content_in_tx(
     }
     let ext_rows = media_external_ids::Entity::find()
         .filter(media_external_ids::Column::MediaItemId.eq(media_item_id))
-        .all(tx)
+        .all(conn)
         .await?;
     if ext_rows
         .iter()
@@ -109,9 +112,17 @@ async fn is_item_anime_content_in_tx(
     let found = anime_id_mappings::Entity::find()
         .filter(media_type_filter)
         .filter(id_cond)
-        .one(tx)
+        .one(conn)
         .await?;
     Ok(found.is_some())
+}
+
+async fn is_item_anime_content_in_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    media_type: &str,
+) -> Result<bool, DbErr> {
+    is_item_anime_content_conn(tx, media_item_id, media_type).await
 }
 
 /// Policy inputs resolved by `marquee-core` and injected into rollup/cutoff evaluation.

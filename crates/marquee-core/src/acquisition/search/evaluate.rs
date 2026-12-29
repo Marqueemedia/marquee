@@ -60,6 +60,7 @@ pub(super) struct TargetReleaseEvalInput<'a> {
     pub(super) seadex_best_bonus: Option<i32>,
     pub(super) seadex_preferred_bonus: Option<i32>,
     pub(super) is_mapped_anime: bool,
+    pub(super) is_daily_series: bool,
     pub(super) propers_repacks_policy: PropersRepacksPolicy,
     pub(super) require_profile: bool,
 }
@@ -105,11 +106,12 @@ pub(super) fn evaluate_release_for_target(
                     )
                 })
         });
-    let is_daily_series = effective_profile.as_deref().is_some_and(|p| {
-        p.simple_config
-            .as_ref()
-            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"))
-    });
+    let is_daily_series = input.is_daily_series
+        || effective_profile.as_deref().is_some_and(|p| {
+            p.simple_config
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"))
+        });
 
     let (eval, mut rejections) = if let Some(ref eff_prof) = effective_profile {
         let score_ctx = ScoreContext {
@@ -228,6 +230,7 @@ pub(super) fn evaluate_release_for_target(
             input.seadex_best_bonus,
             input.seadex_preferred_bonus,
             is_anime_content,
+            is_daily_series,
             eff_prof.as_ref(),
             input.ruleset,
         );
@@ -246,7 +249,8 @@ pub(super) fn evaluate_release_for_target(
                 seadex_entry: input.seadex_entry,
                 seadex_best_bonus: input.seadex_best_bonus,
                 seadex_preferred_bonus: input.seadex_preferred_bonus,
-                is_mapped_anime: input.is_mapped_anime,
+                is_mapped_anime: is_anime_content,
+                is_daily_series,
                 profile: eff_prof.as_ref(),
                 ruleset: input.ruleset,
                 propers_repacks_policy: input.propers_repacks_policy,

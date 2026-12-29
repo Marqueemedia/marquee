@@ -35,9 +35,16 @@ pub fn matches_custom_format_with_context(
     if cf.conditions.is_empty() {
         return false;
     }
+    let infer_untagged_original = cf
+        .format
+        .external_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("marquee-simple:"));
 
     for cond in &cf.conditions {
-        if cond.condition.required && !evaluate_condition(raw_title, parsed, cond, ctx) {
+        if cond.condition.required
+            && !evaluate_condition(raw_title, parsed, cond, ctx, infer_untagged_original)
+        {
             return false;
         }
     }
@@ -54,16 +61,18 @@ pub fn matches_custom_format_with_context(
             if builtin_groups[idx] == Some(true) {
                 continue;
             }
-            let passed = evaluate_condition(raw_title, parsed, cond, ctx);
+            let passed = evaluate_condition(raw_title, parsed, cond, ctx, infer_untagged_original);
             builtin_groups[idx] = Some(passed);
         } else {
             let key = cond.kind.group_key();
             if let Some((_, val)) = other_groups.iter_mut().find(|(k, _)| *k == key) {
                 if !*val {
-                    *val = evaluate_condition(raw_title, parsed, cond, ctx);
+                    *val =
+                        evaluate_condition(raw_title, parsed, cond, ctx, infer_untagged_original);
                 }
             } else {
-                let passed = evaluate_condition(raw_title, parsed, cond, ctx);
+                let passed =
+                    evaluate_condition(raw_title, parsed, cond, ctx, infer_untagged_original);
                 other_groups.push((key, passed));
             }
         }
@@ -261,6 +270,7 @@ fn evaluate_condition(
     parsed: &ParsedRelease,
     cond: &CompiledCondition,
     ctx: &ScoreContext<'_>,
+    infer_untagged_original: bool,
 ) -> bool {
     match &cond.spec {
         CompiledSpec::Size(spec_opt) => {
@@ -290,23 +300,42 @@ fn evaluate_condition(
             if cond.condition.negate { !matched } else { matched }
         }
         CompiledSpec::Language(target) => {
+            let inferred_orig = ctx
+                .original_language
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| normalize_language_code_or_name(raw).unwrap_or(raw));
+            let use_inferred_orig = infer_untagged_original
+                && inferred_orig.is_some()
+                && crate::quality::simple::rules::is_untagged_parser_default_english(
+                    raw_title,
+                    parsed,
+                    ctx.languages_explicit,
+                );
+            let effective_langs: Vec<&str> = if let (true, Some(orig)) = (use_inferred_orig, inferred_orig) {
+                vec![orig]
+            } else {
+                parsed.languages.iter().map(String::as_str).collect()
+            };
             let matched = match target {
                 CompiledLanguageTarget::Any => true,
                 CompiledLanguageTarget::Original => {
-                    release_matches_profile_language(parsed, "original", ctx.original_language)
+                    if use_inferred_orig {
+                        true
+                    } else {
+                        release_matches_profile_language(parsed, "original", ctx.original_language)
+                    }
                 }
                 CompiledLanguageTarget::Known(expected) => {
-                    !parsed.languages.is_empty()
-                        && parsed
-                            .languages
+                    !effective_langs.is_empty()
+                        && effective_langs
                             .iter()
                             .any(|l| language_token_matches(l, expected))
                 }
                 CompiledLanguageTarget::Raw(pat) => {
-                    if parsed.languages.is_empty() {
+                    if effective_langs.is_empty() {
                         false
-                    } else if parsed
-                        .languages
+                    } else if effective_langs
                         .iter()
                         .any(|l| language_token_matches(l, pat))
                     {
@@ -314,7 +343,7 @@ fn evaluate_condition(
                     } else if !cond.compiled_pattern.is_valid() {
                         return false;
                     } else {
-                        let joined = parsed.languages.join(" ");
+                        let joined = effective_langs.join(" ");
                         let Some(hit) = cond.compiled_pattern.is_match_checked(&joined) else {
                             return false;
                         };
@@ -325,33 +354,44 @@ fn evaluate_condition(
             if cond.condition.negate { !matched } else { matched }
         }
         CompiledSpec::LanguageExcept(target) => {
+            let inferred_orig = ctx
+                .original_language
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| normalize_language_code_or_name(raw).unwrap_or(raw));
+            let effective_langs: Vec<&str> = if infer_untagged_original
+                && let Some(orig) = inferred_orig
+                && crate::quality::simple::rules::is_untagged_parser_default_english(
+                    raw_title,
+                    parsed,
+                    ctx.languages_explicit,
+                )
+            {
+                vec![orig]
+            } else {
+                parsed.languages.iter().map(String::as_str).collect()
+            };
             let matched = match target {
                 CompiledLanguageTarget::Any => false,
                 CompiledLanguageTarget::Original => {
-                    let expected_lang =
-                        match ctx.original_language.map(str::trim).filter(|s| !s.is_empty()) {
-                            Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
-                            None => "English",
-                        };
-                    parsed
-                        .languages
+                    let expected_lang = inferred_orig.unwrap_or("English");
+                    effective_langs
                         .iter()
                         .any(|l| !language_token_matches(l, expected_lang))
                 }
                 CompiledLanguageTarget::Known(expected_norm) => {
-                    !parsed.languages.is_empty()
-                        && parsed
-                            .languages
+                    !effective_langs.is_empty()
+                        && effective_langs
                             .iter()
                             .any(|l| !language_token_matches(l, expected_norm))
                 }
                 CompiledLanguageTarget::Raw(_) => {
-                    if parsed.languages.is_empty() {
+                    if effective_langs.is_empty() {
                         false
                     } else if !cond.compiled_pattern.is_valid() {
                         return false;
                     } else {
-                        parsed.languages.iter().any(|l| {
+                        effective_langs.iter().any(|l| {
                             cond.compiled_pattern
                                 .is_match_checked(l)
                                 .is_some_and(|hit| !hit)

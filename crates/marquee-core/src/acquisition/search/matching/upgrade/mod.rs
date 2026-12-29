@@ -203,6 +203,7 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
     seadex_best_bonus: Option<i32>,
     seadex_preferred_bonus: Option<i32>,
     is_mapped_anime: bool,
+    is_daily_series: bool,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -228,10 +229,11 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
                 .simple_config
                 .as_ref()
                 .is_some_and(|c| c.archetype.starts_with("anime")),
-        is_daily_series: profile
-            .simple_config
-            .as_ref()
-            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
+        is_daily_series: is_daily_series
+            || profile
+                .simple_config
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
         languages_explicit: false,
     };
     let mut eval = score_release_with_context(raw_title, profile, ruleset, &ctx);
@@ -251,6 +253,7 @@ fn score_media_file(
     seadex_best_bonus: Option<i32>,
     seadex_preferred_bonus: Option<i32>,
     is_mapped_anime: bool,
+    is_daily_series: bool,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -295,10 +298,11 @@ fn score_media_file(
                 .simple_config
                 .as_ref()
                 .is_some_and(|c| c.archetype.starts_with("anime")),
-        is_daily_series: profile
-            .simple_config
-            .as_ref()
-            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
+        is_daily_series: is_daily_series
+            || profile
+                .simple_config
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily")),
         languages_explicit: !extract_explicit_audio_languages(f.audio_languages.as_deref()).is_empty(),
     };
     score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx)
@@ -339,6 +343,7 @@ pub(crate) struct UpgradeTargetContext<'a> {
     pub seadex_best_bonus: Option<i32>,
     pub seadex_preferred_bonus: Option<i32>,
     pub is_mapped_anime: bool,
+    pub is_daily_series: bool,
     pub profile: &'a QualityProfile,
     pub ruleset: &'a marquee_domain::quality::CompiledRuleset,
     pub propers_repacks_policy: PropersRepacksPolicy,
@@ -391,6 +396,7 @@ pub(crate) fn evaluate_upgrade_over_target(
                     seadex_best_bonus,
                     seadex_preferred_bonus,
                     target_ctx.is_mapped_anime,
+                    target_ctx.is_daily_series,
                     profile,
                     ruleset,
                 )
@@ -448,6 +454,7 @@ pub(crate) fn evaluate_upgrade_over_target(
                         seadex_best_bonus,
                         seadex_preferred_bonus,
                         target_ctx.is_mapped_anime,
+                        target_ctx.is_daily_series,
                         profile,
                         ruleset,
                     ),

@@ -40915,6 +40915,9 @@
           "in_library": {
             "type": "boolean"
           },
+          "is_daily_series": {
+            "type": "boolean"
+          },
           "media_item_id": {
             "oneOf": [
               {

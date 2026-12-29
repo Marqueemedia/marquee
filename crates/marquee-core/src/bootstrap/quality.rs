@@ -233,14 +233,27 @@ pub(super) async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<
 /// One-time idempotent seed of curated Anime Simple Lifecycle profiles,
 /// triggered automatically when the first `anime` library is created.
 pub async fn seed_anime_profiles_if_needed(pools: &DbPools) -> Result<()> {
+    seed_anime_profiles_inner(pools, false).await
+}
+
+/// Explicit idempotent seed of recommended Anime Simple Lifecycle profiles invoked by the
+/// 1-click *"Enable Recommended Anime Profiles"* CTA (`POST /api/v1/quality/profiles/seed-anime`).
+/// Re-inserts any missing recommended Anime presets even if `KEY_ANIME_QUALITY_SEEDED` was set
+/// earlier (e.g. after a user deleted presets or upgraded from an earlier RC).
+pub async fn seed_recommended_anime_profiles(pools: &DbPools) -> Result<()> {
+    seed_anime_profiles_inner(pools, true).await
+}
+
+async fn seed_anime_profiles_inner(pools: &DbPools, force_reseed_missing: bool) -> Result<()> {
     pools
-        .write_tx(|tx| {
+        .write_tx_retry(|tx| {
             Box::pin(async move {
                 acquire_postgres_seed_lock(tx).await?;
-                if settings::Entity::find_by_id(KEY_ANIME_QUALITY_SEEDED)
-                    .one(tx)
-                    .await?
-                    .is_some()
+                if !force_reseed_missing
+                    && settings::Entity::find_by_id(KEY_ANIME_QUALITY_SEEDED)
+                        .one(tx)
+                        .await?
+                        .is_some()
                 {
                     return Ok::<(), anyhow::Error>(());
                 }
@@ -304,6 +317,19 @@ async fn insert_seeded_profile_tx(
     external_id: &str,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<()> {
+    let already_exists = quality_profiles::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(quality_profiles::Column::Name.eq(name))
+                .add(quality_profiles::Column::ExternalId.eq(external_id)),
+        )
+        .one(tx)
+        .await?
+        .is_some();
+    if already_exists {
+        return Ok(());
+    }
+
     let is_simple = mode.eq_ignore_ascii_case("simple");
     let parsed_simple_cfg: Option<SimpleProfileConfig> = if is_simple {
         simple_config_json

@@ -246,7 +246,7 @@ async function runSimulation(): Promise<void> {
       },
       custom_release_title: customTitle || null,
       custom_size_gb: customTitle ? toFiniteNumber(customSizeGb.value, 8.5, { min: 0.1 }) : null,
-      runtime_mins: d.media_type === 'anime' ? 24 : d.media_type === 'series' ? 45 : 120,
+      runtime_mins: null,
       scenario: scenario.value,
     });
     if (seq === simRequestSeq) {

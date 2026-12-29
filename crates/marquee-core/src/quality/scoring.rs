@@ -34,6 +34,9 @@ pub(crate) struct BulkScoreCandidate {
     pub seadex_match: Option<SeaDexMatch>,
     pub seadex_best_bonus: Option<i32>,
     pub seadex_preferred_bonus: Option<i32>,
+    pub is_anime_content: bool,
+    pub is_daily_series: bool,
+    pub languages_explicit: bool,
 }
 
 fn evaluate_candidates_sync(
@@ -57,7 +60,9 @@ fn evaluate_candidates_sync(
                 seadex_preferred_bonus: cand.seadex_preferred_bonus,
                 skip_unscored_cfs: true,
                 quality_tier_override: None,
-                ..Default::default()
+                is_anime_content: cand.is_anime_content,
+                is_daily_series: cand.is_daily_series,
+                languages_explicit: cand.languages_explicit,
             };
             score_release_with_context(&cand.raw_title, profile, ruleset, &ctx)
         })

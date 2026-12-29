@@ -73,6 +73,7 @@ pub use auth::{
 };
 pub use bootstrap::{
     bootstrap_defaults, connect_migrate_and_bootstrap, seed_anime_profiles_if_needed,
+    seed_recommended_anime_profiles,
 };
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingSyncJobHandler, AnimeMappingView, CatalogService,

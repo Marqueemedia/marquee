@@ -122,34 +122,7 @@ fn is_single_language_dub_only(raw_title: &str, parsed: &ParsedRelease) -> bool 
         || upper.contains("ENG DUB")
 }
 
-fn strip_subtitle_language_tags(raw_title: &str) -> String {
-    let tokens: Vec<&str> = raw_title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let up = tokens[i].to_ascii_uppercase();
-        if matches!(up.as_str(), "SUB" | "SUBS" | "SUBBED" | "MULTISUB" | "MULTISUBS" | "ENGSUB" | "ENGSUBS") {
-            // Drop preceding standalone language label like `ENG` / `ENGLISH` / `ES` / `FR`.
-            if let Some(prev) = kept.last() {
-                let prev_up = prev.to_ascii_uppercase();
-                if matches!(
-                    prev_up.as_str(),
-                    "ENG" | "ENGLISH" | "JPN" | "JAP" | "JAPANESE" | "SPA" | "SPANISH" | "FRE" | "FR" | "FRENCH" | "GER" | "DE" | "GERMAN" | "ITA" | "ITALIAN" | "POR" | "PORTUGUESE" | "RUS" | "RUSSIAN" | "KOR" | "KOREAN" | "CHI" | "CHINESE" | "MULTI" | "SOFT" | "HARD"
-                ) {
-                    kept.pop();
-                }
-            }
-            i += 1;
-            continue;
-        }
-        kept.push(tokens[i]);
-        i += 1;
-    }
-    kept.join(" ")
-}
+use super::strip_subtitle_language_tags;
 
 fn title_mentions_explicit_language(cleaned_title: &str, canonical_lang: &str) -> bool {
     let primary_low = canonical_lang.trim().to_ascii_lowercase();

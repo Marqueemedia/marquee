@@ -202,19 +202,21 @@ impl RequestService {
             });
         }
 
-        // Build per-season options for Series/Anime.
-        let seasons_out = if matches!(media_type, MediaType::Series | MediaType::Anime) {
-            self.build_season_options(
-                media_item_id,
-                tmdb_id,
-                &targets,
-                &grants,
-                &active_season_req,
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
+        // Build per-season options for Series/Anime (also resolves daily talk/news hint from local
+        // `series_details` or TMDB `show_type` + genres so external requests auto-select Daily presets).
+        let (seasons_out, is_daily_series) =
+            if matches!(media_type, MediaType::Series | MediaType::Anime) {
+                self.build_season_options(
+                    media_item_id,
+                    tmdb_id,
+                    &targets,
+                    &grants,
+                    &active_season_req,
+                )
+                .await?
+            } else {
+                (Vec::new(), false)
+            };
 
         Ok(RequestOptionsView {
             requests_enabled: settings.enabled,
@@ -223,6 +225,7 @@ impl RequestService {
             tmdb_id,
             in_library: media_item_id.is_some(),
             media_item_id,
+            is_daily_series,
             profiles: profile_options,
             seasons: seasons_out,
             quota,
@@ -236,13 +239,20 @@ impl RequestService {
         targets: &[version_targets::Model],
         grants: &[marquee_domain::EffectiveProfileGrant],
         active_season_req: &HashMap<(i64, i32), (Option<MediaRequestId>, RequestStatus)>,
-    ) -> Result<Vec<SeasonRequestOption>, CoreError> {
+    ) -> Result<(Vec<SeasonRequestOption>, bool), CoreError> {
         let conn = self.db.read().conn();
         let mut season_meta: BTreeMap<i32, SeasonMetaEntry> = BTreeMap::new();
         let mut episodes_by_season: HashMap<i32, Vec<i64>> = HashMap::new();
         let mut have_by_target: HashMap<i64, HashSet<i64>> = HashMap::new();
+        let mut is_daily_series = false;
 
         if let Some(mid) = media_item_id {
+            if let Some(sd) = marquee_db::entities::series_details::Entity::find_by_id(mid.as_i64())
+                .one(conn)
+                .await?
+            {
+                is_daily_series = sd.series_type.eq_ignore_ascii_case("daily");
+            }
             let local_seasons = seasons::Entity::find()
                 .filter(seasons::Column::MediaItemId.eq(mid.as_i64()))
                 .order_by_asc(seasons::Column::SeasonNumber)
@@ -291,6 +301,13 @@ impl RequestService {
             && let Ok(client) = self.settings.tmdb_client().await
             && let Ok(tv) = client.tv_details(tmdb_id).await
         {
+            if media_item_id.is_none() {
+                is_daily_series = tv.show_type.as_deref().is_some_and(|st| {
+                    matches!(st.trim().to_ascii_lowercase().as_str(), "talk show" | "news")
+                }) || tv.genres.iter().any(|g| {
+                    matches!(g.trim().to_ascii_lowercase().as_str(), "talk" | "news")
+                });
+            }
             for s in tv.seasons {
                 season_meta.entry(s.season_number).or_insert(SeasonMetaEntry {
                     name: s.name,
@@ -309,7 +326,7 @@ impl RequestService {
             });
         }
 
-        Ok(season_meta
+        let options = season_meta
             .into_iter()
             .map(|(sn, meta)| {
                 let ep_ids = episodes_by_season
@@ -388,6 +405,7 @@ impl RequestService {
                     profiles,
                 }
             })
-            .collect())
+            .collect();
+        Ok((options, is_daily_series))
     }
 }

@@ -11,6 +11,7 @@ mod video_audio;
 
 use crate::parser::ParsedRelease;
 use crate::quality::SeaDexMatch;
+use crate::quality::conditions::language_token_matches;
 use crate::quality::scorer::MatchedFormat;
 
 use super::SimpleProfileConfig;
@@ -122,6 +123,104 @@ pub(crate) fn post_title_metadata_region(raw_title: &str) -> &str {
     ""
 }
 
+/// Strips subtitle-only language markers (e.g. `ENG SUB`, `ENGLISH SUBS`, `MULTISUB`, `ENGSUB`)
+/// so subtitle tags are never misclassified as explicit spoken audio dubs.
+pub(crate) fn strip_subtitle_language_tags(raw_title: &str) -> String {
+    let tokens: Vec<&str> = raw_title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let up = tokens[i].to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "SUB" | "SUBS" | "SUBBED" | "MULTISUB" | "MULTISUBS" | "ENGSUB" | "ENGSUBS"
+        ) {
+            // Drop preceding standalone language label like `ENG` / `ENGLISH` / `ES` / `FR`.
+            if let Some(prev) = kept.last() {
+                let prev_up = prev.to_ascii_uppercase();
+                if matches!(
+                    prev_up.as_str(),
+                    "ENG"
+                        | "ENGLISH"
+                        | "JPN"
+                        | "JAP"
+                        | "JAPANESE"
+                        | "SPA"
+                        | "SPANISH"
+                        | "FRE"
+                        | "FR"
+                        | "FRENCH"
+                        | "GER"
+                        | "DE"
+                        | "GERMAN"
+                        | "ITA"
+                        | "ITALIAN"
+                        | "POR"
+                        | "PORTUGUESE"
+                        | "RUS"
+                        | "RUSSIAN"
+                        | "KOR"
+                        | "KOREAN"
+                        | "CHI"
+                        | "CHINESE"
+                        | "MULTI"
+                        | "SOFT"
+                        | "HARD"
+                ) {
+                    kept.pop();
+                }
+            }
+            i += 1;
+            continue;
+        }
+        kept.push(tokens[i]);
+        i += 1;
+    }
+    kept.join(" ")
+}
+
+/// Returns `true` when `parsed.languages` carries only the stateless release parser's synthetic
+/// `["English"]` fallback (i.e. `!languages_explicit`, no `Multi`/`Dual`, no non-English language
+/// tag, and no explicit `ENGLISH`/`ENG`/`DUB`/`DUBBED` audio token after stripping subtitle tags).
+pub(crate) fn is_untagged_parser_default_english(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    languages_explicit: bool,
+) -> bool {
+    if languages_explicit || parsed.dual_audio {
+        return false;
+    }
+    let has_multi_or_dual = parsed.languages.iter().any(|l| {
+        matches!(
+            l.trim().to_ascii_lowercase().as_str(),
+            "multi" | "dual" | "dual-audio" | "dual audio"
+        )
+    });
+    if has_multi_or_dual {
+        return false;
+    }
+    if parsed
+        .languages
+        .iter()
+        .any(|l| !language_token_matches(l, "English"))
+    {
+        return false;
+    }
+    let cleaned = strip_subtitle_language_tags(raw_title);
+    let has_explicit_english_audio = cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "ENGLISH" | "ENG" | "DUB" | "DUBBED"
+            )
+        });
+    !has_explicit_english_audio
+}
+
 /// Evaluate plain-English Simple Lifecycle Mode rules against a parsed release.
 pub fn evaluate_simple_rules(
     raw_title: &str,
@@ -208,6 +307,7 @@ pub fn evaluate_simple_rules_with_context(
         &mut rejections,
     );
     language_groups::evaluate_language_groups_and_sources(
+        raw_title,
         &upper,
         parsed,
         cfg,

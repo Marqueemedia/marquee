@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    active_download_claims, episodes, libraries, media_aliases, pending_delayed_grabs, seasons,
+    active_download_claims, episodes, media_aliases, pending_delayed_grabs, seasons,
     series_details, tracked_downloads, version_targets,
 };
 use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType, SeriesType, VersionTargetId};
@@ -284,7 +284,7 @@ impl CatalogService {
                         } else {
                             SeriesType::Standard
                         };
-                        if let Some(existing_sd) =
+                        let should_promote_daily_targets = if let Some(existing_sd) =
                             series_details::Entity::find_by_id(id.as_i64())
                                 .one(tx)
                                 .await?
@@ -319,38 +319,10 @@ impl CatalogService {
                                 sd_am.series_type = Set(SeriesType::Daily.as_str().to_string());
                             }
                             sd_am.update(tx).await?;
-                            // Promote newly hydrated Daily targets that still use the library's
-                            // Weekly default profile (`routing_mode = 'auto'`, no routing rule,
-                            // non-scan, no files yet) to `default_daily_quality_profile_id`.
-                            if !is_rematch && auto_daily && existing_is_standard {
-                                let targets = version_targets::Entity::find()
-                                    .filter(version_targets::Column::MediaItemId.eq(id.as_i64()))
-                                    .filter(version_targets::Column::RoutingMode.eq("auto"))
-                                    .filter(version_targets::Column::RoutedByRuleId.is_null())
-                                    .filter(version_targets::Column::SourceKind.ne("scan"))
-                                    .filter(version_targets::Column::FileCount.eq(0))
-                                    .all(tx)
-                                    .await?;
-                                for vt in targets {
-                                    if let Some(lib) = libraries::Entity::find_by_id(vt.library_id)
-                                        .one(tx)
-                                        .await?
-                                        && let Some(daily_pid) = lib.default_daily_quality_profile_id
-                                        && vt.quality_profile_id == lib.default_quality_profile_id
-                                        && vt.quality_profile_id != Some(daily_pid)
-                                        && marquee_db::entities::quality_profiles::Entity::find_by_id(
-                                            daily_pid,
-                                        )
-                                        .one(tx)
-                                        .await?
-                                        .is_some()
-                                    {
-                                        let mut vt_am: version_targets::ActiveModel = vt.into();
-                                        vt_am.quality_profile_id = Set(Some(daily_pid));
-                                        vt_am.update(tx).await?;
-                                    }
-                                }
-                            }
+                            !is_rematch
+                                && auto_daily
+                                && existing_is_standard
+                                && detected_series_type == SeriesType::Daily
                         } else {
                             series_details::ActiveModel {
                                 media_item_id: Set(id.as_i64()),
@@ -363,6 +335,105 @@ impl CatalogService {
                             }
                             .insert(tx)
                             .await?;
+                            !is_rematch && auto_daily && detected_series_type == SeriesType::Daily
+                        };
+
+                        // Promote newly hydrated Daily targets that still use the library's Weekly
+                        // default profile (`routing_mode = 'auto'`, no routing rule, non-scan, no
+                        // files yet) to `default_daily_quality_profile_id`, strictly respecting
+                        // canonical PG lock order (`libraries -> quality_profiles -> version_targets`).
+                        if should_promote_daily_targets {
+                            let peek_targets = version_targets::Entity::find()
+                                .filter(version_targets::Column::MediaItemId.eq(id.as_i64()))
+                                .filter(version_targets::Column::RoutingMode.eq("auto"))
+                                .filter(version_targets::Column::RoutedByRuleId.is_null())
+                                .filter(version_targets::Column::SourceKind.ne("scan"))
+                                .filter(version_targets::Column::FileCount.eq(0))
+                                .order_by_asc(version_targets::Column::Id)
+                                .all(tx)
+                                .await?;
+                            if !peek_targets.is_empty() {
+                                let lib_ids: Vec<i64> = peek_targets
+                                    .iter()
+                                    .map(|t| t.library_id)
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                                let locked_libs = marquee_db::entities::libraries::Entity::find()
+                                    .filter(
+                                        marquee_db::entities::libraries::Column::Id
+                                            .is_in(lib_ids),
+                                    )
+                                    .order_by_asc(marquee_db::entities::libraries::Column::Id)
+                                    .lock_shared_pg(tx)
+                                    .all(tx)
+                                    .await?;
+                                let daily_pids: Vec<i64> = locked_libs
+                                    .iter()
+                                    .filter_map(|l| l.default_daily_quality_profile_id)
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                                if !daily_pids.is_empty() {
+                                    let valid_daily_pids: HashSet<i64> =
+                                        marquee_db::entities::quality_profiles::Entity::find()
+                                            .filter(
+                                                marquee_db::entities::quality_profiles::Column::Id
+                                                    .is_in(daily_pids),
+                                            )
+                                            .order_by_asc(
+                                                marquee_db::entities::quality_profiles::Column::Id,
+                                            )
+                                            .lock_shared_pg(tx)
+                                            .all(tx)
+                                            .await?
+                                            .into_iter()
+                                            .filter(|qp| {
+                                                matches!(qp.media_type.as_str(), "series" | "any")
+                                            })
+                                            .map(|qp| qp.id)
+                                            .collect();
+                                    if !valid_daily_pids.is_empty() {
+                                        let libs_by_id: std::collections::HashMap<i64, _> =
+                                            locked_libs.into_iter().map(|l| (l.id, l)).collect();
+                                        let cand_vt_ids: Vec<i64> =
+                                            peek_targets.iter().map(|t| t.id).collect();
+                                        let locked_targets = version_targets::Entity::find()
+                                            .filter(
+                                                version_targets::Column::Id.is_in(cand_vt_ids),
+                                            )
+                                            .filter(
+                                                version_targets::Column::MediaItemId
+                                                    .eq(id.as_i64()),
+                                            )
+                                            .filter(version_targets::Column::RoutingMode.eq("auto"))
+                                            .filter(
+                                                version_targets::Column::RoutedByRuleId.is_null(),
+                                            )
+                                            .filter(version_targets::Column::SourceKind.ne("scan"))
+                                            .filter(version_targets::Column::FileCount.eq(0))
+                                            .order_by_asc(version_targets::Column::Id)
+                                            .lock_exclusive_pg(tx)
+                                            .all(tx)
+                                            .await?;
+                                        for vt in locked_targets {
+                                            if let Some(lib) = libs_by_id.get(&vt.library_id)
+                                                && let Some(daily_pid) =
+                                                    lib.default_daily_quality_profile_id
+                                                && valid_daily_pids.contains(&daily_pid)
+                                                && vt.quality_profile_id
+                                                    == lib.default_quality_profile_id
+                                                && vt.quality_profile_id != Some(daily_pid)
+                                            {
+                                                let mut vt_am: version_targets::ActiveModel =
+                                                    vt.into();
+                                                vt_am.quality_profile_id = Set(Some(daily_pid));
+                                                vt_am.update(tx).await?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 

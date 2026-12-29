@@ -21,7 +21,8 @@
       "Fixed PostgreSQL 500 errors on /api/v1/wanted/missing, /api/v1/wanted/cutoff, and artwork cache BIGINT byte-sum queries",
       "Fixed mid-scan NAS unmount pruning in the library scanner and stale/concurrent-rematch import exclusion handling across scanner, importer, and target lifecycle flows",
       "Fixed catalog merge and rematch concurrency hazards including active-download guards, sidecar request/watchlist hook reconciliation, ascending-PK delayed-grab locking, and orphaned artwork cleanup",
-      "Fixed artwork cache slot parent/eviction races, cache_epoch TOCTOU checks, Forward-Auth login loops, auth modal secret retention, destructive Move rollback data loss, and bulk organize cancellation races"
+      "Fixed artwork cache slot parent/eviction races, cache_epoch TOCTOU checks, Forward-Auth login loops, auth modal secret retention, destructive Move rollback data loss, and bulk organize cancellation races",
+      "Fixed Simple Quality Profiles 2.0 cross-pipeline parity across untagged non-English household audio, Clone to Advanced translation, Daily TV and SeaDex evaluation in RSS/push/delay/scanner/importer/requests, recommended Anime preset re-seeding, and simulator scenario runtimes"
     ]
   },
   {

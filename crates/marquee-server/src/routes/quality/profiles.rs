@@ -440,7 +440,7 @@ async fn seed_anime_profiles(
     state
         .check_interactive_rate_limit("quality.seed_anime", principal.user_id)
         .await?;
-    marquee_core::seed_anime_profiles_if_needed(&state.runtime.db)
+    marquee_core::seed_recommended_anime_profiles(&state.runtime.db)
         .await
         .map_err(ApiError::from)?;
     let rows: Vec<QualityProfileResponse> = state

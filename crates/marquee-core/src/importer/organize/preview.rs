@@ -17,7 +17,9 @@ use marquee_domain::{MediaFileId, QualityProfileId, VersionTargetId};
 use marquee_integrations::mediainfo::ProbedMediaInfo;
 
 use crate::error::CoreError;
-use crate::media_fs::{extract_file_metadata_with_context, load_media_management_config};
+use crate::media_fs::{
+    FileScoreExtra, extract_file_metadata_with_extra, load_media_management_config,
+};
 
 use super::super::naming::{build_naming_context, render_relative_path_with_part};
 use super::super::{ImportService, OrganizePreviewItem, TargetImportContext};
@@ -27,6 +29,7 @@ pub(super) fn compute_organize_preview_items(
     ctx: &TargetImportContext,
     profile: Option<&QualityProfile>,
     ruleset: &CompiledRuleset,
+    bad_groups: &[String],
 ) -> Vec<OrganizePreviewItem> {
     let ep_map: HashMap<i64, &episodes::Model> =
         ctx.item_episodes.iter().map(|e| (e.id, e)).collect();
@@ -89,7 +92,7 @@ pub(super) fn compute_organize_preview_items(
                 ctx.target.preferred_language.as_deref(),
             )
         });
-        let mut meta = extract_file_metadata_with_context(
+        let mut meta = extract_file_metadata_with_extra(
             &file.relative_path,
             Some(fallback_name),
             file.size_bytes,
@@ -100,6 +103,14 @@ pub(super) fn compute_organize_preview_items(
             probed.as_ref(),
             eff_profile.as_deref(),
             Some(ruleset),
+            FileScoreExtra {
+                community_bad_groups: bad_groups,
+                is_anime_content: ctx.is_anime_content,
+                is_daily_series: ctx
+                    .series_detail
+                    .as_ref()
+                    .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily")),
+            },
         );
 
         // Preserve stored DB columns when re-organizing a minimal filename that lacks them.
@@ -166,18 +177,20 @@ impl ImportService {
         let profile = match ctx.target.quality_profile_id {
             Some(pid) => Some(
                 self.quality
-                    .get_domain_profile(QualityProfileId::new(pid))
+                    .get_effective_domain_profile(QualityProfileId::new(pid))
                     .await?,
             ),
             None => None,
         };
         let ruleset = self.quality.compiled_ruleset().await?;
+        let bad_groups = self.quality.active_bad_groups().await;
 
         Ok(compute_organize_preview_items(
             &cfg,
             &ctx,
             profile.as_ref(),
             ruleset.as_ref(),
+            &bad_groups,
         ))
     }
 }

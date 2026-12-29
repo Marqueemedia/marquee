@@ -813,4 +813,80 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     expect(wrapper.text()).toContain('Dom Cobb');
     expect(wrapper.text()).toContain('Request Movie');
   });
+
+  it('RequestMediaModal preselects Daily & Broadcast preset when options report is_daily_series=true', async () => {
+    setRolePermissions(['Requester'], ['library.view', 'requests.create']);
+    mockGetRequestOptions.mockResolvedValue({
+      requests_enabled: true,
+      allow_requester_note: false,
+      media_type: 'series',
+      tmdb_id: 2224,
+      in_library: false,
+      media_item_id: null,
+      is_daily_series: true,
+      profiles: [
+        {
+          quality_profile_id: '10',
+          name: 'TV — Weekly 1080p',
+          is_daily_preset: false,
+          auto_approve: true,
+          already_available: false,
+          already_requested: false,
+          existing_request_status: null,
+          existing_target_id: null,
+        },
+        {
+          quality_profile_id: '11',
+          name: 'TV — Daily & Broadcast',
+          is_daily_preset: true,
+          auto_approve: true,
+          already_available: false,
+          already_requested: false,
+          existing_request_status: null,
+          existing_target_id: null,
+        },
+      ],
+      seasons: [
+        {
+          season_number: 30,
+          name: 'Season 30',
+          episode_count: 120,
+          air_date: '2025-01-06',
+          profiles: [
+            { quality_profile_id: '10', status: 'unrequested', request_id: null },
+            { quality_profile_id: '11', status: 'unrequested', request_id: null },
+          ],
+        },
+      ],
+      quota: {
+        movie: { limit: 5, window_days: 7, used: 0, remaining: 5, unlimited: false, resets_at: null },
+        tv: { limit: 5, window_days: 7, used: 0, remaining: 5, unlimited: false, resets_at: null },
+        tv_quota_mode: 'season',
+      },
+    });
+    mockCreateRequest.mockResolvedValue({ id: '99', status: 'approved' });
+
+    const wrapper = mount(RequestMediaModal, {
+      props: {
+        open: true,
+        mediaType: 'series',
+        tmdbId: 2224,
+        title: 'The Daily Show',
+        year: 1996,
+      },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    const submitBtn = wrapper.findAll('button').find((b) => b.text().includes('Request'));
+    expect(submitBtn).toBeDefined();
+    await submitBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockCreateRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        quality_profile_id: '11',
+      }),
+    );
+  });
 });

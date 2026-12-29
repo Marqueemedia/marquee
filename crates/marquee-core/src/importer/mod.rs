@@ -22,7 +22,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use marquee_db::DbPools;
 use marquee_db::entities::{
-    activity_history, collections, episodes, media_aliases, media_external_ids,
+    activity_history, anime_id_mappings, collections, episodes, media_aliases, media_external_ids,
     media_file_episodes, media_files, media_items, root_folders, series_details, version_targets,
 };
 use marquee_domain::hygiene::HygienePolicy;
@@ -185,6 +185,7 @@ pub(super) struct TargetImportContext {
     pub(super) root_folder: root_folders::Model,
     pub(super) media_item: media_items::Model,
     pub(super) series_detail: Option<series_details::Model>,
+    pub(super) is_anime_content: bool,
     pub(super) collection_name: Option<String>,
     pub(super) original_title: Option<String>,
     pub(super) external_ids: Vec<media_external_ids::Model>,
@@ -463,12 +464,19 @@ impl ImportService {
             .filter(version_targets::Column::MediaItemId.eq(media_item.id))
             .count(conn)
             .await?;
+        let is_anime_content = marquee_db::rollups::is_item_anime_content_conn(
+            conn,
+            media_item.id,
+            &media_item.media_type,
+        )
+        .await?;
 
         Ok(TargetImportContext {
             target,
             root_folder,
             media_item,
             series_detail,
+            is_anime_content,
             collection_name,
             original_title,
             external_ids,
@@ -584,6 +592,61 @@ impl ImportService {
             ext_map.entry(ext.media_item_id).or_default().push(ext);
         }
 
+        let mut candidate_tmdb_ids: Vec<i32> = Vec::new();
+        let mut candidate_tvdb_ids: Vec<i32> = Vec::new();
+        for item in media_map.values() {
+            if item.media_type.eq_ignore_ascii_case("anime") {
+                continue;
+            }
+            if series_map
+                .get(&item.id)
+                .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("anime"))
+            {
+                continue;
+            }
+            if let Some(exts) = ext_map.get(&item.id) {
+                if exts
+                    .iter()
+                    .any(|r| r.provider.eq_ignore_ascii_case("anilist"))
+                {
+                    continue;
+                }
+                for r in exts {
+                    if (r.provider.eq_ignore_ascii_case("tmdb_movie")
+                        || r.provider.eq_ignore_ascii_case("tmdb_tv"))
+                        && let Ok(id) = r.external_id.trim().parse::<i32>()
+                        && id > 0
+                    {
+                        candidate_tmdb_ids.push(id);
+                    } else if r.provider.eq_ignore_ascii_case("tvdb")
+                        && let Ok(id) = r.external_id.trim().parse::<i32>()
+                        && id > 0
+                    {
+                        candidate_tvdb_ids.push(id);
+                    }
+                }
+            }
+        }
+        candidate_tmdb_ids.sort_unstable();
+        candidate_tmdb_ids.dedup();
+        candidate_tvdb_ids.sort_unstable();
+        candidate_tvdb_ids.dedup();
+        let anime_mappings = if candidate_tmdb_ids.is_empty() && candidate_tvdb_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut cond = sea_orm::Condition::any();
+            if !candidate_tmdb_ids.is_empty() {
+                cond = cond.add(anime_id_mappings::Column::TmdbId.is_in(candidate_tmdb_ids));
+            }
+            if !candidate_tvdb_ids.is_empty() {
+                cond = cond.add(anime_id_mappings::Column::TvdbId.is_in(candidate_tvdb_ids));
+            }
+            anime_id_mappings::Entity::find()
+                .filter(cond)
+                .all(conn)
+                .await?
+        };
+
         let mut eps_map: HashMap<i64, Vec<episodes::Model>> = HashMap::new();
         if !non_movie_ids.is_empty() {
             for ep in episodes::Entity::find()
@@ -662,6 +725,38 @@ impl ImportService {
                 alias_map.get(&media_id).map_or(&[], Vec::as_slice),
             );
             let external_ids = ext_map.get(&media_id).cloned().unwrap_or_default();
+            let is_anime_content = media_item.media_type.eq_ignore_ascii_case("anime")
+                || series_detail
+                    .as_ref()
+                    .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("anime"))
+                || external_ids
+                    .iter()
+                    .any(|r| r.provider.eq_ignore_ascii_case("anilist"))
+                || {
+                    let is_movie = media_item.media_type == "movie";
+                    let pref_tmdb = if is_movie { "tmdb_movie" } else { "tmdb_tv" };
+                    let fb_tmdb = if is_movie { "tmdb_tv" } else { "tmdb_movie" };
+                    let tmdb_id = external_ids
+                        .iter()
+                        .find(|r| r.provider.eq_ignore_ascii_case(pref_tmdb))
+                        .or_else(|| {
+                            external_ids
+                                .iter()
+                                .find(|r| r.provider.eq_ignore_ascii_case(fb_tmdb))
+                        })
+                        .and_then(|r| r.external_id.trim().parse::<i32>().ok())
+                        .filter(|&id| id > 0);
+                    let tvdb_id = external_ids
+                        .iter()
+                        .find(|r| r.provider.eq_ignore_ascii_case("tvdb"))
+                        .and_then(|r| r.external_id.trim().parse::<i32>().ok())
+                        .filter(|&id| id > 0);
+                    anime_mappings.iter().any(|m| {
+                        (m.media_type == "movie") == is_movie
+                            && ((tmdb_id.is_some() && m.tmdb_id == tmdb_id)
+                                || (tvdb_id.is_some() && m.tvdb_id == tvdb_id))
+                    })
+                };
             let item_episodes = eps_map.get(&media_id).cloned().unwrap_or_default();
             let sibling_target_count = sibling_counts.get(&media_id).copied().unwrap_or(1);
 
@@ -670,6 +765,7 @@ impl ImportService {
                 root_folder,
                 media_item,
                 series_detail,
+                is_anime_content,
                 collection_name,
                 original_title,
                 external_ids,

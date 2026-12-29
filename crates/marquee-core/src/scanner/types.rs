@@ -94,6 +94,7 @@ pub(super) struct ScanSessionCache {
     pub(super) cfg: MediaManagementConfig,
     pub(super) ffprobe_ok: bool,
     pub(super) ruleset: Arc<CompiledRuleset>,
+    pub(super) bad_groups: Vec<String>,
     pub(super) profiles_by_id: HashMap<i64, QualityProfile>,
     pub(super) root_is_empty: HashMap<i64, bool>,
 }

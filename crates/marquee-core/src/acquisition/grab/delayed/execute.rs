@@ -409,7 +409,7 @@ impl AcquisitionService {
             .map(|(_, v)| v)
             .unwrap_or_default();
         let (is_mapped_anime, seadex_entry) =
-            if matches!(item.media_type.as_str(), "anime" | "movie") {
+            if matches!(item.media_type.as_str(), "anime" | "movie" | "series") {
                 self.resolve_anime_and_seadex_for_item(&item, None, auto_cfg.seadex_enabled)
                     .await
             } else {
@@ -442,10 +442,19 @@ impl AcquisitionService {
                 .simple_config
                 .as_ref()
                 .is_some_and(|c| c.archetype.starts_with("anime"));
-        let is_daily_series = eff_profile
-            .simple_config
-            .as_ref()
-            .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"));
+        let item_is_daily = if item.media_type != "movie" {
+            marquee_db::entities::series_details::Entity::find_by_id(item.id)
+                .one(self.db.read().conn())
+                .await?
+                .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily"))
+        } else {
+            false
+        };
+        let is_daily_series = item_is_daily
+            || eff_profile
+                .simple_config
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"));
         let cand_ctx = marquee_domain::quality::ScoreContext {
             size_bytes: cand_size,
             runtime_mins: item.runtime_mins,
@@ -526,7 +535,8 @@ impl AcquisitionService {
                 seadex_entry: seadex_entry.as_ref(),
                 seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
                 seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
-                is_mapped_anime,
+                is_mapped_anime: is_anime_content,
+                is_daily_series,
                 profile: eff_profile.as_ref(),
                 ruleset: &ruleset,
                 propers_repacks_policy: auto_cfg.propers_repacks_policy,

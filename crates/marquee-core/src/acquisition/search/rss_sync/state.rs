@@ -11,8 +11,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
     download_clients, episodes, indexer_tags, indexers, media_file_episodes, media_files,
-    media_items, movie_details, tracked_downloads, version_target_episodes, version_target_tags,
-    version_targets,
+    media_items, movie_details, series_details, tracked_downloads, version_target_episodes,
+    version_target_tags, version_targets,
 };
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{DownloadProtocol, FreeleechMode, PropersRepacksPolicy, TagId};
@@ -63,6 +63,7 @@ pub(super) struct RssLazyCache {
     pub(super) ep_mon_by_target: HashMap<i64, HashMap<i64, bool>>,
     pub(super) seadex_by_item:
         HashMap<i64, (bool, Option<marquee_integrations::quality_sync::SeaDexEntry>)>,
+    pub(super) is_daily_by_item: HashMap<i64, bool>,
 }
 
 impl AcquisitionService {
@@ -331,6 +332,11 @@ impl AcquisitionService {
                 .collect();
             lazy.ep_runtime_by_item.insert(item.id, runtimes);
             lazy.episodes_by_item.insert(item.id, eps);
+            let is_daily = series_details::Entity::find_by_id(item.id)
+                .one(conn)
+                .await?
+                .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily"));
+            lazy.is_daily_by_item.insert(item.id, is_daily);
         }
         if let std::collections::hash_map::Entry::Vacant(e) =
             lazy.existing_by_target.entry(target_id)

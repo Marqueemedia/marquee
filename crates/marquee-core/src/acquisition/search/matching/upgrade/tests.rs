@@ -155,6 +155,7 @@ fn multi_episode_on_disk_file_size_is_normalized_before_tier_bounds() {
             seadex_best_bonus: None,
             seadex_preferred_bonus: None,
             is_mapped_anime: false,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -228,6 +229,7 @@ fn indexer_flag_points_do_not_cause_infinite_upgrade_loop_against_on_disk_file()
         None,
         None,
         false,
+        false,
         &profile,
         &ruleset,
     );
@@ -254,6 +256,7 @@ fn indexer_flag_points_do_not_cause_infinite_upgrade_loop_against_on_disk_file()
             seadex_best_bonus: None,
             seadex_preferred_bonus: None,
             is_mapped_anime: false,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -311,6 +314,7 @@ fn bad_group_existing_file_is_upgraded_symmetrically_in_simple_mode() {
             seadex_best_bonus: None,
             seadex_preferred_bonus: None,
             is_mapped_anime: false,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -388,6 +392,7 @@ fn seadex_best_on_disk_does_not_loop_and_year_cf_and_proper_downgrade_are_symmet
             seadex_best_bonus: Some(1000),
             seadex_preferred_bonus: Some(500),
             is_mapped_anime: true,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -426,6 +431,7 @@ fn seadex_best_on_disk_does_not_loop_and_year_cf_and_proper_downgrade_are_symmet
             seadex_best_bonus: None,
             seadex_preferred_bonus: None,
             is_mapped_anime: false,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -552,6 +558,7 @@ fn score_media_file_updates_quality_allowed_when_persisted_tier_overrides_clean_
             seadex_best_bonus: None,
             seadex_preferred_bonus: None,
             is_mapped_anime: false,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -621,6 +628,7 @@ fn score_media_file_remux_override_applies_remux_size_bounds_without_downgrading
             seadex_best_bonus: None,
             seadex_preferred_bonus: None,
             is_mapped_anime: false,
+            is_daily_series: false,
             profile: &profile,
             ruleset: &ruleset,
             propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
@@ -666,4 +674,83 @@ fn looks_like_tv_release_detects_anime_absolute_episode_and_partial_xem_keeps_un
     let ids: Vec<i64> = matched.into_iter().map(|e| e.as_i64()).collect();
     assert!(is_pack);
     assert_eq!(ids, vec![1, 2, 3]);
+}
+
+#[test]
+fn daily_series_on_weekly_profile_exempts_compact_hdtv_group_symmetrically() {
+    let mut qualities = default_all_tiers(false);
+    for q in &mut qualities {
+        if matches!(q.name.as_str(), "HDTV-720p" | "WEBDL-720p" | "WEBDL-1080p") {
+            q.allowed = true;
+        }
+    }
+    let weekly_profile = QualityProfile {
+        id: QualityProfileId::new(77),
+        name: "TV — Weekly 1080p".to_string(),
+        media_type: "series".to_string(),
+        language: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "HDTV-720p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities,
+        format_scores: BTreeMap::new(),
+        source: "simple".to_string(),
+        external_id: None,
+        simple_config: SimpleProfileConfig::for_starter_preset("tv_hd"),
+    };
+    let ruleset = CompiledRuleset::default();
+    let bad_groups = vec!["MeGusta".to_string()];
+
+    // Candidate scored with `is_daily_series: true` (from `series_details.series_type == "daily"`).
+    let cand = score_release_with_context(
+        "The.Daily.Show.2026.03.11.720p.HDTV.x265-MeGusta",
+        &weekly_profile,
+        &ruleset,
+        &ScoreContext {
+            size_bytes: Some(450 * 1024 * 1024),
+            runtime_mins: Some(30),
+            community_bad_groups: &bad_groups,
+            is_daily_series: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        cand.accepted,
+        "Daily series on Weekly Simple profile must exempt compact HDTV encoder MeGusta"
+    );
+
+    let on_disk = make_media_file(
+        1,
+        "The.Daily.Show.2026.03.11.720p.HDTV.x265-MeGusta.mkv",
+        450 * 1024 * 1024,
+    );
+    let ep_map = HashMap::from([(1i64, vec![501i64])]);
+    let (ok, is_upg, _) = evaluate_upgrade_over_target(
+        &cand,
+        &UpgradeTargetContext {
+            matched_ep_ids: &[EpisodeId::new(501)],
+            existing_files: &[on_disk],
+            file_ep_map: &ep_map,
+            target_ep_mon: &HashMap::new(),
+            runtime_mins: Some(30),
+            ep_runtime_by_id: &HashMap::new(),
+            original_language: Some("en"),
+            release_year: Some(2026),
+            community_bad_groups: &bad_groups,
+            seadex_entry: None,
+            seadex_best_bonus: None,
+            seadex_preferred_bonus: None,
+            is_mapped_anime: false,
+            is_daily_series: true,
+            profile: &weekly_profile,
+            ruleset: &ruleset,
+            propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
+        },
+    );
+    assert!(
+        !ok && !is_upg,
+        "Existing MeGusta HDTV file on a Daily series must not trigger a false upgrade loop"
+    );
 }

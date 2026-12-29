@@ -33,8 +33,8 @@ use super::transfer::{
 use super::{ImportFileRequest, ImportFileResult, ImportService, TargetImportContext};
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, TransferOutcome, extract_file_metadata_with_context, hash_dedup_key,
-    load_hygiene_policy, load_media_management_config,
+    FileScoreExtra, TransferMode, TransferOutcome, extract_file_metadata_with_extra,
+    hash_dedup_key, load_hygiene_policy, load_media_management_config,
 };
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
@@ -110,12 +110,13 @@ impl ImportService {
         let mut profile = match ctx.target.quality_profile_id {
             Some(pid) => Some(
                 self.quality
-                    .get_domain_profile(QualityProfileId::new(pid))
+                    .get_effective_domain_profile(QualityProfileId::new(pid))
                     .await?,
             ),
             None => None,
         };
         let ruleset = self.quality.compiled_ruleset().await?;
+        let bad_groups = self.quality.active_bad_groups().await;
 
         let probed = if cfg.use_ffprobe {
             let raw_probe = self.prober.probe_file_detailed(&req.source_path).await;
@@ -161,7 +162,7 @@ impl ImportService {
                 ctx.target.preferred_language.as_deref(),
             )
         });
-        let mut meta = extract_file_metadata_with_context(
+        let mut meta = extract_file_metadata_with_extra(
             &src_file_name,
             Some(orig_name),
             size_bytes,
@@ -172,6 +173,14 @@ impl ImportService {
             probed.as_ref(),
             eff_profile.as_deref(),
             Some(ruleset.as_ref()),
+            FileScoreExtra {
+                community_bad_groups: &bad_groups,
+                is_anime_content: ctx.is_anime_content,
+                is_daily_series: ctx
+                    .series_detail
+                    .as_ref()
+                    .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily")),
+            },
         );
 
         let mut old_root_path = PathBuf::from(&ctx.root_folder.path);
@@ -202,7 +211,7 @@ impl ImportService {
             profile = match ctx.target.quality_profile_id {
                 Some(pid) => Some(
                     self.quality
-                        .get_domain_profile(QualityProfileId::new(pid))
+                        .get_effective_domain_profile(QualityProfileId::new(pid))
                         .await?,
                 ),
                 None => None,
@@ -215,7 +224,7 @@ impl ImportService {
                     ctx.target.preferred_language.as_deref(),
                 )
             });
-            meta = extract_file_metadata_with_context(
+            meta = extract_file_metadata_with_extra(
                 &src_file_name,
                 Some(orig_name),
                 size_bytes,
@@ -226,6 +235,14 @@ impl ImportService {
                 probed.as_ref(),
                 re_eff_profile.as_deref(),
                 Some(ruleset.as_ref()),
+                FileScoreExtra {
+                    community_bad_groups: &bad_groups,
+                    is_anime_content: ctx.is_anime_content,
+                    is_daily_series: ctx
+                        .series_detail
+                        .as_ref()
+                        .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily")),
+                },
             );
             old_root_path = PathBuf::from(&ctx.root_folder.path);
             old_folder_path = ctx.target.folder_path.clone();
@@ -617,6 +634,7 @@ mod tests {
                 updated_at: now,
             },
             series_detail: None,
+            is_anime_content: false,
             collection_name: None,
             original_title: None,
             external_ids: vec![],

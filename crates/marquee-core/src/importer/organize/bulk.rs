@@ -273,7 +273,7 @@ impl ImportService {
             {
                 let profile = match self
                     .quality
-                    .get_domain_profile(QualityProfileId::new(pid))
+                    .get_effective_domain_profile(QualityProfileId::new(pid))
                     .await
                 {
                     Ok(p) => Some(p),
@@ -324,6 +324,7 @@ impl ImportService {
         }
 
         let ruleset = self.quality.compiled_ruleset().await?;
+        let bad_groups = self.quality.active_bad_groups().await;
         let mut profile_cache: HashMap<i64, Option<QualityProfile>> = HashMap::new();
 
         let mut total_targets_scanned = 0usize;
@@ -343,8 +344,13 @@ impl ImportService {
                     .target
                     .quality_profile_id
                     .and_then(|pid| profile_cache.get(&pid).and_then(|p| p.as_ref()));
-                let all_items =
-                    compute_organize_preview_items(&cfg, &ctx, profile, ruleset.as_ref());
+                let all_items = compute_organize_preview_items(
+                    &cfg,
+                    &ctx,
+                    profile,
+                    ruleset.as_ref(),
+                    &bad_groups,
+                );
                 let total_files = all_items.len();
                 let changed_items: Vec<OrganizePreviewItem> =
                     all_items.into_iter().filter(|p| p.changed).collect();
@@ -438,6 +444,7 @@ impl ImportService {
         }
 
         let ruleset = self.quality.compiled_ruleset().await?;
+        let bad_groups = self.quality.active_bad_groups().await;
         let mut profile_cache: HashMap<i64, Option<QualityProfile>> = HashMap::new();
 
         let mut processed_targets = 0usize;
@@ -473,6 +480,7 @@ impl ImportService {
                     &batch_ctx,
                     profile,
                     ruleset.as_ref(),
+                    &bad_groups,
                 );
 
                 if initial_preview.iter().any(|p| p.changed) {
@@ -485,7 +493,7 @@ impl ImportService {
                                 Some(cached) => cached.clone(),
                                 None => match self
                                     .quality
-                                    .get_domain_profile(QualityProfileId::new(pid))
+                                    .get_effective_domain_profile(QualityProfileId::new(pid))
                                     .await
                                 {
                                     Ok(p) => Some(p),
@@ -500,6 +508,7 @@ impl ImportService {
                             &fresh_ctx,
                             fresh_profile.as_ref(),
                             ruleset.as_ref(),
+                            &bad_groups,
                         );
                         if !fresh_preview.iter().any(|p| p.changed) {
                             return Ok((fresh_ctx, None));

@@ -151,9 +151,13 @@ pub fn simulate_profile_with_scenario(
         || effective.media_type.eq_ignore_ascii_case("series");
 
     let effective_runtime = if runtime_mins <= 0 {
-        if effective.media_type.eq_ignore_ascii_case("anime") {
+        if is_anime_movie_scenario {
+            120
+        } else if is_daily_scenario || scenario_norm.as_deref() == Some("foreign") {
+            45
+        } else if effective.media_type.eq_ignore_ascii_case("anime") {
             24
-        } else if is_series || is_daily_scenario {
+        } else if is_series {
             45
         } else {
             120
@@ -422,6 +426,83 @@ mod tests {
                 .iter()
                 .any(|r| r.raw_title.contains("[RAW]") && !r.accepted),
             "mapped anime movie must block [RAW] releases"
+        );
+
+        // Regression (B7): an `anime` media_type profile simulated with `runtime_mins = 0` (`null`
+        // from UI) must use 120m for `anime_movie` and 45m for `foreign` rather than 24m.
+        let anime_prof = QualityProfile {
+            id: QualityProfileId::new(906),
+            name: "Anime — Archival".to_string(),
+            media_type: "anime".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: {
+                let mut t = default_all_tiers(false);
+                for tier in &mut t {
+                    if matches!(
+                        tier.name.as_str(),
+                        "WEBDL-1080p" | "WEBRip-1080p" | "Bluray-1080p"
+                    ) {
+                        tier.allowed = true;
+                    }
+                }
+                t
+            },
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: SimpleProfileConfig::for_anime_preset("archival_bd"),
+        };
+        let anime_on_movie_scenario = simulate_profile_with_scenario(
+            &anime_prof,
+            &[],
+            &rs,
+            &preset_size_limits("trash"),
+            None,
+            None,
+            0,
+            &[],
+            Some("anime_movie"),
+            Some(3000),
+            Some(1500),
+        );
+        let suzume_bd = anime_on_movie_scenario
+            .releases
+            .iter()
+            .find(|r| r.raw_title.contains("Suzume") && r.quality == "Bluray-1080p")
+            .expect("anime_movie scenario must include Suzume 1080p Blu-ray");
+        assert!(
+            suzume_bd.accepted,
+            "14.2 GB anime movie Blu-ray must be evaluated at 120m, not 24m: {:?}",
+            suzume_bd.rejection_reasons
+        );
+
+        let anime_on_foreign_scenario = simulate_profile_with_scenario(
+            &anime_prof,
+            &[],
+            &rs,
+            &preset_size_limits("trash"),
+            None,
+            None,
+            0,
+            &[],
+            Some("foreign"),
+            Some(3000),
+            Some(1500),
+        );
+        let squid_ko = anime_on_foreign_scenario
+            .releases
+            .iter()
+            .find(|r| r.raw_title.contains("Squid.Game") && r.raw_title.contains("KOREAN"))
+            .expect("foreign scenario must include Korean Squid Game WEB-DL");
+        assert!(
+            squid_ko.accepted,
+            "2.9 GB foreign 45m episode must not fail 24m anime size cap: {:?}",
+            squid_ko.rejection_reasons
         );
     }
 }

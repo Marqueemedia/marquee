@@ -36,6 +36,16 @@ pub struct ExtractedFileMetadata {
     pub media_info_json: Option<String>,
 }
 
+/// Optional Simple Profile / Custom Format scoring inputs for file metadata extraction so
+/// `importer/` and `scanner/` persist `custom_format_score` and `{Custom Formats}` rename tags
+/// identically to `marquee-db::rollups` and live `acquisition::search`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileScoreExtra<'a> {
+    pub community_bad_groups: &'a [String],
+    pub is_anime_content: bool,
+    pub is_daily_series: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn extract_file_metadata(
     relative_or_name: &str,
@@ -73,6 +83,35 @@ pub fn extract_file_metadata_with_context(
     probed: Option<&ProbedMediaInfo>,
     profile: Option<&QualityProfile>,
     ruleset: Option<&CompiledRuleset>,
+) -> ExtractedFileMetadata {
+    extract_file_metadata_with_extra(
+        relative_or_name,
+        original_filename,
+        size_bytes,
+        runtime_mins,
+        original_language,
+        indexer_flags,
+        release_year,
+        probed,
+        profile,
+        ruleset,
+        FileScoreExtra::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_file_metadata_with_extra(
+    relative_or_name: &str,
+    original_filename: Option<&str>,
+    size_bytes: i64,
+    runtime_mins: Option<i32>,
+    original_language: Option<&str>,
+    indexer_flags: &[String],
+    release_year: Option<i32>,
+    probed: Option<&ProbedMediaInfo>,
+    profile: Option<&QualityProfile>,
+    ruleset: Option<&CompiledRuleset>,
+    extra: FileScoreExtra<'_>,
 ) -> ExtractedFileMetadata {
     let parse_input = original_filename
         .map(str::trim)
@@ -155,12 +194,28 @@ pub fn extract_file_metadata_with_context(
 
     let (custom_format_score, rename_custom_formats) = match (profile, ruleset) {
         (Some(prof), Some(rs)) => {
+            let is_anime_content = extra.is_anime_content
+                || prof.media_type.eq_ignore_ascii_case("anime")
+                || prof.simple_config.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.archetype.trim().to_ascii_lowercase().as_str(),
+                        "anime_series" | "anime_movie"
+                    )
+                });
+            let is_daily_series = extra.is_daily_series
+                || prof
+                    .simple_config
+                    .as_ref()
+                    .is_some_and(|c| c.enabled && c.archetype.eq_ignore_ascii_case("tv_daily"));
             let ctx = ScoreContext {
                 size_bytes: u64::try_from(size_bytes).ok().filter(|&s| s > 0),
                 runtime_mins,
                 original_language,
                 indexer_flags,
                 release_year,
+                community_bad_groups: extra.community_bad_groups,
+                is_anime_content,
+                is_daily_series,
                 languages_explicit: !audio_languages.is_empty(),
                 ..Default::default()
             };

@@ -158,7 +158,7 @@ const canSubmit = computed(() => {
 
 function pickDefaultProfile(opts: RequestOptionsResponse): string {
   const open = opts.profiles.filter((p) => !p.already_available && !p.already_requested);
-  if (props.seriesType?.toLowerCase() === 'daily') {
+  if (props.seriesType?.toLowerCase() === 'daily' || opts.is_daily_series) {
     const dailyOpen = open.find((p) => p.is_daily_preset);
     if (dailyOpen) return String(dailyOpen.quality_profile_id);
   }

@@ -42,6 +42,7 @@ fn is_multi_or_dual_token(raw: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_language_groups_and_sources(
+    raw_title: &str,
     upper: &str,
     parsed: &ParsedRelease,
     cfg: &SimpleProfileConfig,
@@ -71,9 +72,6 @@ pub(super) fn evaluate_language_groups_and_sources(
         .map(String::as_str)
         .filter(|l| !is_multi_or_dual_token(l))
         .collect();
-    let has_explicit_non_default_tag = explicit_lang_tokens.iter().any(|l| {
-        !language_token_matches(l, "English")
-    });
     let has_primary_token = explicit_lang_tokens
         .iter()
         .any(|l| language_token_matches(l, primary));
@@ -81,30 +79,32 @@ pub(super) fn evaluate_language_groups_and_sources(
         .iter()
         .any(|l| language_token_matches(l, orig));
 
-    // The release parser defaults untagged Western filenames to `["English"]`. On a foreign-language
-    // title with no explicit foreign-dub tag, avoid misclassifying untagged WEB-DL/BluRay as an
-    // English-only dub — treat it as carrying the title's original language `orig`.
-    let has_explicit_english_in_title = upper
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "ENGLISH" | "ENG" | "DUB" | "DUBBED"));
-    let untagged_foreign = is_foreign_title
-        && !languages_explicit
-        && !has_dual_or_multi
-        && !has_explicit_non_default_tag
-        && !has_explicit_english_in_title;
+    // The stateless release parser defaults untagged filenames (and `[ENG SUB]` subtitle-only
+    // filenames) to `["English"]`. Whenever no explicit audio language token was present, infer
+    // the release's spoken audio language as the title's `orig` language rather than synthetic
+    // `"English"` — both for foreign titles (`orig != primary`) and non-English households'
+    // native titles (`orig == primary != "English"`).
+    let is_untagged_default =
+        super::is_untagged_parser_default_english(raw_title, parsed, languages_explicit);
 
-    let has_primary = has_dual_or_multi || (has_primary_token && !untagged_foreign);
-    let has_original = has_dual_or_multi || has_original_token || untagged_foreign;
-    let has_unrelated_third_lang = !has_dual_or_multi
-        && explicit_lang_tokens.iter().any(|l| {
-            !language_token_matches(l, primary) && !language_token_matches(l, orig)
-        })
-        && !(untagged_foreign && primary.eq_ignore_ascii_case("English"));
+    let (has_primary, has_original, has_unrelated_third_lang) = if is_untagged_default {
+        (!is_foreign_title, true, false)
+    } else {
+        let hp = has_dual_or_multi || has_primary_token;
+        let ho = has_dual_or_multi || has_original_token;
+        let third = !has_dual_or_multi
+            && explicit_lang_tokens
+                .iter()
+                .any(|l| !language_token_matches(l, primary) && !language_token_matches(l, orig));
+        (hp, ho, third)
+    };
 
     match cfg.foreign_audio_policy.trim().to_ascii_lowercase().as_str() {
         "require_primary" => {
             if !has_primary {
-                let found = if parsed.languages.is_empty() {
+                let found = if is_untagged_default {
+                    orig.to_string()
+                } else if parsed.languages.is_empty() {
                     "unknown".to_string()
                 } else {
                     parsed.languages.join(", ")

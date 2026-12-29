@@ -24,7 +24,7 @@ import {
 import { toneColorVar } from '@/components/primitives/types';
 import type { PendingDelayedGrabResponse, QueueEntryResponse } from '@/api/acquisition';
 import type { LibraryResponse } from '@/api/libraries';
-import type { MediaType } from '@/api/media';
+import type { MediaType, SeriesType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import type { TagResponse } from '@/api/tags';
@@ -47,6 +47,7 @@ const props = withDefaults(
   defineProps<{
     mediaItemId: string;
     mediaType: MediaType;
+    seriesType?: SeriesType | null;
     mediaTitle: string;
     targets: VersionTargetDetailResponse[];
     activeTargetId: string | null;
@@ -62,6 +63,7 @@ const props = withDefaults(
     delayedGrabs?: PendingDelayedGrabResponse[];
   }>(),
   {
+    seriesType: null,
     canDelete: false,
     canGrab: false,
     readOnlyMode: false,
@@ -690,6 +692,7 @@ async function toggleActiveMonitor(): Promise<void> {
       :editing-target="editingTarget"
       :media-item-id="mediaItemId"
       :media-type="mediaType"
+      :series-type="seriesType"
       :media-title="mediaTitle"
       :targets="targets"
       :libraries="libraries"

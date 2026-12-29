@@ -648,37 +648,134 @@ fn build_simple_translation_specs(
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     match cfg.foreign_audio_policy.trim().to_ascii_lowercase().as_str() {
-        "prefer_dub" => specs.push(TranslatedCfSpec {
-            external_id: format!("marquee-simple:lang-prefer-{lang_slug}"),
-            name: format!("Simple: Prefer {}", cfg.primary_language),
-            description: "Translated from Simple Mode household language preference".to_string(),
-            conditions: vec![cond(
-                &cfg.primary_language,
-                "language",
-                &cfg.primary_language,
-                false,
-            )],
-            score: 100,
-        }),
+        "prefer_dub" => {
+            specs.push(TranslatedCfSpec {
+                external_id: format!("marquee-simple:lang-prefer-{lang_slug}"),
+                name: format!("Simple: Prefer {}", cfg.primary_language),
+                description: "Translated from Simple Mode household language preference".to_string(),
+                conditions: vec![cond(
+                    &cfg.primary_language,
+                    "language",
+                    &cfg.primary_language,
+                    false,
+                )],
+                score: 175,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:original-lang".to_string(),
+                name: "Simple: Original Language".to_string(),
+                description: "Translated from Simple Mode Original Language fallback".to_string(),
+                conditions: vec![cond("Original Language", "language", "Original", false)],
+                score: 75,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:lang-multi-dual".to_string(),
+                name: "Simple: Multi / Dual Audio".to_string(),
+                description: "Prefers Multi and Dual-Audio releases carrying household language".to_string(),
+                conditions: vec![cond(
+                    "Multi or Dual Audio",
+                    "release_title",
+                    r"\b(?:Dual[\s._-]?Audio|MULTi|DUAL)\b",
+                    false,
+                )],
+                score: 250,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: format!("marquee-simple:lang-block-3rd-{lang_slug}"),
+                name: format!("Simple: Block 3rd-Language Dubs (Not {} or Original)", cfg.primary_language),
+                description: "Blocks unrelated third-language dubs matching neither household nor original language".to_string(),
+                conditions: vec![
+                    cond(
+                        "Has Non-Primary Language",
+                        "language_except",
+                        &cfg.primary_language,
+                        false,
+                    ),
+                    cond("Not Original Language", "language", "Original", true),
+                    cond(
+                        "Not Primary Language",
+                        "language",
+                        &cfg.primary_language,
+                        true,
+                    ),
+                    cond(
+                        "Not Multi or Dual Audio",
+                        "release_title",
+                        r"\b(?:Dual[\s._-]?Audio|MULTi|DUAL)\b",
+                        true,
+                    ),
+                ],
+                score: -10_000,
+            });
+        }
         "require_primary" => specs.push(TranslatedCfSpec {
             external_id: format!("marquee-simple:lang-require-{lang_slug}"),
             name: format!("Simple: Require {}", cfg.primary_language),
             description: "Translated from Simple Mode required household language rule".to_string(),
-            conditions: vec![cond(
-                "Missing Primary Language",
-                "language",
-                &cfg.primary_language,
-                true,
-            )],
+            conditions: vec![
+                cond(
+                    "Missing Primary Language",
+                    "language",
+                    &cfg.primary_language,
+                    true,
+                ),
+                cond(
+                    "Not Multi or Dual Audio",
+                    "release_title",
+                    r"\b(?:Dual[\s._-]?Audio|MULTi|DUAL)\b",
+                    true,
+                ),
+            ],
             score: -10_000,
         }),
-        "original_with_subs" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:original-lang".to_string(),
-            name: "Simple: Original Language".to_string(),
-            description: "Translated from Simple Mode Original Language preference".to_string(),
-            conditions: vec![cond("Original Language", "language", "Original", false)],
-            score: 150,
-        }),
+        "original_with_subs" => {
+            specs.push(TranslatedCfSpec {
+                external_id: "marquee-simple:original-lang".to_string(),
+                name: "Simple: Original Language".to_string(),
+                description: "Translated from Simple Mode Original Language preference".to_string(),
+                conditions: vec![cond("Original Language", "language", "Original", false)],
+                score: 150,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: format!("marquee-simple:lang-prefer-{lang_slug}"),
+                name: format!("Simple: {} Audio", cfg.primary_language),
+                description: "Secondary preference for household language audio".to_string(),
+                conditions: vec![cond(
+                    &cfg.primary_language,
+                    "language",
+                    &cfg.primary_language,
+                    false,
+                )],
+                score: 50,
+            });
+            specs.push(TranslatedCfSpec {
+                external_id: format!("marquee-simple:lang-block-3rd-{lang_slug}"),
+                name: format!("Simple: Block 3rd-Language Dubs (Not {} or Original)", cfg.primary_language),
+                description: "Blocks unrelated third-language dubs matching neither household nor original language".to_string(),
+                conditions: vec![
+                    cond(
+                        "Has Non-Primary Language",
+                        "language_except",
+                        &cfg.primary_language,
+                        false,
+                    ),
+                    cond("Not Original Language", "language", "Original", true),
+                    cond(
+                        "Not Primary Language",
+                        "language",
+                        &cfg.primary_language,
+                        true,
+                    ),
+                    cond(
+                        "Not Multi or Dual Audio",
+                        "release_title",
+                        r"\b(?:Dual[\s._-]?Audio|MULTi|DUAL)\b",
+                        true,
+                    ),
+                ],
+                score: -10_000,
+            });
+        }
         _ => {}
     }
 
@@ -793,12 +890,20 @@ fn build_simple_translation_specs(
                     external_id: require_ext,
                     name: format!("Simple: Require {}", cfg.primary_language),
                     description: "Requires household primary language or Dual Audio".to_string(),
-                    conditions: vec![cond(
-                        "Missing Primary Language",
-                        "language",
-                        &cfg.primary_language,
-                        true,
-                    )],
+                    conditions: vec![
+                        cond(
+                            "Missing Primary Language",
+                            "language",
+                            &cfg.primary_language,
+                            true,
+                        ),
+                        cond(
+                            "Not Multi or Dual Audio",
+                            "release_title",
+                            r"\b(?:Dual[\s._-]?Audio|MULTi|DUAL)\b",
+                            true,
+                        ),
+                    ],
                     score: -10_000,
                 });
             }
@@ -891,12 +996,24 @@ fn build_simple_translation_specs(
     if cfg.block_junk {
         specs.push(TranslatedCfSpec {
             external_id: "marquee-simple:block-junk".to_string(),
-            name: "Simple: Block Junk (3D / Hardsub / BR-DISK)".to_string(),
+            name: "Simple: Block Junk (Hardsub / BR-DISK)".to_string(),
             description: "Translated from Simple Mode Block Junk toggle".to_string(),
             conditions: vec![cond(
                 "Junk Tokens",
                 "release_title",
-                r"\b(?:KORSUB|HARDSUB|HARDSUBS|HSBS|H-SBS|HALF-SBS|HALF-OU|3D-SBS|3D-OU|3D|HOU|HC|BR-?DISK|BRDISK|BDMV|BD-?25|BD-?50|BD66|BD100|DVD-?R|DVD5|DVD9|BD-ISO|DVD-?ISO|SAMPLE)\b",
+                r"\b(?:KORSUB|HARDSUB|HARDSUBS|HSBS|H-SBS|HALF-SBS|HALF-OU|3D-SBS|3D-OU|BR-?DISK|BRDISK|BDMV|BD-?25|BD-?50|BD66|BD100|DVD-?R|DVD5|DVD9|BD-ISO|DVD-?ISO)\b|\.iso$",
+                false,
+            )],
+            score: -10_000,
+        });
+        specs.push(TranslatedCfSpec {
+            external_id: "marquee-simple:block-junk-post-title".to_string(),
+            name: "Simple: Block Post-Title Junk (3D / HC / ISO / Sample)".to_string(),
+            description: "Blocks post-title 3D, hardcoded-sub (HC), raw ISO, and Sample tags without rejecting titles like Dredd 3D".to_string(),
+            conditions: vec![cond(
+                "Post-Title Junk Tokens",
+                "release_title",
+                r"(?:^|[\s._\[(-])(?:19\d\d|20\d\d|2160p|1080p|1080i|720p|576p|480p|4K|UHD|BluRay|BDRip|BRRip|WEB-?DL|WEBRip|HDTV|DVDRip|DVD|REMUX|S\d{1,2}E\d{1,3}|\d{1,2}x\d{2,3})\b.*\b(?:3D|HOU|HC|ISO|SAMPLE)\b",
                 false,
             )],
             score: -10_000,
@@ -1033,5 +1150,124 @@ mod tests {
         assert!(raw_cf.conditions.iter().any(|c| c.condition_type == "release_group" && c.negate && c.pattern.contains("Erai-raws")));
         let dub_block_cf = sub_specs.iter().find(|s| s.external_id == "marquee-simple:anime-block-dub-only").unwrap();
         assert!(dub_block_cf.conditions.iter().any(|c| c.condition_type == "language" && c.negate && c.pattern == "Japanese"));
+    }
+
+    #[tokio::test]
+    async fn clone_simple_to_advanced_preserves_acceptance_parity_and_allows_dredd_3d() {
+        use crate::bootstrap::{connect_migrate_and_bootstrap, seed_recommended_anime_profiles};
+        use crate::quality::types::SaveQualityProfileInput;
+        use marquee_domain::VirtualMediaType;
+        use marquee_domain::quality::{ScoreContext, score_release_with_context};
+
+        let pools = connect_migrate_and_bootstrap("sqlite::memory:")
+            .await
+            .unwrap();
+        seed_recommended_anime_profiles(&pools).await.unwrap();
+        let svc = QualityService::new(pools.clone());
+
+        // Also create a Kids & Family (`require_primary`) Simple profile to test language parity.
+        let kids_cfg = SimpleProfileConfig::for_starter_preset("kids_movie").unwrap();
+        let mut kids_tiers = default_all_tiers(false);
+        for t in &mut kids_tiers {
+            if matches!(
+                t.name.as_str(),
+                "Bluray-1080p" | "WEBDL-1080p" | "WEBRip-1080p" | "WEBDL-720p"
+            ) {
+                t.allowed = true;
+            }
+        }
+        let kids_view = svc
+            .create_profile(SaveQualityProfileInput {
+                name: "Kids & Family".to_string(),
+                media_type: VirtualMediaType::Movie,
+                language: "any".to_string(),
+                mode: ProfileMode::Simple,
+                upgrade_allowed: true,
+                cutoff_quality: "Bluray-1080p".to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_increment: 1,
+                qualities: kids_tiers,
+                format_scores: BTreeMap::new(),
+                simple_config: Some(kids_cfg),
+            })
+            .await
+            .unwrap();
+
+        let all_profiles = svc.list_profiles().await.unwrap();
+        let check_names = [
+            "Movies — 1080p",
+            "Kids & Family",
+            "Anime — Weekly Subbed",
+            "Anime — Dub / Dual-Audio Only",
+        ];
+
+        for name in check_names {
+            let simple_view = all_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing profile {name}"));
+            let cloned_view = svc
+                .clone_simple_to_advanced(simple_view.id, Some(format!("{name} (Advanced)")))
+                .await
+                .unwrap();
+
+            let simple_dom = svc
+                .get_effective_domain_profile(simple_view.id)
+                .await
+                .unwrap();
+            let cloned_dom = svc
+                .get_effective_domain_profile(cloned_view.id)
+                .await
+                .unwrap();
+            let ruleset = svc.compiled_ruleset().await.unwrap();
+            let bad_groups = svc.active_bad_groups().await;
+
+            let cases: &[(&str, Option<&str>, bool)] = if name == "Movies — 1080p" {
+                &[
+                    ("Dredd.3D.2012.1080p.BluRay.x264-SPARKS", Some("en"), false),
+                    ("Dredd.2012.1080p.3D.BluRay.x264-GRP", Some("en"), false),
+                    ("Dune.Part.Two.2024.1080p.HC.WEBRip.x264-GRP", Some("en"), false),
+                    ("Dune.Part.Two.2024.FRENCH.DUBBED.1080p.WEB-DL.H.264-GRP", Some("en"), false),
+                    ("Parasite.2019.KOREAN.1080p.BluRay.x264-FLUX", Some("ko"), false),
+                    ("Parasite.2019.MULTi.1080p.BluRay.x264-FLUX", Some("ko"), false),
+                    ("Parasite.2019.RUSSIAN.DUBBED.1080p.WEB-DL.H.264-GRP", Some("ko"), false),
+                ]
+            } else if name == "Kids & Family" {
+                &[
+                    ("Toy.Story.1995.1080p.BluRay.x264-SPARKS", Some("en"), false),
+                    ("Spirited.Away.2001.1080p.BluRay.x264-GRP", Some("ja"), false),
+                    ("Spirited.Away.2001.MULTi.1080p.BluRay.x264-GRP", Some("ja"), false),
+                    ("Spirited.Away.2001.Dual.Audio.1080p.BluRay.x264-GRP", Some("ja"), false),
+                    ("Spirited.Away.2001.ENGLISH.DUBBED.1080p.WEB-DL.H.264-GRP", Some("ja"), false),
+                ]
+            } else {
+                &[
+                    ("[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv", Some("ja"), true),
+                    ("[Judas] Frieren - 01 (1080p) [Dual-Audio].mkv", Some("ja"), true),
+                    ("[Group] Frieren - 01 [1080p ENGLISH DUB].mkv", Some("ja"), true),
+                    ("[Leopard-Raws] Frieren - 01 RAW (AT-X 1280x720 x264 AAC).mp4", Some("ja"), true),
+                ]
+            };
+
+            for &(title, orig_lang, is_anime) in cases {
+                let ctx = ScoreContext {
+                    size_bytes: Some(2 * 1024 * 1024 * 1024),
+                    runtime_mins: Some(if is_anime { 24 } else { 110 }),
+                    original_language: orig_lang,
+                    community_bad_groups: &bad_groups,
+                    is_anime_content: is_anime,
+                    ..Default::default()
+                };
+                let s_eval = score_release_with_context(title, &simple_dom, &ruleset, &ctx);
+                let a_eval = score_release_with_context(title, &cloned_dom, &ruleset, &ctx);
+                assert_eq!(
+                    s_eval.accepted, a_eval.accepted,
+                    "Clone to Advanced acceptance mismatch on profile '{name}' for '{title}': simple={} ({:?}) vs advanced={} ({:?})",
+                    s_eval.accepted, s_eval.rejection_reasons, a_eval.accepted, a_eval.rejection_reasons
+                );
+            }
+        }
+        assert!(kids_view.id.as_i64() > 0);
     }
 }

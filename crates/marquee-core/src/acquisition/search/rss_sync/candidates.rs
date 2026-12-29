@@ -202,7 +202,7 @@ impl AcquisitionService {
                 };
 
                 let (is_mapped_anime, seadex_entry) =
-                    if matches!(item.media_type.as_str(), "anime" | "movie") {
+                    if matches!(item.media_type.as_str(), "anime" | "movie" | "series") {
                         if let std::collections::hash_map::Entry::Vacant(e) =
                             lazy.seadex_by_item.entry(item.id)
                         {
@@ -264,6 +264,7 @@ impl AcquisitionService {
                     seadex_best_bonus: Some(state.seadex_best_bonus),
                     seadex_preferred_bonus: Some(state.seadex_preferred_bonus),
                     is_mapped_anime,
+                    is_daily_series: lazy.is_daily_by_item.get(&item.id).copied().unwrap_or(false),
                     propers_repacks_policy: state.propers_repacks_policy,
                     require_profile: true,
                 });

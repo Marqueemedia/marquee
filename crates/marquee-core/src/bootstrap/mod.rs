@@ -38,7 +38,7 @@ use self::quality::{
 };
 
 pub use self::backfills::KEY_PERSONAL_LISTS_PERM_BACKFILLED;
-pub use self::quality::seed_anime_profiles_if_needed;
+pub use self::quality::{seed_anime_profiles_if_needed, seed_recommended_anime_profiles};
 
 struct BuiltInRoleSpec {
     name: &'static str,

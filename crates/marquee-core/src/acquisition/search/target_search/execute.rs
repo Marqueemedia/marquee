@@ -280,6 +280,11 @@ impl AcquisitionService {
             seadex_best_bonus: env.seadex_best_bonus,
             seadex_preferred_bonus: env.seadex_preferred_bonus,
             is_mapped_anime: env.is_mapped_anime,
+            is_daily_series: env
+                .ctx
+                .series_type
+                .as_deref()
+                .is_some_and(|st| st.eq_ignore_ascii_case("daily")),
             propers_repacks_policy: env.propers_repacks_policy,
             require_profile: false,
         });

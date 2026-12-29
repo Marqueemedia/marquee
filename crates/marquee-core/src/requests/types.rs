@@ -201,6 +201,8 @@ pub struct RequestOptionsView {
     pub tmdb_id: i32,
     pub in_library: bool,
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default)]
+    pub is_daily_series: bool,
     pub profiles: Vec<GrantedProfileOption>,
     pub seasons: Vec<SeasonRequestOption>,
     pub quota: UserQuotaStatus,

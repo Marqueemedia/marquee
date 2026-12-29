@@ -269,6 +269,8 @@ pub struct RequestOptionsResponse {
     pub tmdb_id: i32,
     pub in_library: bool,
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default)]
+    pub is_daily_series: bool,
     pub profiles: Vec<GrantedProfileOptionResponse>,
     pub seasons: Vec<SeasonRequestOptionResponse>,
     pub quota: UserQuotaStatusResponse,
@@ -283,6 +285,7 @@ impl From<RequestOptionsView> for RequestOptionsResponse {
             tmdb_id: v.tmdb_id,
             in_library: v.in_library,
             media_item_id: v.media_item_id,
+            is_daily_series: v.is_daily_series,
             profiles: v.profiles.into_iter().map(Into::into).collect(),
             seasons: v.seasons.into_iter().map(Into::into).collect(),
             quota: v.quota.into(),
