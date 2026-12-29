@@ -412,6 +412,7 @@ const STATUS_FILTER_OPTIONS = [
   { value: 'declined', label: 'Declined' },
   { value: 'cancelled', label: 'Cancelled' },
   { value: 'failed', label: 'Failed' },
+  { value: 'archived', label: 'Archived' },
 ];
 
 const MEDIA_TYPE_FILTER_OPTIONS = [

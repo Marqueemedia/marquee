@@ -532,13 +532,17 @@ pub fn evaluate_rule_candidates(
     };
 
     let mut watermark_needed_bytes: Option<u64> = None;
-    if rule.trigger_mode == RetentionTriggerMode::DiskWatermark
-        && let (Some(trig_gb), Some(target_gb), Some(free_b)) = (
+    if rule.trigger_mode == RetentionTriggerMode::DiskWatermark {
+        let (Some(trig_gb), Some(target_gb), Some(free_b)) = (
             rule.trigger_free_gb,
             rule.target_free_gb,
             current_free_bytes,
-        )
-    {
+        ) else {
+            result.halted_reason = Some(
+                "Disk-watermark rule requires live free-space reading (failing closed)".to_string(),
+            );
+            return result;
+        };
         let trig_b = (trig_gb.max(0) as u64).saturating_mul(1_073_741_824);
         let target_b = (target_gb.max(0) as u64).saturating_mul(1_073_741_824);
         if free_b >= trig_b {
@@ -720,6 +724,33 @@ mod tests {
             &rule,
             &snaps,
             20, // 10% cap = 2 targets
+            None,
+            NOW,
+            RetentionSafetyLimits::default(),
+        );
+        assert!(res.halted_reason.is_some());
+        assert!(res.candidates.is_empty());
+    }
+
+    #[test]
+    fn disk_watermark_fails_closed_when_free_bytes_unavailable() {
+        let rule = RetentionRuleSpec {
+            trigger_mode: RetentionTriggerMode::DiskWatermark,
+            trigger_free_gb: Some(200),
+            target_free_gb: Some(500),
+            grace_days: 14,
+            scope: RetentionScope::default(),
+            conditions: RetentionConditions::default(),
+            action_kind: RetentionActionKind::PruneTarget,
+            keep_unmonitored_target: false,
+            action_config: RetentionActionConfig::default(),
+            add_import_exclusion: true,
+            respect_active_seeding: true,
+        };
+        let res = evaluate_rule_candidates(
+            &rule,
+            &[base_snap(1, NOW)],
+            100,
             None,
             NOW,
             RetentionSafetyLimits::default(),

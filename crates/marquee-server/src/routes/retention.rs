@@ -527,7 +527,11 @@ async fn keep_leaving_soon(
     state
         .check_interactive_rate_limit("retention.keep", principal.user_id)
         .await?;
-    state.runtime.retention.keep_permanently(id).await?;
+    state
+        .runtime
+        .retention
+        .keep_permanently(&principal, id)
+        .await?;
     state
         .record_audit(
             Some(principal.user_id),

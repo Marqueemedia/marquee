@@ -21,6 +21,7 @@ import {
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   createRetentionRule,
   deleteRetentionRule,
@@ -66,6 +67,8 @@ const editorOpen = ref(false);
 const editingId = ref<number | null>(null);
 const saving = ref(false);
 const runningJob = ref<'evaluate' | 'execute' | null>(null);
+const confirmDeleteRule = ref<RetentionRuleResponse | null>(null);
+const confirmExecuteOpen = ref(false);
 
 const formName = ref('');
 const formEnabled = ref(true);
@@ -90,7 +93,12 @@ const canMutateRules = computed(
     auth.hasPermission('library.delete'),
 );
 
+const canViewRetention = computed(
+  () => auth.hasPermission('system.settings') && auth.hasPermission('library.view'),
+);
+
 async function loadAll(): Promise<void> {
+  if (!canViewRetention.value) return;
   loading.value = true;
   try {
     const [p, r, c, h] = await Promise.all([
@@ -215,6 +223,7 @@ async function handleSave(): Promise<void> {
 }
 
 async function handleDelete(rule: RetentionRuleResponse): Promise<void> {
+  confirmDeleteRule.value = null;
   try {
     await deleteRetentionRule(rule.id);
     rules.value = rules.value.filter((r) => r.id !== rule.id);
@@ -276,6 +285,7 @@ onMounted(() => {
       <div class="flex flex-wrap items-center gap-2 shrink-0">
         <button
           type="button"
+          aria-label="Refresh retention settings"
           class="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-ui border border-border bg-card px-2.5 text-xs font-medium text-fg hover:border-border-strong cursor-pointer"
           @click="loadAll"
         >
@@ -298,7 +308,7 @@ onMounted(() => {
           data-run-execute
           class="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-ui border border-warn/50 bg-warn-soft px-2.5 text-xs font-medium text-warn cursor-pointer disabled:opacity-50"
           :disabled="runningJob !== null"
-          @click="handleRunJob('execute')"
+          @click="confirmExecuteOpen = true"
         >
           <ShieldAlert class="h-3.5 w-3.5" />
           <span>{{ t('retention.executeNow') }}</span>
@@ -415,6 +425,7 @@ onMounted(() => {
           <button
             v-if="canMutateRules"
             type="button"
+            aria-label="Edit retention rule"
             class="inline-flex h-9 sm:h-8 items-center gap-1 rounded-ui border border-border bg-bg px-2.5 text-xs font-medium text-fg hover:border-border-strong cursor-pointer"
             @click="openEdit(rule)"
           >
@@ -423,8 +434,9 @@ onMounted(() => {
           <button
             v-if="canMutateRules"
             type="button"
+            aria-label="Delete retention rule"
             class="inline-flex h-9 sm:h-8 items-center gap-1 rounded-ui border border-border bg-bg px-2.5 text-xs font-medium text-err hover:border-err/60 cursor-pointer"
-            @click="handleDelete(rule)"
+            @click="confirmDeleteRule = rule"
           >
             <Trash2 class="h-3.5 w-3.5" />
           </button>
@@ -686,5 +698,26 @@ onMounted(() => {
         </div>
       </form>
     </ArchitecturalModal>
+
+    <ConfirmModal
+      :open="confirmDeleteRule !== null"
+      title="Delete Retention Rule"
+      :message="confirmDeleteRule ? `Delete '${confirmDeleteRule.name}'? Staged candidates for this rule will be removed.` : ''"
+      confirm-label="Delete"
+      danger
+      @close="confirmDeleteRule = null"
+      @confirm="confirmDeleteRule && handleDelete(confirmDeleteRule)"
+    />
+
+    <ConfirmModal
+      :open="confirmExecuteOpen"
+      title="Run Retention Execution"
+      message="Execute due Leaving Soon actions now? Active streams, recent in-progress playback, and protected seeding hardlinks are skipped automatically."
+      confirm-label="Run Execution"
+      danger
+      :busy="runningJob === 'execute'"
+      @close="confirmExecuteOpen = false"
+      @confirm="confirmExecuteOpen = false; handleRunJob('execute')"
+    />
   </div>
 </template>

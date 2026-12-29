@@ -443,7 +443,7 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
             } else if row.status == RequestStatus::Available.as_str()
                 || row.status == RequestStatus::PartiallyAvailable.as_str()
             {
-                let has_sibling = if let Some(mid) = row.media_item_id {
+                let sibling_opt = if let Some(mid) = row.media_item_id {
                     version_targets::Entity::find()
                         .filter(version_targets::Column::MediaItemId.eq(mid))
                         .filter(version_targets::Column::Id.ne(version_target_id.as_i64()))
@@ -451,14 +451,22 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                         .filter(
                             version_targets::Column::QualityProfileId.eq(row.quality_profile_id),
                         )
+                        .order_by_asc(version_targets::Column::Id)
                         .one(tx)
                         .await?
-                        .is_some()
                 } else {
-                    false
+                    None
                 };
-                if has_sibling {
-                    (row.id, row.user_id, row.status)
+                if let Some(sib) = sibling_opt {
+                    let req_id = row.id;
+                    let uid = row.user_id.clone();
+                    let status_kept = row.status.clone();
+                    let mut am: media_requests::ActiveModel = row.into();
+                    am.version_target_id = Set(Some(sib.id));
+                    am.target_library_id = Set(Some(sib.library_id));
+                    am.updated_at = Set(now);
+                    am.update(tx).await?;
+                    (req_id, uid, status_kept)
                 } else {
                     let req_id = row.id;
                     let uid = row.user_id.clone();

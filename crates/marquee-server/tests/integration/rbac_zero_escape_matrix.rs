@@ -3425,4 +3425,41 @@ async fn retention_rules_rbac_session_and_dry_run_preview() {
             || enq["job_id"].as_i64().is_some(),
         "expected valid job_id in response: {enq}"
     );
+
+    // 6. 4-case validation: nonexistent ID array & keep_newest_episodes=0 return 400 (never 500).
+    let mut bad_lib = presets[0]["rule"].clone();
+    bad_lib["scope"]["library_ids"] = json!([999_999_999]);
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/rules",
+        &admin_hdr_refs,
+        Some(json!({
+            "name": "Bad Library Ref",
+            "enabled": true,
+            "dry_run": true,
+            "priority": 10,
+            "rule": bad_lib,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_keep = presets[3]["rule"].clone();
+    bad_keep["action_config"]["keep_newest_episodes"] = json!(0);
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/rules",
+        &admin_hdr_refs,
+        Some(json!({
+            "name": "Zero Keep Window",
+            "enabled": true,
+            "dry_run": true,
+            "priority": 10,
+            "rule": bad_keep,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

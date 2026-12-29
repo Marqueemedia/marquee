@@ -14,16 +14,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
-    episodes, media_file_episodes, media_files, media_items, media_watch_state,
-    retention_candidates, retention_history, retention_rules, root_folders, version_target_tags,
-    version_targets,
+    episodes, media_external_ids, media_file_episodes, media_files, media_items,
+    media_watch_state, media_watch_sync_cursors, retention_candidates, retention_history,
+    retention_rules, root_folders, tracked_downloads, version_target_tags, version_targets,
 };
 use marquee_domain::{
     EpisodeId, LibraryId, MediaFileId, MediaItemId, MinimumAvailability, MonitorNewItems,
     MonitorPreset, QualityProfileId, QueueClass, RetentionActionKind, RetentionCandidateState,
-    RootFolderId, SourceKind, VersionTargetId,
+    RetentionSafetyLimits, RootFolderId, SourceKind, VersionTargetId,
 };
 use marquee_integrations::http::redact_secrets_in_text;
+use marquee_integrations::media_servers::media_server_capabilities;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
@@ -32,9 +33,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::AuthPrincipal;
 use crate::error::{CoreError, is_unique_violation};
 use crate::events::DomainEvent;
 use crate::hooks::TargetLifecycleHook;
+use crate::iam::IamService;
 use crate::jobs::{EnqueueJobRequest, JobContext, JobHandler, target_search_dedup_key};
 use crate::media_fs::load_media_management_config;
 use crate::targets::CreateVersionTargetInput;
@@ -211,7 +214,7 @@ impl RetentionService {
         Ok(out)
     }
 
-    async fn find_keep_tag_id(&self) -> Result<Option<i64>, CoreError> {
+    pub(super) async fn find_keep_tag_id(&self) -> Result<Option<i64>, CoreError> {
         let Some(ref tags) = self.tags else {
             return Ok(None);
         };
@@ -243,20 +246,48 @@ impl RetentionService {
     }
 
     /// Applies the `"keep"` exclusion tag to the candidate's target and removes all pending
-    /// `retention_candidates` rows for that target atomically.
-    pub async fn keep_permanently(&self, candidate_id: i64) -> Result<(), CoreError> {
-        let cand = retention_candidates::Entity::find_by_id(candidate_id)
-            .one(self.db.read().conn())
-            .await?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("Retention candidate {candidate_id} not found"))
-            })?;
-        let target_id = cand.version_target_id;
+    /// `retention_candidates` rows for that target atomically after verifying live RBAC.
+    pub async fn keep_permanently(
+        &self,
+        actor: &AuthPrincipal,
+        candidate_id: i64,
+    ) -> Result<(), CoreError> {
         let keep_tag_id = self.ensure_keep_tag_id().await?;
 
         self.db
             .write_tx_retry(|tx| {
+                let actor = actor.clone();
                 Box::pin(async move {
+                    let live = IamService::resolve_live_principal_tx(tx, &actor).await?;
+                    if !live.has_permission("library.manage")
+                        && !live.has_permission("requests.manage")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Keeping a Leaving Soon item requires library.manage or requests.manage"
+                                .into(),
+                        ));
+                    }
+                    let cand = retention_candidates::Entity::find_by_id(candidate_id)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "Retention candidate {candidate_id} not found"
+                            ))
+                        })?;
+                    let target_id = cand.version_target_id;
+                    if version_targets::Entity::find_by_id(target_id)
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
+                        retention_candidates::Entity::delete_by_id(candidate_id)
+                            .exec(tx)
+                            .await?;
+                        return Err(CoreError::NotFound(format!(
+                            "Target {target_id} no longer exists"
+                        )));
+                    }
                     version_target_tags::Entity::insert(version_target_tags::ActiveModel {
                         version_target_id: Set(target_id),
                         tag_id: Set(keep_tag_id),
@@ -459,7 +490,6 @@ impl RetentionService {
                     Box::pin(async move {
                         let existing_target_ids: HashSet<i64> =
                             retention_candidates::Entity::find()
-                                .filter(retention_candidates::Column::RuleId.eq(rule_id))
                                 .all(tx)
                                 .await?
                                 .into_iter()
@@ -505,7 +535,7 @@ impl RetentionService {
     }
 
     /// Executes due `leaving_soon` and ready `awaiting_downgrade_import` candidates after
-    /// re-checking `read_only_mode`, rule enablement, and auto-rescue conditions.
+    /// re-checking `read_only_mode`, rule enablement, auto-rescue, and Safety Gates 1–4.
     pub async fn execute_due_candidates(
         &self,
         cancel: &CancellationToken,
@@ -524,6 +554,44 @@ impl RetentionService {
 
         let now = Utc::now();
         let now_fixed = now.fixed_offset();
+        let limits = RetentionSafetyLimits::default();
+
+        // Recover zombie `awaiting_downgrade_import` candidates whose replacement target was deleted.
+        let zombie_ids: Vec<i64> = retention_candidates::Entity::find()
+            .filter(
+                retention_candidates::Column::State
+                    .eq(RetentionCandidateState::AwaitingDowngradeImport.as_str()),
+            )
+            .filter(retention_candidates::Column::ReplacementTargetId.is_null())
+            .all(self.db.read().conn())
+            .await?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        if !zombie_ids.is_empty() {
+            self.db
+                .write_tx_retry(|tx| {
+                    let zombie_ids = zombie_ids.clone();
+                    Box::pin(async move {
+                        for zid in zombie_ids {
+                            if let Some(row) = retention_candidates::Entity::find_by_id(zid)
+                                .one(tx)
+                                .await?
+                            {
+                                let mut am: retention_candidates::ActiveModel = row.into();
+                                am.state = Set(RetentionCandidateState::LeavingSoon
+                                    .as_str()
+                                    .to_string());
+                                am.scheduled_action_at = Set(now_fixed);
+                                am.update(tx).await?;
+                            }
+                        }
+                        Ok::<_, CoreError>(())
+                    })
+                })
+                .await?;
+        }
+
         let conn = self.db.read().conn();
         let due_rows = retention_candidates::Entity::find()
             .order_by_asc(retention_candidates::Column::ScheduledActionAt)
@@ -556,6 +624,127 @@ impl RetentionService {
             .map(|r| (r.id, r))
             .collect();
 
+        // Gate 1 (execution-time): watch-sync freshness for rules referencing watch predicates.
+        let enabled_servers = self.media_servers.enabled_clients().await?;
+        let watch_server_ids: Vec<i64> = enabled_servers
+            .iter()
+            .filter(|(_, st, _, _)| media_server_capabilities(*st).supports_watch_activity)
+            .map(|(id, _, _, _)| *id)
+            .collect();
+        let watch_sync_healthy = if watch_server_ids.is_empty() {
+            false
+        } else {
+            let cursors: HashMap<String, media_watch_sync_cursors::Model> =
+                media_watch_sync_cursors::Entity::find()
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|c| (c.source_key.clone(), c))
+                    .collect();
+            let max_age = Duration::hours(limits.max_watch_sync_staleness_hours);
+            watch_server_ids.iter().all(|sid| {
+                cursors
+                    .get(&format!("server:{sid}"))
+                    .is_some_and(|c| {
+                        c.last_sync_ok
+                            && c.last_sync_at
+                                .is_some_and(|t| now - t.to_utc() <= max_age)
+                    })
+            })
+        };
+
+        // Gate 3 (execution-time): fail closed if live active-sessions check errors.
+        let mut active_keys: HashSet<(String, String)> = HashSet::new();
+        for (sid, st, _, client) in enabled_servers {
+            if !media_server_capabilities(st).supports_watch_activity {
+                continue;
+            }
+            match client.fetch_active_sessions().await {
+                Ok(sessions) => {
+                    for s in sessions {
+                        if let Some(id) = s.tmdb_id {
+                            let p = if s.media_type == "movie" {
+                                "tmdb_movie"
+                            } else {
+                                "tmdb_tv"
+                            };
+                            active_keys.insert((p.to_string(), id.to_string()));
+                        }
+                        if let Some(id) = s.tvdb_id {
+                            active_keys.insert(("tvdb".to_string(), id.to_string()));
+                        }
+                        if let Some(iid) = s.imdb_id {
+                            active_keys.insert(("imdb".to_string(), iid));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server_id = sid,
+                        error = %redact_secrets_in_text(&err.to_string()),
+                        "retention execute deferred: active-sessions check failed"
+                    );
+                    summary.errors_count += 1;
+                    return Ok(summary);
+                }
+            }
+        }
+        let mut streaming_media_ids: HashSet<i64> = HashSet::new();
+        if !active_keys.is_empty() {
+            let ext_ids: Vec<String> = active_keys
+                .iter()
+                .map(|(_, id)| id.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            for chunk in ext_ids.chunks(400) {
+                for r in media_external_ids::Entity::find()
+                    .filter(media_external_ids::Column::ExternalId.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?
+                {
+                    if active_keys.contains(&(r.provider, r.external_id)) {
+                        streaming_media_ids.insert(r.media_item_id);
+                    }
+                }
+            }
+        }
+        let due_media_ids: Vec<i64> = due_rows
+            .iter()
+            .map(|c| c.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut in_progress_media: HashSet<i64> = HashSet::new();
+        let in_prog_cutoff = now - Duration::days(limits.in_progress_guard_days);
+        for chunk in due_media_ids.chunks(400) {
+            for ws in media_watch_state::Entity::find()
+                .filter(media_watch_state::Column::MediaItemId.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?
+            {
+                if ws.in_progress && ws.updated_at.to_utc() >= in_prog_cutoff {
+                    in_progress_media.insert(ws.media_item_id);
+                }
+            }
+        }
+
+        // Gate 4 (execution-time): active seeding targets.
+        let seeding_targets: HashSet<i64> = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::State.eq("imported_seeding"))
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter_map(|td| td.version_target_id)
+            .collect();
+
+        let root_paths: HashMap<i64, String> = root_folders::Entity::find()
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r.path))
+            .collect();
+
         let rescued_ids = self.rescued_candidate_ids(&due_rows, &rules_by_id).await?;
         for cand in due_rows {
             if cancel.is_cancelled() {
@@ -584,6 +773,16 @@ impl RetentionService {
                 continue;
             }
             let rule_view = model_to_view(rule_model.clone());
+            // Gate 1 check per rule.
+            if rule_view.rule.conditions.uses_watch_predicates() && !watch_sync_healthy {
+                continue;
+            }
+            // Gate 3 check per candidate.
+            if streaming_media_ids.contains(&cand.media_item_id)
+                || in_progress_media.contains(&cand.media_item_id)
+            {
+                continue;
+            }
             let Some(target) = version_targets::Entity::find_by_id(cand.version_target_id)
                 .one(self.db.read().conn())
                 .await?
@@ -602,6 +801,51 @@ impl RetentionService {
                     .await;
                 continue;
             };
+            // Gate 2 check: canonical non-empty root folder for target with files.
+            let Some(root_str) = root_paths.get(&target.root_folder_id).cloned() else {
+                continue;
+            };
+            let target_has_files = target.file_count > 0;
+            let mount_ok = tokio::task::spawn_blocking(move || {
+                let p = std::path::PathBuf::from(root_str);
+                let Ok(canon) = std::fs::canonicalize(&p) else {
+                    return false;
+                };
+                let Ok(mut entries) = std::fs::read_dir(&canon) else {
+                    return false;
+                };
+                !target_has_files || entries.next().is_some()
+            })
+            .await
+            .unwrap_or(false);
+            if !mount_ok {
+                continue;
+            }
+            // Gate 4 check: defer hardlinked actively seeding targets when configured.
+            if rule_view.rule.respect_active_seeding && seeding_targets.contains(&target.id) {
+                let files_check = media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.eq(target.id))
+                    .all(self.db.read().conn())
+                    .await?;
+                let root_dir = std::path::PathBuf::from(
+                    root_paths.get(&target.root_folder_id).cloned().unwrap_or_default(),
+                );
+                let folder_path = target.folder_path.clone();
+                let rels: Vec<String> = files_check.into_iter().map(|f| f.relative_path).collect();
+                let has_hardlink = tokio::task::spawn_blocking(move || {
+                    rels.into_iter().any(|rel| {
+                        let fp = root_dir.join(&folder_path).join(rel);
+                        std::fs::metadata(&fp)
+                            .map(|m| file_nlink_exec(&m) > 1)
+                            .unwrap_or(false)
+                    })
+                })
+                .await
+                .unwrap_or(true);
+                if has_hardlink {
+                    continue;
+                }
+            }
             let Some(item) = media_items::Entity::find_by_id(target.media_item_id)
                 .one(self.db.read().conn())
                 .await?
@@ -628,7 +872,7 @@ impl RetentionService {
                         });
                     if let Some(sib) = sibling {
                         let files_cnt = target.file_count;
-                        let freed = target.total_size_bytes.max(0) as u64;
+                        let freed = cand.reclaimable_bytes.max(0) as u64;
                         if rule_view.rule.keep_unmonitored_target {
                             self.recycle_target_files(targets_svc, target.id).await?;
                             targets_svc
@@ -698,7 +942,7 @@ impl RetentionService {
                     let is_movie_or_ended = item.media_type == "movie"
                         || item.status.eq_ignore_ascii_case("ended");
                     let files_cnt = target.file_count;
-                    let freed = target.total_size_bytes.max(0) as u64;
+                    let freed = cand.reclaimable_bytes.max(0) as u64;
                     if is_movie_or_ended && !rule_view.rule.keep_unmonitored_target {
                         targets_svc
                             .delete_target(
@@ -830,37 +1074,45 @@ impl RetentionService {
         keep_newest: usize,
     ) -> Result<(usize, u64), CoreError> {
         let conn = self.db.read().conn();
-        let eps = episodes::Entity::find()
-            .filter(episodes::Column::MediaItemId.eq(media_item_id))
-            .order_by_desc(episodes::Column::SeasonNumber)
-            .order_by_desc(episodes::Column::EpisodeNumber)
-            .order_by_desc(episodes::Column::Id)
-            .all(conn)
-            .await?;
-        if eps.len() <= keep_newest {
-            return Ok((0, 0));
-        }
-        let kept_ids: HashSet<i64> = eps.iter().take(keep_newest).map(|e| e.id).collect();
-        let older_ids: HashSet<i64> = eps.iter().skip(keep_newest).map(|e| e.id).collect();
-
         let files = media_files::Entity::find()
             .filter(media_files::Column::VersionTargetId.eq(target_id))
             .all(conn)
             .await?;
         let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
         let mut eps_by_file: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut owned_ep_ids: HashSet<i64> = HashSet::new();
         for chunk in file_ids.chunks(400) {
             for link in media_file_episodes::Entity::find()
                 .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
                 .all(conn)
                 .await?
             {
+                owned_ep_ids.insert(link.episode_id);
                 eps_by_file
                     .entry(link.media_file_id)
                     .or_default()
                     .push(link.episode_id);
             }
         }
+
+        // Only rank downloaded, non-special (season > 0) episodes so unaired metadata never wipes
+        // all downloaded files on disk.
+        let eps: Vec<episodes::Model> = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(media_item_id))
+            .filter(episodes::Column::SeasonNumber.gt(0))
+            .order_by_desc(episodes::Column::SeasonNumber)
+            .order_by_desc(episodes::Column::EpisodeNumber)
+            .order_by_desc(episodes::Column::Id)
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter(|e| owned_ep_ids.contains(&e.id))
+            .collect();
+        if eps.len() <= keep_newest {
+            return Ok((0, 0));
+        }
+        let kept_ids: HashSet<i64> = eps.iter().take(keep_newest).map(|e| e.id).collect();
+        let older_ids: HashSet<i64> = eps.iter().skip(keep_newest).map(|e| e.id).collect();
 
         let mut recycled = 0usize;
         let mut freed = 0u64;
@@ -910,47 +1162,77 @@ impl RetentionService {
                     Some("ensure_sibling_library_id"),
                 )
             })?;
-        let folder_path = if dest_lib_id == source.library_id {
-            format!("{} [profile-{}]", source.folder_path, profile_id.as_i64())
-        } else {
-            source.folder_path.clone()
-        };
-        let created = targets_svc
-            .create_target(CreateVersionTargetInput {
-                media_item_id: MediaItemId::new(source.media_item_id),
-                library_id: LibraryId::new(dest_lib_id),
-                root_folder_id: RootFolderId::new(root.id),
-                label: format!("{} (Downgrade)", source.label),
-                folder_path,
-                quality_profile_id: Some(profile_id),
-                monitored: true,
-                monitor_preset: MonitorPreset::All,
-                monitor_new_items: MonitorNewItems::All,
-                edition: None,
-                preferred_language: source.preferred_language.clone(),
-                minimum_availability: MinimumAvailability::Released,
-                use_season_folders: source.use_season_folders,
-                source_kind: SourceKind::Manual,
-                tag_ids: Vec::new(),
-                inherit_library_defaults: false,
-                inherit_library_default_tags: Some(false),
-            })
+        // Reuse any existing 0-file sibling matching (media_item_id, profile_id) instead of
+        // failing with 409 Conflict on retries or previously requested targets.
+        let existing_sibling = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.eq(source.media_item_id))
+            .filter(version_targets::Column::Id.ne(source.id))
+            .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
+            .order_by_asc(version_targets::Column::Id)
+            .one(self.db.read().conn())
             .await?;
+        let sibling_id = if let Some(sib) = existing_sibling {
+            if !sib.monitored {
+                targets_svc
+                    .set_target_monitored(VersionTargetId::new(sib.id), true)
+                    .await?;
+            }
+            VersionTargetId::new(sib.id)
+        } else {
+            let folder_path = if dest_lib_id == source.library_id {
+                format!("{} [profile-{}]", source.folder_path, profile_id.as_i64())
+            } else {
+                source.folder_path.clone()
+            };
+            let created = targets_svc
+                .create_target(CreateVersionTargetInput {
+                    media_item_id: MediaItemId::new(source.media_item_id),
+                    library_id: LibraryId::new(dest_lib_id),
+                    root_folder_id: RootFolderId::new(root.id),
+                    label: format!("{} (Downgrade)", source.label),
+                    folder_path,
+                    quality_profile_id: Some(profile_id),
+                    monitored: true,
+                    monitor_preset: MonitorPreset::All,
+                    monitor_new_items: MonitorNewItems::All,
+                    edition: None,
+                    preferred_language: source.preferred_language.clone(),
+                    minimum_availability: MinimumAvailability::Released,
+                    use_season_folders: source.use_season_folders,
+                    source_kind: SourceKind::Manual,
+                    tag_ids: Vec::new(),
+                    inherit_library_defaults: false,
+                    inherit_library_default_tags: Some(false),
+                })
+                .await?;
+            created.summary.id
+        };
         if let Some(ref jobs) = self.jobs {
             let _ = jobs
                 .enqueue(EnqueueJobRequest {
                     kind: "target_search".to_string(),
                     queue_class: QueueClass::ExternalApi,
-                    dedup_key: Some(target_search_dedup_key(created.summary.id)),
+                    dedup_key: Some(target_search_dedup_key(sibling_id)),
                     priority: 0,
-                    payload: json!({ "version_target_id": created.summary.id.as_i64() }),
+                    payload: json!({ "version_target_id": sibling_id.as_i64() }),
                     max_attempts: 3,
                     created_by_user_id: None,
                 })
                 .await;
         }
-        Ok(created.summary.id.as_i64())
+        Ok(sibling_id.as_i64())
     }
+}
+
+#[cfg(unix)]
+fn file_nlink_exec(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn file_nlink_exec(_meta: &std::fs::Metadata) -> u64 {
+    1
 }
 
 pub struct RetentionEvaluateJobHandler;

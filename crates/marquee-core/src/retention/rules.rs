@@ -8,13 +8,15 @@
 
 use chrono::{DateTime, Utc};
 use marquee_db::PgLockExt;
-use marquee_db::entities::retention_rules;
+use marquee_db::entities::{libraries, quality_profiles, retention_rules, tags};
 use marquee_domain::{
     MAX_RETENTION_GRACE_DAYS, MIN_RETENTION_GRACE_DAYS, RetentionActionConfig,
     RetentionActionKind, RetentionConditions, RetentionRuleSpec, RetentionScope,
     RetentionTriggerMode,
 };
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthPrincipal;
@@ -111,7 +113,170 @@ fn validate_input(input: &SaveRetentionRuleInput) -> Result<String, CoreError> {
             ));
         }
     }
+    if input.rule.action_config.keep_newest_episodes == Some(0) {
+        return Err(CoreError::validation(
+            "keep_newest_episodes must be at least 1",
+            Some("action_config.keep_newest_episodes"),
+        ));
+    }
+    for mt in &input.rule.scope.media_types {
+        if !matches!(
+            mt.trim().to_ascii_lowercase().as_str(),
+            "movie" | "series" | "anime"
+        ) {
+            return Err(CoreError::validation(
+                format!("Invalid media_type '{mt}'; expected movie, series, or anime"),
+                Some("scope.media_types"),
+            ));
+        }
+    }
+    let cond = &input.rule.conditions;
+    if cond.min_imported_days.is_some_and(|d| d < 0)
+        || cond.min_released_days.is_some_and(|d| d < 0)
+        || cond.min_days_since_last_watch.is_some_and(|d| d < 0)
+        || cond.series_abandoned_days.is_some_and(|d| d < 0)
+    {
+        return Err(CoreError::validation(
+            "Day thresholds must be >= 0",
+            Some("conditions"),
+        ));
+    }
+    if cond.size_gb_above.is_some_and(|s| !s.is_finite() || s < 0.0) {
+        return Err(CoreError::validation(
+            "size_gb_above must be finite and >= 0",
+            Some("conditions.size_gb_above"),
+        ));
+    }
+    if cond
+        .imdb_rating_below
+        .is_some_and(|r| !r.is_finite() || !(0.0..=10.0).contains(&r))
+    {
+        return Err(CoreError::validation(
+            "imdb_rating_below must be between 0.0 and 10.0",
+            Some("conditions.imdb_rating_below"),
+        ));
+    }
     Ok(name)
+}
+
+async fn validate_and_dedup_rule_refs_tx(
+    tx: &DatabaseTransaction,
+    rule: &mut RetentionRuleSpec,
+) -> Result<(), CoreError> {
+    use std::collections::BTreeSet;
+
+    let lib_ids: Vec<i64> = rule
+        .scope
+        .library_ids
+        .iter()
+        .map(|id| id.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !lib_ids.is_empty() {
+        let found = libraries::Entity::find()
+            .filter(libraries::Column::Id.is_in(lib_ids.clone()))
+            .all(tx)
+            .await?;
+        if found.len() != lib_ids.len() {
+            return Err(CoreError::validation(
+                "One or more scope.library_ids do not exist",
+                Some("scope.library_ids"),
+            ));
+        }
+    }
+    rule.scope.library_ids = lib_ids
+        .into_iter()
+        .map(marquee_domain::LibraryId::new)
+        .collect();
+
+    if let Some(lid) = rule.action_config.ensure_sibling_library_id
+        && libraries::Entity::find_by_id(lid.as_i64())
+            .one(tx)
+            .await?
+            .is_none()
+    {
+        return Err(CoreError::validation(
+            "action_config.ensure_sibling_library_id does not exist",
+            Some("action_config.ensure_sibling_library_id"),
+        ));
+    }
+
+    let prof_ids: Vec<i64> = rule
+        .scope
+        .quality_profile_ids
+        .iter()
+        .map(|id| id.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !prof_ids.is_empty() {
+        let found = quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::Id.is_in(prof_ids.clone()))
+            .all(tx)
+            .await?;
+        if found.len() != prof_ids.len() {
+            return Err(CoreError::validation(
+                "One or more scope.quality_profile_ids do not exist",
+                Some("scope.quality_profile_ids"),
+            ));
+        }
+    }
+    rule.scope.quality_profile_ids = prof_ids
+        .into_iter()
+        .map(marquee_domain::QualityProfileId::new)
+        .collect();
+
+    if let Some(pid) = rule.action_config.ensure_sibling_profile_id
+        && quality_profiles::Entity::find_by_id(pid.as_i64())
+            .one(tx)
+            .await?
+            .is_none()
+    {
+        return Err(CoreError::validation(
+            "action_config.ensure_sibling_profile_id does not exist",
+            Some("action_config.ensure_sibling_profile_id"),
+        ));
+    }
+
+    let inc_tags: Vec<i64> = rule
+        .scope
+        .include_tag_ids
+        .iter()
+        .map(|id| id.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let exc_tags: Vec<i64> = rule
+        .scope
+        .exclude_tag_ids
+        .iter()
+        .map(|id| id.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let all_tags: Vec<i64> = inc_tags
+        .iter()
+        .chain(exc_tags.iter())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !all_tags.is_empty() {
+        let found = tags::Entity::find()
+            .filter(tags::Column::Id.is_in(all_tags.clone()))
+            .all(tx)
+            .await?;
+        if found.len() != all_tags.len() {
+            return Err(CoreError::validation(
+                "One or more scope tag IDs do not exist",
+                Some("scope"),
+            ));
+        }
+    }
+    rule.scope.include_tag_ids = inc_tags.into_iter().map(marquee_domain::TagId::new).collect();
+    rule.scope.exclude_tag_ids = exc_tags.into_iter().map(marquee_domain::TagId::new).collect();
+    Ok(())
 }
 
 fn ensure_rule_manage_perms(live: &AuthPrincipal) -> Result<(), CoreError> {
@@ -150,11 +315,7 @@ impl RetentionService {
         input: SaveRetentionRuleInput,
     ) -> Result<RetentionRuleView, CoreError> {
         let name = validate_input(&input)?;
-        let scope_json = serde_json::to_string(&input.rule.scope)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
         let conditions_json = serde_json::to_string(&input.rule.conditions)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
-        let action_config_json = serde_json::to_string(&input.rule.action_config)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
         let now = Utc::now().fixed_offset();
 
@@ -163,13 +324,17 @@ impl RetentionService {
             .write_tx_retry(|tx| {
                 let actor = actor.clone();
                 let name = name.clone();
-                let scope_json = scope_json.clone();
                 let conditions_json = conditions_json.clone();
-                let action_config_json = action_config_json.clone();
                 let r = input.rule.clone();
                 Box::pin(async move {
                     let live = IamService::resolve_live_principal_tx(tx, &actor).await?;
                     ensure_rule_manage_perms(&live)?;
+                    let mut r = r;
+                    validate_and_dedup_rule_refs_tx(tx, &mut r).await?;
+                    let scope_json = serde_json::to_string(&r.scope)
+                        .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
+                    let action_config_json = serde_json::to_string(&r.action_config)
+                        .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
                     let model = retention_rules::ActiveModel {
                         name: Set(name),
                         enabled: Set(input.enabled),
@@ -214,11 +379,7 @@ impl RetentionService {
         input: SaveRetentionRuleInput,
     ) -> Result<RetentionRuleView, CoreError> {
         let name = validate_input(&input)?;
-        let scope_json = serde_json::to_string(&input.rule.scope)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
         let conditions_json = serde_json::to_string(&input.rule.conditions)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
-        let action_config_json = serde_json::to_string(&input.rule.action_config)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
         let now = Utc::now().fixed_offset();
 
@@ -227,13 +388,17 @@ impl RetentionService {
             .write_tx_retry(|tx| {
                 let actor = actor.clone();
                 let name = name.clone();
-                let scope_json = scope_json.clone();
                 let conditions_json = conditions_json.clone();
-                let action_config_json = action_config_json.clone();
                 let r = input.rule.clone();
                 Box::pin(async move {
                     let live = IamService::resolve_live_principal_tx(tx, &actor).await?;
                     ensure_rule_manage_perms(&live)?;
+                    let mut r = r;
+                    validate_and_dedup_rule_refs_tx(tx, &mut r).await?;
+                    let scope_json = serde_json::to_string(&r.scope)
+                        .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
+                    let action_config_json = serde_json::to_string(&r.action_config)
+                        .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
                     let row = retention_rules::Entity::find_by_id(id)
                         .lock_exclusive_pg(tx)
                         .one(tx)

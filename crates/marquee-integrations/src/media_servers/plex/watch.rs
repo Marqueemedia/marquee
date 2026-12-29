@@ -20,7 +20,8 @@ use crate::media_servers::{ActiveSessionItem, WatchActivityItem, WatchActivityPa
 
 const PLEX_SECTION_PAGE_SIZE: usize = 200;
 const PLEX_MAX_SECTION_PAGES: usize = 100;
-const PLEX_HISTORY_MAX_ITEMS: usize = 500;
+const PLEX_HISTORY_PAGE_SIZE: usize = 200;
+const PLEX_MAX_HISTORY_PAGES: usize = 50;
 
 #[derive(Debug, Default, Clone)]
 struct ParsedGuids {
@@ -126,6 +127,7 @@ impl PlexMediaServerClient {
             return Ok(Vec::new());
         };
 
+        let mut series_guids_cache: HashMap<String, ParsedGuids> = HashMap::new();
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
             let raw_type = entry
@@ -138,7 +140,22 @@ impl PlexMediaServerClient {
                 "episode" => "episode",
                 _ => continue,
             };
-            let guids = extract_guids(entry);
+            let guids = if media_type == "episode"
+                && let Some(gp_rk) = value_as_string(entry.get("grandparentRatingKey"))
+            {
+                if let Some(cached) = series_guids_cache.get(&gp_rk) {
+                    cached.clone()
+                } else {
+                    let fetched = self
+                        .fetch_metadata_guids(&client, &base, token, &gp_rk)
+                        .await
+                        .unwrap_or_else(|| extract_guids(entry));
+                    series_guids_cache.insert(gp_rk, fetched.clone());
+                    fetched
+                }
+            } else {
+                extract_guids(entry)
+            };
             let account_key = entry
                 .pointer("/User/id")
                 .and_then(|v| value_as_string(Some(v)));
@@ -159,6 +176,39 @@ impl PlexMediaServerClient {
         Ok(out)
     }
 
+    async fn fetch_metadata_guids(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        token: &str,
+        rating_key: &str,
+    ) -> Option<ParsedGuids> {
+        if !rating_key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let url = format!("{base}/library/metadata/{rating_key}?includeGuids=1");
+        let res = apply_plex_headers(
+            client.get(&url),
+            "application/json",
+            &self.ctx.instance_client_id,
+            Some(token),
+        )
+        .send()
+        .await
+        .ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .ok()?;
+        let row = body
+            .pointer("/MediaContainer/Metadata/0")?;
+        let guids = extract_guids(row);
+        (guids.tmdb_id.is_some() || guids.tvdb_id.is_some() || guids.imdb_id.is_some())
+            .then_some(guids)
+    }
+
     pub(super) async fn fetch_watch_activity_inner(
         &self,
         watermark_epoch: Option<i64>,
@@ -171,14 +221,65 @@ impl PlexMediaServerClient {
             .get_or_build_no_redirects(self.config.allow_insecure_tls, None)
             .await?;
 
-        // Build GUID lookup map from sections when doing a full reconcile (or to resolve history
-        // ratingKeys that lack inline GUIDs).
         let sections = self.fetch_sections(&client, &base, token).await?;
         let mut rating_key_guids: HashMap<String, (ParsedGuids, Option<i32>, Option<i32>)> =
             HashMap::new();
+        let mut series_guids: HashMap<String, ParsedGuids> = HashMap::new();
         let mut items: Vec<WatchActivityItem> = Vec::new();
         let mut truncated = false;
 
+        // Fetch show-level GUIDs (type=2) so episode rows always match parent series IDs.
+        for section in &sections {
+            if !matches!(section.media_type.as_str(), "series" | "anime") {
+                continue;
+            }
+            let mut start = 0usize;
+            for _ in 0..PLEX_MAX_SECTION_PAGES {
+                let url = format!(
+                    "{base}/library/sections/{}/all?type=2&includeGuids=1&X-Plex-Container-Start={start}&X-Plex-Container-Size={PLEX_SECTION_PAGE_SIZE}",
+                    section.id
+                );
+                let res = apply_plex_headers(
+                    client.get(&url),
+                    "application/json",
+                    &self.ctx.instance_client_id,
+                    Some(token),
+                )
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+                .context("Failed to fetch Plex show section items")?;
+                if !res.status().is_success() {
+                    break;
+                }
+                let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+                let Some(rows) = body
+                    .pointer("/MediaContainer/Metadata")
+                    .and_then(Value::as_array)
+                else {
+                    break;
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                for row in rows {
+                    if let Some(rk) = value_as_string(row.get("ratingKey")) {
+                        series_guids.insert(rk, extract_guids(row));
+                    }
+                }
+                let total_size = body
+                    .pointer("/MediaContainer/totalSize")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                start += rows.len();
+                if rows.len() < PLEX_SECTION_PAGE_SIZE || total_size.is_some_and(|t| start >= t) {
+                    break;
+                }
+            }
+        }
+
+        // Always load movie/episode GUID maps on full reconcile; on incremental runs we also
+        // resolve missing history ratingKeys lazily via /library/metadata/{rk}.
         if include_full_reconcile {
             for section in &sections {
                 let plex_type = match section.media_type.as_str() {
@@ -221,8 +322,14 @@ impl PlexMediaServerClient {
                         break;
                     }
                     for row in rows {
-                        let guids = extract_guids(row);
                         let is_ep = plex_type == "4";
+                        let guids = if is_ep {
+                            value_as_string(row.get("grandparentRatingKey"))
+                                .and_then(|gp| series_guids.get(&gp).cloned())
+                                .unwrap_or_else(|| extract_guids(row))
+                        } else {
+                            extract_guids(row)
+                        };
                         let season_num = is_ep
                             .then(|| value_as_i32(row.get("parentIndex")))
                             .flatten();
@@ -266,48 +373,56 @@ impl PlexMediaServerClient {
             }
         }
 
-        // Fetch multi-user play history sorted newest-first, stopping at watermark_epoch.
-        let mut hist_url = format!("{base}/status/sessions/history/all?sort=viewedAt:desc");
-        if let Some(wm) = watermark_epoch {
-            hist_url.push_str(&format!("&viewedAt%3E%3D={wm}"));
-        }
-        let hist_res = apply_plex_headers(
-            client.get(&hist_url),
-            "application/json",
-            &self.ctx.instance_client_id,
-            Some(token),
-        )
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("Failed to fetch Plex /status/sessions/history/all")?;
-
-        if !hist_res.status().is_success() {
-            return Err(ClassifiedHttpError::from_status_and_headers(
-                hist_res.status(),
-                hist_res.headers(),
-                format!(
-                    "Plex /status/sessions/history/all returned HTTP {}",
-                    hist_res.status()
-                ),
-            )
-            .into());
-        }
-
-        let hist_body: Value = read_limited_json(hist_res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+        // Paginate multi-user play history sorted newest-first, stopping early at watermark_epoch.
         let mut max_epoch = watermark_epoch;
-        if let Some(rows) = hist_body
-            .pointer("/MediaContainer/Metadata")
-            .and_then(Value::as_array)
-        {
-            if rows.len() > PLEX_HISTORY_MAX_ITEMS {
-                truncated = true;
+        let mut hist_start = 0usize;
+        for page_idx in 0..PLEX_MAX_HISTORY_PAGES {
+            let mut hist_url = format!(
+                "{base}/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Start={hist_start}&X-Plex-Container-Size={PLEX_HISTORY_PAGE_SIZE}"
+            );
+            if let Some(wm) = watermark_epoch {
+                hist_url.push_str(&format!("&viewedAt%3E%3D={wm}"));
             }
-            for row in rows.iter().take(PLEX_HISTORY_MAX_ITEMS) {
+            let hist_res = apply_plex_headers(
+                client.get(&hist_url),
+                "application/json",
+                &self.ctx.instance_client_id,
+                Some(token),
+            )
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .context("Failed to fetch Plex /status/sessions/history/all")?;
+
+            if !hist_res.status().is_success() {
+                return Err(ClassifiedHttpError::from_status_and_headers(
+                    hist_res.status(),
+                    hist_res.headers(),
+                    format!(
+                        "Plex /status/sessions/history/all returned HTTP {}",
+                        hist_res.status()
+                    ),
+                )
+                .into());
+            }
+
+            let hist_body: Value = read_limited_json(hist_res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+            let Some(rows) = hist_body
+                .pointer("/MediaContainer/Metadata")
+                .and_then(Value::as_array)
+            else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let mut hit_watermark = false;
+            for row in rows {
                 let viewed_at = value_as_i64(row.get("viewedAt"));
                 if let (Some(wm), Some(va)) = (watermark_epoch, viewed_at)
                     && va < wm
                 {
+                    hit_watermark = true;
                     break;
                 }
                 if let Some(va) = viewed_at {
@@ -324,20 +439,32 @@ impl PlexMediaServerClient {
                     _ => continue,
                 };
                 let rk = value_as_string(row.get("ratingKey"));
+                let gp_rk = value_as_string(row.get("grandparentRatingKey"));
                 let inline_guids = extract_guids(row);
-                let (guids, mapped_season, mapped_ep) =
-                    if inline_guids.tmdb_id.is_some()
-                        || inline_guids.tvdb_id.is_some()
-                        || inline_guids.imdb_id.is_some()
-                    {
-                        (inline_guids, None, None)
-                    } else if let Some(ref k) = rk
-                        && let Some((g, s, e)) = rating_key_guids.get(k)
-                    {
-                        (g.clone(), *s, *e)
-                    } else {
-                        (inline_guids, None, None)
-                    };
+                let (guids, mapped_season, mapped_ep) = if media_type == "episode"
+                    && let Some(ref gp) = gp_rk
+                    && let Some(sg) = series_guids.get(gp)
+                    && (sg.tmdb_id.is_some() || sg.tvdb_id.is_some() || sg.imdb_id.is_some())
+                {
+                    (sg.clone(), None, None)
+                } else if inline_guids.tmdb_id.is_some()
+                    || inline_guids.tvdb_id.is_some()
+                    || inline_guids.imdb_id.is_some()
+                {
+                    (inline_guids, None, None)
+                } else if let Some(ref k) = rk
+                    && let Some((g, s, e)) = rating_key_guids.get(k)
+                {
+                    (g.clone(), *s, *e)
+                } else if let Some(ref k) = rk
+                    && let Some(fetched) =
+                        self.fetch_metadata_guids(&client, &base, token, k).await
+                {
+                    rating_key_guids.insert(k.clone(), (fetched.clone(), None, None));
+                    (fetched, None, None)
+                } else {
+                    (inline_guids, None, None)
+                };
                 let account_key =
                     value_as_string(row.get("accountID")).unwrap_or_else(|| "1".to_string());
                 items.push(WatchActivityItem {
@@ -356,6 +483,20 @@ impl PlexMediaServerClient {
                     in_progress: false,
                     last_watched_at: viewed_at.and_then(epoch_to_utc),
                 });
+            }
+            if hit_watermark || rows.len() < PLEX_HISTORY_PAGE_SIZE {
+                break;
+            }
+            hist_start += rows.len();
+            let total_size = hist_body
+                .pointer("/MediaContainer/totalSize")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            if total_size.is_some_and(|t| hist_start >= t) {
+                break;
+            }
+            if page_idx + 1 == PLEX_MAX_HISTORY_PAGES {
+                truncated = true;
             }
         }
 

@@ -596,105 +596,132 @@ impl MediaServerClient for SiloMediaServerClient {
         watermark_epoch: Option<i64>,
         _include_full_reconcile: bool,
     ) -> Result<WatchActivityPage> {
+        const MAX_WATCH_PAGES: usize = 50;
         let (base, token) = self.validated_base_and_token()?;
         let client = self
             .ctx
             .http
             .get_or_build_no_redirects(self.config.allow_insecure_tls, None)
             .await?;
-        let mut url = format!("{base}/api/v2/watch-history?limit=200");
-        if let Some(wm) = watermark_epoch {
-            url.push_str(&format!("&since_epoch={wm}"));
-        }
-        let res = client
-            .get(&url)
-            .header("X-API-Key", token)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| e.without_url())
-            .context("Failed to fetch Silo /api/v2/watch-history")?;
-        if matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED) {
-            return Ok(WatchActivityPage::default());
-        }
-        if !res.status().is_success() {
-            return Err(ClassifiedHttpError::from_status_and_headers(
-                res.status(),
-                res.headers(),
-                format!("Silo /api/v2/watch-history returned HTTP {}", res.status()),
-            )
-            .into());
-        }
-        let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
-        let rows = body
-            .get("items")
-            .and_then(Value::as_array)
-            .or_else(|| body.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut items = Vec::with_capacity(rows.len());
+
+        let mut items = Vec::new();
         let mut max_epoch = watermark_epoch;
-        for row in rows {
-            let last_watched_at = row
-                .get("last_watched_at")
-                .and_then(Value::as_str)
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.to_utc());
-            if let Some(dt) = last_watched_at {
-                let ep = dt.timestamp();
-                max_epoch = Some(max_epoch.map_or(ep, |prev| prev.max(ep)));
+        let mut cursor: Option<String> = None;
+        let mut truncated = false;
+
+        for page_idx in 0..MAX_WATCH_PAGES {
+            let mut url = format!("{base}/api/v2/watch-history?limit=200");
+            if let Some(wm) = watermark_epoch {
+                url.push_str(&format!("&since_epoch={wm}"));
             }
-            let raw_type = row
-                .get("media_type")
-                .and_then(Value::as_str)
-                .unwrap_or("movie")
-                .to_ascii_lowercase();
-            let media_type = if raw_type == "episode" {
-                "episode"
-            } else {
-                "movie"
-            };
-            items.push(WatchActivityItem {
-                external_account_key: value_to_id_string(row.get("user_id"))
-                    .unwrap_or_else(|| "default".to_string()),
-                media_type: media_type.to_string(),
-                tmdb_id: row
-                    .get("tmdb_id")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok()),
-                tvdb_id: row
-                    .get("tvdb_id")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok()),
-                imdb_id: row
-                    .get("imdb_id")
+            if let Some(ref cur) = cursor {
+                let enc: String = url::form_urlencoded::byte_serialize(cur.as_bytes()).collect();
+                url.push_str(&format!("&cursor={enc}"));
+            }
+            let res = client
+                .get(&url)
+                .header("X-API-Key", token)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+                .context("Failed to fetch Silo /api/v2/watch-history")?;
+            // Fail closed on 404/501 so Gate 1 never treats an unsupported endpoint as empty healthy sync.
+            if !res.status().is_success() {
+                return Err(ClassifiedHttpError::from_status_and_headers(
+                    res.status(),
+                    res.headers(),
+                    format!("Silo /api/v2/watch-history returned HTTP {}", res.status()),
+                )
+                .into());
+            }
+            let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+            let rows = body
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| body.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for row in rows {
+                let last_watched_at = row
+                    .get("last_watched_at")
                     .and_then(Value::as_str)
-                    .filter(|s| s.starts_with("tt"))
-                    .map(str::to_string),
-                season_number: row
-                    .get("season_number")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok()),
-                episode_number: row
-                    .get("episode_number")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok()),
-                play_count: row
-                    .get("play_count")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(1),
-                in_progress: row
-                    .get("in_progress")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                last_watched_at,
-            });
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.to_utc());
+                if let Some(dt) = last_watched_at {
+                    let ep = dt.timestamp();
+                    max_epoch = Some(max_epoch.map_or(ep, |prev| prev.max(ep)));
+                }
+                let raw_type = row
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("movie")
+                    .to_ascii_lowercase();
+                let media_type = if raw_type == "episode" {
+                    "episode"
+                } else {
+                    "movie"
+                };
+                items.push(WatchActivityItem {
+                    external_account_key: value_to_id_string(row.get("user_id"))
+                        .unwrap_or_else(|| "default".to_string()),
+                    media_type: media_type.to_string(),
+                    tmdb_id: row
+                        .get("tmdb_id")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok()),
+                    tvdb_id: row
+                        .get("tvdb_id")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok()),
+                    imdb_id: row
+                        .get("imdb_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| s.starts_with("tt"))
+                        .map(str::to_string),
+                    season_number: row
+                        .get("season_number")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok()),
+                    episode_number: row
+                        .get("episode_number")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok()),
+                    play_count: row
+                        .get("play_count")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(1),
+                    in_progress: row
+                        .get("in_progress")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    last_watched_at,
+                });
+            }
+            let has_more = body
+                .pointer("/page/has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            let next_cur = body
+                .pointer("/page/next_cursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match next_cur {
+                Some(nc) if page_idx + 1 < MAX_WATCH_PAGES && Some(&nc) != cursor.as_ref() => {
+                    cursor = Some(nc);
+                }
+                _ => {
+                    truncated = true;
+                    break;
+                }
+            }
         }
-        let truncated = body
-            .pointer("/page/has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         Ok(WatchActivityPage {
             items,
             max_history_epoch: max_epoch,
@@ -900,7 +927,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn silo_watch_activity_handles_404_gracefully() {
+    async fn silo_watch_activity_fails_closed_on_404() {
         let srv = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v2/watch-history"))
@@ -913,9 +940,11 @@ mod tests {
             .mount(&srv)
             .await;
         let client = build_silo_client(srv.uri(), "sa_key", vec![]);
-        let page = client.fetch_watch_activity(None, false).await.unwrap();
-        assert!(page.items.is_empty());
-        assert!(!page.truncated);
+        let err = client.fetch_watch_activity(None, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("404"),
+            "expected fail-closed 404 error, got: {err}"
+        );
         let sessions = client.fetch_active_sessions().await.unwrap();
         assert!(sessions.is_empty());
     }

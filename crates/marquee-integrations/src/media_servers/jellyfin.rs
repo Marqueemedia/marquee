@@ -325,6 +325,24 @@ impl MediaServerClient for JellyfinMediaServerClient {
         let Some(rows) = body.as_array() else {
             return Ok(Vec::new());
         };
+        let ep_series_ids: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.get("NowPlayingItem"))
+            .filter(|np| jf_media_type(np) == Some("episode"))
+            .filter_map(|np| {
+                np.get("SeriesId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+                    .map(str::to_string)
+            })
+            .collect();
+        let series_provider_map =
+            jf_fetch_series_provider_ids(&client, &base, &auth_header, &ep_series_ids).await;
         let mut out = Vec::new();
         for row in rows {
             let Some(now_playing) = row.get("NowPlayingItem") else {
@@ -333,7 +351,15 @@ impl MediaServerClient for JellyfinMediaServerClient {
             let Some(media_type) = jf_media_type(now_playing) else {
                 continue;
             };
-            let (tmdb_id, tvdb_id, imdb_id) = jf_provider_ids(now_playing);
+            let (tmdb_id, tvdb_id, imdb_id) = if media_type == "episode" {
+                now_playing
+                    .get("SeriesId")
+                    .and_then(Value::as_str)
+                    .and_then(|sid| series_provider_map.get(sid.trim()).cloned())
+                    .unwrap_or_else(|| jf_provider_ids(now_playing))
+            } else {
+                jf_provider_ids(now_playing)
+            };
             out.push(ActiveSessionItem {
                 external_account_key: row
                     .get("UserId")
@@ -446,11 +472,37 @@ impl MediaServerClient for JellyfinMediaServerClient {
                     if rows.is_empty() {
                         break;
                     }
+                    let ep_series_ids: Vec<String> = rows
+                        .iter()
+                        .filter(|r| jf_media_type(r) == Some("episode"))
+                        .filter_map(|r| {
+                            r.get("SeriesId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+                                        })
+                                })
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    let series_map =
+                        jf_fetch_series_provider_ids(&client, &base, &auth_header, &ep_series_ids)
+                            .await;
                     for row in rows {
                         let Some(media_type) = jf_media_type(row) else {
                             continue;
                         };
-                        let (tmdb_id, tvdb_id, imdb_id) = jf_provider_ids(row);
+                        let (tmdb_id, tvdb_id, imdb_id) = if media_type == "episode" {
+                            row.get("SeriesId")
+                                .and_then(Value::as_str)
+                                .and_then(|sid| series_map.get(sid.trim()).cloned())
+                                .unwrap_or_else(|| jf_provider_ids(row))
+                        } else {
+                            jf_provider_ids(row)
+                        };
                         let user_data = row.get("UserData");
                         let play_count = user_data
                             .and_then(|u| u.get("PlayCount"))
@@ -554,6 +606,49 @@ fn jf_provider_ids(item: &Value) -> (Option<i32>, Option<i32>, Option<String>) {
         .filter(|s| s.starts_with("tt"))
         .map(str::to_string);
     (tmdb_id, tvdb_id, imdb_id)
+}
+
+async fn jf_fetch_series_provider_ids(
+    client: &reqwest::Client,
+    base: &str,
+    auth_header: &str,
+    series_ids: &[String],
+) -> std::collections::HashMap<String, (Option<i32>, Option<i32>, Option<String>)> {
+    use std::collections::{HashMap, HashSet};
+    let mut out = HashMap::new();
+    let unique: Vec<String> = series_ids
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    for chunk in unique.chunks(200) {
+        let joined = chunk.join(",");
+        let url = format!("{base}/Items?Ids={joined}&Fields=ProviderIds");
+        let Ok(res) = client
+            .get(&url)
+            .header("Authorization", auth_header)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !res.status().is_success() {
+            continue;
+        }
+        let Ok(body) = read_limited_json::<Value>(res, DEFAULT_MAX_RESPONSE_BYTES).await else {
+            continue;
+        };
+        if let Some(items) = body.get("Items").and_then(Value::as_array) {
+            for item in items {
+                if let Some(id) = item.get("Id").and_then(Value::as_str) {
+                    out.insert(id.trim().to_string(), jf_provider_ids(item));
+                }
+            }
+        }
+    }
+    out
 }
 
 // ============================================================================

@@ -218,7 +218,9 @@ impl RetentionService {
         }
 
         let now = Utc::now().fixed_offset();
-        let mut to_upsert: Vec<WatchUpsertRow> = Vec::new();
+        // Pre-aggregate by (external_account_key, media_item_id, scope_key) so newest-first
+        // history batches never overwrite last_watched_at backwards or wipe in_progress/play_count.
+        let mut agg: HashMap<(String, i64, i64), WatchUpsertRow> = HashMap::new();
         for it in items {
             let Some(media_item_id) = resolve_media_item_id(&it, &by_tmdb, &by_tvdb, &by_imdb)
             else {
@@ -238,17 +240,32 @@ impl RetentionService {
                 .get(&it.external_account_key)
                 .map(|uid| uid.to_string());
             let last_dt = it.last_watched_at.map(|d| d.fixed_offset());
-            to_upsert.push(WatchUpsertRow {
-                media_item_id,
-                episode_id: ep_id,
-                scope_key,
-                user_id: user_id_str,
-                external_account_key: it.external_account_key,
-                play_count: it.play_count.max(0),
-                in_progress: it.in_progress,
-                last_watched_at: last_dt,
-            });
+            let key = (it.external_account_key.clone(), media_item_id, scope_key);
+            let plays = it.play_count.max(0);
+            agg.entry(key)
+                .and_modify(|prev| {
+                    prev.play_count = prev.play_count.max(plays);
+                    prev.in_progress = prev.in_progress || it.in_progress;
+                    prev.last_watched_at = match (prev.last_watched_at, last_dt) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if prev.user_id.is_none() {
+                        prev.user_id = user_id_str.clone();
+                    }
+                })
+                .or_insert(WatchUpsertRow {
+                    media_item_id,
+                    episode_id: ep_id,
+                    scope_key,
+                    user_id: user_id_str,
+                    external_account_key: it.external_account_key,
+                    play_count: plays,
+                    in_progress: it.in_progress,
+                    last_watched_at: last_dt,
+                });
         }
+        let to_upsert: Vec<WatchUpsertRow> = agg.into_values().collect();
 
         let sk = source_key.to_string();
         let effective_wm = if truncated {
@@ -263,7 +280,48 @@ impl RetentionService {
                 let rows = to_upsert.clone();
                 let sk = sk.clone();
                 Box::pin(async move {
-                    for row in rows {
+                    let media_ids: Vec<i64> = rows
+                        .iter()
+                        .map(|r| r.media_item_id)
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let mut existing_map: HashMap<(String, i64, i64), media_watch_state::Model> =
+                        HashMap::new();
+                    for chunk in media_ids.chunks(400) {
+                        for ex in media_watch_state::Entity::find()
+                            .filter(media_watch_state::Column::ServerId.eq(server_id))
+                            .filter(media_watch_state::Column::MediaItemId.is_in(chunk.to_vec()))
+                            .all(tx)
+                            .await?
+                        {
+                            existing_map.insert(
+                                (
+                                    ex.external_account_key.clone(),
+                                    ex.media_item_id,
+                                    ex.episode_scope_key,
+                                ),
+                                ex,
+                            );
+                        }
+                    }
+
+                    for mut row in rows {
+                        if let Some(ex) = existing_map.get(&(
+                            row.external_account_key.clone(),
+                            row.media_item_id,
+                            row.scope_key,
+                        )) {
+                            row.play_count = row.play_count.max(ex.play_count);
+                            row.in_progress = row.in_progress || ex.in_progress;
+                            row.last_watched_at = match (ex.last_watched_at, row.last_watched_at) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                            if row.user_id.is_none() {
+                                row.user_id = ex.user_id.clone();
+                            }
+                        }
                         media_watch_state::Entity::insert(media_watch_state::ActiveModel {
                             server_id: Set(server_id),
                             media_item_id: Set(row.media_item_id),

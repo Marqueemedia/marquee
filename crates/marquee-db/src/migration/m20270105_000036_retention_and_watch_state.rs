@@ -576,6 +576,17 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .if_not_exists()
+                    .name("uq_retention_candidates_target")
+                    .table(RetentionCandidates::Table)
+                    .col(RetentionCandidates::VersionTargetId)
+                    .unique()
+                    .to_owned(),
+            )
+            .await?;
 
         // 5. retention_history
         manager

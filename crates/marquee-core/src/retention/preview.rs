@@ -22,7 +22,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::media_fs::load_media_management_config;
+use crate::media_fs::{load_media_management_config, probe_disk_usage};
 
 use super::RetentionService;
 
@@ -202,42 +202,76 @@ impl RetentionService {
             detail: watch_gate_detail.clone(),
         });
 
-        // Gate 2: Read-Only Safe Mode & Root-Folder mount probe (spawn_blocking for fs I/O).
-        let mm_cfg = load_media_management_config(&self.config_store).await?;
+        // Build target list upfront so Gate 2 knows which root folders hold media files.
         let conn = self.db.read().conn();
+        let targets = version_targets::Entity::find()
+            .filter(version_targets::Column::FileCount.gt(0))
+            .all(conn)
+            .await?;
+        let populated_root_ids: HashSet<i64> =
+            targets.iter().map(|t| t.root_folder_id).collect();
+
+        // Gate 2: Read-Only Safe Mode, canonical non-empty root-folder mount probe, and free bytes.
+        let mm_cfg = load_media_management_config(&self.config_store).await?;
         let all_roots = root_folders::Entity::find().all(conn).await?;
         let root_paths: HashMap<i64, String> =
             all_roots.iter().map(|r| (r.id, r.path.clone())).collect();
-        let scoped_roots: Vec<PathBuf> = all_roots
+        let scoped_roots: Vec<(PathBuf, bool)> = all_roots
             .iter()
             .filter(|r| {
                 rule.scope.library_ids.is_empty()
                     || rule.scope.library_ids.contains(&LibraryId::new(r.library_id))
             })
-            .map(|r| PathBuf::from(&r.path))
+            .map(|r| (PathBuf::from(&r.path), populated_root_ids.contains(&r.id)))
             .collect();
-        let (mount_ok, mount_detail) = if mm_cfg.read_only_mode {
+        let (mount_ok, mount_detail, min_free_bytes) = if mm_cfg.read_only_mode {
             (
                 false,
                 Some("Read-Only Safe Mode is enabled".to_string()),
+                None,
             )
         } else {
             tokio::task::spawn_blocking(move || {
-                for p in scoped_roots {
+                let mut min_free: Option<u64> = None;
+                for (p, has_files) in scoped_roots {
                     if !p.exists() || !p.is_dir() {
                         return (
                             false,
                             Some(format!("Root folder unavailable: {}", p.display())),
+                            None,
                         );
                     }
-                    if std::fs::read_dir(&p).is_err() {
+                    let Ok(canon) = std::fs::canonicalize(&p) else {
+                        return (
+                            false,
+                            Some(format!("Root folder cannot be canonicalized: {}", p.display())),
+                            None,
+                        );
+                    };
+                    let Ok(mut entries) = std::fs::read_dir(&canon) else {
                         return (
                             false,
                             Some(format!("Root folder unreadable: {}", p.display())),
+                            None,
+                        );
+                    };
+                    if has_files && entries.next().is_none() {
+                        return (
+                            false,
+                            Some(format!(
+                                "Root folder appears empty / unmounted: {}",
+                                p.display()
+                            )),
+                            None,
+                        );
+                    }
+                    if let Some(usage) = probe_disk_usage(&canon) {
+                        min_free = Some(
+                            min_free.map_or(usage.available_bytes, |prev| prev.min(usage.available_bytes)),
                         );
                     }
                 }
-                (true, None)
+                (true, None, min_free)
             })
             .await
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?
@@ -264,30 +298,59 @@ impl RetentionService {
             });
         }
 
-        // Gate 3: Active sessions (best-effort) + 30-day in_progress watch state.
+        // Gate 3: Fail-closed active sessions + 30-day in_progress watch state.
         let mut active_keys: HashSet<(String, String)> = HashSet::new();
-        for (_, st, _, client) in enabled_servers {
+        let mut sessions_err: Option<String> = None;
+        for (sid, st, _, client) in enabled_servers {
             if !media_server_capabilities(st).supports_watch_activity {
                 continue;
             }
-            if let Ok(sessions) = client.fetch_active_sessions().await {
-                for s in sessions {
-                    if let Some(id) = s.tmdb_id {
-                        let p = if s.media_type == "movie" {
-                            "tmdb_movie"
-                        } else {
-                            "tmdb_tv"
-                        };
-                        active_keys.insert((p.to_string(), id.to_string()));
-                    }
-                    if let Some(id) = s.tvdb_id {
-                        active_keys.insert(("tvdb".to_string(), id.to_string()));
-                    }
-                    if let Some(iid) = s.imdb_id {
-                        active_keys.insert(("imdb".to_string(), iid));
+            match client.fetch_active_sessions().await {
+                Ok(sessions) => {
+                    for s in sessions {
+                        if let Some(id) = s.tmdb_id {
+                            let p = if s.media_type == "movie" {
+                                "tmdb_movie"
+                            } else {
+                                "tmdb_tv"
+                            };
+                            active_keys.insert((p.to_string(), id.to_string()));
+                        }
+                        if let Some(id) = s.tvdb_id {
+                            active_keys.insert(("tvdb".to_string(), id.to_string()));
+                        }
+                        if let Some(iid) = s.imdb_id {
+                            active_keys.insert(("imdb".to_string(), iid));
+                        }
                     }
                 }
+                Err(err) => {
+                    sessions_err = Some(format!(
+                        "Server {sid} active-sessions check failed: {}",
+                        marquee_integrations::http::redact_secrets_in_text(&err.to_string())
+                    ));
+                    break;
+                }
             }
+        }
+        if let Some(err_msg) = sessions_err {
+            gates.push(SafetyGateStatus {
+                gate: "active_stream_and_in_progress".to_string(),
+                passed: false,
+                detail: Some(err_msg.clone()),
+            });
+            return Ok(RetentionPreviewReport {
+                rule_id: rule_view.id,
+                rule_name: rule_view.name,
+                gates,
+                halted_reason: Some(err_msg),
+                candidates: Vec::new(),
+                skipped_active_stream: 0,
+                skipped_in_progress: 0,
+                skipped_seeding_protected: 0,
+                skipped_hardlink_zero_reclaim: 0,
+                total_reclaimable_bytes: 0,
+            });
         }
         let mut streaming_media_ids: HashSet<i64> = HashSet::new();
         if !active_keys.is_empty() {
@@ -315,11 +378,6 @@ impl RetentionService {
             detail: None,
         });
 
-        // Build target snapshots (ReadDb + spawn_blocking Unix nlink computation).
-        let targets = version_targets::Entity::find()
-            .filter(version_targets::Column::FileCount.gt(0))
-            .all(conn)
-            .await?;
         let total_library_targets = targets.len();
         let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
         let media_ids: Vec<i64> = targets
@@ -421,6 +479,7 @@ impl RetentionService {
         let mut total_plays_map: HashMap<i64, i32> = HashMap::new();
         let mut last_watched_map: HashMap<i64, DateTime<Utc>> = HashMap::new();
         let mut watched_users_map: HashMap<i64, Vec<UserId>> = HashMap::new();
+        let mut watched_eps_map: HashMap<i64, HashSet<i64>> = HashMap::new();
         let mut in_progress_media: HashSet<i64> = HashSet::new();
         let in_prog_cutoff = now - Duration::days(limits.in_progress_guard_days);
         for chunk in media_ids.chunks(400) {
@@ -430,6 +489,14 @@ impl RetentionService {
                 .await?
             {
                 *total_plays_map.entry(ws.media_item_id).or_insert(0) += ws.play_count.max(0);
+                if ws.play_count > 0
+                    && let Some(eid) = ws.episode_id
+                {
+                    watched_eps_map
+                        .entry(ws.media_item_id)
+                        .or_default()
+                        .insert(eid);
+                }
                 if let Some(lw) = ws.last_watched_at {
                     let utc = lw.to_utc();
                     last_watched_map
@@ -457,6 +524,7 @@ impl RetentionService {
         }
 
         // Cross-sidecar lookups via injected read-only traits.
+        let keep_tag_id = self.find_keep_tag_id().await?.map(TagId::new);
         let typed_mids: Vec<MediaItemId> = media_ids.iter().copied().map(MediaItemId::new).collect();
         let typed_tids: Vec<VersionTargetId> =
             target_ids.iter().copied().map(VersionTargetId::new).collect();
@@ -474,6 +542,11 @@ impl RetentionService {
             let Some(item) = items_by_id.get(&t.media_item_id) else {
                 continue;
             };
+            let t_tags = tags_by_target.remove(&t.id).unwrap_or_default();
+            // Always exclude targets carrying the "keep" tag so Keep Permanently stays sticky.
+            if keep_tag_id.is_some_and(|kid| t_tags.contains(&kid)) {
+                continue;
+            }
             let size_bytes = t.total_size_bytes.max(0) as u64;
             let is_hl_seed =
                 seeding_targets.contains(&t.id) && hardlinked_by_target.contains(&t.id);
@@ -482,13 +555,17 @@ impl RetentionService {
                 .get(&VersionTargetId::new(t.id))
                 .map(|p| p.requester_user_ids.clone())
                 .unwrap_or_default();
+            let watched_ep_count = watched_eps_map
+                .get(&t.media_item_id)
+                .map(|s| s.len() as i32)
+                .unwrap_or(0);
             snapshots.push(RetentionTargetSnapshot {
                 version_target_id: VersionTargetId::new(t.id),
                 media_item_id: MediaItemId::new(t.media_item_id),
                 library_id: LibraryId::new(t.library_id),
                 media_type: item.media_type.clone(),
                 quality_profile_id: t.quality_profile_id.map(QualityProfileId::new),
-                tag_ids: tags_by_target.remove(&t.id).unwrap_or_default(),
+                tag_ids: t_tags,
                 title: item.title.clone(),
                 size_bytes,
                 reclaimable_bytes: reclaimable,
@@ -512,9 +589,8 @@ impl RetentionService {
                 }),
                 imdb_rating: item.imdb_rating,
                 series_ended: item.status.eq_ignore_ascii_case("ended"),
-                watched_some_incomplete: total_plays_map.get(&t.media_item_id).copied().unwrap_or(0)
-                    > 0
-                    && t.available_episode_count > 0,
+                watched_some_incomplete: watched_ep_count > 0
+                    && watched_ep_count < t.available_episode_count,
             });
         }
 
@@ -523,7 +599,7 @@ impl RetentionService {
             rule,
             &snapshots,
             total_library_targets,
-            None,
+            min_free_bytes,
             now.timestamp(),
             limits,
         );
