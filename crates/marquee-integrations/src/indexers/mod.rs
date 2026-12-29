@@ -26,9 +26,8 @@ pub use client::{
     sanitize_indexer_search_query, search_indexer,
 };
 pub use prowlarr::{
-    ProwlarrClient, ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag,
-    SyncedProwlarrDownloadClient, SyncedProwlarrIndexer, build_client_url, indexer_matches_tags,
-    is_masked_secret, is_prowlarr_proxy_url,
+    ProwlarrClient, ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag, SyncedProwlarrIndexer,
+    indexer_matches_tags, is_prowlarr_proxy_url,
 };
 
 /// Pure indexer connection & query configuration (replaces v1's SeaORM `indexers::Model` dependency).

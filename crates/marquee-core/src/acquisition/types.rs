@@ -391,15 +391,11 @@ pub(crate) struct ProwlarrConfigStored {
     #[serde(default = "default_true_flag")]
     pub sync_indexers: bool,
     #[serde(default)]
-    pub sync_download_clients: bool,
-    #[serde(default)]
     pub tag_filter: String,
     #[serde(default)]
     pub last_synced_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub synced_indexer_ids: Vec<i64>,
-    #[serde(default)]
-    pub synced_download_client_ids: Vec<i64>,
 }
 
 fn default_true_flag() -> bool {
@@ -411,7 +407,6 @@ pub struct ProwlarrConfigView {
     pub base_url: String,
     pub has_api_key: bool,
     pub sync_indexers: bool,
-    pub sync_download_clients: bool,
     pub tag_filter: String,
     pub last_synced_at: Option<DateTime<Utc>>,
 }
@@ -421,7 +416,6 @@ pub struct SaveProwlarrConfigInput {
     pub base_url: String,
     pub api_key: Option<SecretString>,
     pub sync_indexers: bool,
-    pub sync_download_clients: bool,
     pub tag_filter: String,
 }
 
@@ -431,7 +425,6 @@ impl std::fmt::Debug for SaveProwlarrConfigInput {
             .field("base_url", &redact_url_secrets(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("sync_indexers", &self.sync_indexers)
-            .field("sync_download_clients", &self.sync_download_clients)
             .field("tag_filter", &self.tag_filter)
             .finish()
     }
@@ -443,14 +436,11 @@ pub struct ProwlarrTestResult {
     pub app_name: Option<String>,
     pub version: Option<String>,
     pub indexer_count: usize,
-    pub download_client_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProwlarrSyncSummary {
     pub indexers_created: usize,
     pub indexers_updated: usize,
-    pub download_clients_created: usize,
-    pub download_clients_updated: usize,
     pub warnings: Vec<String>,
 }

@@ -631,27 +631,13 @@ impl JobHandler for ProwlarrSyncJobHandler {
         if ctx.cancel.is_cancelled() {
             anyhow::bail!("Prowlarr sync cancelled");
         }
-        ctx.report_progress(
-            0,
-            1,
-            Some("Syncing indexers & clients from Prowlarr".to_string()),
-        )
-        .await?;
+        ctx.report_progress(0, 1, Some("Syncing indexers from Prowlarr".to_string()))
+            .await?;
         let sync_indexers = ctx.payload.get("sync_indexers").and_then(Value::as_bool);
-        let sync_download_clients = ctx
-            .payload
-            .get("sync_download_clients")
-            .and_then(Value::as_bool);
         let summary = ctx
             .runtime
             .acquisition
-            .sync_prowlarr_with_cancel(
-                None,
-                None,
-                sync_indexers,
-                sync_download_clients,
-                Some(&ctx.cancel),
-            )
+            .sync_prowlarr_with_cancel(None, None, sync_indexers, Some(&ctx.cancel))
             .await?;
         if ctx.cancel.is_cancelled() {
             anyhow::bail!("Prowlarr sync cancelled");
@@ -659,19 +645,14 @@ impl JobHandler for ProwlarrSyncJobHandler {
         tracing::info!(
             indexers_created = summary.indexers_created,
             indexers_updated = summary.indexers_updated,
-            clients_created = summary.download_clients_created,
-            clients_updated = summary.download_clients_updated,
             "completed scheduled Prowlarr sync"
         );
         ctx.report_progress(
             1,
             1,
             Some(format!(
-                "Prowlarr sync finished (+{} / ~{} indexers, +{} / ~{} clients)",
-                summary.indexers_created,
-                summary.indexers_updated,
-                summary.download_clients_created,
-                summary.download_clients_updated
+                "Prowlarr sync finished (+{} / ~{} indexers)",
+                summary.indexers_created, summary.indexers_updated
             )),
         )
         .await?;

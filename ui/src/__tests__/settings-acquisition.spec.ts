@@ -205,7 +205,7 @@ vi.mock('@/api/acquisition', () => ({
       remove_completed: true,
       remove_failed: true,
       ignore_tls_errors: false,
-      source: 'prowlarr',
+      source: 'manual',
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
@@ -241,7 +241,6 @@ vi.mock('@/api/acquisition', () => ({
     base_url: 'http://prowlarr:9696',
     has_api_key: false,
     sync_indexers: true,
-    sync_download_clients: false,
     tag_filter: '',
     last_synced_at: null,
   }),
@@ -284,6 +283,11 @@ describe('Settings — Indexers & Downloads', () => {
     await autoTab!.trigger('click');
     expect(wrapper.text()).toContain('RSS SYNC, SWEEP CADENCE');
     expect(wrapper.text()).not.toContain('Protocol Preference');
+
+    const prowlarrTab = wrapper.findAll('button').find((b) => b.text().includes('Prowlarr Sync'));
+    await prowlarrTab!.trigger('click');
+    expect(wrapper.text()).not.toContain('Download Clients');
+    expect(wrapper.text()).not.toContain('download clients');
   });
 
   it('renders Release & Delay tab in QualitySettingsView with Global Hybrid Protocol Preference, profile boxes, and full-parity modal', async () => {
@@ -477,7 +481,7 @@ describe('Settings — Indexers & Downloads', () => {
         usenet_recent_age_days: null,
       },
       tag_ids: [],
-      source: 'prowlarr',
+      source: 'manual',
       last_error: null,
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
@@ -491,8 +495,7 @@ describe('Settings — Indexers & Downloads', () => {
     expect(wrapper.text()).toContain('qBittorrent Main');
     expect(wrapper.text()).toContain('qBittorrent');
     expect(wrapper.text()).toContain('SABnzbd');
-    expect(wrapper.text()).toContain('Prowlarr Sync');
-    expect(wrapper.text()).toContain('Manual');
+    expect(wrapper.text()).not.toContain('Prowlarr Sync');
     expect(wrapper.text()).toContain('Enabled');
     expect(wrapper.text()).toContain('Disabled');
     expect(wrapper.html()).toContain('text-info');

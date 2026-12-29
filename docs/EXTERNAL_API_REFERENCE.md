@@ -27,7 +27,7 @@
 | **Quality Sync** | SeaDex (`releases.moe`) | https://releases.moe/ | `marquee-integrations/src/quality_sync/seadex.rs` | `HttpResilience`, Moka cache (6h TTL, 2k cap) | Clean; consider RPS gate if batch-querying |
 | **Quality Sync** | GitHub REST / TRaSH / Dictionarry | https://docs.github.com/en/rest · https://trash-guides.info/ | `marquee-integrations/src/quality_sync/{bad_groups,sync/fetch,sync/mapper/{mod,trash,profilarr}}.rs` | `HttpResilience`, ETag `304` on sync & bad_groups | Short-circuit GitHub `403`/`429` rate limit, `bad_groups` ETag `304`, split `mapper/{mod,trash,profilarr}.rs` (**done in Step 4**) |
 | **Indexers** | Newznab / Torznab / RSS | https://torznab.github.io/spec-v1.3-alpha/ | `marquee-integrations/src/indexers/client/{mod,query,xml}.rs` | Per-indexer RPM gate + `HttpResilience` | Clean |
-| **Indexers** | Prowlarr API v1 | https://raw.githubusercontent.com/Prowlarr/Prowlarr/develop/src/Prowlarr.Api.V1/openapi.json | `marquee-integrations/src/indexers/prowlarr.rs` | `HttpResilience` | Decoupled `/api/v1/downloadclient` error from failing indexer snapshot (**done in Step 4**) |
+| **Indexers** | Prowlarr API v1 | https://raw.githubusercontent.com/Prowlarr/Prowlarr/develop/src/Prowlarr.Api.V1/openapi.json | `marquee-integrations/src/indexers/prowlarr/` | `HttpResilience` | Indexers/tags/caps sync only (download-client sync retired — Prowlarr masks client secrets as `"********"`) |
 | **Download Client** | qBittorrent WebUI API v2 | https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-4.1) | `marquee-integrations/src/downloads/qbittorrent.rs` | `SID` cookie cache (20m) + 1× 401/403 retry | Preserves unset share-limit axis + `sort=added_on` on paginated `torrents/info` (**done in Step 4**) |
 | **Download Client** | SABnzbd API | https://sabnzbd.org/wiki/advanced/api | `marquee-integrations/src/downloads/sabnzbd.rs` | None | Verifies `nzo_ids` on history delete (**done in Step 4**) |
 | **Download Client** | NZBGet JSON-RPC | https://nzbget.com/documentation/api-reference/ | `marquee-integrations/src/downloads/nzbget.rs` | None | Large `history([false])` payload on every poll (no server-side pagination) |
@@ -411,7 +411,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 #### Current Usage
 - Auth: `X-Api-Key: <api_key>` header.
-- Endpoints: `GET /api/v1/system/status`, `GET /api/v1/tag`, `GET /api/v1/indexer`, `GET /api/v1/downloadclient` (`HttpResilience`, 15s request / 30s snapshot deadline, `tokio::join!` so download-client fetch failures don't abort indexer sync).
+- Endpoints: `GET /api/v1/system/status`, `GET /api/v1/tag`, `GET /api/v1/indexer` (`HttpResilience`, 15s request / 30s snapshot deadline).
 
 #### Possible Future Usage
 - `GET /api/v1/indexerstats` — Surface indexer health/failure/response-time telemetry in Marquee.
@@ -420,6 +420,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 #### Never Use
 - **`?apikey=` query param** — Always use the `X-Api-Key` header.
+- **Pulling `GET /api/v1/downloadclient` for download-client sync** — Prowlarr always masks `PrivacyLevel.Password` and `PrivacyLevel.ApiKey` fields as `"********"` and does not proxy download clients (configure download clients directly in Marquee, matching Sonarr/Radarr).
 - **Mutating Prowlarr's `/api/v1/indexer/{id}` or `/api/v1/downloadclient/{id}`** — Marquee should treat Prowlarr as a read-only indexer source of truth.
 
 ---

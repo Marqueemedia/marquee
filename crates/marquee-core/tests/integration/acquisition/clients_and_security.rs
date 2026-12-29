@@ -490,7 +490,6 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
             base_url: "http://127.0.0.1:19696".to_string(),
             api_key: Some(secrecy::SecretString::from("prowlarr-secret".to_string())),
             sync_indexers: true,
-            sync_download_clients: true,
             tag_filter: String::new(),
         })
         .await
@@ -502,7 +501,6 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
             base_url: "http://127.0.0.1:29696".to_string(),
             api_key: None,
             sync_indexers: true,
-            sync_download_clients: true,
             tag_filter: String::new(),
         })
         .await;
@@ -516,7 +514,7 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
 
     let err_sync = rt
         .acquisition
-        .sync_prowlarr(Some("http://127.0.0.1:29696"), None, None, None)
+        .sync_prowlarr(Some("http://127.0.0.1:29696"), None, None)
         .await;
     assert!(matches!(err_sync, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"));
 
@@ -580,65 +578,53 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
 
     Mock::given(method("GET"))
         .and(path("/api/v1/downloadclient"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "name": "Tagged qBit",
-                "enable": true,
-                "implementation": "QBittorrent",
-                "priority": 1,
-                "tags": [1],
-                "fields": [
-                    { "name": "host", "value": "127.0.0.1" },
-                    { "name": "port", "value": 8080 },
-                    { "name": "useSsl", "value": false },
-                    { "name": "username", "value": "admin" },
-                    { "name": "password", "value": "secret-pass" }
-                ]
-            },
-            {
-                "name": "Other qBit",
-                "enable": true,
-                "implementation": "QBittorrent",
-                "priority": 2,
-                "tags": [2],
-                "fields": [
-                    { "name": "host", "value": "127.0.0.1" },
-                    { "name": "port", "value": 8081 },
-                    { "name": "useSsl", "value": false }
-                ]
-            }
-        ])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
         .mount(&prowlarr_srv)
         .await;
+
+    // Pre-existing legacy prowlarr.config rows with retired download-client keys must load cleanly.
+    rt.config_store
+        .set_json(
+            "prowlarr.config",
+            &json!({
+                "base_url": prowlarr_srv.uri(),
+                "sync_indexers": true,
+                "sync_download_clients": true,
+                "tag_filter": "Marquee",
+                "synced_download_client_ids": [1]
+            }),
+            1,
+        )
+        .await
+        .unwrap();
+    let legacy_view = rt.acquisition.get_prowlarr_config().await.unwrap();
+    assert_eq!(legacy_view.base_url, prowlarr_srv.uri());
+    assert!(legacy_view.sync_indexers);
 
     rt.acquisition
         .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
             base_url: prowlarr_srv.uri(),
             api_key: Some(secrecy::SecretString::from("prowlarr-key-123".to_string())),
             sync_indexers: true,
-            sync_download_clients: true,
             tag_filter: "Marquee".to_string(),
         })
         .await
         .unwrap();
 
-    // First sync creates only the items matching tag_filter = "Marquee".
+    // First sync creates only the indexers matching tag_filter = "Marquee".
     let s1 = rt
         .acquisition
-        .sync_prowlarr(None, None, None, None)
+        .sync_prowlarr(None, None, None)
         .await
         .unwrap();
     assert_eq!(s1.indexers_created, 1);
-    assert_eq!(s1.download_clients_created, 1);
 
     let idxs = rt.acquisition.list_indexers().await.unwrap();
     assert_eq!(idxs.len(), 1);
     assert_eq!(idxs[0].name, "Tagged Indexer");
-    let dcs = rt.acquisition.list_download_clients().await.unwrap();
-    assert_eq!(dcs.len(), 1);
-    assert_eq!(dcs[0].name, "Tagged qBit");
 
-    // Customize local settings on both the synced indexer and synced download client.
+    // Customize local settings on the synced indexer.
     rt.acquisition
         .update_indexer(
             idxs[0].id,
@@ -672,40 +658,13 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
         .await
         .unwrap();
 
-    rt.acquisition
-        .update_download_client(
-            dcs[0].id,
-            SaveDownloadClientInput {
-                options: Default::default(),
-                name: dcs[0].name.clone(),
-                client_type: dcs[0].client_type,
-                base_url: dcs[0].base_url.clone(),
-                username: dcs[0].username.clone(),
-                secret: Some("secret-pass".to_string()),
-                category_movies: Some(dcs[0].category_movies.clone()),
-                category_tv: Some(dcs[0].category_tv.clone()),
-                category_anime: Some(dcs[0].category_anime.clone()),
-                priority: dcs[0].priority,
-                enabled: true,
-                remove_completed: false,
-                remove_failed: false,
-                add_paused: false,
-                ignore_tls_errors: true,
-                seed_relocate_path: None,
-                tag_ids: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-    // Second sync must update both while preserving local settings and unredacted additional_params.
+    // Second sync must update while preserving local settings and unredacted additional_params.
     let s2 = rt
         .acquisition
-        .sync_prowlarr(None, None, None, None)
+        .sync_prowlarr(None, None, None)
         .await
         .unwrap();
     assert_eq!(s2.indexers_updated, 1);
-    assert_eq!(s2.download_clients_updated, 1);
 
     let idx_after = rt.acquisition.get_indexer(idxs[0].id).await.unwrap();
     assert!(!idx_after.enable_rss);
@@ -736,11 +695,6 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
         secrecy::ExposeSecret::expose_secret(&decrypted),
         "passkey=rawsecret123"
     );
-
-    let dc_after = rt.acquisition.get_download_client(dcs[0].id).await.unwrap();
-    assert!(!dc_after.remove_completed);
-    assert!(!dc_after.remove_failed);
-    assert!(dc_after.ignore_tls_errors);
 }
 
 #[tokio::test]
@@ -837,14 +791,13 @@ async fn indexer_view_redacts_persisted_last_rss_guid_and_prowlarr_keeps_failed_
             base_url: prowlarr_1.uri(),
             api_key: Some(secrecy::SecretString::from("prowlarr-key-a".to_string())),
             sync_indexers: true,
-            sync_download_clients: false,
             tag_filter: String::new(),
         })
         .await
         .unwrap();
     let first_sync = rt
         .acquisition
-        .sync_prowlarr(None, None, None, None)
+        .sync_prowlarr(None, None, None)
         .await
         .unwrap();
     assert_eq!(first_sync.indexers_created, 1);
@@ -925,14 +878,13 @@ async fn indexer_view_redacts_persisted_last_rss_guid_and_prowlarr_keeps_failed_
             base_url: prowlarr_2.uri(),
             api_key: Some(secrecy::SecretString::from("prowlarr-key-b".to_string())),
             sync_indexers: true,
-            sync_download_clients: false,
             tag_filter: String::new(),
         })
         .await
         .unwrap();
     let second_sync = rt
         .acquisition
-        .sync_prowlarr(None, None, None, None)
+        .sync_prowlarr(None, None, None)
         .await
         .unwrap();
     assert!(!second_sync.warnings.is_empty());

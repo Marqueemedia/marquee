@@ -8179,7 +8179,6 @@ export interface components {
         ProwlarrActionBody: {
             api_key?: string | null;
             base_url?: string | null;
-            sync_download_clients?: boolean | null;
             sync_indexers?: boolean | null;
         };
         ProwlarrConfigResponse: {
@@ -8187,13 +8186,11 @@ export interface components {
             has_api_key: boolean;
             /** Format: date-time */
             last_synced_at?: string | null;
-            sync_download_clients: boolean;
             sync_indexers: boolean;
             tag_filter: string;
         };
         ProwlarrTestResponse: {
             app_name?: string | null;
-            download_client_count: number;
             indexer_count: number;
             ok: boolean;
             version?: string | null;
@@ -8889,7 +8886,6 @@ export interface components {
         SaveProwlarrConfigBody: {
             api_key?: string | null;
             base_url: string;
-            sync_download_clients?: boolean;
             sync_indexers?: boolean;
             tag_filter?: string;
         };

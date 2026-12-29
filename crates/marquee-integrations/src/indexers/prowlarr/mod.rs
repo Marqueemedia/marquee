@@ -1,8 +1,9 @@
-//! Prowlarr v1 REST API client for syncing indexers, tags, capabilities, and download clients.
+//! Prowlarr v1 REST API client for syncing indexers, tags, and capabilities.
 //!
 //! Owns `ProwlarrClient`, `fetch_snapshot`, and re-exports `types` and `mapping`.
-//! Does *not* perform Torznab/Newznab release searches (`indexers/client/mod.rs`) or persist
-//! synced records (`marquee-core::acquisition::prowlarr`).
+//! Does *not* perform Torznab/Newznab release searches (`indexers/client/mod.rs`), sync download
+//! clients (Prowlarr masks client secrets and does not proxy them), or persist synced records
+//! (`marquee-core::acquisition::prowlarr`).
 //! Invariants: validates `api_key` header safety, enforces a 30s snapshot deadline, uses
 //! `redact_secrets_in_text`, skips non-video indexers cleanly, and wraps secrets in `SecretString`.
 
@@ -26,18 +27,12 @@ use crate::resilience::HttpResilience;
 
 use super::IndexerCapabilities;
 
-pub use self::mapping::{
-    build_client_url, indexer_matches_tags, is_masked_secret, is_prowlarr_proxy_url,
-};
-use self::mapping::{
-    build_client_url_internal, field_bool, field_i32, field_str, flatten_caps_categories,
-    map_prowlarr_download_client, validate_http_url_no_creds,
-};
+pub use self::mapping::{indexer_matches_tags, is_prowlarr_proxy_url};
+use self::mapping::{field_i32, flatten_caps_categories, validate_http_url_no_creds};
 pub use self::types::{
-    ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag, SyncedProwlarrDownloadClient,
-    SyncedProwlarrIndexer,
+    ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag, SyncedProwlarrIndexer,
 };
-use self::types::{ProwlarrDownloadClientRaw, ProwlarrIndexerRaw};
+use self::types::ProwlarrIndexerRaw;
 
 const PROWLARR_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SUPPORTED_PARAMS: usize = 64;
@@ -143,10 +138,9 @@ impl ProwlarrClient {
 
     async fn fetch_snapshot_inner(&self) -> Result<ProwlarrSnapshot> {
         let status = self.test_connection().await?;
-        let (tags_res, indexers_res, clients_res) = tokio::join!(
+        let (tags_res, indexers_res) = tokio::join!(
             self.fetch_tags(),
             self.get_json::<Vec<ProwlarrIndexerRaw>>("/api/v1/indexer"),
-            self.get_json::<Vec<ProwlarrDownloadClientRaw>>("/api/v1/downloadclient"),
         );
         let tags = tags_res?;
         let raw_indexers = indexers_res?;
@@ -158,16 +152,6 @@ impl ProwlarrClient {
             .collect();
 
         let mut warnings = Vec::new();
-        let raw_clients = match clients_res {
-            Ok(clients) => clients,
-            Err(err) => {
-                warnings.push(format!(
-                    "Prowlarr download clients could not be fetched (indexers synced normally): {}",
-                    redact_secrets_in_text(&err.to_string())
-                ));
-                Vec::new()
-            }
-        };
 
         let mut indexers = Vec::with_capacity(raw_indexers.len());
         for raw in raw_indexers {
@@ -273,80 +257,10 @@ impl ProwlarrClient {
             });
         }
 
-        let mut download_clients = Vec::with_capacity(raw_clients.len());
-        for raw in raw_clients {
-            let Some(client_type) = map_prowlarr_download_client(&raw.implementation) else {
-                warnings.push(format!(
-                    "Skipped Prowlarr download client '{}' ({})",
-                    raw.name, raw.implementation
-                ));
-                continue;
-            };
-            let base_url = match build_client_url_internal(client_type, &raw.fields) {
-                Ok(u) => u,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Skipped Prowlarr download client '{}': {}",
-                        raw.name,
-                        redact_secrets_in_text(&err.to_string())
-                    ));
-                    continue;
-                }
-            };
-            let username = field_str(&raw.fields, "username");
-            let raw_secret = field_str(&raw.fields, "apiKey")
-                .or_else(|| field_str(&raw.fields, "password"));
-            let (secret, secret_was_masked) = match raw_secret {
-                Some(s) if is_masked_secret(&s) => {
-                    warnings.push(format!(
-                        "Prowlarr masked credential for download client '{}'; update secret manually if needed",
-                        raw.name
-                    ));
-                    (None, true)
-                }
-                Some(s) => (Some(SecretString::new(s.into_boxed_str())), false),
-                None => (None, false),
-            };
-
-            let fallback_cat = field_str(&raw.fields, "category");
-            let movie_category = field_str(&raw.fields, "movieCategory")
-                .or_else(|| fallback_cat.clone())
-                .unwrap_or_else(|| "marquee-movies".to_string());
-            let tv_category = field_str(&raw.fields, "tvCategory")
-                .or_else(|| fallback_cat.clone())
-                .unwrap_or_else(|| "marquee-tv".to_string());
-            let anime_category = field_str(&raw.fields, "animeCategory")
-                .or(fallback_cat)
-                .unwrap_or_else(|| "marquee-anime".to_string());
-            let add_paused = field_bool(&raw.fields, "addPaused").unwrap_or(false);
-            let prowlarr_remote_labels: Vec<String> = raw
-                .tags
-                .iter()
-                .filter_map(|id| tag_map.get(id).cloned())
-                .collect();
-
-            download_clients.push(SyncedProwlarrDownloadClient {
-                name: raw.name,
-                enabled: raw.enable,
-                client_type,
-                base_url,
-                username,
-                secret,
-                secret_was_masked,
-                movie_category,
-                tv_category,
-                anime_category,
-                add_paused,
-                priority: raw.priority.clamp(1, 50),
-                prowlarr_remote_labels,
-            });
-        }
-
         Ok(ProwlarrSnapshot {
             status,
             tags,
             indexers,
-            download_clients,
             warnings,
         })
     }

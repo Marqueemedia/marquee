@@ -6,14 +6,14 @@
 //! wrapping (`acquisition::cdh::jobs`).
 //! Invariants: updates `prowlarr.config` and `prowlarr.api_key` atomically in a single
 //! advisory-locked `write_tx`, refuses origin/path reuse of stored keys (including partial backup
-//! restore), preserves manual indexers/clients on name collisions, and merges only sync metadata.
+//! restore), preserves manual indexers on name collisions, and merges only sync metadata.
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_db::entities::{indexers, settings};
-use marquee_domain::{DownloadClientId, FreeleechMode};
+use marquee_domain::FreeleechMode;
 use marquee_integrations::http::{redact_secrets_in_text, same_url_origin};
 use marquee_integrations::indexers::{ProwlarrClient, is_prowlarr_proxy_url};
 use sea_orm::EntityTrait;
@@ -26,8 +26,7 @@ use super::AcquisitionService;
 use super::indexers::caps_cache_key;
 use super::types::{
     KEY_PROWLARR_API_KEY, KEY_PROWLARR_CONFIG, ProwlarrConfigStored, ProwlarrConfigView,
-    ProwlarrSyncSummary, ProwlarrTestResult, SaveDownloadClientInput, SaveIndexerInput,
-    SaveProwlarrConfigInput,
+    ProwlarrSyncSummary, ProwlarrTestResult, SaveIndexerInput, SaveProwlarrConfigInput,
 };
 use super::validation::{
     MAX_PROWLARR_API_KEY_BYTES, clean_opt, matches_prowlarr_tag_filter, parse_prowlarr_tag_filter,
@@ -101,7 +100,6 @@ impl AcquisitionService {
             base_url: stored.base_url,
             has_api_key,
             sync_indexers: stored.sync_indexers,
-            sync_download_clients: stored.sync_download_clients,
             tag_filter: stored.tag_filter,
             last_synced_at: stored.last_synced_at,
         })
@@ -129,7 +127,6 @@ impl AcquisitionService {
         let tag_filter = clean_opt(Some(input.tag_filter), 255).unwrap_or_default();
         let config_store = self.config_store.clone();
         let sync_indexers = input.sync_indexers;
-        let sync_download_clients = input.sync_download_clients;
 
         self.db
             .write_tx(|tx| {
@@ -163,11 +160,9 @@ impl AcquisitionService {
                     let stored = ProwlarrConfigStored {
                         base_url: url,
                         sync_indexers,
-                        sync_download_clients,
                         tag_filter,
                         last_synced_at: existing.last_synced_at,
                         synced_indexer_ids: existing.synced_indexer_ids,
-                        synced_download_client_ids: existing.synced_download_client_ids,
                     };
                     config_store
                         .upsert_json_tx(tx, KEY_PROWLARR_CONFIG, &stored, 1)
@@ -270,7 +265,6 @@ impl AcquisitionService {
             app_name: snapshot.status.app_name,
             version: snapshot.status.version,
             indexer_count: snapshot.indexers.len(),
-            download_client_count: snapshot.download_clients.len(),
         })
     }
 
@@ -279,16 +273,9 @@ impl AcquisitionService {
         base_url: Option<&str>,
         api_key: Option<&SecretString>,
         sync_indexers: Option<bool>,
-        sync_download_clients: Option<bool>,
     ) -> Result<ProwlarrSyncSummary, CoreError> {
-        self.sync_prowlarr_with_cancel(
-            base_url,
-            api_key,
-            sync_indexers,
-            sync_download_clients,
-            None,
-        )
-        .await
+        self.sync_prowlarr_with_cancel(base_url, api_key, sync_indexers, None)
+            .await
     }
 
     pub async fn sync_prowlarr_with_cancel(
@@ -296,14 +283,12 @@ impl AcquisitionService {
         base_url: Option<&str>,
         api_key: Option<&SecretString>,
         sync_indexers: Option<bool>,
-        sync_download_clients: Option<bool>,
         cancel: Option<&CancellationToken>,
     ) -> Result<ProwlarrSyncSummary, CoreError> {
         let (client, synced_base_url, prowlarr_key) =
             self.resolve_prowlarr_client(base_url, api_key).await?;
         let initial_stored: ProwlarrConfigStored = self.load_prowlarr_stored().await;
         let do_indexers = sync_indexers.unwrap_or(initial_stored.sync_indexers);
-        let do_clients = sync_download_clients.unwrap_or(initial_stored.sync_download_clients);
         let filter_tags = parse_prowlarr_tag_filter(&initial_stored.tag_filter);
 
         let snapshot = client.fetch_snapshot().await.map_err(|e| {
@@ -316,8 +301,6 @@ impl AcquisitionService {
         let mut summary = ProwlarrSyncSummary {
             indexers_created: 0,
             indexers_updated: 0,
-            download_clients_created: 0,
-            download_clients_updated: 0,
             warnings: snapshot
                 .warnings
                 .into_iter()
@@ -327,11 +310,6 @@ impl AcquisitionService {
 
         let mut synced_indexer_ids: HashSet<i64> =
             initial_stored.synced_indexer_ids.iter().copied().collect();
-        let mut synced_client_ids: HashSet<i64> = initial_stored
-            .synced_download_client_ids
-            .iter()
-            .copied()
-            .collect();
         let mut touched_indexer_ids: HashSet<i64> = HashSet::new();
         let mut cancelled = cancel.is_some_and(CancellationToken::is_cancelled);
 
@@ -512,110 +490,17 @@ impl AcquisitionService {
             }
         }
 
-        if do_clients && !cancelled {
-            let mut existing = self.list_download_clients().await?;
-            let live_dc_ids: HashSet<i64> = existing.iter().map(|e| e.id.as_i64()).collect();
-            synced_client_ids.retain(|id| live_dc_ids.contains(id));
-
-            for remote in snapshot.download_clients {
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    cancelled = true;
-                    break;
-                }
-                if !matches_prowlarr_tag_filter(&filter_tags, &remote.prowlarr_remote_labels) {
-                    continue;
-                }
-                let matched_idx = existing.iter().position(|e| {
-                    e.name.eq_ignore_ascii_case(&remote.name)
-                        && synced_client_ids.contains(&e.id.as_i64())
-                });
-                if matched_idx.is_none()
-                    && existing
-                        .iter()
-                        .any(|e| e.name.eq_ignore_ascii_case(&remote.name))
-                {
-                    summary.warnings.push(format!(
-                        "Skipped Prowlarr download client '{}': a manual client with the same name already exists",
-                        remote.name
-                    ));
-                    continue;
-                }
-                let matched = matched_idx.map(|i| &existing[i]);
-                let secret = if remote.secret_was_masked {
-                    None
-                } else {
-                    // Explicit empty string clears the stored secret when Prowlarr removed it.
-                    Some(
-                        remote
-                            .secret
-                            .map(|s| s.expose_secret().to_string())
-                            .unwrap_or_default(),
-                    )
-                };
-                let input = SaveDownloadClientInput {
-                    name: remote.name.clone(),
-                    client_type: remote.client_type,
-                    base_url: remote.base_url,
-                    username: remote.username,
-                    secret,
-                    category_movies: Some(remote.movie_category),
-                    category_tv: Some(remote.tv_category),
-                    category_anime: Some(remote.anime_category),
-                    priority: remote.priority,
-                    enabled: remote.enabled,
-                    remove_completed: matched.is_none_or(|m| m.remove_completed),
-                    remove_failed: matched.is_none_or(|m| m.remove_failed),
-                    add_paused: remote.add_paused,
-                    ignore_tls_errors: matched.is_some_and(|m| m.ignore_tls_errors),
-                    seed_relocate_path: matched.and_then(|m| m.seed_relocate_path.clone()),
-                    options: matched.map(|m| m.options.clone()).unwrap_or_default(),
-                    tag_ids: matched.map(|m| m.tag_ids.clone()).unwrap_or_default(),
-                };
-                if let Some(pos) = matched_idx {
-                    let target_id: DownloadClientId = existing[pos].id;
-                    match self.update_download_client(target_id, input).await {
-                        Ok(updated) => {
-                            summary.download_clients_updated += 1;
-                            synced_client_ids.insert(updated.id.as_i64());
-                            existing[pos] = updated;
-                        }
-                        Err(e) => summary.warnings.push(format!(
-                            "Failed updating client '{}': {}",
-                            remote.name,
-                            redact_secrets_in_text(&e.to_string())
-                        )),
-                    }
-                } else {
-                    match self.create_download_client(input).await {
-                        Ok(created) => {
-                            summary.download_clients_created += 1;
-                            synced_client_ids.insert(created.id.as_i64());
-                            existing.push(created);
-                        }
-                        Err(e) => summary.warnings.push(format!(
-                            "Failed creating client '{}': {}",
-                            remote.name,
-                            redact_secrets_in_text(&e.to_string())
-                        )),
-                    }
-                }
-            }
-        }
-
         // Merge only sync metadata inside an advisory-locked TX, refusing to clobber concurrent
         // admin changes to `base_url`, `tag_filter`, or sync flags.
         let config_store = self.config_store.clone();
         let mut final_idx_ids: Vec<i64> = synced_indexer_ids.into_iter().collect();
         final_idx_ids.sort_unstable();
-        let mut final_dc_ids: Vec<i64> = synced_client_ids.into_iter().collect();
-        final_dc_ids.sort_unstable();
         let merge_res = self
             .db
             .write_tx(|tx| {
                 let config_store = config_store.clone();
                 let synced_base_url = synced_base_url.clone();
                 let final_idx_ids = final_idx_ids.clone();
-                let final_dc_ids = final_dc_ids.clone();
                 Box::pin(async move {
                     acquire_tx_advisory_locks(tx, &["setting:prowlarr.config"]).await?;
                     let mut live: ProwlarrConfigStored = config_store
@@ -631,7 +516,6 @@ impl AcquisitionService {
                     }
                     live.last_synced_at = Some(Utc::now());
                     live.synced_indexer_ids = final_idx_ids;
-                    live.synced_download_client_ids = final_dc_ids;
                     config_store
                         .upsert_json_tx(tx, KEY_PROWLARR_CONFIG, &live, 1)
                         .await?;

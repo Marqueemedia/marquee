@@ -35,7 +35,6 @@ pub struct ProwlarrConfigResponse {
     pub base_url: String,
     pub has_api_key: bool,
     pub sync_indexers: bool,
-    pub sync_download_clients: bool,
     pub tag_filter: String,
     pub last_synced_at: Option<DateTime<Utc>>,
 }
@@ -46,7 +45,6 @@ impl From<ProwlarrConfigView> for ProwlarrConfigResponse {
             base_url: v.base_url,
             has_api_key: v.has_api_key,
             sync_indexers: v.sync_indexers,
-            sync_download_clients: v.sync_download_clients,
             tag_filter: v.tag_filter,
             last_synced_at: v.last_synced_at,
         }
@@ -61,8 +59,6 @@ pub struct SaveProwlarrConfigBody {
     #[serde(default = "default_true")]
     pub sync_indexers: bool,
     #[serde(default)]
-    pub sync_download_clients: bool,
-    #[serde(default)]
     pub tag_filter: String,
 }
 
@@ -72,7 +68,6 @@ impl fmt::Debug for SaveProwlarrConfigBody {
             .field("base_url", &redact_url_secrets(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("sync_indexers", &self.sync_indexers)
-            .field("sync_download_clients", &self.sync_download_clients)
             .field("tag_filter", &self.tag_filter)
             .finish()
     }
@@ -84,7 +79,6 @@ pub struct ProwlarrActionBody {
     #[schema(value_type = Option<String>)]
     pub api_key: Option<SecretString>,
     pub sync_indexers: Option<bool>,
-    pub sync_download_clients: Option<bool>,
 }
 
 impl fmt::Debug for ProwlarrActionBody {
@@ -96,7 +90,6 @@ impl fmt::Debug for ProwlarrActionBody {
             )
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("sync_indexers", &self.sync_indexers)
-            .field("sync_download_clients", &self.sync_download_clients)
             .finish()
     }
 }
@@ -107,7 +100,6 @@ pub struct ProwlarrTestResponse {
     pub app_name: Option<String>,
     pub version: Option<String>,
     pub indexer_count: usize,
-    pub download_client_count: usize,
 }
 
 impl From<ProwlarrTestResult> for ProwlarrTestResponse {
@@ -117,7 +109,6 @@ impl From<ProwlarrTestResult> for ProwlarrTestResponse {
             app_name: v.app_name,
             version: v.version,
             indexer_count: v.indexer_count,
-            download_client_count: v.download_client_count,
         }
     }
 }
@@ -176,7 +167,6 @@ async fn save_prowlarr_config(
             base_url: body.base_url,
             api_key: body.api_key,
             sync_indexers: body.sync_indexers,
-            sync_download_clients: body.sync_download_clients,
             tag_filter: body.tag_filter,
         })
         .await?;
@@ -190,7 +180,6 @@ async fn save_prowlarr_config(
                 "base_url": redact_url_secrets(&cfg.base_url),
                 "api_key_updated": api_key_updated,
                 "sync_indexers": cfg.sync_indexers,
-                "sync_download_clients": cfg.sync_download_clients,
             }),
         )
         .await;
@@ -276,7 +265,6 @@ async fn sync_prowlarr(
             priority: 10,
             payload: json!({
                 "sync_indexers": body.sync_indexers,
-                "sync_download_clients": body.sync_download_clients,
             }),
             max_attempts: 1,
             created_by_user_id: Some(principal.user_id),
@@ -291,7 +279,6 @@ async fn sync_prowlarr(
             json!({
                 "job_id": enqueued.job_id.as_i64(),
                 "sync_indexers": body.sync_indexers,
-                "sync_download_clients": body.sync_download_clients,
             }),
         )
         .await;

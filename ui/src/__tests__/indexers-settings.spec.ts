@@ -68,7 +68,6 @@ describe('Wave 5D IndexersSettingsView & IndexerFormModal hardening', () => {
       base_url: '',
       has_api_key: false,
       sync_indexers: true,
-      sync_download_clients: false,
       tag_filter: '',
       last_synced_at: null,
     });

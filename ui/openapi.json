@@ -41053,12 +41053,6 @@
               "null"
             ]
           },
-          "sync_download_clients": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "sync_indexers": {
             "type": [
               "boolean",
@@ -41073,7 +41067,6 @@
           "base_url",
           "has_api_key",
           "sync_indexers",
-          "sync_download_clients",
           "tag_filter"
         ],
         "properties": {
@@ -41090,9 +41083,6 @@
             ],
             "format": "date-time"
           },
-          "sync_download_clients": {
-            "type": "boolean"
-          },
           "sync_indexers": {
             "type": "boolean"
           },
@@ -41105,8 +41095,7 @@
         "type": "object",
         "required": [
           "ok",
-          "indexer_count",
-          "download_client_count"
+          "indexer_count"
         ],
         "properties": {
           "app_name": {
@@ -41114,10 +41103,6 @@
               "string",
               "null"
             ]
-          },
-          "download_client_count": {
-            "type": "integer",
-            "minimum": 0
           },
           "indexer_count": {
             "type": "integer",
@@ -43787,9 +43772,6 @@
           },
           "base_url": {
             "type": "string"
-          },
-          "sync_download_clients": {
-            "type": "boolean"
           },
           "sync_indexers": {
             "type": "boolean"

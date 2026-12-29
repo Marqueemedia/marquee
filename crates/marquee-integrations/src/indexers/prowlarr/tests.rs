@@ -1,13 +1,12 @@
-//! Unit tests for Prowlarr v1 client validation, download-client URL mapping, and snapshot sync.
+//! Unit tests for Prowlarr v1 client validation and snapshot sync.
 //!
-//! Covers credential/traversal/`urlBase`/API-key header rejection, `ruTorrent` mapping,
-//! non-video indexer skipping, `appMinimumSeeders`, and partial download-client failures.
+//! Covers embedded-credential/header rejection, non-video indexer skipping, `appMinimumSeeders`,
+//! and confirming `/api/v1/downloadclient` is never queried during snapshot sync.
 
 use super::*;
-use marquee_domain::DownloadClientType;
 
 #[test]
-fn rejects_embedded_creds_blackhole_traversal_url_base_traversal_and_bad_api_key() {
+fn rejects_embedded_creds_and_bad_api_key() {
     let http = HttpClientFactory::new_default();
     assert!(
         ProwlarrClient::new(
@@ -27,38 +26,10 @@ fn rejects_embedded_creds_blackhole_traversal_url_base_traversal_and_bad_api_key
         )
         .is_err()
     );
-    assert!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[serde_json::json!({ "name": "host", "value": "http://u:p@127.0.0.1:8080" })]
-        )
-        .is_err()
-    );
-    assert!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[
-                serde_json::json!({ "name": "host", "value": "127.0.0.1" }),
-                serde_json::json!({ "name": "urlBase", "value": "../../secret" }),
-            ]
-        )
-        .is_err()
-    );
-    assert!(
-        build_client_url(
-            DownloadClientType::TorrentBlackhole,
-            &[serde_json::json!({ "name": "torrentFolder", "value": "/downloads/../etc" })]
-        )
-        .is_err()
-    );
-    assert_eq!(
-        map_prowlarr_download_client("ruTorrent"),
-        Some(DownloadClientType::Rtorrent)
-    );
 }
 
 #[tokio::test]
-async fn fetch_snapshot_skips_non_video_indexers_and_warns_on_downloadclient_failure() {
+async fn fetch_snapshot_skips_non_video_indexers_and_does_not_fetch_download_clients() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -109,6 +80,7 @@ async fn fetch_snapshot_skips_non_video_indexers_and_warns_on_downloadclient_fai
     Mock::given(method("GET"))
         .and(path("/api/v1/downloadclient"))
         .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&srv)
         .await;
 
@@ -123,19 +95,11 @@ async fn fetch_snapshot_skips_non_video_indexers_and_warns_on_downloadclient_fai
     assert_eq!(snap.indexers.len(), 1);
     assert_eq!(snap.indexers[0].name, "ExampleTracker");
     assert_eq!(snap.indexers[0].minimum_seeders, 5);
-    assert!(snap.download_clients.is_empty());
     assert!(
         snap.warnings
             .iter()
             .any(|w| w.contains("AudioOnlyTracker")),
         "expected warning for non-video indexer: {:?}",
-        snap.warnings
-    );
-    assert!(
-        snap.warnings
-            .iter()
-            .any(|w| w.contains("download clients could not be fetched")),
-        "expected warning for downloadclient failure: {:?}",
         snap.warnings
     );
 }

@@ -2459,7 +2459,6 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             base_url: "http://prowlarr:9696".to_string(),
             api_key: Some(secrecy::SecretString::from("SUPER_SECRET_PROWLARR".to_string())),
             sync_indexers: true,
-            sync_download_clients: false,
             tag_filter: String::new(),
         }
     );

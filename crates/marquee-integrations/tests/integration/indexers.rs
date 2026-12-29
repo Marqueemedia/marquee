@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use marquee_domain::{DownloadClientType, DownloadProtocol, IndexerProtocol, MediaType};
+use marquee_domain::{DownloadProtocol, IndexerProtocol, MediaType};
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::indexers::{
     HttpIndexerClient, IndexerClient, IndexerConfig, IndexerError, ProwlarrClient,
-    SearchQueryParams, build_api_url_with_path, build_client_url, indexer_matches_tags,
-    is_prowlarr_proxy_url, normalize_torznab_flag, parse_rss_xml,
+    SearchQueryParams, build_api_url_with_path, indexer_matches_tags, is_prowlarr_proxy_url,
+    normalize_torznab_flag, parse_rss_xml,
 };
 use marquee_integrations::resilience::HttpResilience;
 use secrecy::SecretString;
@@ -307,21 +307,8 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/downloadclient"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "name": "qBit",
-                "enable": true,
-                "implementation": "QBittorrent",
-                "priority": 1,
-                "tags": [],
-                "fields": [
-                    { "name": "host", "value": "::1" },
-                    { "name": "port", "value": 8080 },
-                    { "name": "password", "value": "********" },
-                    { "name": "movieCategory", "value": "movies" }
-                ]
-            }
-        ])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
         .mount(&srv)
         .await;
 
@@ -348,13 +335,6 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
     assert!(!synced_caps.supports_movies);
     assert_eq!(synced_caps.tv_search_params, vec!["q", "season", "ep"]);
 
-    assert_eq!(snap.download_clients.len(), 1);
-    assert_eq!(snap.download_clients[0].base_url, "http://[::1]:8080");
-    assert!(snap.download_clients[0].secret.is_none());
-    assert!(snap.download_clients[0].secret_was_masked);
-    assert_eq!(snap.download_clients[0].movie_category, "movies");
-    assert!(!snap.warnings.is_empty());
-
     assert_eq!(
         build_api_url_with_path("http://prowlarr:9696/12/api", None),
         "http://prowlarr:9696/12/api"
@@ -364,14 +344,6 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
         "http://prowlarr:9696"
     ));
     assert_eq!(normalize_torznab_flag("fl"), "G_Freeleech");
-    assert_eq!(
-        build_client_url(
-            DownloadClientType::Rtorrent,
-            &[json!({ "name": "host", "value": "seedbox" })]
-        )
-        .unwrap(),
-        "http://seedbox:8080/RPC2"
-    );
     assert!(parse_rss_xml("<rss/>", IndexerProtocol::Torznab).is_ok());
 }
 
@@ -592,8 +564,8 @@ async fn indexer_rate_limit_retry_after_and_per_attempt_rpm_gate() {
 }
 
 #[tokio::test]
-async fn prowlarr_subcategories_ipv6_and_url_injection_guards() {
-    // 4. Prowlarr nested subCategories, host:port without IPv6 brackets, metadata rejection, and empty base URL check
+async fn prowlarr_subcategories_and_proxy_url_guards() {
+    // 4. Prowlarr nested subCategories flattening and empty base URL check.
     let psrv = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/v1/system/status"))
@@ -624,6 +596,7 @@ async fn prowlarr_subcategories_ipv6_and_url_injection_guards() {
     Mock::given(method("GET"))
         .and(path("/api/v1/downloadclient"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
         .mount(&psrv)
         .await;
 
@@ -636,55 +609,7 @@ async fn prowlarr_subcategories_ipv6_and_url_injection_guards() {
     .unwrap();
     let snap = prowlarr.fetch_snapshot().await.unwrap();
     assert_eq!(snap.indexers[0].categories, vec![5000, 5070]);
-
-    assert_eq!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "qbit:9090" })]
-        )
-        .unwrap(),
-        "http://qbit:9090"
-    );
-    assert!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "169.254.169.254" })]
-        )
-        .is_err()
-    );
     assert!(!is_prowlarr_proxy_url("/12/api", ""));
-
-    // 4. Prowlarr build_client_url handles bracketed IPv6 and rejects userinfo/query injection
-    assert_eq!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "[::1]:8080" })]
-        )
-        .unwrap(),
-        "http://[::1]:8080"
-    );
-    assert_eq!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "[::1]" }), json!({ "name": "port", "value": 9095 })]
-        )
-        .unwrap(),
-        "http://[::1]:9095"
-    );
-    assert!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "evil@169.254.169.254" })]
-        )
-        .is_err()
-    );
-    assert!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "https://qbit.local:8080/?token=secret" })]
-        )
-        .is_err()
-    );
 }
 
 #[tokio::test]

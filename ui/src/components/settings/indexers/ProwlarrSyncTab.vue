@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Prowlarr indexer sync settings tab, connection tester, and manual sync trigger.
+ * Owns modal draft state for saving/testing Prowlarr config while delegating persistence to
+ * `IndexersSettingsView.vue` via `update:config`. Requires `system.settings` permission.
+ */
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, RefreshCw, Save } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -47,7 +52,6 @@ const form = reactive({
   base_url: 'http://prowlarr:9696',
   api_key: '',
   sync_indexers: true,
-  sync_download_clients: false,
   tag_filter: '',
 });
 
@@ -59,12 +63,10 @@ function openModal(): void {
   if (props.config) {
     form.base_url = props.config.base_url || 'http://prowlarr:9696';
     form.sync_indexers = props.config.sync_indexers;
-    form.sync_download_clients = props.config.sync_download_clients;
     form.tag_filter = props.config.tag_filter || '';
   } else {
     form.base_url = 'http://prowlarr:9696';
     form.sync_indexers = true;
-    form.sync_download_clients = false;
     form.tag_filter = '';
   }
   form.api_key = '';
@@ -85,7 +87,6 @@ async function handleSave(): Promise<void> {
       base_url: form.base_url.trim(),
       api_key: form.api_key.trim() || null,
       sync_indexers: form.sync_indexers,
-      sync_download_clients: form.sync_download_clients,
       tag_filter: form.tag_filter.trim(),
     });
     emit('update:config', saved);
@@ -121,7 +122,7 @@ async function handleTest(useDraft = false): Promise<void> {
       controller.signal,
     );
     if (seq !== testSeq || (useDraft && !modalOpen.value)) return;
-    const msg = `Connected to ${res.app_name || 'Prowlarr'} ${res.version || ''} (${res.indexer_count} indexers, ${res.download_client_count} download clients).`;
+    const msg = `Connected to ${res.app_name || 'Prowlarr'} ${res.version || ''} (${res.indexer_count} indexers).`;
     if (useDraft) modalFeedback.value = msg;
     else emit('feedback', msg);
   } catch (err) {
@@ -144,7 +145,6 @@ async function handleSync(): Promise<void> {
   try {
     const res = await syncProwlarr({
       sync_indexers: props.config?.sync_indexers ?? true,
-      sync_download_clients: props.config?.sync_download_clients ?? false,
     });
     emit('feedback', `Prowlarr sync queued (job #${res.job_id}).`);
   } catch (err) {
@@ -159,7 +159,7 @@ async function handleSync(): Promise<void> {
   <section class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-xs text-muted">
-        Connect Prowlarr to import and keep your Torznab/Newznab indexers (and optionally download clients) synced into Marquee.
+        Connect Prowlarr to import and keep your Torznab/Newznab indexers synced into Marquee.
       </p>
       <button type="button" class="btn btn-primary shrink-0" @click="openModal">
         <Pencil v-if="configured" class="h-3.5 w-3.5" />
@@ -200,12 +200,6 @@ async function handleSync(): Promise<void> {
               class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip"
             >
               Indexers
-            </span>
-            <span
-              v-if="config?.sync_download_clients"
-              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip"
-            >
-              Download Clients
             </span>
             <span
               v-if="config?.tag_filter"
@@ -301,10 +295,6 @@ async function handleSync(): Promise<void> {
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="form.sync_indexers" type="checkbox" class="accent-[var(--accent)]" />
             <span>Sync Indexers</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.sync_download_clients" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Sync Download Clients</span>
           </label>
         </div>
       </form>

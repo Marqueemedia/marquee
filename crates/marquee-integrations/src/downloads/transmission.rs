@@ -52,6 +52,8 @@ fn rpc_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/transmission/rpc") {
         trimmed.to_string()
+    } else if trimmed.ends_with("/transmission") {
+        format!("{trimmed}/rpc")
     } else {
         format!("{trimmed}/transmission/rpc")
     }
@@ -940,5 +942,26 @@ mod tests {
         assert_eq!(items[1].status, "seeding");
         assert_eq!(items[1].seed_time_secs, Some(3600));
         assert_eq!(items[1].fatal_tracker_error, None);
+    }
+
+    #[test]
+    fn rpc_url_handles_transmission_suffix_without_doubling() {
+        assert_eq!(rpc_url("http://tx:9091"), "http://tx:9091/transmission/rpc");
+        assert_eq!(
+            rpc_url("http://tx:9091/"),
+            "http://tx:9091/transmission/rpc"
+        );
+        assert_eq!(
+            rpc_url("http://tx:9091/transmission"),
+            "http://tx:9091/transmission/rpc"
+        );
+        assert_eq!(
+            rpc_url("http://tx:9091/transmission/"),
+            "http://tx:9091/transmission/rpc"
+        );
+        assert_eq!(
+            rpc_url("http://tx:9091/transmission/rpc"),
+            "http://tx:9091/transmission/rpc"
+        );
     }
 }

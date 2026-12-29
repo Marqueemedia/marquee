@@ -102,16 +102,11 @@ impl AcquisitionService {
                 }
             }
         }
-        let prowlarr = self.load_prowlarr_stored().await;
         Ok(rows
             .into_iter()
             .map(|r| {
                 let tag_ids = tags_map.remove(&r.id).unwrap_or_default();
-                let mut v = model_to_client_view(r, tag_ids);
-                if prowlarr.synced_download_client_ids.contains(&v.id.as_i64()) {
-                    v.source = "prowlarr".to_string();
-                }
-                v
+                model_to_client_view(r, tag_ids)
             })
             .collect())
     }
@@ -135,12 +130,7 @@ impl AcquisitionService {
             .into_iter()
             .map(|jt| TagId::new(jt.tag_id))
             .collect();
-        let prowlarr = self.load_prowlarr_stored().await;
-        let mut v = model_to_client_view(row, tag_ids);
-        if prowlarr.synced_download_client_ids.contains(&v.id.as_i64()) {
-            v.source = "prowlarr".to_string();
-        }
-        Ok(v)
+        Ok(model_to_client_view(row, tag_ids))
     }
 
     pub async fn create_download_client(

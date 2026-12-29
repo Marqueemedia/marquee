@@ -1,16 +1,15 @@
 //! Prowlarr v1 public snapshot DTOs and raw wire deserialization types.
 //!
-//! Owns `ProwlarrSystemStatus`, `ProwlarrTag`, `SyncedProwlarrIndexer`,
-//! `SyncedProwlarrDownloadClient`, `ProwlarrSnapshot`, and internal `Prowlarr*Raw` structs.
-//! Does *not* own HTTP requests (`prowlarr::mod`) or URL/category mapping (`prowlarr::mapping`).
+//! Owns `ProwlarrSystemStatus`, `ProwlarrTag`, `SyncedProwlarrIndexer`, `ProwlarrSnapshot`,
+//! and internal `Prowlarr*Raw` structs. Does *not* own HTTP requests (`prowlarr::mod`) or
+//! URL/tag mapping (`prowlarr::mapping`).
 
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use marquee_domain::{DownloadClientType, IndexerProtocol};
+use marquee_domain::IndexerProtocol;
 
-use crate::http::{deserialize_null_default, redact_url_secrets};
+use crate::http::deserialize_null_default;
 
 use super::super::IndexerCapabilities;
 
@@ -78,31 +77,12 @@ pub(super) struct ProwlarrIndexerRaw {
     pub capabilities: Option<ProwlarrCapsRaw>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ProwlarrDownloadClientRaw {
-    pub name: String,
-    #[serde(default = "default_true")]
-    pub enable: bool,
-    pub implementation: String,
-    #[serde(default = "default_one")]
-    pub priority: i32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub tags: Vec<i64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub fields: Vec<ProwlarrFieldRaw>,
-}
-
 fn default_true() -> bool {
     true
 }
 
 fn default_priority() -> i32 {
     25
-}
-
-fn default_one() -> i32 {
-    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,48 +101,10 @@ pub struct SyncedProwlarrIndexer {
     pub capabilities: Option<IndexerCapabilities>,
 }
 
-#[derive(Clone)]
-pub struct SyncedProwlarrDownloadClient {
-    pub name: String,
-    pub enabled: bool,
-    pub client_type: DownloadClientType,
-    pub base_url: String,
-    pub username: Option<String>,
-    pub secret: Option<SecretString>,
-    pub secret_was_masked: bool,
-    pub movie_category: String,
-    pub tv_category: String,
-    pub anime_category: String,
-    pub add_paused: bool,
-    pub priority: i32,
-    pub prowlarr_remote_labels: Vec<String>,
-}
-
-impl std::fmt::Debug for SyncedProwlarrDownloadClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SyncedProwlarrDownloadClient")
-            .field("name", &self.name)
-            .field("enabled", &self.enabled)
-            .field("client_type", &self.client_type)
-            .field("base_url", &redact_url_secrets(&self.base_url))
-            .field("username", &self.username)
-            .field("has_secret", &self.secret.is_some())
-            .field("secret_was_masked", &self.secret_was_masked)
-            .field("movie_category", &self.movie_category)
-            .field("tv_category", &self.tv_category)
-            .field("anime_category", &self.anime_category)
-            .field("add_paused", &self.add_paused)
-            .field("priority", &self.priority)
-            .field("prowlarr_remote_labels", &self.prowlarr_remote_labels)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ProwlarrSnapshot {
     pub status: ProwlarrSystemStatus,
     pub tags: Vec<ProwlarrTag>,
     pub indexers: Vec<SyncedProwlarrIndexer>,
-    pub download_clients: Vec<SyncedProwlarrDownloadClient>,
     pub warnings: Vec<String>,
 }

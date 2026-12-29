@@ -7,7 +7,7 @@
  * Route requires `system.settings`.
  */
 import { computed, onMounted, reactive, ref } from 'vue';
-import { CheckCircle2, FlaskConical, FolderSearch, Loader2, Pencil, Plus, Power, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { CheckCircle2, FlaskConical, FolderSearch, Loader2, Pencil, Plus, Power, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
@@ -455,21 +455,6 @@ onMounted(() => void loadAll());
               </span>
               <span class="px-1.5 py-0.5 font-mono text-[10px] font-semibold border border-border-strong bg-obi text-fg rounded-chip">
                 {{ clientTypeLabel(c.client_type) }}
-              </span>
-              <span
-                v-if="c.source === 'prowlarr'"
-                class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase border border-accent/40 bg-accent-soft text-accent rounded-chip"
-                title="Synced automatically from Prowlarr"
-              >
-                <RefreshCw class="h-2.5 w-2.5" />
-                <span>Prowlarr Sync</span>
-              </span>
-              <span
-                v-else
-                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-chip text-muted rounded-chip"
-                title="Added manually in Marquee"
-              >
-                Manual
               </span>
             </div>
             <div class="font-mono text-xs text-muted break-all">{{ c.base_url }}</div>
