@@ -102,7 +102,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 ## 7. Living Reference Docs & Skills
 
-- **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
+- **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`V3_DESIGN.md`](./V3_DESIGN.md) *(v3.0 blueprint & tech specs)* · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
 - **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-wave-review` · `marquee-code-audit`
 - **Review/Audit Tooling (`scripts/`):** `scripts/ci-check.sh` · `scripts/audit-slices.tsv` (19-slice 100%-coverage manifest) · `scripts/audit-risk-tier.sh` (`--status`, `--verify-manifest`, `--wave-brief`, `--slice-brief <id>`, `--feature-brief <base> [--spec <doc>]`)
 
