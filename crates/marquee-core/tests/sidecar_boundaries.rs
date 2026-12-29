@@ -41,6 +41,9 @@ const SIDECAR_MODULES: &[&str] = &[
 const SIDECAR_ENTITIES: &[&str] = &[
     "media_requests",
     "media_request_seasons",
+    "media_issues",
+    "media_issue_watchers",
+    "media_issue_comments",
     "role_request_profile_grants",
     "user_request_profile_grants",
     "role_request_quotas",

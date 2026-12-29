@@ -40,6 +40,19 @@ export interface SseEventMap {
     user_id: string;
     status: string;
   };
+  'request.progress': {
+    type: 'request_progress';
+    version_target_id: string;
+    episode_id: string | null;
+    stage: string;
+    progress_pct: number;
+    eta_secs: number | null;
+  };
+  'issue.updated': {
+    type: 'issue_updated';
+    issue_id: number;
+    media_item_id: string;
+  };
   'watchlist.updated': { type: 'watchlist_updated'; user_id: string };
   'import_list.synced': {
     type: 'import_list_synced';
@@ -65,6 +78,8 @@ export const SSE_EVENT_NAMES: SseEventName[] = [
   'health.updated',
   'request.created',
   'request.updated',
+  'request.progress',
+  'issue.updated',
   'watchlist.updated',
   'import_list.synced',
   'system.resync',

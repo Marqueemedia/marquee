@@ -140,6 +140,8 @@ async function toggleEnabled(c: NotificationChannelResponse): Promise<void> {
       on_request_approved: c.on_request_approved,
       on_request_declined: c.on_request_declined,
       on_request_available: c.on_request_available,
+      on_issue_created: c.on_issue_created,
+      on_issue_resolved: c.on_issue_resolved,
       tag_ids: c.tag_ids ?? [],
       config: c.config,
       secrets: null,
@@ -181,6 +183,8 @@ function activeTriggerCount(c: NotificationChannelResponse): number {
     c.on_request_approved,
     c.on_request_declined,
     c.on_request_available,
+    c.on_issue_created,
+    c.on_issue_resolved,
   ].filter(Boolean).length;
 }
 

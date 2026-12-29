@@ -41,9 +41,9 @@ pub use permissions::{
 };
 pub use requests::{
     DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,
-    MAX_QUOTA_LIMIT, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,
-    RoleProfileGrantSpec, UserProfileGrantOverrideSpec, resolve_effective_profile_grants,
-    resolve_effective_quotas,
+    MAX_QUOTA_LIMIT, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, MediaIssueCategory,
+    MediaIssueStatus, QuotaGlobalDefaults, QuotaOverrideSpec, RoleProfileGrantSpec,
+    UserProfileGrantOverrideSpec, resolve_effective_profile_grants, resolve_effective_quotas,
 };
 pub use routing::{
     CollisionAssessment, CompiledRoutingRuleset, EDITION_REGEX_MAX_LEN, EDITION_REGEX_SIZE_LIMIT,

@@ -176,6 +176,8 @@ impl NotificationService {
             NotificationEvent::RequestApproved => row.on_request_approved,
             NotificationEvent::RequestDeclined => row.on_request_declined,
             NotificationEvent::RequestAvailable => row.on_request_available,
+            NotificationEvent::IssueCreated => row.on_issue_created,
+            NotificationEvent::IssueResolved => row.on_issue_resolved,
             NotificationEvent::Test => true,
         }
     }
@@ -364,6 +366,8 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                on_issue_created: false,
+                on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("https://hooks.example.test/1".to_string()),
@@ -390,6 +394,8 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                on_issue_created: false,
+                on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("https://hooks.example.test/2".to_string()),
@@ -472,6 +478,8 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: true,
+                on_issue_created: false,
+                on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig::default(),
                 secrets: None,
@@ -497,6 +505,8 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: true,
+                on_issue_created: false,
+                on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig {
                     recipients: Some(vec![
@@ -601,6 +611,8 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                on_issue_created: false,
+                on_issue_resolved: false,
                 tag_ids: vec![marquee_domain::TagId::new(tag_x)],
                 config: ChannelPublicConfig {
                     recipients: Some(vec!["ops@example.com".to_string()]),

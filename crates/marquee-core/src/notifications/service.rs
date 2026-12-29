@@ -495,6 +495,8 @@ impl NotificationService {
                         on_request_approved: Set(input.on_request_approved),
                         on_request_declined: Set(input.on_request_declined),
                         on_request_available: Set(input.on_request_available),
+                        on_issue_created: Set(input.on_issue_created),
+                        on_issue_resolved: Set(input.on_issue_resolved),
                         config_json: Set(initial_config_json),
                         secret_config_enc: Set(None),
                         created_at: Set(now),
@@ -686,6 +688,8 @@ impl NotificationService {
                     am.on_request_approved = Set(input.on_request_approved);
                     am.on_request_declined = Set(input.on_request_declined);
                     am.on_request_available = Set(input.on_request_available);
+                    am.on_issue_created = Set(input.on_issue_created);
+                    am.on_issue_resolved = Set(input.on_issue_resolved);
                     am.config_json = Set(config_json);
                     am.secret_config_enc = Set(merged_secret_enc);
                     am.updated_at = Set(now);

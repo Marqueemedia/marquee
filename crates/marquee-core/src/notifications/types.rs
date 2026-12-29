@@ -33,6 +33,8 @@ pub struct NotificationChannelView {
     pub on_request_approved: bool,
     pub on_request_declined: bool,
     pub on_request_available: bool,
+    pub on_issue_created: bool,
+    pub on_issue_resolved: bool,
     #[serde(default)]
     pub tag_ids: Vec<TagId>,
     pub config: ChannelPublicConfig,
@@ -79,6 +81,10 @@ pub struct SaveNotificationChannelInput {
     pub on_request_declined: bool,
     #[serde(default)]
     pub on_request_available: bool,
+    #[serde(default)]
+    pub on_issue_created: bool,
+    #[serde(default)]
+    pub on_issue_resolved: bool,
     #[serde(default)]
     pub tag_ids: Vec<TagId>,
     #[serde(default)]

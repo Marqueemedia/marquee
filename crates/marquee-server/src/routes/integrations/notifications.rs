@@ -52,6 +52,8 @@ pub struct NotificationChannelResponse {
     pub on_request_approved: bool,
     pub on_request_declined: bool,
     pub on_request_available: bool,
+    pub on_issue_created: bool,
+    pub on_issue_resolved: bool,
     #[serde(default)]
     pub tag_ids: Vec<marquee_domain::TagId>,
     pub config: ChannelPublicConfig,
@@ -87,6 +89,8 @@ impl From<NotificationChannelView> for NotificationChannelResponse {
             on_request_approved: v.on_request_approved,
             on_request_declined: v.on_request_declined,
             on_request_available: v.on_request_available,
+            on_issue_created: v.on_issue_created,
+            on_issue_resolved: v.on_issue_resolved,
             tag_ids: v.tag_ids,
             config: v.config,
             has_webhook_url: v.has_webhook_url,
@@ -192,6 +196,10 @@ pub struct SaveNotificationChannelBody {
     #[serde(default)]
     pub on_request_available: bool,
     #[serde(default)]
+    pub on_issue_created: bool,
+    #[serde(default)]
+    pub on_issue_resolved: bool,
+    #[serde(default)]
     pub tag_ids: Vec<marquee_domain::TagId>,
     #[serde(default)]
     pub config: ChannelPublicConfig,
@@ -230,6 +238,8 @@ impl From<SaveNotificationChannelBody> for SaveNotificationChannelInput {
             on_request_approved: b.on_request_approved,
             on_request_declined: b.on_request_declined,
             on_request_available: b.on_request_available,
+            on_issue_created: b.on_issue_created,
+            on_issue_resolved: b.on_issue_resolved,
             tag_ids: b.tag_ids,
             config: b.config,
             secrets: b.secrets.map(Into::into),

@@ -91,6 +91,10 @@ fn event_allowed_for_principal(
         | DomainEvent::RequestUpdated { user_id, .. } => {
             (*user_id == principal_user_id && can_create_requests) || can_manage_requests
         }
+        DomainEvent::RequestProgressUpdated { .. } => {
+            can_view_library || can_create_requests || can_manage_requests || can_view_queue
+        }
+        DomainEvent::IssueUpdated { .. } => can_view_library || can_manage_requests,
         DomainEvent::WatchlistUpdated { user_id } => {
             *user_id == principal_user_id
                 && (can_view_library || can_create_requests || can_manage_requests)

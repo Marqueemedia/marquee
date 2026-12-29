@@ -13,6 +13,7 @@ use marquee_db::entities::{download_clients, indexers, tracked_downloads};
 use marquee_domain::hygiene::CompiledHygienePolicy;
 use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
+    VersionTargetId,
 };
 use marquee_integrations::downloads::{QueueItem, client_capabilities, supports_relocate};
 use marquee_integrations::http::redact_secrets_in_text;
@@ -207,6 +208,32 @@ impl AcquisitionService {
                 .parse::<DownloadProtocol>()
                 .unwrap_or(DownloadProtocol::Torrent);
             let indexer_opt = td.indexer_id.and_then(|id| indexers_by_id.get(&id));
+
+            // Emit sanitized Time-to-Couch progress for active tracked downloads (zero DB writes).
+            if let Some(vt_id) = td.version_target_id
+                && matches!(
+                    cur_state,
+                    DownloadState::Queued
+                        | DownloadState::Downloading
+                        | DownloadState::Relocating
+                        | DownloadState::Importing
+                )
+            {
+                let stage = match (cur_state, status.as_str()) {
+                    (DownloadState::Importing | DownloadState::Relocating, _)
+                    | (_, "unpacking" | "moving" | "verifying" | "repairing") => "importing",
+                    (_, "completed" | "seeding") => "importing",
+                    (_, "queued") => "searching",
+                    _ => "downloading",
+                };
+                self.events.publish(DomainEvent::RequestProgressUpdated {
+                    version_target_id: VersionTargetId::new(vt_id),
+                    episode_id: (td_eps.len() == 1).then_some(td_eps[0]),
+                    stage: stage.to_string(),
+                    progress_pct: live.progress_pct.clamp(0.0, 100.0),
+                    eta_secs: live.eta_seconds,
+                });
+            }
 
             // Handle client-reported failure
             if status == "failed" {

@@ -63,7 +63,9 @@ type TriggerKey =
   | 'on_request_pending'
   | 'on_request_approved'
   | 'on_request_declined'
-  | 'on_request_available';
+  | 'on_request_available'
+  | 'on_issue_created'
+  | 'on_issue_resolved';
 
 const EVENT_TRIGGERS: Array<{ key: TriggerKey; label: string }> = [
   { key: 'on_grab', label: 'On Grab' },
@@ -77,6 +79,8 @@ const EVENT_TRIGGERS: Array<{ key: TriggerKey; label: string }> = [
   { key: 'on_request_approved', label: 'On Request Approved' },
   { key: 'on_request_declined', label: 'On Request Declined' },
   { key: 'on_request_available', label: 'On Request Available' },
+  { key: 'on_issue_created', label: 'On Issue Created' },
+  { key: 'on_issue_resolved', label: 'On Issue Resolved' },
 ];
 
 function defaultFormState() {
@@ -96,6 +100,8 @@ function defaultFormState() {
     on_request_approved: false,
     on_request_declined: false,
     on_request_available: false,
+    on_issue_created: true,
+    on_issue_resolved: false,
     tag_ids: [] as string[],
     url: '',
     username: '',
@@ -169,6 +175,8 @@ watch(
         on_request_approved: c.on_request_approved,
         on_request_declined: c.on_request_declined,
         on_request_available: c.on_request_available,
+        on_issue_created: c.on_issue_created,
+        on_issue_resolved: c.on_issue_resolved,
         tag_ids: (c.tag_ids ?? []).map((id) => String(id)),
         url: c.config.url ?? '',
         username: c.config.username ?? '',
@@ -242,6 +250,8 @@ function buildPayload(): SaveNotificationChannelBody {
     on_request_approved: form.on_request_approved,
     on_request_declined: form.on_request_declined,
     on_request_available: form.on_request_available,
+    on_issue_created: form.on_issue_created,
+    on_issue_resolved: form.on_issue_resolved,
     tag_ids: form.tag_ids,
     config: {
       url: desc.urlMode !== 'none' ? form.url.trim() || null : null,

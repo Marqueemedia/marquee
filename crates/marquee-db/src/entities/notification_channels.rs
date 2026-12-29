@@ -22,6 +22,8 @@ pub struct Model {
     pub on_request_approved: bool,
     pub on_request_declined: bool,
     pub on_request_available: bool,
+    pub on_issue_created: bool,
+    pub on_issue_resolved: bool,
     pub config_json: String,
     pub secret_config_enc: Option<String>,
     pub last_status: Option<String>,

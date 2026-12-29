@@ -27,6 +27,8 @@ pub enum NotificationEvent {
     RequestApproved,
     RequestDeclined,
     RequestAvailable,
+    IssueCreated,
+    IssueResolved,
     Test,
 }
 
@@ -44,6 +46,8 @@ impl NotificationEvent {
             Self::RequestApproved => "request_approved",
             Self::RequestDeclined => "request_declined",
             Self::RequestAvailable => "request_available",
+            Self::IssueCreated => "issue_created",
+            Self::IssueResolved => "issue_resolved",
             Self::Test => "test",
         }
     }
@@ -61,6 +65,8 @@ impl NotificationEvent {
             Self::RequestApproved => 0x3B82F6, // Blue
             Self::RequestDeclined => 0xEF4444, // Red
             Self::RequestAvailable => 0x10B981,// Emerald
+            Self::IssueCreated => 0xF97316,    // Orange
+            Self::IssueResolved => 0x10B981,   // Emerald
             Self::Test => 0xF59E0B,            // Amber
         }
     }

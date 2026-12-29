@@ -17,6 +17,69 @@ pub const MAX_QUOTA_WINDOW_DAYS: i32 = 365;
 pub const DEFAULT_QUOTA_WINDOW_DAYS: i32 = 7;
 pub const MAX_QUOTA_LIMIT: i32 = 10_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaIssueCategory {
+    Video,
+    Audio,
+    Subtitle,
+    WrongContent,
+    Other,
+}
+
+impl MediaIssueCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Subtitle => "subtitle",
+            Self::WrongContent => "wrong_content",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "video" => Some(Self::Video),
+            "audio" => Some(Self::Audio),
+            "subtitle" => Some(Self::Subtitle),
+            "wrong_content" => Some(Self::WrongContent),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaIssueStatus {
+    Open,
+    Remediating,
+    Resolved,
+    Dismissed,
+}
+
+impl MediaIssueStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Remediating => "remediating",
+            Self::Resolved => "resolved",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "remediating" => Some(Self::Remediating),
+            "resolved" => Some(Self::Resolved),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RoleProfileGrantSpec {
     pub media_type: MediaType,

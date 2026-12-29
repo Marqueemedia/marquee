@@ -2981,7 +2981,7 @@ async fn migration_000034_down_up_preserves_tracked_downloads_and_children() {
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        1,
+        2,
         &[
             ("download_clients", 1),
             ("seasons", 1),
@@ -3001,6 +3001,123 @@ async fn migration_000034_down_up_preserves_tracked_downloads_and_children() {
         .expect("tracked_downloads row preserved across m0034 down/up");
     assert_eq!(td_after.state, "imported_seeding");
     assert_eq!(td_after.fatal_tracker_error_since, None);
+    reopened.close_gracefully().await;
+}
+
+#[tokio::test]
+async fn migration_000035_down_up_preserves_notification_channels_and_media_items() {
+    use chrono::Utc;
+    use marquee_db::entities::{
+        media_issue_comments, media_issue_watchers, media_issues, media_items,
+        notification_channels, users,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("m0035_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+    let ch_id = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let user = users::ActiveModel {
+                    id: Set("00000000-0000-0000-0000-000000000035".to_string()),
+                    username: Set("issue_tester".to_string()),
+                    disabled: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Issue Test Movie".to_string()),
+                    sort_title: Set("issue test movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ch = notification_channels::ActiveModel {
+                    name: Set("Discord Issues".to_string()),
+                    channel_type: Set("discord".to_string()),
+                    enabled: Set(true),
+                    allow_insecure_tls: Set(false),
+                    on_grab: Set(false),
+                    on_import: Set(false),
+                    on_upgrade: Set(false),
+                    on_rename: Set(false),
+                    on_delete: Set(false),
+                    on_download_failed: Set(false),
+                    on_health_issue: Set(false),
+                    on_request_pending: Set(false),
+                    on_request_approved: Set(false),
+                    on_request_declined: Set(false),
+                    on_request_available: Set(false),
+                    on_issue_created: Set(true),
+                    on_issue_resolved: Set(true),
+                    config_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let issue = media_issues::ActiveModel {
+                    media_item_id: Set(item.id),
+                    reported_by_user_id: Set(Some(user.id.clone())),
+                    category: Set("audio".to_string()),
+                    status: Set("open".to_string()),
+                    description: Set("Audio desync".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_issue_watchers::ActiveModel {
+                    issue_id: Set(issue.id),
+                    user_id: Set(user.id.clone()),
+                    created_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                media_issue_comments::ActiveModel {
+                    issue_id: Set(issue.id),
+                    author_user_id: Set(Some(user.id)),
+                    is_staff_only: Set(false),
+                    body: Set("Happens at 12:30".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(ch.id)
+            })
+        })
+        .await
+        .expect("seed m0035 rows");
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[("users", 1), ("media_items", 1), ("notification_channels", 1)],
+    )
+    .await;
+
+    let reopened = DbPools::connect_and_migrate(&url).await.unwrap();
+    let ch_after = notification_channels::Entity::find_by_id(ch_id)
+        .one(reopened.read().conn())
+        .await
+        .unwrap()
+        .expect("notification channel preserved across m0035 down/up");
+    assert!(!ch_after.on_issue_created);
+    assert!(!ch_after.on_issue_resolved);
     reopened.close_gracefully().await;
 }
 

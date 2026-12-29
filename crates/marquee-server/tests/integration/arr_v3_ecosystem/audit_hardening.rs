@@ -632,6 +632,8 @@ async fn arr_v3_audit_h8_h9_h10_m5_m6_m8_m9() {
             on_request_approved: true,
             on_request_declined: false,
             on_request_available: true,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://example.com/hook".into()),

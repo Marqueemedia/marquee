@@ -10,8 +10,8 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use marquee_domain::{
-    ImportListId, JobId, LibraryId, MediaItemId, MediaRequestId, RequestStatus, TrackedDownloadId,
-    UserId,
+    EpisodeId, ImportListId, JobId, LibraryId, MediaItemId, MediaRequestId, RequestStatus,
+    TrackedDownloadId, UserId, VersionTargetId,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +65,19 @@ pub enum DomainEvent {
         user_id: UserId,
         status: RequestStatus,
     },
+    /// Sanitized Time-to-Couch progress update (strictly omits indexer, tracker, client, and
+    /// release-title fields so non-`queue.view` household users can subscribe safely).
+    RequestProgressUpdated {
+        version_target_id: VersionTargetId,
+        episode_id: Option<EpisodeId>,
+        stage: String,
+        progress_pct: f64,
+        eta_secs: Option<i64>,
+    },
+    IssueUpdated {
+        issue_id: i64,
+        media_item_id: MediaItemId,
+    },
     WatchlistUpdated {
         user_id: UserId,
     },
@@ -89,6 +102,8 @@ impl DomainEvent {
             Self::HealthUpdated => "health.updated",
             Self::RequestCreated { .. } => "request.created",
             Self::RequestUpdated { .. } => "request.updated",
+            Self::RequestProgressUpdated { .. } => "request.progress",
+            Self::IssueUpdated { .. } => "issue.updated",
             Self::WatchlistUpdated { .. } => "watchlist.updated",
             Self::ImportListSynced { .. } => "import_list.synced",
         }

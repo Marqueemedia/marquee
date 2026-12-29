@@ -105,6 +105,8 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some(format!("{}/hook", mock.uri())),
@@ -137,6 +139,8 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some(format!("{}/hook", mock.uri())),
@@ -659,6 +663,8 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://user:pass@hooks.example.com/hook".to_string()),
@@ -690,6 +696,8 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("http://127.0.0.1:19001/hook".to_string()),
@@ -721,6 +729,8 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
@@ -756,6 +766,8 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
                 tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
@@ -1391,6 +1403,8 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://hooks.example.test/rotate".to_string()),
@@ -1622,6 +1636,8 @@ async fn phase0_notification_and_media_server_tag_scoping_and_tag_usages() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![tag.id],
             config: ChannelPublicConfig {
                 url: Some("https://hooks.example.test/tagged".to_string()),

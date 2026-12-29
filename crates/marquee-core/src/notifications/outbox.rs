@@ -46,6 +46,8 @@ impl NotificationOutboxHandler {
             "request_approved" => NotificationEvent::RequestApproved,
             "request_declined" => NotificationEvent::RequestDeclined,
             "request_available" => NotificationEvent::RequestAvailable,
+            "issue_created" => NotificationEvent::IssueCreated,
+            "issue_resolved" => NotificationEvent::IssueResolved,
             "test" => NotificationEvent::Test,
             _ => NotificationEvent::Import,
         }
@@ -308,6 +310,8 @@ mod tests {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some(format!("{}/perm", srv.uri())),
@@ -333,6 +337,8 @@ mod tests {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            on_issue_created: false,
+            on_issue_resolved: false,
             tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some(format!("{}/trans", srv.uri())),

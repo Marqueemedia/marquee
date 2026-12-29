@@ -231,6 +231,8 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         on_request_approved: false,
         on_request_declined: false,
         on_request_available: false,
+        on_issue_created: false,
+        on_issue_resolved: false,
         tag_ids,
         config,
         secrets: has_secrets.then_some(ChannelSecretConfig {
@@ -316,6 +318,8 @@ pub async fn update_notification(
     input.on_request_approved = existing.on_request_approved;
     input.on_request_declined = existing.on_request_declined;
     input.on_request_available = existing.on_request_available;
+    input.on_issue_created = existing.on_issue_created;
+    input.on_issue_resolved = existing.on_issue_resolved;
     let saved = runtime
         .notifications
         .update_for_actor(&principal, channel_id, input)

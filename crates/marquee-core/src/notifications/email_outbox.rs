@@ -38,6 +38,8 @@ impl EmailOutboxHandler {
             "request_approved" => NotificationEvent::RequestApproved,
             "request_declined" => NotificationEvent::RequestDeclined,
             "request_available" => NotificationEvent::RequestAvailable,
+            "issue_created" => NotificationEvent::IssueCreated,
+            "issue_resolved" => NotificationEvent::IssueResolved,
             "test" => NotificationEvent::Test,
             _ => NotificationEvent::Import,
         }

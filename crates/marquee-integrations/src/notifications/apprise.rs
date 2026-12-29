@@ -30,8 +30,11 @@ pub const fn apprise_notification_type(event: NotificationEvent) -> &'static str
         NotificationEvent::DownloadFailed | NotificationEvent::HealthIssue => "failure",
         NotificationEvent::Import
         | NotificationEvent::Upgrade
-        | NotificationEvent::RequestAvailable => "success",
-        NotificationEvent::Delete | NotificationEvent::RequestDeclined => "warning",
+        | NotificationEvent::RequestAvailable
+        | NotificationEvent::IssueResolved => "success",
+        NotificationEvent::Delete
+        | NotificationEvent::RequestDeclined
+        | NotificationEvent::IssueCreated => "warning",
         NotificationEvent::Grab
         | NotificationEvent::Rename
         | NotificationEvent::RequestPending

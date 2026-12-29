@@ -179,6 +179,8 @@ impl NotificationService {
             on_request_approved: row.on_request_approved,
             on_request_declined: row.on_request_declined,
             on_request_available: row.on_request_available,
+            on_issue_created: row.on_issue_created,
+            on_issue_resolved: row.on_issue_resolved,
             tag_ids,
             config,
             has_webhook_url: secrets
