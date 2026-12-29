@@ -209,6 +209,7 @@ async fn artwork_lifecycle_prefetch_preserves_siblings_clears_and_prunes_orphans
     rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
 }
 
+
 #[tokio::test]
 async fn banner_clearlogo_extra_sync_and_proxy_hmac_security() {
     let (_dir, rt) = test_runtime_with_dir().await;
@@ -371,6 +372,7 @@ async fn banner_clearlogo_extra_sync_and_proxy_hmac_security() {
 
     rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
 }
+
 
 #[tokio::test]
 async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety() {
@@ -849,6 +851,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
     rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
 }
 
+
 #[tokio::test]
 async fn public_only_blocks_loopback_and_eviction_backoff_backfill_requeue_work() {
     use marquee_integrations::{ArtworkFetchPolicy, fetch_and_process_artwork_with_policy};
@@ -1093,6 +1096,84 @@ async fn public_only_blocks_loopback_and_eviction_backoff_backfill_requeue_work(
             .is_none(),
         "proxy serve must return None when artwork_cache_enabled is false"
     );
+
+    rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn sidecar_clamps_long_standalone_stem_and_rejects_symlink_root() {
+    let (dir, rt) = test_runtime_with_dir().await;
+    let media_root = dir.path().join("movies");
+    std::fs::create_dir_all(&media_root).unwrap();
+    let long_stem = "A".repeat(250);
+    let movie_file = media_root.join(format!("{long_stem}.mkv"));
+    std::fs::write(&movie_file, b"video").unwrap();
+
+    // Seed a cached poster variant under media_cover/media/1/poster.jpg.
+    let rel = storage::media_variant_rel(1, ArtworkKind::Poster, ArtworkVariant::Full);
+    storage::write_variants_atomic(
+        rt.artwork.cache_dir(),
+        &storage::owner_rel_dir_for_media(1),
+        ArtworkKind::Poster,
+        &[marquee_integrations::ProcessedArtworkVariant {
+            variant: ArtworkVariant::Full,
+            bytes: TINY_JPEG.to_vec(),
+        }],
+    )
+    .unwrap();
+
+    let opts = sidecar::OwnedSidecarPerms::from_config(
+        &marquee_domain::naming::MediaManagementConfig {
+            metadata_artwork_enabled: true,
+            metadata_artwork_movies: true,
+            metadata_artwork_overwrite: true,
+            ..Default::default()
+        },
+    );
+    let items = vec![sidecar::SidecarItem {
+        cache_rel: rel.clone(),
+        slot: sidecar::SidecarSlot::Media(ArtworkKind::Poster),
+    }];
+    let summary = sidecar::export_items_into_target(
+        rt.artwork.cache_dir(),
+        &media_root,
+        &format!("{long_stem}.mkv"),
+        Some(&movie_file),
+        &items,
+        &opts,
+    );
+    assert_eq!(summary.written, 1, "clamped standalone sidecar must succeed without ENAMETOOLONG");
+    assert_eq!(summary.failed, 0);
+    // Verify emitted filename length is <= 255 bytes.
+    let poster_files: Vec<_> = std::fs::read_dir(&media_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with("-poster.jpg"))
+        .collect();
+    assert_eq!(poster_files.len(), 1);
+    assert!(
+        poster_files[0].len() <= 255,
+        "standalone sidecar filename len {} exceeds NAME_MAX 255",
+        poster_files[0].len()
+    );
+
+    // M3: symlinked root_path must be rejected.
+    #[cfg(unix)]
+    {
+        let symlink_root = dir.path().join("movies-link");
+        std::os::unix::fs::symlink(&media_root, &symlink_root).unwrap();
+        let sym_dest = symlink_root.join("poster.jpg");
+        let err = sidecar::write_sidecar_artwork_atomic(
+            rt.artwork.cache_dir(),
+            &rel,
+            &symlink_root,
+            &sym_dest,
+            &opts,
+        )
+        .expect_err("symlinked root_path must be rejected");
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
 
     rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
 }

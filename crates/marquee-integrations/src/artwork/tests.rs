@@ -240,3 +240,26 @@ fn processes_banner_and_alpha_preserving_clearlogo() {
         "alpha transparency must be preserved"
     );
 }
+
+#[test]
+fn dns_errors_classify_as_transient_and_oversized_dimensions_fail_before_decode() {
+    // M8: transient DNS failure/timeout must not impose 7-day permanent backoff.
+    let dns_fail = classify_url_validation_err(anyhow::anyhow!("Failed to resolve target hostname"));
+    assert!(matches!(dns_fail, ArtworkFetchError::TransientHttp(_)));
+    assert!(!dns_fail.is_permanent());
+    let dns_timeout =
+        classify_url_validation_err(anyhow::anyhow!("Timed out resolving redirect hostname"));
+    assert!(matches!(dns_timeout, ArtworkFetchError::TransientHttp(_)));
+    assert!(!dns_timeout.is_permanent());
+    let ssrf = classify_url_validation_err(anyhow::Error::new(
+        crate::http::SsrfBlockedError("blocked".to_string()),
+    ));
+    assert!(matches!(ssrf, ArtworkFetchError::SsrfBlocked(_)));
+    assert!(ssrf.is_permanent());
+
+    // H1: oversized width/height fails with Limits attached before full decode.
+    let big = make_png_bytes(8_193, 1);
+    let err = process_artwork_bytes(&big, ArtworkKind::Poster)
+        .expect_err("8193x1 must exceed MAX_IMAGE_DIMENSION");
+    assert!(matches!(err, ArtworkFetchError::DecodeFailed(_)));
+}

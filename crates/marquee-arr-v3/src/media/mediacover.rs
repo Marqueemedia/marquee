@@ -394,12 +394,22 @@ pub async fn serve_proxy_mediacover(
 ) -> Result<Response, ArrError> {
     principal.require_permission("library.view")?;
     let actor_key = principal.user_id.to_string();
-    let Some(art) = runtime
+    let art = match runtime
         .artwork
         .serve_proxy_artwork(token, filename, &actor_key)
-        .await?
-    else {
-        return Err(ArrError::not_found("Artwork not found"));
+        .await
+    {
+        Ok(Some(art)) => art,
+        Ok(None) => return Err(ArrError::not_found("Artwork not found")),
+        Err(marquee_core::CoreError::TooManyRequests(msg)) => {
+            let mut res =
+                ArrError::from(marquee_core::CoreError::TooManyRequests(msg)).into_response();
+            // Tag authenticated proxy 429s so security_audit_middleware does not mis-audit
+            // them as unauthenticated brute-force `security.api_key_rate_limited`.
+            res.extensions_mut().insert(principal.clone());
+            return Ok(res);
+        }
+        Err(err) => return Err(ArrError::from(err)),
     };
     Ok(build_artwork_response_with_cache_control(
         art,
@@ -444,6 +454,7 @@ pub(crate) async fn load_mediacover_ctx(
         scope,
         base_path: mediacover_base_path(runtime).await,
         cache_enabled: mediacover_cache_enabled(runtime).await,
+        season_posters_enabled: runtime.artwork.is_season_posters_enabled().await,
         ruleset,
     }
 }

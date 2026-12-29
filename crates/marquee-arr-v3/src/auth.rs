@@ -231,6 +231,39 @@ pub(crate) async fn path_library_scope_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let Some(principal) = req.extensions().get::<AuthPrincipal>() else {
+        return ArrError::unauthorized("Unauthorized").into_response();
+    };
+    let is_mediacover = req
+        .uri()
+        .path()
+        .split('/')
+        .find(|s| !s.is_empty())
+        .is_some_and(|seg| {
+            seg.eq_ignore_ascii_case("mediacover")
+                || seg.eq_ignore_ascii_case("mediacoverproxy")
+        });
+    if is_mediacover {
+        if !principal.has_permission("library.view") {
+            return ArrError::forbidden("Missing required permission: library.view")
+                .into_response();
+        }
+    } else {
+        let has_any_arr_perm = [
+            "library.view",
+            "library.manage",
+            "library.delete",
+            "calendar.view",
+            "queue.view",
+            "queue.manage",
+            "system.settings",
+        ]
+        .iter()
+        .any(|p| principal.has_permission(p));
+        if !has_any_arr_perm {
+            return ArrError::forbidden("Missing required Arr v3 permission").into_response();
+        }
+    }
     let Some(raw) = params.get("library_id") else {
         return ArrError::bad_request("Missing library_id in path").into_response();
     };
@@ -239,23 +272,6 @@ pub(crate) async fn path_library_scope_middleware(
     };
     if library_id <= 0 {
         return ArrError::bad_request(format!("Invalid library_id '{raw}'")).into_response();
-    }
-    let Some(principal) = req.extensions().get::<AuthPrincipal>() else {
-        return ArrError::unauthorized("Unauthorized").into_response();
-    };
-    let has_any_arr_perm = [
-        "library.view",
-        "library.manage",
-        "library.delete",
-        "calendar.view",
-        "queue.view",
-        "queue.manage",
-        "system.settings",
-    ]
-    .iter()
-    .any(|p| principal.has_permission(p));
-    if !has_any_arr_perm {
-        return ArrError::forbidden("Missing required Arr v3 permission").into_response();
     }
     let lib_id = LibraryId::new(library_id);
     if let Err(err) = runtime.libraries.get(lib_id).await {

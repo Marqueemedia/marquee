@@ -725,7 +725,14 @@ impl From<CoreError> for ArrError {
 
 impl IntoResponse for ArrError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "message": self.message }))).into_response()
+        let mut res = (self.status, Json(json!({ "message": self.message }))).into_response();
+        if self.status == StatusCode::TOO_MANY_REQUESTS {
+            res.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("60"),
+            );
+        }
+        res
     }
 }
 

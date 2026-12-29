@@ -850,4 +850,14 @@ async fn wave4b_calendar_rbac_fs_type_confinement_and_pre_arr_id_rbac() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Non-`library.view` API key must receive 403 (not 404 library oracle) on scoped mediacover routes.
+    for path in [
+        "/arr/library/999999/api/v3/mediacover/1/poster.jpg",
+        "/arr/library/999999/api/v3/mediacoverproxy/deadbeef/poster.jpg",
+        "/arr/library/notanid/api/v3/mediacover/1/poster.jpg",
+    ] {
+        let (st, _) = arr_req(&app, Method::GET, path, Some(&no_lib_key), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 before library lookup on {path}");
+    }
 }

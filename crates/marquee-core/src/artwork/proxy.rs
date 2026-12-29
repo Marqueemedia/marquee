@@ -13,7 +13,6 @@ use std::sync::Arc;
 use chrono::Utc;
 use marquee_domain::is_valid_proxy_filename;
 use marquee_integrations::fetch_and_process_proxy_image;
-use tokio_util::sync::CancellationToken;
 
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
@@ -222,11 +221,16 @@ impl ArtworkService {
         let http_factory = self.inner.http_factory.clone();
         let http_resilience = self.inner.http_resilience.clone();
         let decode_semaphore = self.inner.decode_semaphore.clone();
+        let cancel = self
+            .inner
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .child_token();
         let fetched = self
             .inner
             .proxy_cache
             .try_get_with(cache_key, async move {
-                let cancel = CancellationToken::new();
                 let res = fetch_and_process_proxy_image(
                     &http_factory,
                     &http_resilience,

@@ -17,7 +17,7 @@ use std::time::Duration;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
-use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat, ImageReader, Limits};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits};
 use marquee_domain::{ArtworkFormat, ArtworkKind, ArtworkVariant};
 use reqwest::header::{ACCEPT, LOCATION};
 use sha2::{Digest, Sha256};
@@ -134,6 +134,19 @@ impl ArtworkFetchError {
     }
 }
 
+fn classify_url_validation_err(err: anyhow::Error) -> ArtworkFetchError {
+    if is_ssrf_blocked_error(err.as_ref()) {
+        ArtworkFetchError::SsrfBlocked(err.to_string())
+    } else {
+        let msg = err.to_string();
+        if msg.contains("Failed to resolve") || msg.contains("Timed out resolving") {
+            ArtworkFetchError::TransientHttp(msg)
+        } else {
+            ArtworkFetchError::InvalidUrl(msg)
+        }
+    }
+}
+
 async fn validate_artwork_url(
     raw_url: &str,
     policy: ArtworkFetchPolicy,
@@ -155,23 +168,15 @@ async fn validate_artwork_url(
             }
             reject_url_credentials(&url)
                 .map_err(|e| ArtworkFetchError::InvalidUrl(e.to_string()))?;
-            validate_public_backchannel_url(&url).await.map_err(|err| {
-                if is_ssrf_blocked_error(err.as_ref()) {
-                    ArtworkFetchError::SsrfBlocked(err.to_string())
-                } else {
-                    ArtworkFetchError::InvalidUrl(err.to_string())
-                }
-            })?;
+            validate_public_backchannel_url(&url)
+                .await
+                .map_err(classify_url_validation_err)?;
             url
         }
         ArtworkFetchPolicy::AllowLoopbackForTests => {
-            let url = resolve_and_check_ssrf(trimmed).await.map_err(|err| {
-                if is_ssrf_blocked_error(err.as_ref()) {
-                    ArtworkFetchError::SsrfBlocked(err.to_string())
-                } else {
-                    ArtworkFetchError::InvalidUrl(err.to_string())
-                }
-            })?;
+            let url = resolve_and_check_ssrf(trimmed)
+                .await
+                .map_err(classify_url_validation_err)?;
             reject_url_credentials(&url)
                 .map_err(|e| ArtworkFetchError::InvalidUrl(e.to_string()))?;
             if !matches!(url.scheme(), "http" | "https") {
@@ -277,7 +282,7 @@ async fn fetch_raw_image_bytes(
             let next_url = tokio::select! {
                 _ = cancel.cancelled() => return Err(ArtworkFetchError::Cancelled),
                 res = validate_redirect_target(&current_url, location, started_public) => {
-                    res.map_err(|err| ArtworkFetchError::SsrfBlocked(err.to_string()))?
+                    res.map_err(classify_url_validation_err)?
                 }
             };
             redirects += 1;
@@ -437,11 +442,20 @@ fn decode_validated_image(raw_bytes: &[u8]) -> Result<DynamicImage, ArtworkFetch
         )));
     }
 
-    // Pre-check image header dimensions before allocating decode buffers so compressed Luma8
-    // bombs (e.g. 8192x8192 = 67 MP) cannot bypass `max_alloc` and expand 4x during `to_rgba8()`.
-    let (w, h) = ImageReader::with_format(Cursor::new(raw_bytes), fmt)
-        .into_dimensions()
+    // Attach strict limits BEFORE creating the decoder so pre-IDAT ancillary chunks (such as
+    // PNG `iCCP`) cannot allocate 512 MiB under `Limits::default()`, and decode in a single pass
+    // (avoiding double-copying 15 MiB JPEGs).
+    let mut reader = ImageReader::with_format(Cursor::new(raw_bytes), fmt);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|e| ArtworkFetchError::DecodeFailed(format!("Invalid image header: {e}")))?;
+    let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
         return Err(ArtworkFetchError::DecodeFailed(format!(
             "Image dimensions {w}x{h} exceed limit ({MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION})"
@@ -453,17 +467,20 @@ fn decode_validated_image(raw_bytes: &[u8]) -> Result<DynamicImage, ArtworkFetch
             "Image pixel count {pixels} exceeds limit ({MAX_IMAGE_PIXELS})"
         )));
     }
+    if decoder.total_bytes() > MAX_DECODE_ALLOC_BYTES {
+        return Err(ArtworkFetchError::DecodeFailed(format!(
+            "Image decoded buffer size {} exceeds limit ({MAX_DECODE_ALLOC_BYTES})",
+            decoder.total_bytes()
+        )));
+    }
 
-    let mut reader = ImageReader::with_format(Cursor::new(raw_bytes), fmt);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    reader.limits(limits);
-
-    reader
-        .decode()
-        .map_err(|e| ArtworkFetchError::DecodeFailed(format!("Image decode failed: {e}")))
+    let orientation = decoder.orientation().ok();
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| ArtworkFetchError::DecodeFailed(format!("Image decode failed: {e}")))?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Ok(img)
 }
 
 fn process_proxy_image_bytes(

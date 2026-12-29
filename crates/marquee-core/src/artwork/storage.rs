@@ -108,33 +108,53 @@ pub(super) fn write_variants_atomic(
     })?;
     let dir_canon = ensure_within_root(root, &dir)?;
 
-    let mut last_dest: Option<PathBuf> = None;
-    for item in variants {
-        let filename = ArtworkVariant::disk_filename(kind, item.variant);
-        let dest = ensure_within_root(root, &dir_canon.join(filename))?;
-        let tmp_name = format!(".tmp-{}-{filename}", Uuid::new_v4().simple());
-        let tmp_path = dir_canon.join(tmp_name);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!(
-                    "Failed creating temp artwork file '{}': {e}",
+    // Stage all temp files and validate all destinations before renaming so a mid-loop error
+    // never leaves half-updated variants on disk.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(variants.len());
+    let stage_res = (|| -> Result<(), CoreError> {
+        for item in variants {
+            let filename = ArtworkVariant::disk_filename(kind, item.variant);
+            let dest = ensure_within_root(root, &dir_canon.join(filename))?;
+            let tmp_name = format!(".tmp-{}-{filename}", Uuid::new_v4().simple());
+            let tmp_path = dir_canon.join(tmp_name);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!(
+                        "Failed creating temp artwork file '{}': {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+            if let Err(err) = file.write_all(&item.bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "Failed writing temp artwork file '{}': {err}",
                     tmp_path.display()
-                ))
-            })?;
-        if let Err(err) = file.write_all(&item.bytes).and_then(|()| file.sync_all()) {
+                )));
+            }
             drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CoreError::Internal(anyhow::anyhow!(
-                "Failed writing temp artwork file '{}': {err}",
-                tmp_path.display()
-            )));
+            staged.push((tmp_path, dest));
         }
-        drop(file);
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        for (tmp_path, _) in staged {
+            let _ = std::fs::remove_file(tmp_path);
+        }
+        return Err(err);
+    }
+
+    let mut last_dest: Option<PathBuf> = None;
+    let mut iter = staged.into_iter();
+    while let Some((tmp_path, dest)) = iter.next() {
         if let Err(err) = std::fs::rename(&tmp_path, &dest) {
             let _ = std::fs::remove_file(&tmp_path);
+            for (rem_tmp, _) in iter {
+                let _ = std::fs::remove_file(rem_tmp);
+            }
             return Err(CoreError::Internal(anyhow::anyhow!(
                 "Failed renaming temp artwork file to '{}': {err}",
                 dest.display()
@@ -240,10 +260,10 @@ fn remove_owner_dir_sync(root: &Path, rel_dir: &Path) {
 /// Atomically renames each bucket before `remove_dir_all` so concurrent background worker writes
 /// cannot trigger `ENOTEMPTY` races mid-deletion.
 pub(super) fn clear_all_cache_files(root: &Path) -> Result<(), CoreError> {
+    check_root_not_symlink(root)?;
     if !root.exists() {
         return Ok(());
     }
-    check_root_not_symlink(root)?;
     for subdir in [MEDIA_DIR, COLLECTIONS_DIR] {
         let path = root.join(subdir);
         if let Ok(meta) = std::fs::symlink_metadata(&path)

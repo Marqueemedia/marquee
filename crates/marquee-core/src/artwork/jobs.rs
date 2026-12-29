@@ -444,6 +444,12 @@ impl ArtworkService {
             .inner
             .worker_started
             .store(true, std::sync::atomic::Ordering::Release);
+        *runtime
+            .artwork
+            .inner
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = runtime.shutdown.clone();
 
         let prefetch_svc = runtime.artwork.clone();
         let prefetch_cancel = runtime.shutdown.clone();

@@ -21,7 +21,13 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CoreError;
 use crate::media_fs::{is_read_only_env_locked, load_media_management_config};
 
+#[cfg(not(test))]
 use self::writer::{OwnedSidecarPerms, SidecarItem, SidecarSlot, export_items_into_target};
+#[cfg(test)]
+pub(super) use self::writer::{
+    OwnedSidecarPerms, SidecarItem, SidecarSlot, export_items_into_target,
+    write_sidecar_artwork_atomic,
+};
 use super::{ArtworkService, storage};
 
 const SQL_IN_CHUNK_SIZE: usize = 500;
@@ -160,9 +166,10 @@ impl ArtworkService {
         let root_buf = root_path.to_path_buf();
         let folder_owned = folder_path.to_string();
         let dest_hint = dest_abs.map(Path::to_path_buf);
-        let opts = OwnedSidecarPerms::from_config(cfg);
+        let cfg_owned = cfg.clone();
 
         let _ = tokio::task::spawn_blocking(move || {
+            let opts = OwnedSidecarPerms::from_config(&cfg_owned);
             let _ = export_items_into_target(
                 &media_cover_dir,
                 &root_buf,
@@ -272,8 +279,9 @@ impl ArtworkService {
         }
 
         let media_cover_dir = self.inner.media_cover_dir.clone();
-        let opts = OwnedSidecarPerms::from_config(&cfg);
+        let cfg_owned = cfg.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            let opts = OwnedSidecarPerms::from_config(&cfg_owned);
             for (root_path, folder_path) in plans {
                 let item = match season_number {
                     Some(sn) => SidecarItem {
@@ -489,7 +497,10 @@ impl ArtworkService {
         }
 
         let mut total = SidecarExportSummary::default();
-        let opts = OwnedSidecarPerms::from_config(&cfg);
+        let cfg_owned = cfg.clone();
+        let opts = tokio::task::spawn_blocking(move || OwnedSidecarPerms::from_config(&cfg_owned))
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Sidecar perms panicked: {e}")))?;
         for chunk in plans.chunks(EXPORT_TARGET_CHUNK_SIZE) {
             if cancel.is_cancelled() {
                 break;

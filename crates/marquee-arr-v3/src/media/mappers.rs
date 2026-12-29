@@ -31,6 +31,7 @@ pub(crate) struct MediaCoverCtx {
     pub scope: ArrScope,
     pub base_path: String,
     pub cache_enabled: bool,
+    pub season_posters_enabled: bool,
     pub ruleset: Option<Arc<CompiledRuleset>>,
 }
 
@@ -498,7 +499,7 @@ pub(crate) fn series_to_arr_json(
                 && let Some(imgs) = arr_season_images_json(
                     cover_ctx.scope,
                     &cover_ctx.base_path,
-                    cover_ctx.cache_enabled,
+                    cover_ctx.cache_enabled && cover_ctx.season_posters_enabled,
                     s.id.as_i64(),
                     sn,
                     Some(poster),

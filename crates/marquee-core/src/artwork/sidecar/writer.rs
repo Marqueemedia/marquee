@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    ensure_within_root, open_regular_file_nofollow, parse_safe_unix_mode,
+    ensure_within_root, is_forbidden_system_path, open_regular_file_nofollow, parse_safe_unix_mode,
     rename_noreplace_with_retry, rename_with_retry, resolve_target_base_dir, resolve_target_dir,
     resolve_unix_gid, sync_parent_dir,
 };
@@ -27,7 +27,7 @@ use super::SidecarExportSummary;
 const MAX_FILENAME_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SidecarWriteOutcome {
+pub(in crate::artwork) enum SidecarWriteOutcome {
     Written,
     SkippedExisting,
     Unchanged,
@@ -37,14 +37,14 @@ pub(super) enum SidecarWriteOutcome {
 /// Pre-resolved Unix permission bits and group ID so bulk exports never re-parse `/etc/group`
 /// per file.
 #[derive(Clone)]
-pub(super) struct OwnedSidecarPerms {
+pub(in crate::artwork) struct OwnedSidecarPerms {
     file_mode: Option<u32>,
     chown_gid: Option<u32>,
     pub(super) overwrite: bool,
 }
 
 impl OwnedSidecarPerms {
-    pub(super) fn from_config(cfg: &MediaManagementConfig) -> Self {
+    pub(in crate::artwork) fn from_config(cfg: &MediaManagementConfig) -> Self {
         let file_mode = if cfg.set_permissions {
             parse_safe_unix_mode(&cfg.chmod_file)
         } else {
@@ -65,13 +65,13 @@ impl OwnedSidecarPerms {
 }
 
 #[derive(Clone)]
-pub(super) struct SidecarItem {
-    pub(super) cache_rel: PathBuf,
-    pub(super) slot: SidecarSlot,
+pub(in crate::artwork) struct SidecarItem {
+    pub(in crate::artwork) cache_rel: PathBuf,
+    pub(in crate::artwork) slot: SidecarSlot,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SidecarSlot {
+pub(in crate::artwork) enum SidecarSlot {
     Media(ArtworkKind),
     Season(i32),
 }
@@ -87,33 +87,62 @@ fn clamp_stem_for_suffix(stem: &str, max_stem_bytes: usize) -> String {
     stem[..end].trim_end().to_string()
 }
 
-fn apply_resolved_perms(file: &std::fs::File, path: &Path, opts: &OwnedSidecarPerms) {
+fn validate_sidecar_root(root_path: &Path) -> Result<(), CoreError> {
+    if is_forbidden_system_path(root_path) {
+        return Err(CoreError::validation(
+            format!(
+                "Refusing to write artwork sidecars under forbidden system path '{}'",
+                root_path.display()
+            ),
+            Some("artwork_path"),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(root_path).map_err(|e| {
+        CoreError::validation(
+            format!(
+                "Artwork sidecar root folder '{}' is inaccessible: {e}",
+                root_path.display()
+            ),
+            Some("artwork_path"),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(CoreError::validation(
+            format!(
+                "Refusing to write artwork sidecars into symlink or non-directory root '{}'",
+                root_path.display()
+            ),
+            Some("artwork_path"),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_resolved_perms(file: &std::fs::File, opts: &OwnedSidecarPerms) {
     #[cfg(unix)]
     {
         if let Some(mode) = opts.file_mode {
             use std::os::unix::fs::PermissionsExt;
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
-        if let Some(gid) = opts.chown_gid
-            && let Ok(meta) = std::fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = rustix::fs::chown(path, None, Some(rustix::fs::Gid::from_raw(gid)));
+        if let Some(gid) = opts.chown_gid {
+            let _ = rustix::fs::fchown(file, None, Some(rustix::fs::Gid::from_raw(gid)));
         }
     }
     #[cfg(not(unix))]
-    let _ = (file, path, opts);
+    let _ = (file, opts);
 }
 
 /// Atomically copies one locally cached `media_cover/` variant into an existing media folder
 /// destination, enforcing root confinement, symlink rejection, idempotency, and Unix permissions.
-pub(super) fn write_sidecar_artwork_atomic(
+pub(in crate::artwork) fn write_sidecar_artwork_atomic(
     media_cover_dir: &Path,
     cache_rel: &Path,
     root_path: &Path,
     dest_path: &Path,
     opts: &OwnedSidecarPerms,
 ) -> Result<SidecarWriteOutcome, CoreError> {
+    validate_sidecar_root(root_path)?;
     let Some(bytes) = storage::read_variant_bytes(media_cover_dir, cache_rel)? else {
         return Ok(SidecarWriteOutcome::SourceMissing);
     };
@@ -170,10 +199,16 @@ pub(super) fn write_sidecar_artwork_atomic(
             return Ok(SidecarWriteOutcome::SkippedExisting);
         }
         if existing_meta.len() == bytes.len() as u64
-            && let Ok(mut existing_file) = open_regular_file_nofollow(&safe_dest)
+            && let Ok(existing_file) = open_regular_file_nofollow(&safe_dest)
         {
             let mut existing_bytes = Vec::with_capacity(bytes.len());
-            if existing_file.read_to_end(&mut existing_bytes).is_ok() && existing_bytes == bytes {
+            let max_read = (bytes.len() as u64).saturating_add(1);
+            if existing_file
+                .take(max_read)
+                .read_to_end(&mut existing_bytes)
+                .is_ok()
+                && existing_bytes == bytes
+            {
                 return Ok(SidecarWriteOutcome::Unchanged);
             }
         }
@@ -186,8 +221,8 @@ pub(super) fn write_sidecar_artwork_atomic(
             .create_new(true)
             .open(&tmp)?;
         f.write_all(&bytes)?;
+        apply_resolved_perms(&f, opts);
         f.sync_all()?;
-        apply_resolved_perms(&f, &tmp, opts);
         drop(f);
 
         let rename_res = if opts.overwrite {
@@ -227,6 +262,14 @@ fn resolve_sidecar_target(
     folder_path: &str,
     dest_abs_hint: Option<&Path>,
 ) -> Option<(PathBuf, Option<String>)> {
+    if let Err(err) = validate_sidecar_root(root_path) {
+        tracing::warn!(
+            root = %root_path.display(),
+            error = %err,
+            "Skipping artwork sidecar export for invalid root"
+        );
+        return None;
+    }
     let trimmed = folder_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -261,7 +304,7 @@ fn resolve_sidecar_target(
     }
 }
 
-pub(super) fn export_items_into_target(
+pub(in crate::artwork) fn export_items_into_target(
     media_cover_dir: &Path,
     root_path: &Path,
     folder_path: &str,
@@ -280,7 +323,9 @@ pub(super) fn export_items_into_target(
         let filename = match item.slot {
             SidecarSlot::Media(kind) => {
                 if let Some(stem) = standalone_stem.as_deref() {
-                    let suffix_len = sidecar_artwork_filename(kind, Some("")).len();
+                    // Include `+ 1` for the `-` separator in `<stem>-poster.jpg` so total filename
+                    // length never exceeds NAME_MAX (255 bytes).
+                    let suffix_len = sidecar_artwork_filename(kind, None).len() + 1;
                     let max_stem = MAX_FILENAME_BYTES.saturating_sub(suffix_len);
                     let clamped = clamp_stem_for_suffix(stem, max_stem);
                     if clamped.is_empty() {

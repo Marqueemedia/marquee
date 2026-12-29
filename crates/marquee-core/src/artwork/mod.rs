@@ -146,6 +146,7 @@ pub(super) struct ArtworkServiceInner {
     pub(super) prefetch_tx: mpsc::Sender<PrefetchRequest>,
     pub(super) prefetch_rx: Arc<Mutex<Option<mpsc::Receiver<PrefetchRequest>>>>,
     pub(super) worker_started: Arc<AtomicBool>,
+    pub(super) shutdown: Mutex<CancellationToken>,
 }
 
 enum LookupOutcome {
@@ -198,6 +199,7 @@ impl ArtworkService {
                 prefetch_tx,
                 prefetch_rx: Arc::new(Mutex::new(Some(prefetch_rx))),
                 worker_started: Arc::new(AtomicBool::new(false)),
+                shutdown: Mutex::new(CancellationToken::new()),
             }),
         }
     }
@@ -227,6 +229,16 @@ impl ArtworkService {
             .get_metadata()
             .await
             .map(|m| m.settings.artwork_cache_enabled)
+            .unwrap_or(true)
+    }
+
+    /// Returns whether local season poster caching is enabled in `MetadataSettings`.
+    pub async fn is_season_posters_enabled(&self) -> bool {
+        self.inner
+            .settings
+            .get_metadata()
+            .await
+            .map(|m| m.settings.artwork_cache_season_posters)
             .unwrap_or(true)
     }
 
