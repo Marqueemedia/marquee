@@ -56,7 +56,11 @@ impl CatalogService {
         let details = tmdb
             .tv_details(tmdb_id)
             .await
-            .map_err(|e| CoreError::External(e.to_string()))?;
+            .map_err(|e| {
+                CoreError::External(marquee_integrations::http::redact_secrets_in_text(
+                    &e.to_string(),
+                ))
+            })?;
 
         let (effective_ordering, effective_group_id) = if is_rematch {
             (EpisodeOrdering::TmdbAired, None)

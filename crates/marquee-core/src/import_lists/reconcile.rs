@@ -273,4 +273,129 @@ impl crate::hooks::TargetLifecycleHook for ImportListTargetLifecycleHook {
         }
         Ok(Vec::new())
     }
+
+    async fn on_media_merged_tx(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        _from_media_item_id: marquee_domain::MediaItemId,
+        to_media_item_id: marquee_domain::MediaItemId,
+    ) -> Result<Vec<crate::events::DomainEvent>, CoreError> {
+        use marquee_db::PgLockExt;
+        use marquee_db::entities::{media_external_ids, media_items, version_targets};
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{QueryOrder, QuerySelect};
+
+        let Some(dest_item) = media_items::Entity::find_by_id(to_media_item_id.as_i64())
+            .one(tx)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let tmdb_provider = if dest_item.media_type == "movie" {
+            "tmdb_movie"
+        } else {
+            "tmdb_tv"
+        };
+        let dest_tmdb_id = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::MediaItemId.eq(to_media_item_id.as_i64()))
+            .filter(media_external_ids::Column::Provider.eq(tmdb_provider))
+            .one(tx)
+            .await?
+            .and_then(|e| e.external_id.parse::<i32>().ok())
+            .filter(|&v| v > 0);
+        let target_ids: Vec<i64> = version_targets::Entity::find()
+            .select_only()
+            .column(version_targets::Column::Id)
+            .filter(version_targets::Column::MediaItemId.eq(to_media_item_id.as_i64()))
+            .order_by_asc(version_targets::Column::Id)
+            .into_tuple::<i64>()
+            .all(tx)
+            .await?;
+        for chunk in target_ids.chunks(400) {
+            let locked = import_list_managed_targets::Entity::find()
+                .filter(import_list_managed_targets::Column::VersionTargetId.is_in(chunk.to_vec()))
+                .order_by_asc(import_list_managed_targets::Column::ImportListId)
+                .order_by_asc(import_list_managed_targets::Column::VersionTargetId)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            if locked.is_empty() {
+                continue;
+            }
+            if let Some(new_tmdb) = dest_tmdb_id {
+                for row in locked {
+                    if row.media_type != dest_item.media_type || row.tmdb_id != new_tmdb {
+                        import_list_managed_targets::Entity::update_many()
+                            .col_expr(
+                                import_list_managed_targets::Column::MediaType,
+                                Expr::value(dest_item.media_type.clone()),
+                            )
+                            .col_expr(
+                                import_list_managed_targets::Column::TmdbId,
+                                Expr::value(new_tmdb),
+                            )
+                            .filter(
+                                import_list_managed_targets::Column::ImportListId
+                                    .eq(row.import_list_id),
+                            )
+                            .filter(
+                                import_list_managed_targets::Column::VersionTargetId
+                                    .eq(row.version_target_id),
+                            )
+                            .exec(tx)
+                            .await?;
+                    }
+                }
+            } else {
+                import_list_managed_targets::Entity::delete_many()
+                    .filter(
+                        import_list_managed_targets::Column::VersionTargetId.is_in(chunk.to_vec()),
+                    )
+                    .exec(tx)
+                    .await?;
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    async fn on_media_rematched_tx(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        media_item_id: marquee_domain::MediaItemId,
+        new_tmdb_id: Option<i32>,
+        _new_tvdb_id: Option<i32>,
+    ) -> Result<Vec<crate::events::DomainEvent>, CoreError> {
+        use marquee_db::PgLockExt;
+        use marquee_db::entities::version_targets;
+        use sea_orm::{QueryOrder, QuerySelect};
+
+        let target_ids: Vec<i64> = version_targets::Entity::find()
+            .select_only()
+            .column(version_targets::Column::Id)
+            .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .order_by_asc(version_targets::Column::Id)
+            .into_tuple::<i64>()
+            .all(tx)
+            .await?;
+        for chunk in target_ids.chunks(400) {
+            let locked = import_list_managed_targets::Entity::find()
+                .filter(import_list_managed_targets::Column::VersionTargetId.is_in(chunk.to_vec()))
+                .order_by_asc(import_list_managed_targets::Column::ImportListId)
+                .order_by_asc(import_list_managed_targets::Column::VersionTargetId)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in locked {
+                if new_tmdb_id != Some(row.tmdb_id) {
+                    import_list_managed_targets::Entity::delete_by_id((
+                        row.import_list_id,
+                        row.version_target_id,
+                    ))
+                    .exec(tx)
+                    .await?;
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
 }

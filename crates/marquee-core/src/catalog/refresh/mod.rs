@@ -17,7 +17,8 @@ mod tests;
 pub(crate) use shared::detect_daily_series;
 pub(in crate::catalog::refresh) use shared::{
     METADATA_ETAG_TTL_DAYS, RefreshedMediaFields, apply_refreshed_media_item_fields,
-    collect_tmdb_aliases, maybe_merge_rematch_owner_in_tx,
+    collect_primary_external_id_owners, collect_tmdb_aliases,
+    filter_colliding_secondary_external_ids_tx, maybe_merge_rematch_owner_in_tx,
     reclaim_orphaned_external_id_owners_in_tx, rescore_item_targets_in_tx,
 };
 

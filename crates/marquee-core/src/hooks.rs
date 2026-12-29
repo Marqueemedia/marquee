@@ -197,4 +197,14 @@ pub trait TargetLifecycleHook: Send + Sync {
     ) -> Result<Vec<DomainEvent>, CoreError> {
         Ok(Vec::new())
     }
+
+    async fn on_media_rematched_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _media_item_id: MediaItemId,
+        _new_tmdb_id: Option<i32>,
+        _new_tvdb_id: Option<i32>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
 }

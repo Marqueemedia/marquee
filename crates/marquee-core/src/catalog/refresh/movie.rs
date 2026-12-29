@@ -5,9 +5,13 @@
 //! (`refresh::series`) or rematch orchestration (`refresh::mod`).
 //! Invariant: external TMDB fetches occur prior to calling into this module's TX apply helpers.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, FixedOffset, Utc};
-use marquee_db::entities::{collection_parts, media_aliases, media_items, movie_details};
-use marquee_domain::{ExternalIdProvider, MediaItemId};
+use marquee_db::entities::{
+    collection_parts, media_aliases, media_items, movie_details, version_targets,
+};
+use marquee_domain::{ExternalIdProvider, MediaItemId, VersionTargetId};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::metadata::{TmdbClient, TmdbMovieDetails};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -26,7 +30,8 @@ use crate::events::DomainEvent;
 use crate::quality::QualityService;
 
 use super::{
-    RefreshedMediaFields, apply_refreshed_media_item_fields, collect_tmdb_aliases,
+    RefreshedMediaFields, apply_refreshed_media_item_fields, collect_primary_external_id_owners,
+    collect_tmdb_aliases, filter_colliding_secondary_external_ids_tx,
     maybe_merge_rematch_owner_in_tx, reclaim_orphaned_external_id_owners_in_tx,
     rescore_item_targets_in_tx,
 };
@@ -152,7 +157,36 @@ impl CatalogService {
             None
         };
 
-        let (surviving_id, hook_events) = self
+        let _target_guards = if is_rematch
+            && merge_if_exists
+            && let Some(ref tl) = self.target_locks
+        {
+            let merge_keys = [(ExternalIdProvider::TmdbMovie, new_tmdb_id.to_string())];
+            let owners =
+                collect_primary_external_id_owners(self.db.read().conn(), id.as_i64(), &merge_keys)
+                    .await?;
+            if owners.is_empty() {
+                None
+            } else {
+                let mut media_ids: Vec<i64> = owners.into_iter().collect();
+                media_ids.push(id.as_i64());
+                let tids: Vec<VersionTargetId> = version_targets::Entity::find()
+                    .select_only()
+                    .column(version_targets::Column::Id)
+                    .filter(version_targets::Column::MediaItemId.is_in(media_ids))
+                    .into_tuple::<i64>()
+                    .all(self.db.read().conn())
+                    .await?
+                    .into_iter()
+                    .map(VersionTargetId::new)
+                    .collect();
+                Some(tl.lock_targets(tids).await)
+            }
+        } else {
+            None
+        };
+
+        let (surviving_id, hook_events, reclaimed_ids) = self
             .db
             .write_tx_retry(|tx| {
                 let title = title.clone();
@@ -180,43 +214,69 @@ impl CatalogService {
                 let tmdb_rating = details.vote_average;
                 let tmdb_votes = details.vote_count;
                 Box::pin(async move {
+                    // Single upfront advisory lock batch covering `id`, any candidate rematch
+                    // merge owner, and any candidate orphan-reclaim owner (+ artwork slots).
+                    let mut prelocked_media_ids = BTreeSet::new();
+                    prelocked_media_ids.insert(id.as_i64());
+                    if is_rematch {
+                        let reclaim_owners =
+                            collect_primary_external_id_owners(tx, id.as_i64(), &ext_ids).await?;
+                        prelocked_media_ids.extend(reclaim_owners);
+                    }
+                    if is_rematch && merge_if_exists {
+                        let merge_keys = [(ExternalIdProvider::TmdbMovie, new_tmdb_id.to_string())];
+                        let merge_owners =
+                            collect_primary_external_id_owners(tx, id.as_i64(), &merge_keys)
+                                .await?;
+                        prelocked_media_ids.extend(merge_owners);
+                    }
+                    let mut advisory_keys = Vec::with_capacity(prelocked_media_ids.len() * 2);
+                    for &mid in &prelocked_media_ids {
+                        advisory_keys.push(format!("catalog:media:{mid}"));
+                        advisory_keys.push(crate::artwork::media_artwork_lock_key(mid));
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+
                     if let Some((dest_id, hook_events)) = maybe_merge_rematch_owner_in_tx(
                         tx,
                         id,
                         ExternalIdProvider::TmdbMovie,
                         new_tmdb_id,
-                        is_rematch,
-                        merge_if_exists,
+                        is_rematch && merge_if_exists,
+                        &prelocked_media_ids,
                         preloaded_ruleset.clone(),
                         now_utc,
                         &target_hooks,
                     )
                     .await?
                     {
-                        return Ok::<(MediaItemId, Vec<DomainEvent>), CoreError>((
+                        return Ok::<(MediaItemId, Vec<DomainEvent>, Vec<i64>), CoreError>((
                             dest_id,
                             hook_events,
+                            Vec::new(),
                         ));
                     }
 
-                    // Single upfront advisory lock batch for media item + its artwork slots.
-                    let media_lock = format!("catalog:media:{}", id.as_i64());
-                    let art_lock = crate::artwork::media_artwork_lock_key(id.as_i64());
-                    marquee_db::acquire_tx_advisory_locks(
-                        tx,
-                        &[media_lock.as_str(), art_lock.as_str()],
-                    )
-                    .await?;
-
-                    if is_rematch {
-                        reclaim_orphaned_external_id_owners_in_tx(
+                    let mut tx_events = Vec::new();
+                    let reclaimed_ids = if is_rematch {
+                        let (ids, evs) = reclaim_orphaned_external_id_owners_in_tx(
                             tx,
                             id.as_i64(),
                             &ext_ids,
+                            &prelocked_media_ids,
                             &target_hooks,
                         )
                         .await?;
-                    }
+                        tx_events.extend(evs);
+                        ids
+                    } else {
+                        Vec::new()
+                    };
+                    let effective_ext_ids =
+                        filter_colliding_secondary_external_ids_tx(tx, id.as_i64(), ext_ids)
+                            .await?;
 
                     let current_collection_id = apply_refreshed_media_item_fields(
                         tx,
@@ -301,7 +361,7 @@ impl CatalogService {
                         .exec(tx)
                         .await?;
 
-                    upsert_external_ids(tx, id.as_i64(), &ext_ids, is_rematch).await?;
+                    upsert_external_ids(tx, id.as_i64(), &effective_ext_ids, is_rematch).await?;
                     sync_aliases(tx, id.as_i64(), &aliases).await?;
                     sync_genres(tx, id.as_i64(), &genres).await?;
                     if !credits.is_empty() || is_rematch {
@@ -343,7 +403,21 @@ impl CatalogService {
                         rescore_item_targets_in_tx(tx, id, preloaded_ruleset, true).await?;
                     }
 
-                    Ok::<(MediaItemId, Vec<DomainEvent>), CoreError>((id, Vec::new()))
+                    if is_rematch {
+                        let new_tmdb_opt = (new_tmdb_id > 0).then_some(new_tmdb_id);
+                        for hook in &target_hooks {
+                            tx_events.extend(
+                                hook.on_media_rematched_tx(tx, id, new_tmdb_opt, None)
+                                    .await?,
+                            );
+                        }
+                    }
+
+                    Ok::<(MediaItemId, Vec<DomainEvent>, Vec<i64>), CoreError>((
+                        id,
+                        tx_events,
+                        reclaimed_ids,
+                    ))
                 })
             })
             .await?;
@@ -355,6 +429,15 @@ impl CatalogService {
             && let Some(ref art) = self.artwork
         {
             art.remove_media_dir(id.as_i64()).await;
+        }
+        for oid in reclaimed_ids {
+            if let Some(ref art) = self.artwork {
+                art.remove_media_dir(oid).await;
+            }
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: MediaItemId::new(oid),
+                reason: "reclaimed".to_string(),
+            });
         }
         self.notify_artwork_pending();
 
@@ -369,7 +452,7 @@ impl CatalogService {
                     tracing::warn!(
                         media_item_id = %id,
                         collection_tmdb_id = col_tmdb_id,
-                        error = %err,
+                        error = %redact_secrets_in_text(&err.to_string()),
                         "failed syncing movie collection during metadata refresh"
                     );
                 }

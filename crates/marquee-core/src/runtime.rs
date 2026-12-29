@@ -232,11 +232,13 @@ impl AppRuntime {
             http_resilience.clone(),
             data_dir.clone(),
         );
+        let target_locks = Arc::new(TargetLockRegistry::new());
         let catalog = CatalogService::new(db.clone(), events.clone())
             .with_jobs(jobs.clone())
             .with_artwork(artwork.clone())
-            .with_target_hook(request_target_hook.clone());
-        let target_locks = Arc::new(TargetLockRegistry::new());
+            .with_target_locks(target_locks.clone())
+            .with_target_hook(request_target_hook.clone())
+            .with_target_hook(import_list_target_hook.clone());
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),

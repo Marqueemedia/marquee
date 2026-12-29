@@ -133,6 +133,7 @@ fn dedup_request_events(events: Vec<DomainEvent>) -> Vec<DomainEvent> {
 }
 
 /// Atomically merges `source_id` into `dest_id` unconditionally.
+#[cfg(test)]
 pub(super) async fn merge_media_items_in_tx(
     tx: &DatabaseTransaction,
     source_id: MediaItemId,
@@ -149,6 +150,7 @@ pub(super) async fn merge_media_items_in_tx(
         preloaded_ruleset,
         now_utc,
         target_hooks,
+        true,
     )
     .await?
     .unwrap_or_default())
@@ -157,7 +159,7 @@ pub(super) async fn merge_media_items_in_tx(
 /// Atomically merges `source_id` into `dest_id` only if `dest_id` still owns `expected_owner`
 /// and still has at least one `version_targets` row after acquiring `catalog:media:{lo,hi}` locks.
 /// Returns `Ok(None)` if the expected owner is stale so callers can fall through to normal rematch.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn merge_media_items_if_still_owner_in_tx(
     tx: &DatabaseTransaction,
     source_id: MediaItemId,
@@ -175,10 +177,38 @@ pub(super) async fn merge_media_items_if_still_owner_in_tx(
         preloaded_ruleset,
         now_utc,
         target_hooks,
+        true,
     )
     .await
 }
 
+/// Same conditional merge as [`merge_media_items_if_still_owner_in_tx`], for callers that already
+/// acquired `catalog:media:{source,dest}`, `media_artwork:{source,dest}`, and source season
+/// artwork advisory locks in a single upfront sorted batch inside the current `write_tx`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn merge_media_items_prelocked_if_still_owner_in_tx(
+    tx: &DatabaseTransaction,
+    source_id: MediaItemId,
+    dest_id: MediaItemId,
+    expected_owner: (ExternalIdProvider, String),
+    preloaded_ruleset: Option<Arc<CompiledRuleset>>,
+    now_utc: DateTime<Utc>,
+    target_hooks: &[Arc<dyn TargetLifecycleHook>],
+) -> Result<Option<(Vec<VersionTargetId>, Vec<DomainEvent>)>, CoreError> {
+    merge_media_items_inner_tx(
+        tx,
+        source_id,
+        dest_id,
+        Some(expected_owner),
+        preloaded_ruleset,
+        now_utc,
+        target_hooks,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn merge_media_items_inner_tx(
     tx: &DatabaseTransaction,
     source_id: MediaItemId,
@@ -187,36 +217,39 @@ async fn merge_media_items_inner_tx(
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
     target_hooks: &[Arc<dyn TargetLifecycleHook>],
+    acquire_locks: bool,
 ) -> Result<Option<(Vec<VersionTargetId>, Vec<DomainEvent>)>, CoreError> {
     if source_id == dest_id {
         return Ok(Some((Vec::new(), Vec::new())));
     }
     let now = now_utc.fixed_offset();
 
-    // Sort lock keys ascending to prevent deadlocks on concurrent opposing merges and
-    // concurrent metadata refreshes / artwork backfills (including source season artwork slots).
-    let (lo, hi) = if source_id.as_i64() <= dest_id.as_i64() {
-        (source_id.as_i64(), dest_id.as_i64())
-    } else {
-        (dest_id.as_i64(), source_id.as_i64())
-    };
-    let source_season_ids: Vec<i64> = seasons::Entity::find()
-        .select_only()
-        .column(seasons::Column::Id)
-        .filter(seasons::Column::MediaItemId.eq(source_id.as_i64()))
-        .into_tuple::<i64>()
-        .all(tx)
-        .await?;
-    let mut lock_keys = Vec::with_capacity(4 + source_season_ids.len());
-    lock_keys.push(format!("catalog:media:{lo}"));
-    lock_keys.push(format!("catalog:media:{hi}"));
-    lock_keys.push(crate::artwork::media_artwork_lock_key(lo));
-    lock_keys.push(crate::artwork::media_artwork_lock_key(hi));
-    for sid in source_season_ids {
-        lock_keys.push(crate::artwork::season_artwork_lock_key(sid));
+    if acquire_locks {
+        // Sort lock keys ascending to prevent deadlocks on concurrent opposing merges and
+        // concurrent metadata refreshes / artwork backfills (including source season artwork slots).
+        let (lo, hi) = if source_id.as_i64() <= dest_id.as_i64() {
+            (source_id.as_i64(), dest_id.as_i64())
+        } else {
+            (dest_id.as_i64(), source_id.as_i64())
+        };
+        let source_season_ids: Vec<i64> = seasons::Entity::find()
+            .select_only()
+            .column(seasons::Column::Id)
+            .filter(seasons::Column::MediaItemId.eq(source_id.as_i64()))
+            .into_tuple::<i64>()
+            .all(tx)
+            .await?;
+        let mut lock_keys = Vec::with_capacity(4 + source_season_ids.len());
+        lock_keys.push(format!("catalog:media:{lo}"));
+        lock_keys.push(format!("catalog:media:{hi}"));
+        lock_keys.push(crate::artwork::media_artwork_lock_key(lo));
+        lock_keys.push(crate::artwork::media_artwork_lock_key(hi));
+        for sid in source_season_ids {
+            lock_keys.push(crate::artwork::season_artwork_lock_key(sid));
+        }
+        let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+        marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
     }
-    let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
-    marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
 
     let source_item = media_items::Entity::find_by_id(source_id.as_i64())
         .one(tx)

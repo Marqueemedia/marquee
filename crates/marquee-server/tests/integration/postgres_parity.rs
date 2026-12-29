@@ -1042,3 +1042,228 @@ async fn postgres_parity_routing_rules_and_reconcile_http() {
 
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_parity_catalog_rematch_merge_and_validation_http() {
+    let Some(env) = boot_admin_env_on_postgres_when_configured("cat_mrg").await else {
+        return;
+    };
+
+    // Negative HTTP validation: non-positive IDs reject with 400.
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/library/unmatched?library_id=0", None),
+        (Method::GET, "/api/v1/library/unmatched/count?library_id=-1", None),
+        (Method::POST, "/api/v1/media/0/refresh-metadata", None),
+        (
+            Method::POST,
+            "/api/v1/media/0/rematch",
+            Some(json!({ "tmdb_id": 603 })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/files/0/assign-episodes",
+            Some(json!({ "episode_ids": [] })),
+        ),
+    ] {
+        let (st, _) = send_json(&env.app, method, path, Some(&env.api_key), body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {path}");
+    }
+
+    // Exercise rematch hook metadata sync & unlink on live PostgreSQL 17 with populated
+    // `media_requests` and `import_list_managed_targets` rows (verifying real FOR UPDATE/UPDATE/DELETE).
+    let rf_dir = env._dir.path().join("movies-pg-rematch");
+    std::fs::create_dir_all(&rf_dir).expect("create rf_dir");
+    let lib = env
+        .runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "PG Rematch Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![rf_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create library");
+    let movie = env
+        .runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "PG Rematch Film".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "991234".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie");
+    let vt = env
+        .runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "1080p".to_string(),
+            folder_path: "PG Rematch Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .expect("create target");
+
+    use marquee_core::TargetLifecycleHook;
+    use marquee_core::import_lists::ImportListTargetLifecycleHook;
+    use marquee_core::requests::RequestTargetLifecycleHook;
+    use marquee_db::entities::{
+        import_list_managed_targets, import_lists, media_requests, quality_profiles, users,
+    };
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let (req_id, list_id) = env
+        .runtime
+        .db
+        .write_tx_retry(|tx| {
+            let now = chrono::Utc::now().fixed_offset();
+            let mid = movie.id.as_i64();
+            let vt_i = vt.summary.id.as_i64();
+            let lib_i = lib.id.as_i64();
+            Box::pin(async move {
+                let qp_id = quality_profiles::Entity::find()
+                    .one(tx)
+                    .await?
+                    .expect("bootstrapped profile")
+                    .id;
+                let user = users::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4().to_string()),
+                    username: Set("pg-hook-user".to_string()),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let req = media_requests::ActiveModel {
+                    user_id: Set(user.id),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(991234),
+                    title: Set("PG Rematch Film".to_string()),
+                    quality_profile_id: Set(qp_id),
+                    status: Set("processing".to_string()),
+                    source: Set("manual".to_string()),
+                    monitor_future_seasons: Set(false),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(vt_i)),
+                    target_library_id: Set(Some(lib_i)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let list = import_lists::ActiveModel {
+                    name: Set("PG Hook List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("add_to_library".to_string()),
+                    media_filter: Set("movie".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(false),
+                    discover_sort_order: Set(0),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(100),
+                    sync_interval_minutes: Set(60),
+                    shared_with_users: Set(false),
+                    sync_level: Set("remove_and_keep_files".to_string()),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                import_list_managed_targets::ActiveModel {
+                    import_list_id: Set(list.id),
+                    version_target_id: Set(vt_i),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(991234),
+                    added_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((req.id, list.id))
+            })
+        })
+        .await
+        .expect("seed request & provenance on postgres");
+
+    env.runtime
+        .db
+        .write_tx_retry(|tx| {
+            let mid = movie.id;
+            Box::pin(async move {
+                let req_evs = RequestTargetLifecycleHook
+                    .on_media_rematched_tx(tx, mid, Some(995678), None)
+                    .await?;
+                assert_eq!(req_evs.len(), 1);
+                let _ = ImportListTargetLifecycleHook
+                    .on_media_rematched_tx(tx, mid, Some(995678), None)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .expect("rematch hooks on postgres");
+
+    let req_after = media_requests::Entity::find_by_id(req_id)
+        .one(env.runtime.db.read().conn())
+        .await
+        .expect("read request")
+        .expect("request exists");
+    assert_eq!(req_after.status, "failed");
+    assert_eq!(req_after.media_item_id, None);
+    assert_eq!(req_after.version_target_id, None);
+    let prov_after =
+        import_list_managed_targets::Entity::find_by_id((list_id, vt.summary.id.as_i64()))
+            .one(env.runtime.db.read().conn())
+            .await
+            .expect("read provenance");
+    assert!(prov_after.is_none(), "stale provenance must be deleted on PG");
+
+    env.cleanup().await;
+}

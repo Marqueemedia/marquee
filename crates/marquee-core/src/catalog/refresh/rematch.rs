@@ -7,13 +7,15 @@
 
 use chrono::Utc;
 use marquee_db::entities::{media_external_ids, media_items, version_targets};
-use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType, QueueClass, UserId};
+use marquee_domain::{
+    ExternalIdProvider, MediaItemId, MediaType, QueueClass, UserId, VersionTargetId,
+};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::metadata::TmdbClient;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect};
 
 use crate::catalog::CatalogService;
-use crate::catalog::merge::merge_media_items_in_tx;
+use crate::catalog::merge::merge_media_items_if_still_owner_in_tx;
 use crate::catalog::types::MediaItemDetail;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
@@ -411,7 +413,7 @@ impl CatalogService {
         {
             tracing::warn!(
                 media_item_id = %surviving_id,
-                error = %err,
+                error = %redact_secrets_in_text(&err.to_string()),
                 "failed enqueuing post-rematch library rescan job"
             );
         }
@@ -471,27 +473,51 @@ impl CatalogService {
             Some(qs) => Some(qs.compiled_ruleset().await?),
             None => None,
         };
+        let _target_guards = if let Some(ref tl) = self.target_locks {
+            let tids: Vec<VersionTargetId> = version_targets::Entity::find()
+                .select_only()
+                .column(version_targets::Column::Id)
+                .filter(version_targets::Column::MediaItemId.is_in([id.as_i64(), dest_id.as_i64()]))
+                .into_tuple::<i64>()
+                .all(self.db.read().conn())
+                .await?
+                .into_iter()
+                .map(VersionTargetId::new)
+                .collect();
+            Some(tl.lock_targets(tids).await)
+        } else {
+            None
+        };
         let now_utc = Utc::now();
         let target_hooks = self.target_hooks.clone();
-        let hook_events = self
+        let ext_str = tmdb_id.to_string();
+        let merged_events = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let preloaded_ruleset = preloaded_ruleset.clone();
                 let target_hooks = target_hooks.clone();
+                let ext_str = ext_str.clone();
                 Box::pin(async move {
-                    let (_, hook_events) = merge_media_items_in_tx(
+                    let res = merge_media_items_if_still_owner_in_tx(
                         tx,
                         id,
                         dest_id,
+                        (provider, ext_str),
                         preloaded_ruleset,
                         now_utc,
                         &target_hooks,
                     )
                     .await?;
-                    Ok::<_, CoreError>(hook_events)
+                    Ok::<_, CoreError>(res.map(|(_, evs)| evs))
                 })
             })
             .await?;
+        let Some(hook_events) = merged_events else {
+            return Ok(None);
+        };
+        if let Some(ref art) = self.artwork {
+            art.remove_media_dir(id.as_i64()).await;
+        }
         for ev in hook_events {
             self.events.publish(ev);
         }

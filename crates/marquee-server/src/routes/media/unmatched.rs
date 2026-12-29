@@ -173,6 +173,14 @@ async fn list_unmatched(
     RequireLibraryView(_principal): RequireLibraryView,
     Query(q): Query<UnmatchedQuery>,
 ) -> Result<Json<UnmatchedSummaryResponse>, ApiError> {
+    if let Some(lid) = q.library_id
+        && lid <= 0
+    {
+        return Err(ApiError::validation(
+            "library_id",
+            "library_id must be a positive integer",
+        ));
+    }
     let res = state
         .runtime
         .catalog
@@ -199,6 +207,14 @@ async fn count_unmatched(
     RequireLibraryView(_principal): RequireLibraryView,
     Query(q): Query<UnmatchedQuery>,
 ) -> Result<Json<UnmatchedCountResponse>, ApiError> {
+    if let Some(lid) = q.library_id
+        && lid <= 0
+    {
+        return Err(ApiError::validation(
+            "library_id",
+            "library_id must be a positive integer",
+        ));
+    }
     let res = state
         .runtime
         .catalog
@@ -228,6 +244,12 @@ async fn refresh_media_metadata(
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
+    if id <= 0 {
+        return Err(ApiError::validation(
+            "id",
+            "Media item ID must be a positive integer",
+        ));
+    }
     state
         .check_ops_rate_limit("media.refresh_metadata", principal.user_id)
         .await?;
@@ -270,6 +292,12 @@ async fn rematch_media_item(
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     if body.merge_if_exists {
         principal.require_permission("library.delete")?;
+    }
+    if id <= 0 {
+        return Err(ApiError::validation(
+            "id",
+            "Media item ID must be a positive integer",
+        ));
     }
     state
         .check_ops_rate_limit("media.rematch", principal.user_id)
@@ -351,6 +379,12 @@ async fn assign_file_episodes(
     Path(id): Path<i64>,
     JsonObject(body): JsonObject<AssignFileEpisodesBody>,
 ) -> Result<StatusCode, ApiError> {
+    if id <= 0 {
+        return Err(ApiError::validation(
+            "id",
+            "Media file ID must be a positive integer",
+        ));
+    }
     state
         .check_interactive_rate_limit("media.assign_episodes", principal.user_id)
         .await?;

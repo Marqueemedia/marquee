@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    episodes, media_request_seasons, media_requests, version_target_episodes, version_targets,
+    episodes, media_external_ids, media_items, media_request_seasons, media_requests,
+    version_target_episodes, version_targets,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaType, RequestStatus, UserId, VersionTargetId,
@@ -502,14 +503,136 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         from_media_item_id: MediaItemId,
         to_media_item_id: MediaItemId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
-        media_requests::Entity::update_many()
-            .col_expr(
-                media_requests::Column::MediaItemId,
-                Expr::value(Some(to_media_item_id.as_i64())),
-            )
+        let locked_rows = media_requests::Entity::find()
             .filter(media_requests::Column::MediaItemId.eq(from_media_item_id.as_i64()))
-            .exec(tx)
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
             .await?;
-        Ok(Vec::new())
+        if locked_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let dest_item = media_items::Entity::find_by_id(to_media_item_id.as_i64())
+            .one(tx)
+            .await?;
+        let dest_ext = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::MediaItemId.eq(to_media_item_id.as_i64()))
+            .all(tx)
+            .await?;
+        let dest_tmdb_provider = dest_item.as_ref().map(|d| {
+            if d.media_type == MediaType::Movie.as_str() {
+                "tmdb_movie"
+            } else {
+                "tmdb_tv"
+            }
+        });
+        let dest_tmdb_id = dest_tmdb_provider.and_then(|prov| {
+            dest_ext
+                .iter()
+                .find(|e| e.provider == prov)
+                .and_then(|e| e.external_id.parse::<i32>().ok())
+                .filter(|&v| v > 0)
+        });
+        let dest_tvdb_id = dest_ext
+            .iter()
+            .find(|e| e.provider == "tvdb")
+            .and_then(|e| e.external_id.parse::<i32>().ok())
+            .filter(|&v| v > 0);
+        let dest_imdb_id = dest_ext
+            .iter()
+            .find(|e| e.provider == "imdb")
+            .map(|e| e.external_id.clone());
+
+        let now = Utc::now().fixed_offset();
+        let mut events_rows = Vec::with_capacity(locked_rows.len());
+        for row in locked_rows {
+            let rid = row.id;
+            let uid = row.user_id.clone();
+            let status_str = row.status.clone();
+            let mut active: media_requests::ActiveModel = row.into();
+            active.media_item_id = Set(Some(to_media_item_id.as_i64()));
+            if let Some(ref dest) = dest_item {
+                if let Some(tid) = dest_tmdb_id {
+                    active.tmdb_id = Set(tid);
+                }
+                active.tvdb_id = Set(dest_tvdb_id);
+                active.imdb_id = Set(dest_imdb_id.clone());
+                active.title = Set(dest.title.clone());
+                active.year = Set(dest.year);
+                active.poster_url = Set(dest.poster_url.clone());
+            }
+            active.updated_at = Set(now);
+            active.update(tx).await?;
+            events_rows.push((rid, uid, status_str));
+        }
+        Ok(rows_to_request_events(events_rows))
+    }
+
+    async fn on_media_rematched_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_item_id: MediaItemId,
+        new_tmdb_id: Option<i32>,
+        new_tvdb_id: Option<i32>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let locked_rows = media_requests::Entity::find()
+            .filter(media_requests::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
+        if locked_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = Utc::now().fixed_offset();
+        let mut events_rows = Vec::new();
+        for row in locked_rows {
+            let identity_changed = match (new_tmdb_id, new_tvdb_id) {
+                (Some(tid), _) => row.tmdb_id != tid,
+                (None, Some(tvdb)) => row.tvdb_id != Some(tvdb),
+                (None, None) => false,
+            };
+            if !identity_changed {
+                continue;
+            }
+            let rid = row.id;
+            let uid = row.user_id.clone();
+            let status_str = row.status.clone();
+            let was_processing = status_str == RequestStatus::Processing.as_str();
+            let mut active: media_requests::ActiveModel = row.into();
+            active.media_item_id = Set(None);
+            active.version_target_id = Set(None);
+            active.updated_at = Set(now);
+            let status_out = if was_processing {
+                active.status = Set(RequestStatus::Failed.as_str().to_string());
+                active.failure_reason = Set(Some(
+                    "Linked media item was rematched to a different title".to_string(),
+                ));
+                media_request_seasons::Entity::update_many()
+                    .col_expr(
+                        media_request_seasons::Column::Status,
+                        Expr::value(RequestStatus::Failed.as_str()),
+                    )
+                    .col_expr(
+                        media_request_seasons::Column::UpdatedAt,
+                        Expr::value(now),
+                    )
+                    .filter(media_request_seasons::Column::RequestId.eq(rid))
+                    .filter(
+                        media_request_seasons::Column::Status
+                            .eq(RequestStatus::Processing.as_str()),
+                    )
+                    .exec(tx)
+                    .await?;
+                (rid, uid, RequestStatus::Failed.as_str().to_string())
+            } else {
+                (rid, uid, status_str)
+            };
+            active.update(tx).await?;
+            events_rows.push(status_out);
+        }
+        Ok(rows_to_request_events(events_rows))
     }
 }

@@ -19,11 +19,11 @@ use marquee_domain::{
     ExternalIdProvider, MediaItemId, QualityProfileId, VersionTargetId,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, Set,
 };
 
-use crate::catalog::merge::merge_media_items_in_tx;
+use crate::catalog::merge::merge_media_items_prelocked_if_still_owner_in_tx;
 use crate::catalog::types::{UpsertAliasInput, UpsertSeasonInput};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
@@ -74,18 +74,15 @@ pub(crate) fn detect_daily_series(
     false
 }
 
-/// Deletes any orphaned ghost `media_items` (rows with zero `version_targets`) that currently
-/// hold one of `ext_ids`, so matching/rematching is never blocked by stale leftovers from
-/// previously deleted libraries.
-pub(in crate::catalog::refresh) async fn reclaim_orphaned_external_id_owners_in_tx(
-    tx: &DatabaseTransaction,
+/// Collects distinct sibling `media_item_id`s currently owning any primary external ID
+/// (`TmdbMovie`, `TmdbTv`, `Tvdb`) in `ext_ids`, without acquiring locks.
+pub(in crate::catalog::refresh) async fn collect_primary_external_id_owners<C: ConnectionTrait>(
+    conn: &C,
     current_media_item_id: i64,
     ext_ids: &[(ExternalIdProvider, String)],
-    target_hooks: &[Arc<dyn TargetLifecycleHook>],
-) -> Result<(), CoreError> {
-    let mut candidate_owners: BTreeSet<i64> = BTreeSet::new();
+) -> Result<BTreeSet<i64>, CoreError> {
+    let mut owners = BTreeSet::new();
     for (provider, val) in ext_ids {
-        // Only reclaim on primary provider IDs so secondary Fribb/IMDb collisions never wipe live items.
         if !matches!(
             provider,
             ExternalIdProvider::TmdbMovie | ExternalIdProvider::TmdbTv | ExternalIdProvider::Tvdb
@@ -95,14 +92,46 @@ pub(in crate::catalog::refresh) async fn reclaim_orphaned_external_id_owners_in_
         if let Some(row) = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
             .filter(media_external_ids::Column::ExternalId.eq(val))
-            .one(tx)
+            .one(conn)
             .await?
             && row.media_item_id != current_media_item_id
         {
-            candidate_owners.insert(row.media_item_id);
+            owners.insert(row.media_item_id);
         }
     }
+    Ok(owners)
+}
+
+/// Deletes any orphaned ghost `media_items` (rows with zero `version_targets`) that currently
+/// hold one of `ext_ids`, so matching/rematching is never blocked by stale leftovers from
+/// previously deleted libraries. Only locks owners included in `prelocked_media_ids` to preserve
+/// single upfront advisory-lock ordering. Returns `(reclaimed_ids, hook_events)` so callers
+/// publish events and delete on-disk artwork dirs strictly post-commit.
+pub(in crate::catalog::refresh) async fn reclaim_orphaned_external_id_owners_in_tx(
+    tx: &DatabaseTransaction,
+    current_media_item_id: i64,
+    ext_ids: &[(ExternalIdProvider, String)],
+    prelocked_media_ids: &BTreeSet<i64>,
+    target_hooks: &[Arc<dyn TargetLifecycleHook>],
+) -> Result<(Vec<i64>, Vec<DomainEvent>), CoreError> {
+    use marquee_db::PgLockExt;
+    let candidate_owners =
+        collect_primary_external_id_owners(tx, current_media_item_id, ext_ids).await?;
+    let mut reclaimed = Vec::new();
+    let mut events = Vec::new();
     for owner_id in candidate_owners {
+        if !prelocked_media_ids.contains(&owner_id) {
+            return Err(CoreError::Conflict(
+                "External ID ownership changed concurrently; please retry rematch".to_string(),
+            ));
+        }
+        let Some(_owner_row) = media_items::Entity::find_by_id(owner_id)
+            .lock_exclusive_pg(tx)
+            .one(tx)
+            .await?
+        else {
+            continue;
+        };
         let target_count = version_targets::Entity::find()
             .filter(version_targets::Column::MediaItemId.eq(owner_id))
             .count(tx)
@@ -110,12 +139,52 @@ pub(in crate::catalog::refresh) async fn reclaim_orphaned_external_id_owners_in_
         if target_count == 0 {
             let owner_mid = MediaItemId::new(owner_id);
             for hook in target_hooks {
-                let _ = hook.before_media_deleted_tx(tx, owner_mid).await?;
+                events.extend(hook.before_media_deleted_tx(tx, owner_mid).await?);
             }
             media_items::Entity::delete_by_id(owner_id).exec(tx).await?;
+            reclaimed.push(owner_id);
         }
     }
-    Ok(())
+    Ok((reclaimed, events))
+}
+
+/// Drops secondary enrichment IDs (`Imdb`, `Tvmaze`, `Anilist`, `Anidb`, `Mal`) that are already
+/// owned by another active media item so metadata refresh/rematch never fails on secondary ID
+/// collisions.
+pub(in crate::catalog::refresh) async fn filter_colliding_secondary_external_ids_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    ext_ids: Vec<(ExternalIdProvider, String)>,
+) -> Result<Vec<(ExternalIdProvider, String)>, CoreError> {
+    let mut filtered = Vec::with_capacity(ext_ids.len());
+    for (prov, val) in ext_ids {
+        let is_secondary = matches!(
+            prov,
+            ExternalIdProvider::Imdb
+                | ExternalIdProvider::Tvmaze
+                | ExternalIdProvider::Anilist
+                | ExternalIdProvider::Anidb
+                | ExternalIdProvider::Mal
+        );
+        if is_secondary
+            && let Some(other) = media_external_ids::Entity::find()
+                .filter(media_external_ids::Column::Provider.eq(prov.as_str()))
+                .filter(media_external_ids::Column::ExternalId.eq(&val))
+                .one(tx)
+                .await?
+            && other.media_item_id != media_item_id
+        {
+            tracing::debug!(
+                media_item_id,
+                provider = prov.as_str(),
+                other_media_item_id = other.media_item_id,
+                "skipping secondary external ID already owned by another active item"
+            );
+            continue;
+        }
+        filtered.push((prov, val));
+    }
+    Ok(filtered)
 }
 
 pub(in crate::catalog::refresh) async fn rescore_item_targets_in_tx(
@@ -167,25 +236,27 @@ pub(in crate::catalog::refresh) async fn rescore_item_targets_in_tx(
 }
 
 /// Checks inside `write_tx` whether a rematch with `merge_if_exists` now collides with an
-/// active sibling item holding `(provider, new_tmdb_id)` and, if so, merges `id` into it.
+/// active sibling item holding `(provider, new_tmdb_id)` and, if so, merges `id` into it using
+/// the caller's upfront advisory locks (`prelocked_media_ids`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::catalog::refresh) async fn maybe_merge_rematch_owner_in_tx(
     tx: &DatabaseTransaction,
     id: MediaItemId,
     provider: ExternalIdProvider,
     new_tmdb_id: i32,
-    is_rematch: bool,
-    merge_if_exists: bool,
+    allow_merge: bool,
+    prelocked_media_ids: &BTreeSet<i64>,
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
     target_hooks: &[Arc<dyn TargetLifecycleHook>],
 ) -> Result<Option<(MediaItemId, Vec<DomainEvent>)>, CoreError> {
-    if !is_rematch || !merge_if_exists {
+    if !allow_merge {
         return Ok(None);
     }
+    let ext_str = new_tmdb_id.to_string();
     let Some(owner) = media_external_ids::Entity::find()
         .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
-        .filter(media_external_ids::Column::ExternalId.eq(new_tmdb_id.to_string()))
+        .filter(media_external_ids::Column::ExternalId.eq(&ext_str))
         .one(tx)
         .await?
     else {
@@ -194,16 +265,25 @@ pub(in crate::catalog::refresh) async fn maybe_merge_rematch_owner_in_tx(
     if owner.media_item_id == id.as_i64() {
         return Ok(None);
     }
-    let owner_targets = version_targets::Entity::find()
-        .filter(version_targets::Column::MediaItemId.eq(owner.media_item_id))
-        .count(tx)
-        .await?;
-    if owner_targets == 0 {
-        return Ok(None);
+    if !prelocked_media_ids.contains(&owner.media_item_id) {
+        return Err(CoreError::Conflict(
+            "External ID ownership changed concurrently; please retry rematch".to_string(),
+        ));
     }
     let dest_id = MediaItemId::new(owner.media_item_id);
-    let (_, hook_events) =
-        merge_media_items_in_tx(tx, id, dest_id, preloaded_ruleset, now_utc, target_hooks).await?;
+    let Some((_, hook_events)) = merge_media_items_prelocked_if_still_owner_in_tx(
+        tx,
+        id,
+        dest_id,
+        (provider, ext_str),
+        preloaded_ruleset,
+        now_utc,
+        target_hooks,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     Ok(Some((dest_id, hook_events)))
 }
 

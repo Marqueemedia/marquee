@@ -13,6 +13,7 @@ use crate::artwork::ArtworkService;
 use crate::events::EventBus;
 use crate::hooks::TargetLifecycleHook;
 use crate::jobs::JobEngine;
+use crate::targets::TargetLockRegistry;
 
 mod anime_mappings;
 mod collections;
@@ -58,6 +59,7 @@ pub struct CatalogService {
     pub(super) events: EventBus,
     pub(super) jobs: Option<JobEngine>,
     pub(super) artwork: Option<ArtworkService>,
+    pub(super) target_locks: Option<Arc<TargetLockRegistry>>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
@@ -68,6 +70,7 @@ impl CatalogService {
             events,
             jobs: None,
             artwork: None,
+            target_locks: None,
             target_hooks: Vec::new(),
         }
     }
@@ -79,6 +82,11 @@ impl CatalogService {
 
     pub fn with_artwork(mut self, artwork: ArtworkService) -> Self {
         self.artwork = Some(artwork);
+        self
+    }
+
+    pub fn with_target_locks(mut self, target_locks: Arc<TargetLockRegistry>) -> Self {
+        self.target_locks = Some(target_locks);
         self
     }
 

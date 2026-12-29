@@ -6,11 +6,16 @@
 //! Invariant: publishes merge hook events strictly after `write_tx` commits.
 
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use marquee_db::entities::{episodes, media_aliases, media_external_ids, seasons, series_details};
-use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType, SeriesType};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+use marquee_db::PgLockExt;
+use marquee_db::entities::{
+    active_download_claims, episodes, media_aliases, pending_delayed_grabs, seasons,
+    series_details, tracked_downloads, version_targets,
+};
+use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType, SeriesType, VersionTargetId};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 
 use crate::catalog::CatalogService;
 use crate::catalog::episodes::{
@@ -25,7 +30,8 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 
 use crate::catalog::refresh::{
-    apply_refreshed_media_item_fields, maybe_merge_rematch_owner_in_tx,
+    apply_refreshed_media_item_fields, collect_primary_external_id_owners,
+    filter_colliding_secondary_external_ids_tx, maybe_merge_rematch_owner_in_tx,
     reclaim_orphaned_external_id_owners_in_tx, rescore_item_targets_in_tx,
 };
 
@@ -40,7 +46,46 @@ impl CatalogService {
         let target_hooks = self.target_hooks.clone();
         let original_id = input.id;
         let persist_now = input.now;
-        let (surviving_id, hook_events, deferred_season_artwork) = self
+        let _target_guards = if input.merge_if_exists
+            && let Some(ref tl) = self.target_locks
+        {
+            let merge_keys: Vec<(ExternalIdProvider, String)> = input
+                .rematch_merge_keys
+                .iter()
+                .filter(|(p, _)| input.is_rematch || *p == ExternalIdProvider::TmdbTv)
+                .map(|(p, v)| (*p, v.to_string()))
+                .collect();
+            if merge_keys.is_empty() {
+                None
+            } else {
+                let owners = collect_primary_external_id_owners(
+                    self.db.read().conn(),
+                    input.id.as_i64(),
+                    &merge_keys,
+                )
+                .await?;
+                if owners.is_empty() {
+                    None
+                } else {
+                    let mut media_ids: Vec<i64> = owners.into_iter().collect();
+                    media_ids.push(input.id.as_i64());
+                    let tids: Vec<VersionTargetId> = version_targets::Entity::find()
+                        .select_only()
+                        .column(version_targets::Column::Id)
+                        .filter(version_targets::Column::MediaItemId.is_in(media_ids))
+                        .into_tuple::<i64>()
+                        .all(self.db.read().conn())
+                        .await?
+                        .into_iter()
+                        .map(VersionTargetId::new)
+                        .collect();
+                    Some(tl.lock_targets(tids).await)
+                }
+            }
+        } else {
+            None
+        };
+        let (surviving_id, hook_events, deferred_season_artwork, reclaimed_ids) = self
             .db
             .write_tx_retry(move |tx| {
                 let target_hooks = target_hooks.clone();
@@ -70,29 +115,9 @@ impl CatalogService {
                 let now_utc = input.now_utc;
                 let now = input.now;
                 Box::pin(async move {
-                    for (provider, ext_id) in rematch_merge_keys {
-                        if let Some((dest_id, hook_events)) = maybe_merge_rematch_owner_in_tx(
-                            tx,
-                            id,
-                            provider,
-                            ext_id,
-                            is_rematch,
-                            merge_if_exists,
-                            preloaded_ruleset.clone(),
-                            now_utc,
-                            &target_hooks,
-                        )
-                        .await?
-                        {
-                            return Ok::<
-                                (MediaItemId, Vec<DomainEvent>, Vec<(i64, Option<String>)>),
-                                CoreError,
-                            >((dest_id, hook_events, Vec::new()));
-                        }
-                    }
-
-                    // Single upfront advisory lock batch for media item, its artwork slots, and
-                    // all pre-existing committed season artwork slots (after rematch merge check).
+                    // Single upfront advisory lock batch covering `id`, its existing committed
+                    // season artwork slots, any candidate rematch merge owners, and any candidate
+                    // orphan-reclaim owners (preventing out-of-order/repeated locks on PG).
                     let existing_season_ids: Vec<i64> = seasons::Entity::find()
                         .select_only()
                         .column(seasons::Column::Id)
@@ -100,9 +125,32 @@ impl CatalogService {
                         .into_tuple::<i64>()
                         .all(tx)
                         .await?;
-                    let mut advisory_keys = Vec::with_capacity(2 + existing_season_ids.len());
-                    advisory_keys.push(format!("catalog:media:{}", id.as_i64()));
-                    advisory_keys.push(crate::artwork::media_artwork_lock_key(id.as_i64()));
+                    let mut prelocked_media_ids = BTreeSet::new();
+                    prelocked_media_ids.insert(id.as_i64());
+                    if merge_if_exists {
+                        let merge_keys: Vec<(ExternalIdProvider, String)> = rematch_merge_keys
+                            .iter()
+                            .filter(|(p, _)| is_rematch || *p == ExternalIdProvider::TmdbTv)
+                            .map(|(p, v)| (*p, v.to_string()))
+                            .collect();
+                        if !merge_keys.is_empty() {
+                            prelocked_media_ids.extend(
+                                collect_primary_external_id_owners(tx, id.as_i64(), &merge_keys)
+                                    .await?,
+                            );
+                        }
+                    }
+                    if is_rematch {
+                        prelocked_media_ids.extend(
+                            collect_primary_external_id_owners(tx, id.as_i64(), &ext_ids).await?,
+                        );
+                    }
+                    let mut advisory_keys =
+                        Vec::with_capacity(prelocked_media_ids.len() * 2 + existing_season_ids.len());
+                    for &mid in &prelocked_media_ids {
+                        advisory_keys.push(format!("catalog:media:{mid}"));
+                        advisory_keys.push(crate::artwork::media_artwork_lock_key(mid));
+                    }
                     for &sid in &existing_season_ids {
                         advisory_keys.push(crate::artwork::season_artwork_lock_key(sid));
                     }
@@ -112,52 +160,96 @@ impl CatalogService {
                     let prelocked_season_ids: HashSet<i64> =
                         existing_season_ids.into_iter().collect();
 
+                    for (provider, ext_id) in rematch_merge_keys {
+                        let allow_merge = merge_if_exists
+                            && (is_rematch || provider == ExternalIdProvider::TmdbTv);
+                        if let Some((dest_id, hook_events)) = maybe_merge_rematch_owner_in_tx(
+                            tx,
+                            id,
+                            provider,
+                            ext_id,
+                            allow_merge,
+                            &prelocked_media_ids,
+                            preloaded_ruleset.clone(),
+                            now_utc,
+                            &target_hooks,
+                        )
+                        .await?
+                        {
+                            return Ok::<
+                                (
+                                    MediaItemId,
+                                    Vec<DomainEvent>,
+                                    Vec<(i64, Option<String>)>,
+                                    Vec<i64>,
+                                ),
+                                CoreError,
+                            >((dest_id, hook_events, Vec::new(), Vec::new()));
+                        }
+                    }
+
+                    // Block destructive in-place series rematch while any download is actively
+                    // importing or relocating on this series or its targets, locking tracked rows
+                    // ascending and reusing their IDs for stale episode-claim cleanup.
+                    let mut rematch_td_ids = Vec::new();
+                    if is_rematch {
+                        let target_ids: Vec<i64> = version_targets::Entity::find()
+                            .select_only()
+                            .column(version_targets::Column::Id)
+                            .filter(version_targets::Column::MediaItemId.eq(id.as_i64()))
+                            .order_by_asc(version_targets::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        let mut td_cond = sea_orm::Condition::any()
+                            .add(tracked_downloads::Column::MediaItemId.eq(id.as_i64()));
+                        if !target_ids.is_empty() {
+                            td_cond = td_cond.add(
+                                tracked_downloads::Column::VersionTargetId.is_in(target_ids),
+                            );
+                        }
+                        let locked_tds = tracked_downloads::Entity::find()
+                            .filter(td_cond)
+                            .order_by_asc(tracked_downloads::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .all(tx)
+                            .await?;
+                        if locked_tds
+                            .iter()
+                            .any(|td| matches!(td.state.as_str(), "importing" | "relocating"))
+                        {
+                            return Err(CoreError::Conflict(
+                                "Cannot rematch series while an import or relocation is in progress"
+                                    .to_string(),
+                            ));
+                        }
+                        rematch_td_ids = locked_tds.into_iter().map(|td| td.id).collect();
+                    }
+
                     // Only reclaim 0-target ghost owners during explicit rematches so normal
                     // refreshes never delete freshly-upserted or requested 0-target items.
-                    if is_rematch {
-                        reclaim_orphaned_external_id_owners_in_tx(
+                    let mut tx_events = Vec::new();
+                    let reclaimed_ids = if is_rematch {
+                        let (ids, evs) = reclaim_orphaned_external_id_owners_in_tx(
                             tx,
                             id.as_i64(),
                             &ext_ids,
+                            &prelocked_media_ids,
                             &target_hooks,
                         )
                         .await?;
-                    }
+                        tx_events.extend(evs);
+                        ids
+                    } else {
+                        Vec::new()
+                    };
 
-                    // On non-rematch refreshes, skip secondary enrichment IDs already owned by
-                    // another active media item instead of failing the whole metadata refresh.
-                    let mut effective_ext_ids = ext_ids;
-                    if !is_rematch {
-                        let mut filtered = Vec::with_capacity(effective_ext_ids.len());
-                        for (prov, val) in effective_ext_ids {
-                            let is_secondary = matches!(
-                                prov,
-                                ExternalIdProvider::Imdb
-                                    | ExternalIdProvider::Tvmaze
-                                    | ExternalIdProvider::Anilist
-                                    | ExternalIdProvider::Anidb
-                                    | ExternalIdProvider::Mal
-                            );
-                            if is_secondary
-                                && let Some(other) = media_external_ids::Entity::find()
-                                    .filter(media_external_ids::Column::Provider.eq(prov.as_str()))
-                                    .filter(media_external_ids::Column::ExternalId.eq(&val))
-                                    .one(tx)
-                                    .await?
-                                && other.media_item_id != id.as_i64()
-                            {
-                                tracing::debug!(
-                                    media_item_id = %id,
-                                    provider = prov.as_str(),
-                                    other_media_item_id = other.media_item_id,
-                                    "skipping secondary external ID already owned by another active item"
-                                );
-                                continue;
-                            }
-                            filtered.push((prov, val));
-                        }
-                        effective_ext_ids = filtered;
-                    }
+                    // Always skip secondary enrichment IDs already owned by another active item
+                    // (including on rematch) so enrichment collisions never fail the rematch with 409.
+                    let effective_ext_ids =
+                        filter_colliding_secondary_external_ids_tx(tx, id.as_i64(), ext_ids)
+                            .await?;
 
                     apply_refreshed_media_item_fields(tx, id, fields, is_rematch, false, now)
                         .await?;
@@ -229,6 +321,70 @@ impl CatalogService {
                     upsert_external_ids(tx, id.as_i64(), &effective_ext_ids, is_rematch).await?;
 
                     if is_rematch {
+                        // Cancel pending delayed grabs before deleting episodes so cascaded
+                        // `pending_delayed_grab_episodes` cannot become empty-episode wildcards,
+                        // and delete dead `:ep:{old_eid}` claims from `active_download_claims`.
+                        let pending_ids: Vec<i64> = pending_delayed_grabs::Entity::find()
+                            .select_only()
+                            .column(pending_delayed_grabs::Column::Id)
+                            .filter(pending_delayed_grabs::Column::MediaItemId.eq(id.as_i64()))
+                            .filter(pending_delayed_grabs::Column::State.eq("pending"))
+                            .order_by_asc(pending_delayed_grabs::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        for chunk in pending_ids.chunks(400) {
+                            pending_delayed_grabs::Entity::update_many()
+                                .col_expr(
+                                    pending_delayed_grabs::Column::State,
+                                    Expr::value("cancelled"),
+                                )
+                                .col_expr(
+                                    pending_delayed_grabs::Column::Reason,
+                                    Expr::value("Cancelled during series rematch"),
+                                )
+                                .col_expr(
+                                    pending_delayed_grabs::Column::UpdatedAt,
+                                    Expr::value(now),
+                                )
+                                .filter(pending_delayed_grabs::Column::Id.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
+                        }
+                        let old_ep_ids: HashSet<i64> = episodes::Entity::find()
+                            .select_only()
+                            .column(episodes::Column::Id)
+                            .filter(episodes::Column::MediaItemId.eq(id.as_i64()))
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .collect();
+                        if !old_ep_ids.is_empty() && !rematch_td_ids.is_empty() {
+                            for chunk in rematch_td_ids.chunks(400) {
+                                let claims = active_download_claims::Entity::find()
+                                    .filter(
+                                        active_download_claims::Column::TrackedDownloadId
+                                            .is_in(chunk.to_vec()),
+                                    )
+                                    .all(tx)
+                                    .await?;
+                                for claim in claims {
+                                    if let Some((_, eid_str)) = claim.claim_key.rsplit_once(":ep:")
+                                        && let Ok(old_eid) = eid_str.parse::<i64>()
+                                        && old_ep_ids.contains(&old_eid)
+                                    {
+                                        active_download_claims::Entity::delete_by_id(
+                                            claim.claim_key,
+                                        )
+                                        .exec(tx)
+                                        .await?;
+                                    }
+                                }
+                            }
+                        }
+
                         media_aliases::Entity::delete_many()
                             .filter(media_aliases::Column::MediaItemId.eq(id.as_i64()))
                             .filter(media_aliases::Column::Source.ne("manual"))
@@ -242,6 +398,23 @@ impl CatalogService {
                             .filter(seasons::Column::MediaItemId.eq(id.as_i64()))
                             .exec(tx)
                             .await?;
+
+                        let new_tmdb_opt = effective_ext_ids
+                            .iter()
+                            .find(|(p, _)| *p == ExternalIdProvider::TmdbTv)
+                            .and_then(|(_, v)| v.parse::<i32>().ok())
+                            .filter(|&n| n > 0);
+                        let new_tvdb_opt = effective_ext_ids
+                            .iter()
+                            .find(|(p, _)| *p == ExternalIdProvider::Tvdb)
+                            .and_then(|(_, v)| v.parse::<i32>().ok())
+                            .filter(|&n| n > 0);
+                        for hook in &target_hooks {
+                            tx_events.extend(
+                                hook.on_media_rematched_tx(tx, id, new_tmdb_opt, new_tvdb_opt)
+                                    .await?,
+                            );
+                        }
                     }
 
                     sync_aliases(tx, id.as_i64(), &aliases).await?;
@@ -282,11 +455,15 @@ impl CatalogService {
                         }
                     }
 
-                    Ok::<(MediaItemId, Vec<DomainEvent>, Vec<(i64, Option<String>)>), CoreError>((
-                        id,
-                        Vec::new(),
-                        deferred_season_artwork,
-                    ))
+                    Ok::<
+                        (
+                            MediaItemId,
+                            Vec<DomainEvent>,
+                            Vec<(i64, Option<String>)>,
+                            Vec<i64>,
+                        ),
+                        CoreError,
+                    >((id, tx_events, deferred_season_artwork, reclaimed_ids))
                 })
             })
             .await?;
@@ -298,6 +475,15 @@ impl CatalogService {
             && let Some(ref art) = self.artwork
         {
             art.remove_media_dir(original_id.as_i64()).await;
+        }
+        for oid in reclaimed_ids {
+            if let Some(ref art) = self.artwork {
+                art.remove_media_dir(oid).await;
+            }
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: MediaItemId::new(oid),
+                reason: "reclaimed".to_string(),
+            });
         }
         self.notify_artwork_pending();
         Ok(surviving_id)

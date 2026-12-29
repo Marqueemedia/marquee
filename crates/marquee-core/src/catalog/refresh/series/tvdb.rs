@@ -110,7 +110,11 @@ impl CatalogService {
             None => tvdb
                 .series_extended(tvdb_id)
                 .await
-                .map_err(|e| CoreError::External(e.to_string()))?
+                .map_err(|e| {
+                    CoreError::External(marquee_integrations::http::redact_secrets_in_text(
+                        &e.to_string(),
+                    ))
+                })?
                 .ok_or_else(|| CoreError::NotFound(format!("TVDB series #{tvdb_id} not found")))?,
         };
 
