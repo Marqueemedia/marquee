@@ -1,14 +1,14 @@
 //! In-transaction `media_artwork` slot synchronization and keyset-paginated catalog backfill.
 //!
-//! Owns `sync_media_item_artwork_in_tx`, `sync_media_item_extra_artwork_in_tx`,
-//! `sync_season_artwork_in_tx`, `sync_collection_artwork_in_tx`, `sync_single_artwork_slot_in_tx`,
-//! `sha256_hex`, `normalize_source_url`, and `ArtworkService::backfill_missing_rows`.
-//! Does *not* own read-only revision batch loaders (`artwork::revisions`) or HTTP fetching
-//! (`artwork::sync`).
-//! Invariant: acquires deterministic per-owner PostgreSQL advisory locks before `SELECT`/`INSERT`
-//! so concurrent catalog/prefetch/backfill writes never collide with `23505 unique_violation`.
+//! Owns `MediaArtworkLock`, `SeasonArtworkLock`, `CollectionArtworkLock`,
+//! `sync_media_item_artwork_in_tx`, `sync_media_item_extra_artwork_in_tx`,
+//! `sync_season_artwork_unlocked_tx`, `sync_collection_artwork_in_tx`,
+//! `sync_single_artwork_slot_in_tx`, and `ArtworkService::backfill_missing_rows`.
+//! Does *not* own read-only revision batch loaders (`artwork::revisions`) or HTTP fetching (`artwork::sync`).
+//! Invariant: non-`Clone` witness tokens enforce per-owner PostgreSQL advisory locks at compile time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 
 use chrono::{DateTime, Utc};
 use marquee_db::acquire_tx_advisory_locks;
@@ -65,6 +65,135 @@ pub(crate) fn collection_artwork_lock_key(collection_id: i64) -> String {
     owner_lock_key(None, None, Some(collection_id))
 }
 
+/// Compile-time + debug-verified witness that `media_artwork:media:{id}` is held in `tx`
+/// (or that `id` is a brand-new uncommitted `media_items` row inserted in `tx`).
+pub(crate) struct MediaArtworkLock<'tx> {
+    media_item_id: i64,
+    _tx: PhantomData<&'tx DatabaseTransaction>,
+}
+
+impl<'tx> MediaArtworkLock<'tx> {
+    pub(crate) fn from_acquired_keys<S: AsRef<str>>(
+        _tx: &'tx DatabaseTransaction,
+        media_item_id: i64,
+        acquired_keys: &[S],
+    ) -> Self {
+        let expected = media_artwork_lock_key(media_item_id);
+        debug_assert!(
+            acquired_keys.iter().any(|k| k.as_ref() == expected),
+            "MediaArtworkLock::from_acquired_keys missing `{expected}` in upfront lock batch"
+        );
+        Self {
+            media_item_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn for_uncommitted_insert(
+        _tx: &'tx DatabaseTransaction,
+        media_item_id: i64,
+    ) -> Self {
+        Self {
+            media_item_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn media_item_id(&self) -> i64 {
+        self.media_item_id
+    }
+}
+
+/// Compile-time + debug-verified witness that `media_artwork:season:{id}` is held in `tx`
+/// (or that `id` is a brand-new uncommitted `seasons` row inserted in `tx`).
+pub(crate) struct SeasonArtworkLock<'tx> {
+    season_id: i64,
+    _tx: PhantomData<&'tx DatabaseTransaction>,
+}
+
+impl<'tx> SeasonArtworkLock<'tx> {
+    pub(crate) fn from_acquired_keys<S: AsRef<str>>(
+        _tx: &'tx DatabaseTransaction,
+        season_id: i64,
+        acquired_keys: &[S],
+    ) -> Self {
+        let expected = season_artwork_lock_key(season_id);
+        debug_assert!(
+            acquired_keys.iter().any(|k| k.as_ref() == expected),
+            "SeasonArtworkLock::from_acquired_keys missing `{expected}` in upfront lock batch"
+        );
+        Self {
+            season_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn from_prelocked_season_ids(
+        _tx: &'tx DatabaseTransaction,
+        season_id: i64,
+        prelocked_season_ids: &HashSet<i64>,
+    ) -> Self {
+        debug_assert!(
+            prelocked_season_ids.contains(&season_id),
+            "SeasonArtworkLock::from_prelocked_season_ids missing season_id={season_id}"
+        );
+        Self {
+            season_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn for_uncommitted_insert(_tx: &'tx DatabaseTransaction, season_id: i64) -> Self {
+        Self {
+            season_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn season_id(&self) -> i64 {
+        self.season_id
+    }
+}
+
+/// Compile-time + debug-verified witness that `media_artwork:collection:{id}` is held in `tx`
+/// (or that `id` is a brand-new uncommitted `collections` row inserted in `tx`).
+pub(crate) struct CollectionArtworkLock<'tx> {
+    collection_id: i64,
+    _tx: PhantomData<&'tx DatabaseTransaction>,
+}
+
+impl<'tx> CollectionArtworkLock<'tx> {
+    pub(crate) fn from_acquired_keys<S: AsRef<str>>(
+        _tx: &'tx DatabaseTransaction,
+        collection_id: i64,
+        acquired_keys: &[S],
+    ) -> Self {
+        let expected = collection_artwork_lock_key(collection_id);
+        debug_assert!(
+            acquired_keys.iter().any(|k| k.as_ref() == expected),
+            "CollectionArtworkLock::from_acquired_keys missing `{expected}` in upfront lock batch"
+        );
+        Self {
+            collection_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn for_uncommitted_insert(
+        _tx: &'tx DatabaseTransaction,
+        collection_id: i64,
+    ) -> Self {
+        Self {
+            collection_id,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(crate) fn collection_id(&self) -> i64 {
+        self.collection_id
+    }
+}
+
 /// Synchronizes `media_artwork` rows for a `media_items` owner's `poster` and `fanart` URLs
 /// inside the caller's write transaction. Returns `true` if any row became `pending`.
 pub(crate) async fn sync_media_item_artwork_in_tx(
@@ -75,18 +204,21 @@ pub(crate) async fn sync_media_item_artwork_in_tx(
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
     let lock_key = media_artwork_lock_key(media_item_id);
-    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
-    sync_media_item_artwork_unlocked_tx(tx, media_item_id, poster_url, backdrop_url, now).await
+    let lock_refs = [lock_key.as_str()];
+    acquire_tx_advisory_locks(tx, &lock_refs).await?;
+    let lock = MediaArtworkLock::from_acquired_keys(tx, media_item_id, &lock_refs);
+    sync_media_item_artwork_unlocked_tx(tx, &lock, poster_url, backdrop_url, now).await
 }
 
-/// Caller must already hold [`media_artwork_lock_key`] (or be inserting a brand-new uncommitted item).
-pub(crate) async fn sync_media_item_artwork_unlocked_tx(
-    tx: &DatabaseTransaction,
-    media_item_id: i64,
+/// Caller must prove ownership of [`media_artwork_lock_key`] (or uncommitted insert) via [`MediaArtworkLock`].
+pub(crate) async fn sync_media_item_artwork_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
+    lock: &MediaArtworkLock<'tx>,
     poster_url: Option<&str>,
     backdrop_url: Option<&str>,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
+    let media_item_id = lock.media_item_id();
     let mut pending_changed = false;
     for (kind, url_opt) in [
         (ArtworkKind::Poster, poster_url),
@@ -125,10 +257,12 @@ pub(crate) async fn sync_media_item_extra_artwork_in_tx(
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
     let lock_key = media_artwork_lock_key(media_item_id);
-    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+    let lock_refs = [lock_key.as_str()];
+    acquire_tx_advisory_locks(tx, &lock_refs).await?;
+    let lock = MediaArtworkLock::from_acquired_keys(tx, media_item_id, &lock_refs);
     sync_media_item_extra_artwork_unlocked_tx(
         tx,
-        media_item_id,
+        &lock,
         banner_url,
         clearlogo_url,
         clear_missing,
@@ -137,15 +271,16 @@ pub(crate) async fn sync_media_item_extra_artwork_in_tx(
     .await
 }
 
-/// Caller must already hold [`media_artwork_lock_key`].
-pub(crate) async fn sync_media_item_extra_artwork_unlocked_tx(
-    tx: &DatabaseTransaction,
-    media_item_id: i64,
+/// Caller must prove ownership of [`media_artwork_lock_key`] via [`MediaArtworkLock`].
+pub(crate) async fn sync_media_item_extra_artwork_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
+    lock: &MediaArtworkLock<'tx>,
     banner_url: Option<&str>,
     clearlogo_url: Option<&str>,
     clear_missing: bool,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
+    let media_item_id = lock.media_item_id();
     let mut pending_changed = false;
     for (kind, url_opt) in [
         (ArtworkKind::Banner, banner_url),
@@ -175,13 +310,14 @@ pub(crate) async fn sync_media_item_extra_artwork_unlocked_tx(
 }
 
 /// Synchronizes `media_artwork` for a `seasons` row's `poster` URL inside the caller's write TX.
-/// Caller must already hold [`season_artwork_lock_key`] (or be inserting a brand-new uncommitted season).
-pub(crate) async fn sync_season_artwork_unlocked_tx(
-    tx: &DatabaseTransaction,
-    season_id: i64,
+/// Caller must prove ownership of [`season_artwork_lock_key`] (or uncommitted insert) via [`SeasonArtworkLock`].
+pub(crate) async fn sync_season_artwork_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
+    lock: &SeasonArtworkLock<'tx>,
     poster_url: Option<&str>,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
+    let season_id = lock.season_id();
     let existing = media_artwork::Entity::find()
         .filter(media_artwork::Column::SeasonId.eq(season_id))
         .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
@@ -290,18 +426,21 @@ pub(crate) async fn sync_collection_artwork_in_tx(
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
     let lock_key = collection_artwork_lock_key(collection_id);
-    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
-    sync_collection_artwork_unlocked_tx(tx, collection_id, poster_url, backdrop_url, now).await
+    let lock_refs = [lock_key.as_str()];
+    acquire_tx_advisory_locks(tx, &lock_refs).await?;
+    let lock = CollectionArtworkLock::from_acquired_keys(tx, collection_id, &lock_refs);
+    sync_collection_artwork_unlocked_tx(tx, &lock, poster_url, backdrop_url, now).await
 }
 
-/// Caller must already hold [`collection_artwork_lock_key`] (or be inserting a brand-new uncommitted collection).
-pub(crate) async fn sync_collection_artwork_unlocked_tx(
-    tx: &DatabaseTransaction,
-    collection_id: i64,
+/// Caller must prove ownership of [`collection_artwork_lock_key`] (or uncommitted insert) via [`CollectionArtworkLock`].
+pub(crate) async fn sync_collection_artwork_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
+    lock: &CollectionArtworkLock<'tx>,
     poster_url: Option<&str>,
     backdrop_url: Option<&str>,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
+    let collection_id = lock.collection_id();
     let mut pending_changed = false;
     for (kind, url_opt) in [
         (ArtworkKind::Poster, poster_url),
@@ -485,9 +624,11 @@ impl ArtworkService {
                                     .await?;
                             let mut c = 0u64;
                             for (id, poster, backdrop) in live_items {
+                                let lock =
+                                    MediaArtworkLock::from_acquired_keys(tx, id, &lock_keys);
                                 if sync_media_item_artwork_unlocked_tx(
                                     tx,
-                                    id,
+                                    &lock,
                                     poster.as_deref(),
                                     backdrop.as_deref(),
                                     now,
@@ -576,9 +717,12 @@ impl ArtworkService {
                                         .await?;
                                 let mut c = 0u64;
                                 for (sid, poster) in live_seasons {
+                                    let lock = SeasonArtworkLock::from_acquired_keys(
+                                        tx, sid, &lock_keys,
+                                    );
                                     if sync_season_artwork_unlocked_tx(
                                         tx,
-                                        sid,
+                                        &lock,
                                         poster.as_deref(),
                                         now,
                                     )
@@ -675,9 +819,12 @@ impl ArtworkService {
                                     .await?;
                             let mut c = 0u64;
                             for (cid, poster, backdrop) in live_cols {
+                                let lock = CollectionArtworkLock::from_acquired_keys(
+                                    tx, cid, &lock_keys,
+                                );
                                 if sync_collection_artwork_unlocked_tx(
                                     tx,
-                                    cid,
+                                    &lock,
                                     poster.as_deref(),
                                     backdrop.as_deref(),
                                     now,

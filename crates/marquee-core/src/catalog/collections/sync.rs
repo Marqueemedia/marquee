@@ -119,10 +119,23 @@ impl CatalogService {
                         .await?
                     };
                     let cid = col_row.id;
-                    let deferred_artwork = if is_new_col || pre_cid == Some(cid) {
-                        let _ = crate::artwork::sync_collection_artwork_unlocked_tx(
+                    let col_art_lock = if is_new_col {
+                        Some(crate::artwork::CollectionArtworkLock::for_uncommitted_insert(
+                            tx, cid,
+                        ))
+                    } else if pre_cid == Some(cid) {
+                        Some(crate::artwork::CollectionArtworkLock::from_acquired_keys(
                             tx,
                             cid,
+                            &advisory_keys,
+                        ))
+                    } else {
+                        None
+                    };
+                    let deferred_artwork = if let Some(lock) = col_art_lock {
+                        let _ = crate::artwork::sync_collection_artwork_unlocked_tx(
+                            tx,
+                            &lock,
                             col_row.poster_url.as_deref(),
                             col_row.backdrop_url.as_deref(),
                             now,

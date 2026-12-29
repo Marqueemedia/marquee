@@ -25,6 +25,7 @@ async fn merge_series_remaps_episode_links_claims_and_cancels_unmapped_holds() {
         hist_unmapped_id,
         bl_id,
         td_id,
+        pg_dest_id,
         pg_mapped_id,
         pg_unmapped_id,
         target_id,
@@ -208,6 +209,46 @@ async fn merge_series_remaps_episode_links_claims_and_cancels_unmapped_holds() {
                 }
                 .insert(tx)
                 .await?;
+                let dst_vt = version_targets::ActiveModel {
+                    media_item_id: Set(dst.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("4K".to_string()),
+                    folder_path: Set("Dst Show 4K".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pg_dest = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(dst.id),
+                    version_target_id: Set(dst_vt.id),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Dst.Hold.2160p.S01E01".to_string()),
+                    download_url_enc: Set("enc".to_string()),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(now),
+                    grab_after_at: Set(now),
+                    state: Set("pending".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                pending_delayed_grab_episodes::ActiveModel {
+                    pending_grab_id: Set(pg_dest.id),
+                    episode_id: Set(dst_ep1.id),
+                }
+                .insert(tx)
+                .await?;
                 let pg_mapped = pending_delayed_grabs::ActiveModel {
                     media_item_id: Set(src.id),
                     version_target_id: Set(vt.id),
@@ -260,6 +301,7 @@ async fn merge_series_remaps_episode_links_claims_and_cancels_unmapped_holds() {
                     hist_unmapped.id,
                     bl.id,
                     td.id,
+                    pg_dest.id,
                     pg_mapped.id,
                     pg_unmapped.id,
                     vt.id,
@@ -348,6 +390,13 @@ async fn merge_series_remaps_episode_links_claims_and_cancels_unmapped_holds() {
             .collect::<Vec<_>>(),
         vec![format!("target:{target_id}:ep:{dst_ep1_id}")]
     );
+    assert!(pg_dest_id < pg_mapped_id);
+    let pg_d = pending_delayed_grabs::Entity::find_by_id(pg_dest_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pg_d.state, "pending");
     let pg_m = pending_delayed_grabs::Entity::find_by_id(pg_mapped_id)
         .one(conn)
         .await

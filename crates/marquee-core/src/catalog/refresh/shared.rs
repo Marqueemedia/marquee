@@ -23,7 +23,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, Set,
 };
 
-use crate::catalog::merge::merge_media_items_prelocked_if_still_owner_in_tx;
+use crate::catalog::merge::{CatalogMergeLock, merge_media_items_prelocked_if_still_owner_in_tx};
 use crate::catalog::types::{UpsertAliasInput, UpsertSeasonInput};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
@@ -271,10 +271,11 @@ pub(in crate::catalog::refresh) async fn maybe_merge_rematch_owner_in_tx(
         ));
     }
     let dest_id = MediaItemId::new(owner.media_item_id);
+    let merge_lock =
+        CatalogMergeLock::from_prelocked_media_ids(tx, id, dest_id, prelocked_media_ids);
     let Some((_, hook_events)) = merge_media_items_prelocked_if_still_owner_in_tx(
         tx,
-        id,
-        dest_id,
+        &merge_lock,
         (provider, ext_str),
         preloaded_ruleset,
         now_utc,
@@ -309,14 +310,15 @@ pub(in crate::catalog::refresh) struct RefreshedMediaFields {
 
 /// Applies refreshed metadata fields onto an existing `media_items::Model` and persists it.
 /// Returns the prior `collection_id` (or `None` when `clear_collection_on_rematch && is_rematch`).
-pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
-    tx: &DatabaseTransaction,
-    id: MediaItemId,
+pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields<'tx>(
+    tx: &'tx DatabaseTransaction,
+    artwork_lock: &crate::artwork::MediaArtworkLock<'tx>,
     fields: RefreshedMediaFields,
     is_rematch: bool,
     clear_collection_on_rematch: bool,
     now: DateTime<FixedOffset>,
 ) -> Result<Option<i64>, CoreError> {
+    let id = MediaItemId::new(artwork_lock.media_item_id());
     let model = media_items::Entity::find_by_id(id.as_i64())
         .one(tx)
         .await?
@@ -363,7 +365,7 @@ pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
     let updated = am.update(tx).await?;
     let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
         tx,
-        id.as_i64(),
+        artwork_lock,
         updated.poster_url.as_deref(),
         updated.backdrop_url.as_deref(),
         now,
@@ -371,7 +373,7 @@ pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
     .await?;
     let _ = crate::artwork::sync_media_item_extra_artwork_unlocked_tx(
         tx,
-        id.as_i64(),
+        artwork_lock,
         fields.banner_url.as_deref(),
         fields.clearlogo_url.as_deref(),
         is_rematch,

@@ -140,10 +140,11 @@ impl TargetService {
 
                     // Acquire all advisory locks (exclusions + outbox refresh dedup keys) ONCE
                     // upfront BEFORE locking `version_targets` or invoking sidecar delete hooks.
-                    let (excl_tmdb, excl_tvdb, mut advisory_keys) = if add_import_exclusion {
-                        exclusion_lock_keys_for_item_tx(tx, &item, false).await?
+                    let (excl_plan, mut advisory_keys) = if add_import_exclusion {
+                        let (plan, keys) = exclusion_lock_keys_for_item_tx(tx, &item, false).await?;
+                        (Some(plan), keys)
                     } else {
-                        (None, None, Vec::new())
+                        (None, Vec::new())
                     };
                     let season_ids: Vec<i64> = marquee_db::entities::seasons::Entity::find()
                         .select_only()
@@ -169,6 +170,22 @@ impl TargetService {
                     let advisory_refs: Vec<&str> =
                         advisory_keys.iter().map(String::as_str).collect();
                     acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+
+                    // Re-read `media_items` under `catalog:media:{id}` so concurrent merge/delete
+                    // returns 404 NotFound without writing stale exclusions or notifications.
+                    let Some(item) = media_items::Entity::find_by_id(id.as_i64()).one(tx).await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let excl_lock = match excl_plan {
+                        Some(plan) => {
+                            Some(plan.verify_into_witness_tx(tx, &item, &advisory_keys).await?)
+                        }
+                        None => None,
+                    };
 
                     // Canonical PG lock order: lock `version_targets` ORDER BY id ASC FOR UPDATE
                     // before sidecar `before_media_deleted_tx` hooks touch `media_requests`.
@@ -205,12 +222,17 @@ impl TargetService {
                         }
                     }
 
-                    if add_import_exclusion {
-                        record_import_exclusion_unlocked_tx(tx, &item, excl_tmdb, excl_tvdb, now)
-                            .await?;
+                    if let Some(ref lock) = excl_lock {
+                        record_import_exclusion_unlocked_tx(tx, &item, lock, now).await?;
                     }
 
-                    media_items::Entity::delete_by_id(item.id).exec(tx).await?;
+                    let del_res = media_items::Entity::delete_by_id(item.id).exec(tx).await?;
+                    if del_res.rows_affected == 0 {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            item.id
+                        )));
+                    }
 
                     let all_tag_ids: Vec<i64> = target_tags_map
                         .values()
@@ -348,12 +370,13 @@ impl TargetService {
 
                     // Acquire all advisory locks (exclusions + outbox refresh dedup key) ONCE
                     // upfront BEFORE locking `version_targets` FOR UPDATE or calling delete hooks.
-                    let (excl_tmdb, excl_tvdb, mut advisory_keys) = if add_import_exclusion
+                    let (excl_plan, mut advisory_keys) = if add_import_exclusion
                         && let Some(ref item) = item_opt
                     {
-                        exclusion_lock_keys_for_item_tx(tx, item, false).await?
+                        let (plan, keys) = exclusion_lock_keys_for_item_tx(tx, item, false).await?;
+                        (Some(plan), keys)
                     } else {
-                        (None, None, Vec::new())
+                        (None, Vec::new())
                     };
                     let season_ids: Vec<i64> = marquee_db::entities::seasons::Entity::find()
                         .select_only()
@@ -400,6 +423,16 @@ impl TargetService {
                             "Version target was merged or reassigned concurrently".to_string(),
                         ));
                     }
+                    let item_opt = media_items::Entity::find_by_id(target.media_item_id)
+                        .one(tx)
+                        .await?;
+                    let excl_lock = match (excl_plan, item_opt.as_ref()) {
+                        (Some(plan), Some(live_item)) => Some(
+                            plan.verify_into_witness_tx(tx, live_item, &advisory_keys)
+                                .await?,
+                        ),
+                        _ => None,
+                    };
                     let item_id = target.media_item_id;
                     let target_library_id = target.library_id;
                     let target_label = target.label.clone();
@@ -423,11 +456,8 @@ impl TargetService {
                         hook_events.extend(hook.before_target_deleted_tx(tx, id).await?);
                     }
 
-                    if add_import_exclusion
-                        && let Some(ref item) = item_opt
-                    {
-                        record_import_exclusion_unlocked_tx(tx, item, excl_tmdb, excl_tvdb, now)
-                            .await?;
+                    if let (Some(lock), Some(item)) = (&excl_lock, &item_opt) {
+                        record_import_exclusion_unlocked_tx(tx, item, lock, now).await?;
                     }
 
                     version_targets::Entity::delete_by_id(id.as_i64())

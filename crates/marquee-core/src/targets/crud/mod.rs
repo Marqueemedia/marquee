@@ -142,13 +142,15 @@ impl TargetService {
                     let canon_folder = canonical_relative_folder_key(&folder_path, &rf.path);
                     let will_clear_exclusions =
                         matches!(input.source_kind, SourceKind::Manual | SourceKind::ArrApi);
-                    let (excl_tmdb, excl_tvdb, mut advisory_keys) = if will_clear_exclusions {
-                        crate::targets::exclusions::exclusion_lock_keys_for_item_tx(
-                            tx, &item, true,
-                        )
-                        .await?
+                    let (excl_plan, mut advisory_keys) = if will_clear_exclusions {
+                        let (plan, keys) =
+                            crate::targets::exclusions::exclusion_lock_keys_for_item_tx(
+                                tx, &item, true,
+                            )
+                            .await?;
+                        (Some(plan), keys)
                     } else {
-                        (None, None, Vec::new())
+                        (None, Vec::new())
                     };
                     advisory_keys.push(format!("catalog:media:{}", item.id));
                     advisory_keys.push(format!("target:folder:{}:{canon_folder}", rf.id));
@@ -156,17 +158,21 @@ impl TargetService {
                         advisory_keys.iter().map(String::as_str).collect();
                     marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
                     // Re-verify item still exists under `catalog:media:{item.id}` so a concurrent
-                    // merge deleting `source_id` returns 404 NotFound instead of an FK violation.
-                    if media_items::Entity::find_by_id(item.id)
-                        .one(tx)
-                        .await?
-                        .is_none()
-                    {
+                    // merge deleting `source_id` returns 404 NotFound instead of an FK violation,
+                    // and verify live external IDs match the pre-lock exclusion plan.
+                    let Some(item) = media_items::Entity::find_by_id(item.id).one(tx).await?
+                    else {
                         return Err(CoreError::NotFound(format!(
                             "Media item {} not found",
                             item.id
                         )));
-                    }
+                    };
+                    let excl_lock = match excl_plan {
+                        Some(plan) => {
+                            Some(plan.verify_into_witness_tx(tx, &item, &advisory_keys).await?)
+                        }
+                        None => None,
+                    };
 
                     // Pre-check duplicate (library_id, media_item_id, label) so conflicts map
                     // cleanly to 409 Conflict before hitting `uq_vt_library_media_label`.
@@ -299,9 +305,9 @@ impl TargetService {
 
                     // Clear exclusions before `version_targets::insert` using the upfront
                     // advisory locks acquired at the top of the transaction.
-                    if will_clear_exclusions {
+                    if let Some(ref lock) = excl_lock {
                         crate::targets::exclusions::clear_import_exclusions_for_item_unlocked_tx(
-                            tx, &item, excl_tmdb, excl_tvdb,
+                            tx, &item, lock,
                         )
                         .await?;
                     }

@@ -210,11 +210,21 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
 
     // Resync with prune_missing = true: S01E01 rescheduled (air_date changed, air_ts = None),
     // S01E02 & S02 removed upstream.
-    db.write_tx(|tx| {
+    let show_id = show.id;
+    db.write_tx_retry(|tx| {
         Box::pin(async move {
+            let lock_key = format!("catalog:media:{}", show_id.as_i64());
+            let lock_refs = [lock_key.as_str()];
+            marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
+            let ep_lock = SeriesEpisodesLock::from_acquired_keys(
+                tx,
+                show_id,
+                std::collections::HashSet::new(),
+                &lock_refs,
+            );
             sync_seasons_and_episodes_unlocked_tx(
                 tx,
-                show.id,
+                &ep_lock,
                 vec![UpsertSeasonInput {
                     season_number: 1,
                     name: Some("Season 1".to_string()),
@@ -239,7 +249,6 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                 Utc::now(),
                 true,
                 false,
-                &std::collections::HashSet::new(),
             )
             .await
             .map(|(summary, _)| summary)

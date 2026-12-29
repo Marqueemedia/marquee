@@ -72,10 +72,18 @@ impl CatalogService {
                 let clean_genres = clean_genres.clone();
                 Box::pin(async move {
                     let artwork_changed = validated_poster.is_some() || validated_backdrop.is_some();
-                    if artwork_changed {
-                        let art_lock = crate::artwork::media_artwork_lock_key(id.as_i64());
-                        marquee_db::acquire_tx_advisory_locks(tx, &[art_lock.as_str()]).await?;
-                    }
+                    let artwork_lock = if artwork_changed {
+                        let art_lock_key = crate::artwork::media_artwork_lock_key(id.as_i64());
+                        let lock_refs = [art_lock_key.as_str()];
+                        marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
+                        Some(crate::artwork::MediaArtworkLock::from_acquired_keys(
+                            tx,
+                            id.as_i64(),
+                            &lock_refs,
+                        ))
+                    } else {
+                        None
+                    };
                     let Some(existing) = media_items::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -157,10 +165,10 @@ impl CatalogService {
                     }
                     active.updated_at = Set(now);
                     let updated_item = active.update(tx).await.map_err(map_catalog_db_err)?;
-                    if artwork_changed {
+                    if let Some(ref lock) = artwork_lock {
                         let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
                             tx,
-                            updated_item.id,
+                            lock,
                             updated_item.poster_url.as_deref(),
                             updated_item.backdrop_url.as_deref(),
                             now,

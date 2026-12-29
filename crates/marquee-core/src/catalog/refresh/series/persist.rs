@@ -19,7 +19,7 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrde
 
 use crate::catalog::CatalogService;
 use crate::catalog::episodes::{
-    apply_anime_episode_correlation_in_tx, sync_deferred_season_artwork,
+    SeriesEpisodesLock, apply_anime_episode_correlation_in_tx, sync_deferred_season_artwork,
     sync_seasons_and_episodes_unlocked_tx,
 };
 use crate::catalog::validation::{
@@ -255,8 +255,20 @@ impl CatalogService {
                         filter_colliding_secondary_external_ids_tx(tx, id.as_i64(), ext_ids)
                             .await?;
 
-                    apply_refreshed_media_item_fields(tx, id, fields, is_rematch, false, now)
-                        .await?;
+                    let artwork_lock = crate::artwork::MediaArtworkLock::from_acquired_keys(
+                        tx,
+                        id.as_i64(),
+                        &advisory_keys,
+                    );
+                    apply_refreshed_media_item_fields(
+                        tx,
+                        &artwork_lock,
+                        fields,
+                        is_rematch,
+                        false,
+                        now,
+                    )
+                    .await?;
 
                     if always_upsert_series_details
                         || is_rematch
@@ -429,15 +441,20 @@ impl CatalogService {
 
                     let mut deferred_season_artwork = Vec::new();
                     if !seasons_input.is_empty() || is_rematch {
-                        let (_, deferred) = sync_seasons_and_episodes_unlocked_tx(
+                        let ep_lock = SeriesEpisodesLock::from_acquired_keys(
                             tx,
                             id,
+                            prelocked_season_ids,
+                            &advisory_keys,
+                        );
+                        let (_, deferred) = sync_seasons_and_episodes_unlocked_tx(
+                            tx,
+                            &ep_lock,
                             seasons_input,
                             preloaded_ruleset.clone(),
                             now_utc,
                             full_sync_succeeded && !is_rematch,
                             rescore_files,
-                            &prelocked_season_ids,
                         )
                         .await?;
                         deferred_season_artwork = deferred;

@@ -1,11 +1,13 @@
 //! Transactional season and episode reconciliation (`sync_seasons_and_episodes*`).
 //!
-//! Owns `CatalogService::sync_seasons_and_episodes` and `sync_seasons_and_episodes_in_tx`,
-//! including structural/air-date change tracking and safe ghost-episode pruning.
+//! Owns `SeriesEpisodesLock`, `CatalogService::sync_seasons_and_episodes`, and
+//! `sync_seasons_and_episodes_unlocked_tx`, including structural/air-date change tracking and
+//! safe ghost-episode pruning.
 //! Does *not* own anime XEM/AniList correlation (`episodes::anime_correlation`) or file links.
-//! Invariant: acquires `catalog:media:{id}` lock; chunks inserts <=65/150 rows for SQLite bind safety.
+//! Invariant: enforces `catalog:media:{id}` + season artwork lock proofs via `SeriesEpisodesLock`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -74,16 +76,20 @@ impl CatalogService {
                     let advisory_refs: Vec<&str> =
                         advisory_keys.iter().map(String::as_str).collect();
                     marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
-                    let prelocked: HashSet<i64> = existing_season_ids.into_iter().collect();
-                    sync_seasons_and_episodes_unlocked_tx(
+                    let ep_lock = SeriesEpisodesLock::from_acquired_keys(
                         tx,
                         media_item_id,
+                        existing_season_ids.into_iter().collect(),
+                        &advisory_keys,
+                    );
+                    sync_seasons_and_episodes_unlocked_tx(
+                        tx,
+                        &ep_lock,
                         seasons_in,
                         preloaded_ruleset,
                         now_utc,
                         false,
                         false,
-                        &prelocked,
                     )
                     .await
                 })
@@ -124,9 +130,12 @@ pub(in crate::catalog) async fn sync_deferred_season_artwork(
             let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
             marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
             for (sid, poster_url) in deferred {
+                let lock = crate::artwork::SeasonArtworkLock::from_acquired_keys(
+                    tx, sid, &lock_keys,
+                );
                 let _ = crate::artwork::sync_season_artwork_unlocked_tx(
                     tx,
-                    sid,
+                    &lock,
                     poster_url.as_deref(),
                     now,
                 )
@@ -138,21 +147,72 @@ pub(in crate::catalog) async fn sync_deferred_season_artwork(
     .await
 }
 
-/// Caller must already hold `catalog:media:{media_item_id}` and `media_artwork:season:{sid}`
-/// advisory locks for all season IDs in `prelocked_season_ids`. Any pre-existing season not in
-/// `prelocked_season_ids` (concurrently inserted before lock acquisition) is returned in the
-/// second tuple element for safe post-commit artwork sync via [`sync_deferred_season_artwork`].
-#[allow(clippy::too_many_arguments)]
-pub(in crate::catalog) async fn sync_seasons_and_episodes_unlocked_tx(
-    tx: &DatabaseTransaction,
+/// Compile-time + debug-verified witness that `catalog:media:{media_item_id}` and
+/// `media_artwork:season:{sid}` (for every `sid` in `prelocked_season_ids`) are held in `tx`.
+pub(in crate::catalog) struct SeriesEpisodesLock<'tx> {
     media_item_id: MediaItemId,
+    prelocked_season_ids: HashSet<i64>,
+    _tx: PhantomData<&'tx DatabaseTransaction>,
+}
+
+impl<'tx> SeriesEpisodesLock<'tx> {
+    pub(in crate::catalog) fn from_acquired_keys<S: AsRef<str>>(
+        _tx: &'tx DatabaseTransaction,
+        media_item_id: MediaItemId,
+        prelocked_season_ids: HashSet<i64>,
+        acquired_keys: &[S],
+    ) -> Self {
+        let expected_media = format!("catalog:media:{}", media_item_id.as_i64());
+        debug_assert!(
+            acquired_keys.iter().any(|k| k.as_ref() == expected_media),
+            "SeriesEpisodesLock missing `{expected_media}` in upfront lock batch"
+        );
+        for &sid in &prelocked_season_ids {
+            let expected_season = crate::artwork::season_artwork_lock_key(sid);
+            debug_assert!(
+                acquired_keys.iter().any(|k| k.as_ref() == expected_season),
+                "SeriesEpisodesLock missing `{expected_season}` in upfront lock batch"
+            );
+        }
+        Self {
+            media_item_id,
+            prelocked_season_ids,
+            _tx: PhantomData,
+        }
+    }
+
+    pub(in crate::catalog) fn media_item_id(&self) -> MediaItemId {
+        self.media_item_id
+    }
+
+    fn season_artwork_lock(
+        &self,
+        tx: &'tx DatabaseTransaction,
+        season_id: i64,
+    ) -> Option<crate::artwork::SeasonArtworkLock<'tx>> {
+        self.prelocked_season_ids.contains(&season_id).then(|| {
+            crate::artwork::SeasonArtworkLock::from_prelocked_season_ids(
+                tx,
+                season_id,
+                &self.prelocked_season_ids,
+            )
+        })
+    }
+}
+
+/// Caller must prove `catalog:media:{media_item_id}` and pre-locked season artwork advisory locks
+/// via [`SeriesEpisodesLock`]. Any pre-existing season concurrently inserted before lock
+/// acquisition is returned in the second tuple element for [`sync_deferred_season_artwork`].
+pub(in crate::catalog) async fn sync_seasons_and_episodes_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
+    lock: &SeriesEpisodesLock<'tx>,
     seasons_in: Vec<UpsertSeasonInput>,
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
     prune_missing: bool,
     rescore_files: bool,
-    prelocked_season_ids: &HashSet<i64>,
 ) -> Result<(EpisodeSyncSummary, Vec<(i64, Option<String>)>), CoreError> {
+    let media_item_id = lock.media_item_id();
     let Some(item) = media_items::Entity::find_by_id(media_item_id.as_i64())
         .one(tx)
         .await?
@@ -270,10 +330,18 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_unlocked_tx(
                 season_by_num.insert(inserted.season_number, inserted.clone());
                 (inserted, true)
             };
-        if is_new_season || prelocked_season_ids.contains(&season_row.id) {
-            let _ = crate::artwork::sync_season_artwork_unlocked_tx(
+        let season_art_lock = if is_new_season {
+            Some(crate::artwork::SeasonArtworkLock::for_uncommitted_insert(
                 tx,
                 season_row.id,
+            ))
+        } else {
+            lock.season_artwork_lock(tx, season_row.id)
+        };
+        if let Some(art_lock) = season_art_lock {
+            let _ = crate::artwork::sync_season_artwork_unlocked_tx(
+                tx,
+                &art_lock,
                 season_row.poster_url.as_deref(),
                 now_utc.fixed_offset(),
             )

@@ -50,10 +50,11 @@ pub use self::sidecar::SidecarExportSummary;
 #[cfg(test)]
 pub(crate) use self::slots::sync_media_item_extra_artwork_in_tx;
 pub(crate) use self::slots::{
-    collection_artwork_lock_key, media_artwork_lock_key, season_artwork_lock_key,
-    sync_collection_artwork_in_tx, sync_collection_artwork_unlocked_tx,
-    sync_media_item_artwork_in_tx, sync_media_item_artwork_unlocked_tx,
-    sync_media_item_extra_artwork_unlocked_tx, sync_season_artwork_unlocked_tx,
+    CollectionArtworkLock, MediaArtworkLock, SeasonArtworkLock, collection_artwork_lock_key,
+    media_artwork_lock_key, season_artwork_lock_key, sync_collection_artwork_in_tx,
+    sync_collection_artwork_unlocked_tx, sync_media_item_artwork_in_tx,
+    sync_media_item_artwork_unlocked_tx, sync_media_item_extra_artwork_unlocked_tx,
+    sync_season_artwork_unlocked_tx,
 };
 
 const PREFETCH_QUEUE_CAPACITY: usize = 256;

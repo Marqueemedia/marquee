@@ -13,4 +13,6 @@ mod sync;
 mod tests;
 
 pub(super) use anime_correlation::apply_anime_episode_correlation_in_tx;
-pub(super) use sync::{sync_deferred_season_artwork, sync_seasons_and_episodes_unlocked_tx};
+pub(super) use sync::{
+    SeriesEpisodesLock, sync_deferred_season_artwork, sync_seasons_and_episodes_unlocked_tx,
+};

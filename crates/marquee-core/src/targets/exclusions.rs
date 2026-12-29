@@ -231,14 +231,71 @@ impl TargetService {
     }
 }
 
-/// Resolves positive TMDB/TVDB IDs for `item` and returns the canonical `catalog:exclusion:*`
-/// PG transaction advisory lock keys so callers can merge them into a single upfront
-/// `acquire_tx_advisory_locks` call before calling the `*_unlocked_tx` helpers.
-pub(super) async fn exclusion_lock_keys_for_item_tx(
+/// Pre-lock plan produced by [`exclusion_lock_keys_for_item_tx`] before the transaction's
+/// single upfront `acquire_tx_advisory_locks` call. Upgrade to [`ImportExclusionLock`] via
+/// [`ImportExclusionLockPlan::verify_into_witness_tx`] after acquiring `catalog:media:{id}` and
+/// `catalog:exclusion:*` so concurrent rematches cannot leak stale external IDs into exclusions.
+pub(super) struct ImportExclusionLockPlan {
+    media_item_id: i64,
+    media_type_str: String,
+    include_both_tv_types: bool,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    required_keys: Vec<String>,
+}
+
+impl ImportExclusionLockPlan {
+    pub(super) async fn verify_into_witness_tx<'tx, S: AsRef<str>>(
+        self,
+        tx: &'tx DatabaseTransaction,
+        live_item: &media_items::Model,
+        acquired_keys: &[S],
+    ) -> Result<ImportExclusionLock<'tx>, CoreError> {
+        let expected_media_key = format!("catalog:media:{}", self.media_item_id);
+        debug_assert!(
+            acquired_keys.iter().any(|k| k.as_ref() == expected_media_key),
+            "ImportExclusionLock missing `{expected_media_key}` in upfront lock batch"
+        );
+        for req in &self.required_keys {
+            debug_assert!(
+                acquired_keys.iter().any(|k| k.as_ref() == req),
+                "ImportExclusionLock missing `{req}` in upfront lock batch"
+            );
+        }
+        let (live_tmdb, live_tvdb) = resolve_item_tmdb_tvdb_tx(tx, live_item).await?;
+        if live_item.id != self.media_item_id
+            || live_item.media_type != self.media_type_str
+            || live_tmdb != self.tmdb_id
+            || live_tvdb != self.tvdb_id
+        {
+            return Err(CoreError::Conflict(
+                "Media item external IDs changed concurrently; please retry".to_string(),
+            ));
+        }
+        Ok(ImportExclusionLock {
+            media_item_id: self.media_item_id,
+            include_both_tv_types: self.include_both_tv_types,
+            tmdb_id: self.tmdb_id,
+            tvdb_id: self.tvdb_id,
+            _tx: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Compile-time + post-lock verified witness that `catalog:media:{id}` and all live
+/// `catalog:exclusion:*` advisory locks required for `media_item_id` are held in `tx`.
+pub(super) struct ImportExclusionLock<'tx> {
+    media_item_id: i64,
+    include_both_tv_types: bool,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    _tx: std::marker::PhantomData<&'tx DatabaseTransaction>,
+}
+
+async fn resolve_item_tmdb_tvdb_tx(
     tx: &DatabaseTransaction,
     item: &media_items::Model,
-    include_both_tv_types: bool,
-) -> Result<(Option<i32>, Option<i32>, Vec<String>), CoreError> {
+) -> Result<(Option<i32>, Option<i32>), CoreError> {
     let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
     let tmdb_provider = ExternalIdProvider::tmdb_for(media_type);
     let ext_rows = media_external_ids::Entity::find()
@@ -265,9 +322,32 @@ pub(super) async fn exclusion_lock_keys_for_item_tx(
             }
         }
     }
+    Ok((tmdb_id, tvdb_id))
+}
+
+/// Resolves positive TMDB/TVDB IDs for `item` and returns an [`ImportExclusionLockPlan`] plus
+/// canonical `catalog:exclusion:*` PG transaction advisory lock keys so callers can merge them
+/// into a single upfront `acquire_tx_advisory_locks` call before calling `*_unlocked_tx`.
+pub(super) async fn exclusion_lock_keys_for_item_tx(
+    tx: &DatabaseTransaction,
+    item: &media_items::Model,
+    include_both_tv_types: bool,
+) -> Result<(ImportExclusionLockPlan, Vec<String>), CoreError> {
+    let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
+    let (tmdb_id, tvdb_id) = resolve_item_tmdb_tvdb_tx(tx, item).await?;
 
     if tmdb_id.is_none() && tvdb_id.is_none() {
-        return Ok((None, None, Vec::new()));
+        return Ok((
+            ImportExclusionLockPlan {
+                media_item_id: item.id,
+                media_type_str: item.media_type.clone(),
+                include_both_tv_types,
+                tmdb_id: None,
+                tvdb_id: None,
+                required_keys: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
 
     let scope_types: Vec<&str> = if include_both_tv_types {
@@ -290,17 +370,30 @@ pub(super) async fn exclusion_lock_keys_for_item_tx(
     }
     lock_keys.sort();
     lock_keys.dedup();
-    Ok((tmdb_id, tvdb_id, lock_keys))
+    let plan = ImportExclusionLockPlan {
+        media_item_id: item.id,
+        media_type_str: item.media_type.clone(),
+        include_both_tv_types,
+        tmdb_id,
+        tvdb_id,
+        required_keys: lock_keys.clone(),
+    };
+    Ok((plan, lock_keys))
 }
 
-/// Caller must already hold the advisory locks returned by [`exclusion_lock_keys_for_item_tx`].
-pub(super) async fn record_import_exclusion_unlocked_tx(
-    tx: &DatabaseTransaction,
+/// Caller must prove ownership of [`exclusion_lock_keys_for_item_tx`] locks via [`ImportExclusionLock`].
+pub(super) async fn record_import_exclusion_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
     item: &media_items::Model,
-    tmdb_id: Option<i32>,
-    tvdb_id: Option<i32>,
+    lock: &ImportExclusionLock<'tx>,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
+    debug_assert_eq!(
+        item.id, lock.media_item_id,
+        "ImportExclusionLock media_item_id mismatch"
+    );
+    let tmdb_id = lock.tmdb_id;
+    let tvdb_id = lock.tvdb_id;
     if tmdb_id.is_none() && tvdb_id.is_none() {
         return Ok(());
     }
@@ -349,14 +442,23 @@ pub(super) async fn record_import_exclusion_unlocked_tx(
     Ok(())
 }
 
-/// Caller must already hold the advisory locks returned by
-/// `exclusion_lock_keys_for_item_tx(tx, item, true)`.
-pub(super) async fn clear_import_exclusions_for_item_unlocked_tx(
-    tx: &DatabaseTransaction,
+/// Caller must prove ownership of `exclusion_lock_keys_for_item_tx(tx, item, true)` locks
+/// via [`ImportExclusionLock`].
+pub(super) async fn clear_import_exclusions_for_item_unlocked_tx<'tx>(
+    tx: &'tx DatabaseTransaction,
     item: &media_items::Model,
-    tmdb_id: Option<i32>,
-    tvdb_id: Option<i32>,
+    lock: &ImportExclusionLock<'tx>,
 ) -> Result<u64, CoreError> {
+    debug_assert_eq!(
+        item.id, lock.media_item_id,
+        "ImportExclusionLock media_item_id mismatch"
+    );
+    debug_assert!(
+        lock.include_both_tv_types,
+        "clear_import_exclusions_for_item_unlocked_tx requires include_both_tv_types=true"
+    );
+    let tmdb_id = lock.tmdb_id;
+    let tvdb_id = lock.tvdb_id;
     if tmdb_id.is_none() && tvdb_id.is_none() {
         return Ok(0);
     }
@@ -381,5 +483,61 @@ pub(super) async fn clear_import_exclusions_for_item_unlocked_tx(
         .exec(tx)
         .await?;
     Ok(res.rows_affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use sea_orm::ActiveModelTrait;
+
+    #[tokio::test]
+    async fn exclusion_lock_plan_rejects_post_peek_external_id_drift() {
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:")
+            .await
+            .unwrap();
+        let now = Utc::now().fixed_offset();
+
+        let err = db
+            .write_tx_retry(|tx| {
+                Box::pin(async move {
+                    let item = media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("Pre-Rematch Movie".to_string()),
+                        sort_title: Set("pre-rematch movie".to_string()),
+                        status: Set("released".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ext = media_external_ids::ActiveModel {
+                        media_item_id: Set(item.id),
+                        provider: Set(ExternalIdProvider::TmdbMovie.as_str().to_string()),
+                        external_id: Set("101".to_string()),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let (plan, mut keys) = exclusion_lock_keys_for_item_tx(tx, &item, false).await?;
+                    keys.push(format!("catalog:media:{}", item.id));
+
+                    // Simulate concurrent rematch mutating `media_external_ids` before lock acquisition.
+                    let mut ext_am: media_external_ids::ActiveModel = ext.into();
+                    ext_am.external_id = Set("202".to_string());
+                    ext_am.update(tx).await?;
+
+                    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    marquee_db::acquire_tx_advisory_locks(tx, &refs).await?;
+                    plan.verify_into_witness_tx(tx, &item, &keys).await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
+            .expect_err("concurrent external ID drift must fail with Conflict");
+        assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+    }
 }
 

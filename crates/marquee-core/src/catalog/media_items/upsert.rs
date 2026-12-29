@@ -129,9 +129,12 @@ impl CatalogService {
                             active.updated_at = Set(now);
                             active.update(tx).await.map_err(map_catalog_db_err)?;
                             let deferred = if pre_resolved == Some(eid) {
+                                let lock = crate::artwork::MediaArtworkLock::from_acquired_keys(
+                                    tx, eid, &ext_keys,
+                                );
                                 let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
                                     tx,
-                                    eid,
+                                    &lock,
                                     eff_poster.as_deref(),
                                     eff_backdrop.as_deref(),
                                     now,
@@ -164,9 +167,13 @@ impl CatalogService {
                             .insert(tx)
                             .await
                             .map_err(map_catalog_db_err)?;
-                            let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
+                            let lock = crate::artwork::MediaArtworkLock::for_uncommitted_insert(
                                 tx,
                                 inserted.id,
+                            );
+                            let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
+                                tx,
+                                &lock,
                                 poster_url.as_deref(),
                                 backdrop_url.as_deref(),
                                 now,
@@ -398,9 +405,12 @@ impl CatalogService {
                         active.updated_at = Set(now);
                         active.update(tx).await.map_err(map_catalog_db_err)?;
                         let deferred = if pre_resolved == Some(eid) {
+                            let lock = crate::artwork::MediaArtworkLock::from_acquired_keys(
+                                tx, eid, &ext_keys,
+                            );
                             let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
                                 tx,
-                                eid,
+                                &lock,
                                 eff_poster.as_deref(),
                                 eff_backdrop.as_deref(),
                                 now,
@@ -433,9 +443,13 @@ impl CatalogService {
                         .insert(tx)
                         .await
                         .map_err(map_catalog_db_err)?;
-                        let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
+                        let lock = crate::artwork::MediaArtworkLock::for_uncommitted_insert(
                             tx,
                             inserted.id,
+                        );
+                        let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
+                            tx,
+                            &lock,
                             poster_url.as_deref(),
                             backdrop_url.as_deref(),
                             now,

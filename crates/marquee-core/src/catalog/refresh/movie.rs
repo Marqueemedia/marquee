@@ -278,9 +278,14 @@ impl CatalogService {
                         filter_colliding_secondary_external_ids_tx(tx, id.as_i64(), ext_ids)
                             .await?;
 
+                    let artwork_lock = crate::artwork::MediaArtworkLock::from_acquired_keys(
+                        tx,
+                        id.as_i64(),
+                        &advisory_keys,
+                    );
                     let current_collection_id = apply_refreshed_media_item_fields(
                         tx,
-                        id,
+                        &artwork_lock,
                         RefreshedMediaFields {
                             title,
                             original_title,
