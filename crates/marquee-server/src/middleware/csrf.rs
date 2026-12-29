@@ -230,6 +230,8 @@ fn is_session_only_mutation_path(method: &Method, raw_path: &str) -> bool {
         || path.starts_with("/iam/")
         || path == "/invites"
         || path.starts_with("/invites/")
+        || path == "/retention/rules"
+        || path.starts_with("/retention/rules/")
         || path == "/account/lists"
         || path.starts_with("/account/lists/")
         || path.starts_with("/security/")

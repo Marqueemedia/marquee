@@ -111,6 +111,7 @@ impl Modify for SecurityAddon {
         (name = "Account", description = "Self-service account links and request preferences"),
         (name = "Invites", description = "Shareable user invite management"),
         (name = "Watchlist", description = "Per-user media watchlist bookmarks"),
+        (name = "Retention", description = "Lifecycle & storage retention rules, safety gates, and dry-run preview"),
         (name = "Import Lists", description = "External import lists, OAuth grants, and multi-user sharing"),
         (name = "Quality", description = "Quality definitions, profiles, custom/release/delay profiles, and sync sources"),
         (name = "Indexers", description = "Torznab/Newznab indexers and search"),
@@ -186,6 +187,7 @@ fn v1_openapi_router(
         .merge(routes::security::router())
         .merge(routes::tags::router())
         .merge(routes::requests::router())
+        .merge(routes::retention::router())
         .merge(routes::routing::router())
         .merge(routes::libraries::router())
         .merge(routes::media::router())

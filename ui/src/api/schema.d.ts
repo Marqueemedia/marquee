@@ -3636,6 +3636,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/retention/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_presets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_rules"];
+        put?: never;
+        post: operations["create_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_rule"];
+        post?: never;
+        delete: operations["delete_rule"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/rules/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["preview_rule"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention/watch-sync/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["watch_sync_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routing/evaluate": {
         parameters: {
             query?: never;
@@ -8629,6 +8725,124 @@ export interface components {
             content: string;
             filename: string;
         };
+        RetentionActionConfig: {
+            ensure_sibling_library_id?: components["schemas"]["LibraryId"] | null;
+            ensure_sibling_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            /**
+             * Format: int32
+             * @description Number of newest episodes to keep (`RollingSeriesWindow`).
+             */
+            keep_newest_episodes?: number | null;
+        };
+        /** @enum {string} */
+        RetentionActionKind: "prune_target" | "downgrade_to_sibling" | "rolling_series_window";
+        RetentionConditions: {
+            exclude_on_watchlist?: boolean;
+            /** Format: double */
+            imdb_rating_below?: number | null;
+            /** Format: int64 */
+            min_days_since_last_watch?: number | null;
+            /** Format: int64 */
+            min_imported_days?: number | null;
+            /** Format: int64 */
+            min_released_days?: number | null;
+            /** Format: int64 */
+            series_abandoned_days?: number | null;
+            series_ended_only?: boolean;
+            /** Format: double */
+            size_gb_above?: number | null;
+            unwatched_only?: boolean;
+            was_requested?: boolean | null;
+            watched_by_requester?: components["schemas"]["WatchedByRequesterMode"] | null;
+        };
+        RetentionHistoryResponse: {
+            action_kind: string;
+            details_json: string;
+            /** Format: date-time */
+            executed_at: string;
+            /** Format: int32 */
+            files_recycled: number;
+            /** Format: int64 */
+            freed_bytes: number;
+            /** Format: int64 */
+            id: number;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: string;
+            /** Format: int64 */
+            rule_id?: number | null;
+            rule_name: string;
+            title: string;
+        };
+        RetentionMatchedCandidate: {
+            hardlinked_seeding: boolean;
+            media_item_id: components["schemas"]["MediaItemId"];
+            reasons: string[];
+            /** Format: int64 */
+            reclaimable_bytes: number;
+            title: string;
+            version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        /** @enum {string} */
+        RetentionPresetId: "watched_request_cleanup" | "tiered4k_downgrade" | "stale_unwatched_backlog" | "rolling_series_window";
+        RetentionPresetSpec: {
+            description: string;
+            id: components["schemas"]["RetentionPresetId"];
+            name: string;
+            rule: components["schemas"]["RetentionRuleSpec"];
+        };
+        RetentionPreviewResponse: {
+            candidates: components["schemas"]["RetentionMatchedCandidate"][];
+            gates: components["schemas"]["SafetyGateStatusResponse"][];
+            halted_reason?: string | null;
+            /** Format: int64 */
+            rule_id: number;
+            rule_name: string;
+            skipped_active_stream: number;
+            skipped_hardlink_zero_reclaim: number;
+            skipped_in_progress: number;
+            skipped_seeding_protected: number;
+            /** Format: int64 */
+            total_reclaimable_bytes: number;
+        };
+        RetentionRuleResponse: {
+            /** Format: date-time */
+            created_at: string;
+            dry_run: boolean;
+            enabled: boolean;
+            /** Format: int64 */
+            id: number;
+            name: string;
+            /** Format: int32 */
+            priority: number;
+            rule: components["schemas"]["RetentionRuleSpec"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        RetentionRuleSpec: {
+            action_config: components["schemas"]["RetentionActionConfig"];
+            action_kind: components["schemas"]["RetentionActionKind"];
+            add_import_exclusion: boolean;
+            conditions: components["schemas"]["RetentionConditions"];
+            /** Format: int32 */
+            grace_days: number;
+            keep_unmonitored_target: boolean;
+            respect_active_seeding: boolean;
+            scope: components["schemas"]["RetentionScope"];
+            /** Format: int64 */
+            target_free_gb?: number | null;
+            /** Format: int64 */
+            trigger_free_gb?: number | null;
+            trigger_mode: components["schemas"]["RetentionTriggerMode"];
+        };
+        RetentionScope: {
+            exclude_tag_ids?: components["schemas"]["TagId"][];
+            include_tag_ids?: components["schemas"]["TagId"][];
+            library_ids?: components["schemas"]["LibraryId"][];
+            media_types?: string[];
+            quality_profile_ids?: components["schemas"]["QualityProfileId"][];
+        };
+        /** @enum {string} */
+        RetentionTriggerMode: "scheduled" | "disk_watermark";
         RevokeSessionsResponse: {
             /** Format: int64 */
             revoked: number;
@@ -8751,6 +8965,11 @@ export interface components {
         };
         /** @enum {string} */
         RuleMediaScope: "any" | "movie" | "series" | "anime";
+        SafetyGateStatusResponse: {
+            detail?: string | null;
+            gate: string;
+            passed: boolean;
+        };
         SaveCustomFormatBody: {
             conditions?: components["schemas"]["FormatCondition"][];
             description?: string | null;
@@ -8921,6 +9140,14 @@ export interface components {
             host: string;
             local_path: string;
             remote_path: string;
+        };
+        SaveRetentionRuleBody: {
+            dry_run?: boolean;
+            enabled?: boolean;
+            name: string;
+            /** Format: int32 */
+            priority?: number;
+            rule: components["schemas"]["RetentionRuleSpec"];
         };
         SaveRoleBody: {
             description?: string | null;
@@ -10223,6 +10450,19 @@ export interface components {
         WatchMediaIssueBody: {
             watching: boolean;
         };
+        WatchSyncCursorResponse: {
+            last_error?: string | null;
+            /** Format: date-time */
+            last_full_reconcile_at?: string | null;
+            /** Format: int64 */
+            last_history_epoch?: number | null;
+            /** Format: date-time */
+            last_sync_at?: string | null;
+            last_sync_ok: boolean;
+            source_key: string;
+        };
+        /** @enum {string} */
+        WatchedByRequesterMode: "all_requesters" | "any_requester" | "unrequested_only";
         WatchlistItemResponse: {
             /** Format: date-time */
             added_at: string;
@@ -25501,6 +25741,417 @@ export interface operations {
             };
             /** @description Invalid request state */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_history: {
+        parameters: {
+            query?: {
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recent retention execution history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionHistoryResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_presets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Built-in retention rule presets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionPresetSpec"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List retention rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionRuleResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveRetentionRuleBody"];
+            };
+        };
+        responses: {
+            /** @description Retention rule created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionRuleResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Duplicate rule name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Retention rule ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveRetentionRuleBody"];
+            };
+        };
+        responses: {
+            /** @description Retention rule updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionRuleResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Duplicate rule name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Retention rule ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Retention rule deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    preview_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Retention rule ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read-only dry-run preview with 5 safety gates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionPreviewResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    watch_sync_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-server watch-activity sync cursors and health */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchSyncCursorResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

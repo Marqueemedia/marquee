@@ -173,6 +173,9 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/system/outbox/dead/{id}"),
     ("PUT", "/api/v1/media-management/config"),
     ("POST", "/api/v1/media-management/recycle-bin/cleanup"),
+    ("POST", "/api/v1/retention/rules"),
+    ("PUT", "/api/v1/retention/rules/{id}"),
+    ("DELETE", "/api/v1/retention/rules/{id}"),
 ];
 
 fn materialize_path(template: &str) -> String {
@@ -3192,4 +3195,187 @@ async fn media_issues_rbac_coalescing_and_replace_session_guards() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn retention_rules_rbac_session_and_dry_run_preview() {
+    let (_dir, rt, app, admin_principal, admin_key) =
+        boot_admin_env("retention_rbac.sqlite", ProxyConfig::default()).await;
+
+    let (_, admin_cookie) = rt
+        .auth
+        .issue_session_for_user(admin_principal.user_id, "local", None, None, None)
+        .await
+        .unwrap();
+    let admin_session_headers = [
+        ("Cookie", format!("marquee_v2_session={admin_cookie}")),
+        ("X-Requested-With", "Marquee".to_string()),
+    ];
+    let admin_hdr_refs: Vec<(&str, &str)> = admin_session_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let admin_key_headers = [("X-Api-Key", admin_key.as_str())];
+
+    // Create a Viewer role/user without system.settings or library.delete.
+    let v_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "RetentionViewer".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let viewer = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "ret_viewer".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!".to_string())),
+                disabled: false,
+                role_ids: vec![v_role.id],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, viewer_cookie) = rt
+        .auth
+        .issue_session_for_user(viewer.id, "local", None, None, None)
+        .await
+        .unwrap();
+    let viewer_headers = [
+        ("Cookie", format!("marquee_v2_session={viewer_cookie}")),
+        ("X-Requested-With", "Marquee".to_string()),
+    ];
+    let viewer_hdr_refs: Vec<(&str, &str)> = viewer_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+
+    // 1. Viewer rejected on all retention read/write endpoints.
+    for (method, path) in [
+        (Method::GET, "/api/v1/retention/presets"),
+        (Method::GET, "/api/v1/retention/rules"),
+        (Method::GET, "/api/v1/retention/history"),
+        (Method::GET, "/api/v1/retention/watch-sync/status"),
+        (Method::GET, "/api/v1/retention/rules/1/preview"),
+    ] {
+        let (st, _, _) = send(&app, method, path, &viewer_hdr_refs, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "viewer must be denied on {path}");
+    }
+
+    // 2. Unscoped Admin API key rejected on session-only rule mutations, allowed on reads.
+    let (st, _, presets) = send(
+        &app,
+        Method::GET,
+        "/api/v1/retention/presets",
+        &admin_key_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(presets.as_array().unwrap().len(), 4);
+
+    let rule_spec = presets[0]["rule"].clone();
+    let create_payload = json!({
+        "name": "Watched Cleanup Rule",
+        "enabled": true,
+        "dry_run": true,
+        "priority": 10,
+        "rule": rule_spec,
+    });
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/rules",
+        &admin_key_headers,
+        Some(create_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Interactive Admin session creates rule; dry-run preview fails closed (no watch server).
+    let (st, _, created) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/rules",
+        &admin_hdr_refs,
+        Some(create_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create rule failed: {created}");
+    let rule_id = created["id"].as_i64().unwrap();
+
+    // Duplicate rule name returns 409 Conflict.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/retention/rules",
+        &admin_hdr_refs,
+        Some(create_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // ReadDb dry-run preview halts cleanly via watch_sync_freshness gate.
+    let (st, _, preview) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/retention/rules/{rule_id}/preview"),
+        &admin_hdr_refs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "preview failed: {preview}");
+    assert!(preview["halted_reason"].as_str().is_some());
+    assert_eq!(preview["candidates"].as_array().unwrap().len(), 0);
+    assert_eq!(preview["gates"][0]["gate"], "watch_sync_freshness");
+    assert_eq!(preview["gates"][0]["passed"], false);
+
+    // Update rejects invalid grace_days > 90 with 400 Bad Request.
+    let mut bad_rule = presets[0]["rule"].clone();
+    bad_rule["grace_days"] = json!(120);
+    let (st, _, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/retention/rules/{rule_id}"),
+        &admin_hdr_refs,
+        Some(json!({
+            "name": "Watched Cleanup Rule",
+            "enabled": true,
+            "dry_run": true,
+            "priority": 10,
+            "rule": bad_rule,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Delete via Admin API key is forbidden; interactive Admin session succeeds.
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/retention/rules/{rule_id}"),
+        &admin_key_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/retention/rules/{rule_id}"),
+        &admin_hdr_refs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
 }

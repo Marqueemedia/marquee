@@ -538,3 +538,11 @@ define_perm_extractor!(
     /// Interactive session principal with `queue.manage` + `library.delete`, enforced before JSON body extraction.
     pub struct SessionQueueManageAndLibraryDelete(SessionUser, ["queue.manage", "library.delete"]);
 );
+define_perm_extractor!(
+    /// Authenticated principal with `library.view` + `system.settings`, enforced before Path/Query extraction.
+    pub struct RequireLibraryViewAndSystemSettings(AuthUser, ["library.view", "system.settings"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.settings` + `library.delete`, enforced before Path/JSON extraction.
+    pub struct SessionSystemSettingsAndLibraryDelete(SessionUser, ["system.settings", "library.delete"]);
+);

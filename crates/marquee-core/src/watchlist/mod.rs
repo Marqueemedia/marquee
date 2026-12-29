@@ -231,3 +231,77 @@ impl IdentityLifecycleHook for WatchlistIdentityLifecycleHook {
         }
     }
 }
+
+#[async_trait]
+impl crate::hooks::WatchlistLookup for WatchlistService {
+    async fn watchlisted_media_item_ids(
+        &self,
+        media_item_ids: &[marquee_domain::MediaItemId],
+    ) -> Result<std::collections::HashSet<marquee_domain::MediaItemId>, CoreError> {
+        use marquee_db::entities::media_external_ids;
+        use std::collections::{HashMap, HashSet};
+
+        if media_item_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let conn = self.db.read().conn();
+        let mut by_tmdb: HashMap<(bool, i32), Vec<marquee_domain::MediaItemId>> = HashMap::new();
+        let mut by_tvdb: HashMap<i32, Vec<marquee_domain::MediaItemId>> = HashMap::new();
+        let mut by_imdb: HashMap<String, Vec<marquee_domain::MediaItemId>> = HashMap::new();
+
+        for chunk in media_item_ids.chunks(400) {
+            let ids: Vec<i64> = chunk.iter().map(|id| id.as_i64()).collect();
+            let ext_rows = media_external_ids::Entity::find()
+                .filter(media_external_ids::Column::MediaItemId.is_in(ids))
+                .all(conn)
+                .await?;
+            for r in ext_rows {
+                let mid = marquee_domain::MediaItemId::new(r.media_item_id);
+                match r.provider.as_str() {
+                    "tmdb_movie" => {
+                        if let Ok(n) = r.external_id.parse::<i32>() {
+                            by_tmdb.entry((true, n)).or_default().push(mid);
+                        }
+                    }
+                    "tmdb_tv" => {
+                        if let Ok(n) = r.external_id.parse::<i32>() {
+                            by_tmdb.entry((false, n)).or_default().push(mid);
+                        }
+                    }
+                    "tvdb" => {
+                        if let Ok(n) = r.external_id.parse::<i32>() {
+                            by_tvdb.entry(n).or_default().push(mid);
+                        }
+                    }
+                    "imdb" => {
+                        by_imdb.entry(r.external_id).or_default().push(mid);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if by_tmdb.is_empty() && by_tvdb.is_empty() && by_imdb.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let wl_rows = user_watchlist_items::Entity::find().all(conn).await?;
+        let mut matched = HashSet::new();
+        for w in wl_rows {
+            let is_movie = w.media_type == "movie";
+            if let Some(mids) = by_tmdb.get(&(is_movie, w.tmdb_id)) {
+                matched.extend(mids.iter().copied());
+            }
+            if let Some(vid) = w.tvdb_id
+                && let Some(mids) = by_tvdb.get(&vid)
+            {
+                matched.extend(mids.iter().copied());
+            }
+            if let Some(ref iid) = w.imdb_id
+                && let Some(mids) = by_imdb.get(iid)
+            {
+                matched.extend(mids.iter().copied());
+            }
+        }
+        Ok(matched)
+    }
+}

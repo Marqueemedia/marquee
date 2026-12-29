@@ -82,3 +82,52 @@ impl RequestService {
         }
     }
 }
+
+#[async_trait::async_trait]
+impl crate::hooks::RequestProvenanceLookup for RequestService {
+    async fn request_provenance_for_targets(
+        &self,
+        target_ids: &[marquee_domain::VersionTargetId],
+    ) -> Result<
+        std::collections::HashMap<
+            marquee_domain::VersionTargetId,
+            crate::hooks::TargetRequestProvenance,
+        >,
+        crate::error::CoreError,
+    > {
+        use marquee_db::entities::media_requests;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        if target_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let conn = self.db.read().conn();
+        let mut out: std::collections::HashMap<
+            marquee_domain::VersionTargetId,
+            crate::hooks::TargetRequestProvenance,
+        > = std::collections::HashMap::new();
+        for chunk in target_ids.chunks(400) {
+            let raw_ids: Vec<i64> = chunk.iter().map(|id| id.as_i64()).collect();
+            let rows = media_requests::Entity::find()
+                .filter(media_requests::Column::VersionTargetId.is_in(raw_ids))
+                .filter(media_requests::Column::Status.is_not_in(["declined", "cancelled"]))
+                .all(conn)
+                .await?;
+            for r in rows {
+                let Some(vt_id) = r.version_target_id else {
+                    continue;
+                };
+                let Ok(uid) = r.user_id.parse::<marquee_domain::UserId>() else {
+                    continue;
+                };
+                let entry = out
+                    .entry(marquee_domain::VersionTargetId::new(vt_id))
+                    .or_default();
+                if !entry.requester_user_ids.contains(&uid) {
+                    entry.requester_user_ids.push(uid);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

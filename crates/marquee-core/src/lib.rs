@@ -233,7 +233,11 @@ pub use targets::{
     TargetMoveJobHandler, TargetService, UpdateMediaFileInput, UpdateVersionTargetInput,
     UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary, sanitize_default_folder_name,
 };
-pub use retention::{JOB_WATCH_ACTIVITY_SYNC, RetentionService, WatchSyncSummary};
+pub use retention::{
+    JOB_WATCH_ACTIVITY_SYNC, RetentionHistoryView, RetentionPreviewReport, RetentionRuleView,
+    RetentionService, SafetyGateStatus, SaveRetentionRuleInput, WatchSyncCursorView,
+    WatchSyncSummary,
+};
 pub use watchlist::{
     AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,
     JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC, MdbListAccountLinkStatus,

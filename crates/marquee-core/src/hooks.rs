@@ -9,7 +9,7 @@
 //! Invariants: all hooks execute inside the caller's existing `DatabaseTransaction` — hooks must
 //! never perform external network I/O or slow disk I/O inside `tx`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -244,4 +244,30 @@ pub trait FileLifecycleHook: Send + Sync {
     ) -> Result<Vec<DomainEvent>, CoreError> {
         Ok(Vec::new())
     }
+}
+
+/// Narrow read-only contract allowing `retention/` to check watchlist membership without
+/// importing `watchlist/` entities directly.
+#[async_trait]
+pub trait WatchlistLookup: Send + Sync {
+    async fn watchlisted_media_item_ids(
+        &self,
+        media_item_ids: &[MediaItemId],
+    ) -> Result<HashSet<MediaItemId>, CoreError>;
+}
+
+/// Request provenance summary returned by [`RequestProvenanceLookup`].
+#[derive(Debug, Clone, Default)]
+pub struct TargetRequestProvenance {
+    pub requester_user_ids: Vec<UserId>,
+}
+
+/// Narrow read-only contract allowing `retention/` to inspect which users requested a
+/// `version_target` without importing `requests/` entities directly.
+#[async_trait]
+pub trait RequestProvenanceLookup: Send + Sync {
+    async fn request_provenance_for_targets(
+        &self,
+        target_ids: &[VersionTargetId],
+    ) -> Result<HashMap<VersionTargetId, TargetRequestProvenance>, CoreError>;
 }

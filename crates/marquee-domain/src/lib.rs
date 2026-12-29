@@ -19,6 +19,7 @@ pub mod parser;
 pub mod permissions;
 pub mod quality;
 pub mod requests;
+pub mod retention;
 pub mod routing;
 
 pub use artwork::{
@@ -44,6 +45,15 @@ pub use requests::{
     MAX_QUOTA_LIMIT, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, MediaIssueCategory,
     MediaIssueStatus, QuotaGlobalDefaults, QuotaOverrideSpec, RoleProfileGrantSpec,
     UserProfileGrantOverrideSpec, resolve_effective_profile_grants, resolve_effective_quotas,
+};
+pub use retention::{
+    DEFAULT_IN_PROGRESS_GUARD_DAYS, DEFAULT_MAX_CANDIDATES_PER_RUN,
+    DEFAULT_MAX_LIBRARY_PERCENT_PER_RUN, DEFAULT_MAX_WATCH_SYNC_STALENESS_HOURS,
+    DEFAULT_RETENTION_GRACE_DAYS, MAX_RETENTION_GRACE_DAYS, MIN_RETENTION_GRACE_DAYS,
+    RetentionActionConfig, RetentionActionKind, RetentionCandidateState, RetentionConditions,
+    RetentionEvalResult, RetentionMatchedCandidate, RetentionPresetId, RetentionPresetSpec,
+    RetentionRuleSpec, RetentionSafetyLimits, RetentionScope, RetentionTargetSnapshot,
+    RetentionTriggerMode, WatchedByRequesterMode, evaluate_rule_candidates, retention_presets,
 };
 pub use routing::{
     CollisionAssessment, CompiledRoutingRuleset, EDITION_REGEX_MAX_LEN, EDITION_REGEX_SIZE_LIMIT,
