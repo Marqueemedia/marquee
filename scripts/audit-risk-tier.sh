@@ -439,7 +439,7 @@ resolve_slice_baseline() {
   local escaped_id
   escaped_id="$(printf '%s' "$slice_id" | sed 's/[.[\*^$()+?{|]/\\&/g')"
   sha="$(git log -1 --extended-regexp --regexp-ignore-case \
-    --grep="Audit-Slices:.*(^|[[:space:],\[])(${escaped_id}|all)($|[[:space:],\]])" \
+    --grep="^[[:space:]]*Audit-Slices:.*([[:space:],:]|\[)(${escaped_id}|all)($|[][:space:],])" \
     --format=%H 2>/dev/null || true)"
   if [ -z "$sha" ]; then
     sha="$(git log -1 --format=%H --grep='^chore(audit):' 2>/dev/null || true)"
