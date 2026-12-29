@@ -30,7 +30,10 @@ pub(crate) struct BulkScoreCandidate {
     pub runtime_mins: Option<i32>,
     pub indexer_flags: Vec<String>,
     pub original_language: Option<String>,
+    pub release_year: Option<i32>,
     pub seadex_match: Option<SeaDexMatch>,
+    pub seadex_best_bonus: Option<i32>,
+    pub seadex_preferred_bonus: Option<i32>,
 }
 
 fn evaluate_candidates_sync(
@@ -47,9 +50,13 @@ fn evaluate_candidates_sync(
                 runtime_mins: cand.runtime_mins,
                 indexer_flags: &cand.indexer_flags,
                 original_language: cand.original_language.as_deref(),
+                release_year: cand.release_year,
                 community_bad_groups,
                 seadex_match: cand.seadex_match.as_ref(),
-                ..Default::default()
+                seadex_best_bonus: cand.seadex_best_bonus,
+                seadex_preferred_bonus: cand.seadex_preferred_bonus,
+                skip_unscored_cfs: true,
+                quality_tier_override: None,
             };
             score_release_with_context(&cand.raw_title, profile, ruleset, &ctx)
         })
@@ -95,6 +102,24 @@ impl QualityService {
         Self::score_releases_with_ruleset(profile, ruleset, bad_groups, candidates).await
     }
 
+    pub(crate) async fn active_seadex_bonuses(&self) -> (Option<i32>, Option<i32>) {
+        let Some(ref store) = self.config_store else {
+            return (None, None);
+        };
+        match store
+            .get_json::<crate::settings::AutomationSettings>(
+                crate::settings::CONFIG_KEY_AUTOMATION,
+            )
+            .await
+        {
+            Ok(Some((_, auto))) => (
+                Some(auto.seadex_best_bonus),
+                Some(auto.seadex_preferred_bonus),
+            ),
+            _ => (None, None),
+        }
+    }
+
     pub async fn score_release_for_profile(
         &self,
         profile_id: QualityProfileId,
@@ -103,22 +128,49 @@ impl QualityService {
     ) -> Result<ReleaseEvaluation, CoreError> {
         let profile = self.get_effective_domain_profile(profile_id).await?;
         let ruleset = self.compiled_ruleset().await?;
-        let loaded_bad_groups;
-        let effective_ctx = if ctx.community_bad_groups.is_empty() {
-            loaded_bad_groups = self.active_bad_groups().await;
-            ScoreContext {
-                community_bad_groups: &loaded_bad_groups,
-                ..ctx.clone()
-            }
+        let (cfg_best, cfg_pref) =
+            if ctx.seadex_match.is_some()
+                && (ctx.seadex_best_bonus.is_none() || ctx.seadex_preferred_bonus.is_none())
+            {
+                self.active_seadex_bonuses().await
+            } else {
+                (None, None)
+            };
+        let loaded_bad_groups = if ctx.community_bad_groups.is_empty() {
+            self.active_bad_groups().await
         } else {
-            ctx.clone()
+            ctx.community_bad_groups.to_vec()
         };
-        Ok(score_release_with_context(
-            raw_title,
-            &profile,
-            &ruleset,
-            &effective_ctx,
-        ))
+        let raw_title_owned = raw_title.to_string();
+        let size_bytes = ctx.size_bytes;
+        let runtime_mins = ctx.runtime_mins;
+        let indexer_flags = ctx.indexer_flags.to_vec();
+        let original_language = ctx.original_language.map(str::to_string);
+        let release_year = ctx.release_year;
+        let seadex_match = ctx.seadex_match.cloned();
+        let seadex_best_bonus = ctx.seadex_best_bonus.or(cfg_best);
+        let seadex_preferred_bonus = ctx.seadex_preferred_bonus.or(cfg_pref);
+        let skip_unscored_cfs = ctx.skip_unscored_cfs;
+        let quality_tier_override = ctx.quality_tier_override.map(str::to_string);
+
+        tokio::task::spawn_blocking(move || {
+            let effective_ctx = ScoreContext {
+                size_bytes,
+                runtime_mins,
+                indexer_flags: &indexer_flags,
+                original_language: original_language.as_deref(),
+                release_year,
+                community_bad_groups: &loaded_bad_groups,
+                seadex_match: seadex_match.as_ref(),
+                seadex_best_bonus,
+                seadex_preferred_bonus,
+                skip_unscored_cfs,
+                quality_tier_override: quality_tier_override.as_deref(),
+            };
+            score_release_with_context(&raw_title_owned, &profile, &ruleset, &effective_ctx)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Release scoring task panicked: {e}")))
     }
 
     /// Load the persisted Community Bad Release Groups feed (falling back to the built-in seed).
@@ -190,34 +242,29 @@ impl QualityService {
         custom_size_gb: Option<f64>,
         runtime_mins: Option<i32>,
     ) -> Result<DomainSimulationResponse, CoreError> {
-        let cf_views = self.list_custom_formats().await?;
-        let formats: Vec<CustomFormat> = cf_views
-            .into_iter()
-            .map(|cf| CustomFormat {
-                id: cf.id,
-                name: cf.name,
-                description: cf.description,
-                category: cf.category,
-                include_when_renaming: cf.include_when_renaming,
-                conditions: cf.conditions,
-                source: cf.source,
-                external_id: cf.external_id,
-            })
-            .collect();
+        // Reuse the already-cached `CompiledRuleset` instead of calling `list_custom_formats()`
+        // and recompiling all regexes on every simulation call.
         let ruleset = self.compiled_ruleset().await?;
-        let global_limits = self.global_size_limits().await?;
+        let formats: Vec<CustomFormat> = ruleset
+            .custom_formats
+            .iter()
+            .map(|cf| cf.format.clone())
+            .collect();
+        let global_limits = self
+            .global_size_limits_for_media_type(&draft.media_type)
+            .await?;
         let bad_groups = self.active_bad_groups().await;
-        let default_runtime = match draft.media_type.to_ascii_lowercase().as_str() {
-            "anime" => 24,
-            "series" | "tv" => 45,
-            _ => 120,
-        };
-        let runtime = runtime_mins.unwrap_or(default_runtime).clamp(1, 10_000);
+        // Pass `0` when caller omits runtime so `simulate_profile_with_ruleset` applies the
+        // media-type default (24m anime / 45m series / 120m movie) without hijacking explicit 120m.
+        let runtime = runtime_mins.map(|m| m.clamp(1, 10_000)).unwrap_or(0);
         let safe_size_gb = custom_size_gb
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(100_000.0));
 
-        let draft_owned = draft.clone();
+        let mut draft_owned = draft.clone();
+        if let Some(ref mut cfg) = draft_owned.simple_config {
+            super::validation::validate_and_normalize_simple_config(cfg)?;
+        }
         let custom_title_owned = custom_release_title.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             simulate_profile_with_ruleset(
@@ -260,6 +307,7 @@ mod tests {
             .create_profile(SaveQualityProfileInput {
                 name: "Simple Eval Parity".to_string(),
                 media_type: VirtualMediaType::Movie,
+                language: "any".to_string(),
                 mode: ProfileMode::Simple,
                 upgrade_allowed: true,
                 cutoff_quality: "WEBDL-1080p".to_string(),
@@ -321,6 +369,7 @@ mod tests {
             .create_profile(SaveQualityProfileInput {
                 name: "Bulk Scoring".to_string(),
                 media_type: VirtualMediaType::Movie,
+                language: "any".to_string(),
                 mode: ProfileMode::Simple,
                 upgrade_allowed: true,
                 cutoff_quality: "WEBDL-1080p".to_string(),
@@ -371,5 +420,101 @@ mod tests {
                 assert!(!eval.accepted, "odd YTS candidate {idx} should be rejected");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn simulate_draft_profile_uses_media_type_specific_global_size_limits() {
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let quality = QualityService::new(db).with_config_store(store);
+
+        let defs = quality.list_quality_definitions().await.unwrap();
+        let movie_web = defs
+            .iter()
+            .find(|d| d.media_type == "movie" && d.quality_name == "WEBDL-1080p")
+            .unwrap()
+            .clone();
+        let series_web = defs
+            .iter()
+            .find(|d| d.media_type == "series" && d.quality_name == "WEBDL-1080p")
+            .unwrap()
+            .clone();
+
+        quality
+            .update_quality_definition(
+                movie_web.id,
+                crate::quality::UpdateQualityDefinitionInput {
+                    title: None,
+                    min_mb_per_min: 100.0,
+                    max_mb_per_min: Some(200.0),
+                    preferred_mb_per_min: None,
+                },
+            )
+            .await
+            .unwrap();
+        quality
+            .update_quality_definition(
+                series_web.id,
+                crate::quality::UpdateQualityDefinitionInput {
+                    title: None,
+                    min_mb_per_min: 1.0,
+                    max_mb_per_min: Some(80.0),
+                    preferred_mb_per_min: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let series_draft = QualityProfile {
+            id: QualityProfileId::new(99),
+            name: "Series Test".to_string(),
+            media_type: "series".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let mut movie_draft = series_draft.clone();
+        movie_draft.media_type = "movie".to_string();
+
+        // 2.0 GB / 60 min ~= 34.1 MB/min: accepted by series (1..=80), rejected by movie (100..=200).
+        let sim_series = quality
+            .simulate_draft_profile(
+                &series_draft,
+                Some("Show.S01E01.1080p.WEB-DL.x264-NTb"),
+                Some(2.0),
+                Some(60),
+            )
+            .await
+            .unwrap();
+        let series_verdict = sim_series
+            .releases
+            .iter()
+            .find(|r| r.raw_title == "Show.S01E01.1080p.WEB-DL.x264-NTb")
+            .expect("custom series release present");
+        assert!(series_verdict.accepted);
+
+        let sim_movie = quality
+            .simulate_draft_profile(
+                &movie_draft,
+                Some("Movie.2025.1080p.WEB-DL.x264-NTb"),
+                Some(2.0),
+                Some(60),
+            )
+            .await
+            .unwrap();
+        let movie_verdict = sim_movie
+            .releases
+            .iter()
+            .find(|r| r.raw_title == "Movie.2025.1080p.WEB-DL.x264-NTb")
+            .expect("custom movie release present");
+        assert!(!movie_verdict.accepted);
     }
 }

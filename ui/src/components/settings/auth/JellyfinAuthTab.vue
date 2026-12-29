@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { CheckCircle2, Loader2, RefreshCw, ShieldCheck } from 'lucide-vue-next';
 import type { MediaServerResponse } from '@/api/integrations';
 import {
@@ -18,11 +18,14 @@ import type { AuthFormState } from './types';
 const props = defineProps<{
   form: AuthFormState;
   roleOptions: string[];
+  canEditSettings?: boolean;
   canManageUsers: boolean;
   jellyfinEmbyServers: MediaServerResponse[];
   initialServerId: string;
   busyRevokeId: string | null;
 }>();
+
+const canEdit = computed(() => props.canEditSettings ?? props.canManageUsers);
 
 const emit = defineEmits<{
   feedback: [message: string];
@@ -142,7 +145,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       <input
         v-model="form.jellyfin.enabled"
         type="checkbox"
-        :disabled="!canManageUsers"
+        :disabled="!canEdit"
         class="accent-[var(--accent)]"
       />
       <span>{{ form.jellyfin.enabled ? 'Enabled' : 'Disabled' }}</span>
@@ -156,7 +159,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
         <input
           v-model="form.jellyfin.server_url"
           type="url"
-          :disabled="!canManageUsers"
+          :disabled="!canEdit"
           class="field font-mono text-base sm:text-sm flex-1 min-w-0"
           placeholder="http://jellyfin:8096"
         />
@@ -176,7 +179,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       <span class="micro-label">Server Type</span>
       <select
         v-model="form.jellyfin.server_type"
-        :disabled="!canManageUsers"
+        :disabled="!canEdit"
         class="field text-base sm:text-sm"
       >
         <option value="jellyfin">Jellyfin</option>
@@ -198,7 +201,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
     <span class="micro-label">Default Role (when granting new users)</span>
     <select
       v-model="form.jellyfin.default_role"
-      :disabled="!canManageUsers"
+      :disabled="!canEdit"
       class="field text-base sm:text-sm"
     >
       <option v-for="r in roleOptions" :key="r" :value="r">{{ r }}</option>
@@ -210,7 +213,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       <input
         v-model="form.jellyfin.auto_provision"
         type="checkbox"
-        :disabled="!canManageUsers"
+        :disabled="!canEdit"
         class="accent-[var(--accent)]"
       />
       <span>Auto-provision all server users (unchecked = explicit grant required)</span>
@@ -219,7 +222,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       <input
         v-model="form.jellyfin.allow_insecure_tls"
         type="checkbox"
-        :disabled="!canManageUsers"
+        :disabled="!canEdit"
         class="accent-[var(--accent)]"
       />
       <span>Allow Insecure TLS</span>
@@ -237,7 +240,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       <div class="flex flex-wrap items-center gap-2 min-w-0">
         <select
           v-if="jellyfinEmbyServers.length"
-          v-model="selectedServerId"
+          v-model="selectedServerId" aria-label="Jellyfin or Emby server"
           class="field w-auto max-w-full min-w-0 text-base sm:text-xs"
           @change="onSelectServer"
         >

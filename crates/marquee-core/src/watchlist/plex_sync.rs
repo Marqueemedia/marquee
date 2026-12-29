@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use marquee_db::entities::user_watchlist_items;
+use marquee_db::{acquire_tx_advisory_locks, entities::user_watchlist_items};
 use marquee_domain::{MediaType, QualityProfileId, RequestSource, UserId, WatchlistSource};
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::{PlexWatchlistClient, PlexWatchlistError, PlexWatchlistFetchResult};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -143,7 +144,13 @@ impl WatchlistService {
                     user_id = %uid_str,
                     "Plex Discover returned 401/403 during watchlist sync; marking token stale"
                 );
-                let _ = ext_auth.mark_token_stale(token_handle.identity_id, true).await;
+                let _ = ext_auth
+                    .mark_token_stale_if_unchanged(
+                        token_handle.identity_id,
+                        &token_handle.raw_token_enc,
+                        true,
+                    )
+                    .await;
                 return Ok(PlexWatchlistSyncUserResult {
                     user_id,
                     synced_items: 0,
@@ -156,7 +163,9 @@ impl WatchlistService {
                 });
             }
             Err(err) => {
-                return Err(CoreError::External(err.to_string()));
+                return Err(CoreError::External(redact_secrets_in_text(
+                    &err.to_string(),
+                )));
             }
         };
 
@@ -208,7 +217,13 @@ impl WatchlistService {
                             }
                         }
                         Err(PlexWatchlistError::Unauthorized(_)) => {
-                            let _ = ext_auth.mark_token_stale(token_handle.identity_id, true).await;
+                            let _ = ext_auth
+                                .mark_token_stale_if_unchanged(
+                                    token_handle.identity_id,
+                                    &token_handle.raw_token_enc,
+                                    true,
+                                )
+                                .await;
                             return Ok(PlexWatchlistSyncUserResult {
                                 user_id,
                                 synced_items: 0,
@@ -295,9 +310,9 @@ impl WatchlistService {
         let ident_id = token_handle.identity_id;
         let now_fixed = now.fixed_offset();
 
-        // Single atomic write_tx: clear stale flag if needed, upsert `source = 'plex'` rows,
-        // and prune removed Plex items only when the full upstream watchlist was observed.
-        let pruned_items = self
+        // Single atomic write_tx: serialize per-(user, plex), verify identity is still active
+        // and user not disabled, clear stale flag if needed, upsert rows, and prune in 500-item chunks.
+        let commit_res = self
             .db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
@@ -319,6 +334,15 @@ impl WatchlistService {
                     .collect::<Vec<_>>();
                 let active_keys = active_keys.clone();
                 Box::pin(async move {
+                    let lock_key = format!("marquee:watchlist:sync:{user_id}:plex");
+                    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+                    if !ExternalAuthService::has_active_provider_token_tx(tx, ident_id, user_id)
+                        .await?
+                    {
+                        return Ok::<Option<u64>, CoreError>(None);
+                    }
+
                     if was_stale {
                         ExternalAuthService::mark_token_stale_tx(tx, ident_id, false).await?;
                     }
@@ -375,7 +399,7 @@ impl WatchlistService {
                     }
 
                     if skip_pruning {
-                        return Ok::<u64, CoreError>(0);
+                        return Ok::<Option<u64>, CoreError>(Some(0));
                     }
 
                     let current_plex = user_watchlist_items::Entity::find()
@@ -397,20 +421,34 @@ impl WatchlistService {
                         .map(|row| row.id)
                         .collect();
 
-                    let pruned = if stale_ids.is_empty() {
-                        0
-                    } else {
-                        user_watchlist_items::Entity::delete_many()
-                            .filter(user_watchlist_items::Column::Id.is_in(stale_ids))
-                            .exec(tx)
-                            .await?
-                            .rows_affected
-                    };
+                    let mut pruned = 0u64;
+                    for chunk in stale_ids.chunks(500) {
+                        pruned = pruned.saturating_add(
+                            user_watchlist_items::Entity::delete_many()
+                                .filter(user_watchlist_items::Column::Id.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?
+                                .rows_affected,
+                        );
+                    }
 
-                    Ok::<u64, CoreError>(pruned)
+                    Ok::<Option<u64>, CoreError>(Some(pruned))
                 })
             })
             .await?;
+
+        let Some(pruned_items) = commit_res else {
+            return Ok(PlexWatchlistSyncUserResult {
+                user_id,
+                synced_items: 0,
+                pruned_items: 0,
+                skipped_unmatched,
+                auto_requested: 0,
+                token_stale: false,
+                truncated,
+                skipped_reason: Some("identity_removed_or_disabled".to_string()),
+            });
+        };
 
         self.events.publish(DomainEvent::WatchlistUpdated { user_id });
 

@@ -8,6 +8,8 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
+
 use marquee_domain::{
     QuotaOverrideSpec, RoleId, UserId, UserInviteId, UserProfileGrantOverrideSpec,
 };
@@ -131,7 +133,7 @@ fn default_true() -> bool {
 pub struct AcceptLocalInviteInput {
     pub username: String,
     pub email: Option<String>,
-    pub password: String,
+    pub password: SecretString,
 }
 
 impl fmt::Debug for AcceptLocalInviteInput {

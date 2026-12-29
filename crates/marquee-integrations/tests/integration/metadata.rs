@@ -343,7 +343,11 @@ async fn tvmaze_safe_redirects_blocks_ssrf_and_guards_empty_sort_title() {
         .fetch_show_and_episodes(Some("tt9999999"), None, "Evil")
         .await
         .unwrap_err();
-    assert!(ssrf_err.to_string().contains("metadata") || ssrf_err.to_string().contains("blocked"));
+    let err_lower = format!("{ssrf_err:#}").to_ascii_lowercase();
+    assert!(
+        err_lower.contains("metadata") || err_lower.contains("blocked"),
+        "unexpected SSRF error chain: {ssrf_err:#}"
+    );
 
     let (meta, eps) = tvmaze
         .fetch_show_and_episodes(Some("tt0903747"), None, "Breaking Bad")
@@ -673,15 +677,14 @@ async fn anime_xem_fribb_correlation_and_redirect_guards() {
         .mount(&server)
         .await;
 
-    let anime = AnimeClient::new(
+    let cred_err = AnimeClient::new(
         HttpClientFactory::new_default(),
         "https://user:secret-pass@anilist.invalid/graphql",
         format!("{}/fribb-sentinels.json", server.uri()),
         format!("{}/xem-redir", server.uri()),
     )
-    .unwrap();
-    let dbg = format!("{anime:?}");
-    assert!(!dbg.contains("secret-pass"));
+    .unwrap_err();
+    assert!(!cred_err.to_string().contains("secret-pass"));
 
     let anime_err = AnimeClient::new(
         HttpClientFactory::new_default(),

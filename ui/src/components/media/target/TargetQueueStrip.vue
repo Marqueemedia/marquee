@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Inline active queue and delayed-grab strip for the selected version target.
+ */
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Ban, ChevronDown, ChevronUp, Clock, Download, X, Zap } from 'lucide-vue-next';

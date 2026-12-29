@@ -21,6 +21,7 @@ defineProps<{
   diagnostics: ProxyDiagnosticsResponse | null;
   isDirty: boolean;
   saving: boolean;
+  canEditSecurity?: boolean;
   copiedKey: string | null;
 }>();
 
@@ -81,7 +82,7 @@ const emit = defineEmits<{
           }}
         </span>
         <button
-          v-if="!diagnostics.matched_trusted_proxy && diagnostics.observed_peer_ip"
+          v-if="!diagnostics.matched_trusted_proxy && diagnostics.observed_peer_ip && canEditSecurity !== false"
           type="button"
           class="btn btn-sm h-9 sm:h-7"
           @click="emit('trustPeerIp')"
@@ -93,6 +94,15 @@ const emit = defineEmits<{
     </header>
 
     <div class="p-4 sm:p-5 space-y-5">
+      <div
+        v-if="canEditSecurity === false"
+        class="flex items-start gap-2 rounded-ui border border-border bg-bg px-3 py-2.5 text-xs text-muted"
+        role="status"
+      >
+        <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
+        <span>Read-only: modifying reverse-proxy security settings requires an interactive Admin session with <code class="font-mono text-fg">system.users</code>.</span>
+      </div>
+
       <!-- Preset Selector & Guidance -->
       <div class="space-y-2.5">
         <label class="block space-y-1">
@@ -100,6 +110,7 @@ const emit = defineEmits<{
           <select
             v-model="selectedPreset"
             class="field text-base sm:text-sm"
+            :disabled="canEditSecurity === false"
             @change="emit('presetChange')"
           >
             <option v-for="p in proxyPresets" :key="p.id" :value="p.id">
@@ -142,14 +153,16 @@ const emit = defineEmits<{
         <span class="micro-label">{{ t('settingsNetwork.publicUrlLabel') }}</span>
         <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
           <input
-            v-model="publicUrlInput"
+            v-model="publicUrlInput" aria-label="Public URL"
             type="url"
             class="field min-w-0 flex-1 font-mono text-base sm:text-sm"
             placeholder="https://marquee.example.com"
+            :disabled="canEditSecurity === false"
           />
           <button
             type="button"
             class="btn h-10 sm:h-9 shrink-0"
+            :disabled="canEditSecurity === false"
             @click="emit('useCurrentUrl')"
           >
             <Link2 class="h-3.5 w-3.5" />
@@ -170,6 +183,7 @@ const emit = defineEmits<{
             type="text"
             class="field font-mono text-base sm:text-sm"
             placeholder="127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+            :disabled="canEditSecurity === false"
           />
           <p class="text-xs text-muted leading-relaxed">
             {{ t('settingsNetwork.trustedProxiesHint') }}
@@ -183,6 +197,7 @@ const emit = defineEmits<{
             type="text"
             class="field font-mono text-base sm:text-sm"
             placeholder="'self'"
+            :disabled="canEditSecurity === false"
           />
           <p class="text-xs text-muted leading-relaxed">
             {{ t('settingsNetwork.frameAncestorsHint') }}
@@ -206,7 +221,7 @@ const emit = defineEmits<{
           <RotateCcw class="h-3.5 w-3.5" />
           <span>{{ t('settingsNetwork.discard') }}</span>
         </button>
-        <button type="submit" class="btn btn-primary h-10 sm:h-8" :disabled="saving">
+        <button type="submit" class="btn btn-primary h-10 sm:h-8" :disabled="saving || canEditSecurity === false">
           <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
           <Save v-else class="h-3.5 w-3.5" />
           <span>{{ saving ? t('settingsNetwork.saving') : t('settingsNetwork.saveProxy') }}</span>

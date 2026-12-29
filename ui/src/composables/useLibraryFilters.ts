@@ -4,10 +4,14 @@
  * Persists view mode, density, and A-Z scrubber visibility in storage, debounces search and year
  * range inputs, and keeps filter state synchronized with Vue Router query parameters without loops.
  */
-import { computed, nextTick, ref, watch, type Ref } from 'vue';
+import { computed, nextTick, reactive, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useDebounceFn, useStorage } from '@vueuse/core';
-import type { MediaType } from '@/api/media';
+import type { BrowseFacetsResponse } from '@/api/libraries';
+import type { GenreResponse, MediaType } from '@/api/media';
+import type { LocalPersonSummaryResponse } from '@/api/people';
+import type { QualityProfileResponse } from '@/api/quality';
+import type { TagResponse } from '@/api/tags';
 import type {
   LibraryQuickStatus,
   LibrarySortBy,
@@ -25,6 +29,49 @@ const VALID_SORT_BY: readonly LibrarySortBy[] = ['sort_title', 'year', 'added', 
 const VALID_MEDIA_TYPES: readonly MediaType[] = ['movie', 'series', 'anime'];
 
 export type LibraryVersionsFilter = '' | 'multi' | 'single';
+
+/**
+ * Reactive controller passed directly to `LibraryFilterBar`, `LibraryMobileBar`, and
+ * `LibrarySecondaryFilters` so child toolbars read/write filter state without 40-prop / 25-emit chains.
+ */
+export interface LibraryFiltersController {
+  viewMode: LibraryViewMode;
+  density: 1 | 2 | 3;
+  showScrubber: boolean;
+  searchText: string;
+  quickStatus: LibraryQuickStatus;
+  filterVersions: LibraryVersionsFilter;
+  filterLabel: string;
+  filterProfileId: string;
+  filterResolution: string;
+  filterHdr: string;
+  filterContentRating: string;
+  filterGenreId: string;
+  filterPersonId: string;
+  filterTagId: string;
+  filterStatus: string;
+  filterMediaType: '' | MediaType;
+  filterYearMin: string;
+  filterYearMax: string;
+  startsWith: string | null;
+  sortBy: LibrarySortBy;
+  sortDir: 'asc' | 'desc';
+  readonly yearRangeInvalid: boolean;
+  readonly secondaryFilterCount: number;
+  readonly hasAnyFilter: boolean;
+  resetFilters: () => void;
+}
+
+/** Shared lookup collections and facet visibility flags for secondary library filters. */
+export interface LibraryFilterOptions {
+  facets: BrowseFacetsResponse | null;
+  profiles: QualityProfileResponse[];
+  genres: GenreResponse[];
+  people: LocalPersonSummaryResponse[];
+  tags: TagResponse[];
+  showStatusFilter: boolean;
+  showMediaTypeFilter: boolean;
+}
 
 export const LIBRARY_PAGE_SIZE = 120;
 
@@ -165,9 +212,15 @@ export function useLibraryFilters(opts: {
       yMin > yMax
     );
 
+    const toPosInt = (raw: string | null | undefined): number | undefined => {
+      if (!raw || !raw.trim()) return undefined;
+      const n = Number(raw.trim());
+      return Number.isInteger(n) && n > 0 ? n : undefined;
+    };
+
     return {
-      library_id: opts.libraryId.value ? Number(opts.libraryId.value) : undefined,
-      virtual_library_id: opts.virtualLibraryId.value ? Number(opts.virtualLibraryId.value) : undefined,
+      library_id: toPosInt(opts.libraryId.value),
+      virtual_library_id: toPosInt(opts.virtualLibraryId.value),
       media_type: filterMediaType.value || undefined,
       search: debouncedSearch.value.trim() || undefined,
       monitored,
@@ -181,14 +234,14 @@ export function useLibraryFilters(opts: {
       wanted_missing,
       wanted_cutoff,
       status: filterStatus.value || undefined,
-      quality_profile_id: filterProfileId.value ? Number(filterProfileId.value) : undefined,
+      quality_profile_id: toPosInt(filterProfileId.value),
       resolution: filterResolution.value || undefined,
       hdr: filterHdr.value || undefined,
       content_rating: filterContentRating.value || undefined,
       label: filterLabel.value || undefined,
-      genre_id: filterGenreId.value ? Number(filterGenreId.value) : undefined,
-      person_id: filterPersonId.value ? Number(filterPersonId.value) : undefined,
-      tag_id: filterTagId.value ? Number(filterTagId.value) : undefined,
+      genre_id: toPosInt(filterGenreId.value),
+      person_id: toPosInt(filterPersonId.value),
+      tag_id: toPosInt(filterTagId.value),
       year_min: validRange && Number.isFinite(yMin) ? yMin : undefined,
       year_max: validRange && Number.isFinite(yMax) ? yMax : undefined,
       starts_with: startsWith.value ?? undefined,
@@ -353,7 +406,36 @@ export function useLibraryFilters(opts: {
     },
   );
 
+  const controller: LibraryFiltersController = reactive({
+    viewMode,
+    density,
+    showScrubber,
+    searchText,
+    quickStatus,
+    filterVersions,
+    filterLabel,
+    filterProfileId,
+    filterResolution,
+    filterHdr,
+    filterContentRating,
+    filterGenreId,
+    filterPersonId,
+    filterTagId,
+    filterStatus,
+    filterMediaType,
+    filterYearMin,
+    filterYearMax,
+    startsWith,
+    sortBy,
+    sortDir,
+    yearRangeInvalid,
+    secondaryFilterCount,
+    hasAnyFilter,
+    resetFilters,
+  });
+
   return {
+    controller,
     viewMode,
     density,
     showScrubber,

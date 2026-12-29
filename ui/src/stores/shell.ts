@@ -146,7 +146,8 @@ export const useShellStore = defineStore('shell', () => {
   let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let sseRetryAttempt = 0;
   let hasConnectedOnce = false;
-  let verifyingAuthOnError = false;
+  let verifyingAuthController: AbortController | null = null;
+  let verifyingAuthGen: number | null = null;
   const emitter = new SseEmitter();
   let internalUnsubs: Array<() => void> = [];
 
@@ -312,19 +313,46 @@ export const useShellStore = defineStore('shell', () => {
     }, expDelay + jitter);
   }
 
-  async function verifySessionAfterSseErrors(gen: number): Promise<void> {
-    if (verifyingAuthOnError || gen !== telemetryGeneration) return;
-    verifyingAuthOnError = true;
+  function canConnectSse(auth: ReturnType<typeof useAuthStore>): boolean {
+    return auth.hasAnyPermission([
+      'library.view',
+      'system.settings',
+      'queue.view',
+      'requests.create',
+      'requests.manage',
+      'lists.personal',
+    ]);
+  }
+
+  async function verifySessionAfterSseErrors(gen: number): Promise<boolean> {
+    if (verifyingAuthGen === gen || gen !== telemetryGeneration) return false;
+    if (verifyingAuthController) {
+      verifyingAuthController.abort();
+      verifyingAuthController = null;
+    }
+    const controller = new AbortController();
+    verifyingAuthController = controller;
+    verifyingAuthGen = gen;
     try {
-      await getCurrentUser();
+      const fresh = await getCurrentUser(controller.signal);
+      if (controller.signal.aborted || gen !== telemetryGeneration) return false;
+      const auth = useAuthStore();
+      auth.syncPrincipal(fresh);
+      return canConnectSse(auth);
     } catch (err) {
-      if (gen === telemetryGeneration && err instanceof ApiClientError && err.status === 401) {
+      if (controller.signal.aborted || gen !== telemetryGeneration) return false;
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
         if (!notifyUnauthorized('/api/v1/events')) {
           useAuthStore().handleSessionExpired();
         }
+        return false;
       }
+      return gen === telemetryGeneration;
     } finally {
-      verifyingAuthOnError = false;
+      if (verifyingAuthGen === gen) {
+        verifyingAuthGen = null;
+        verifyingAuthController = null;
+      }
     }
   }
 
@@ -334,7 +362,7 @@ export const useShellStore = defineStore('shell', () => {
       typeof EventSource === 'undefined' ||
       !auth.isAuthenticated ||
       auth.demoPreview ||
-      !auth.hasAnyPermission(['library.view', 'requests.create', 'requests.manage'])
+      !canConnectSse(auth)
     ) {
       sseConnected.value = auth.demoPreview;
       sseConnecting.value = false;
@@ -369,6 +397,8 @@ export const useShellStore = defineStore('shell', () => {
           reconnectTasks.push(useJobsStore().hydrateRunning());
         }
         void Promise.all(reconnectTasks);
+      } else if (auth.hasPermission('system.settings')) {
+        void useJobsStore().hydrateRunning();
       }
     };
 
@@ -382,8 +412,9 @@ export const useShellStore = defineStore('shell', () => {
         es.close();
         if (eventSource === es) eventSource = null;
         sseConnecting.value = false;
-        void verifySessionAfterSseErrors(gen);
-        scheduleSseReconnect(gen);
+        void verifySessionAfterSseErrors(gen).then((shouldReconnect) => {
+          if (shouldReconnect) scheduleSseReconnect(gen);
+        });
       } else {
         sseConnecting.value = true;
         sseRetryAttempt += 1;
@@ -438,6 +469,11 @@ export const useShellStore = defineStore('shell', () => {
 
   function disconnectSse(): void {
     clearSseReconnectTimer();
+    if (verifyingAuthController) {
+      verifyingAuthController.abort();
+      verifyingAuthController = null;
+    }
+    verifyingAuthGen = null;
     sseRetryAttempt = 0;
     hasConnectedOnce = false;
     if (eventSource) {
@@ -506,6 +542,7 @@ export const useShellStore = defineStore('shell', () => {
     pendingRequestsCount.value = 0;
     myPendingRequestsCount.value = 0;
     lastMainRoute.value = '/';
+    lastSettingsRoute.value = '';
     settingsFilterQuery.value = '';
     pageContext.value = null;
     pageContextPath = null;

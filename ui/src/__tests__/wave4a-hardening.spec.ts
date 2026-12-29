@@ -23,6 +23,7 @@ const mockBrowseLibrary = vi.fn();
 const mockGetMedia = vi.fn();
 const mockListTargets = vi.fn();
 const mockImportFile = vi.fn();
+const mockScanManualImport = vi.fn();
 const mockManualImportTrackedDownload = vi.fn();
 const mockPreviewRoutingReconcile = vi.fn();
 const mockApplyRoutingReconcile = vi.fn();
@@ -67,6 +68,7 @@ vi.mock('@/api/targets', () => ({
 
 vi.mock('@/api/mediaManagement', () => ({
   importFile: (...args: unknown[]) => mockImportFile(...args),
+  scanManualImport: (...args: unknown[]) => mockScanManualImport(...args),
   getMediaManagementRuntime: vi.fn().mockResolvedValue({ read_only_mode: false, read_only_env_locked: false, recycle_bin_enabled: false, recycle_bin_path: null }),
 }));
 
@@ -599,5 +601,137 @@ describe('Wave 4A — Safe Batch Reconcile, Discover CTA & ConfirmModal error UX
     const secretToggle = wrapper.find('button[aria-label="Show secrets"]');
     expect(secretToggle.exists()).toBe(true);
     expect(secretToggle.element.closest('label')).toBeNull();
+  });
+
+  it('ManualImportModal Scan Folder batch-imports selected candidates with keep_open on all except last', async () => {
+    seedPrincipal(['library.view', 'library.manage', 'library.delete', 'queue.view', 'queue.manage']);
+    mockListTargets.mockResolvedValue({
+      items: [
+        {
+          id: 't-tv',
+          media_item_id: 'm-tv',
+          library_id: '2',
+          label: 'TV 1080p',
+          folder_path: '/tv/Severance',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    mockGetMedia.mockResolvedValue({
+      id: 'm-tv',
+      media_type: 'series',
+      title: 'Severance',
+      seasons: [
+        {
+          season_number: 1,
+          episodes: [
+            { id: 'ep-1', season_number: 1, episode_number: 1, title: 'One' },
+            { id: 'ep-2', season_number: 1, episode_number: 2, title: 'Two' },
+          ],
+        },
+      ],
+    });
+    mockBrowseFilesystem.mockResolvedValue({
+      path: '/downloads/Severance.S01',
+      parent: '/downloads',
+      entries: [
+        { name: 'Severance.S01E01.mkv', path: '/downloads/Severance.S01/Severance.S01E01.mkv', is_dir: false, size_bytes: 1000 },
+        { name: 'Severance.S01E02.mkv', path: '/downloads/Severance.S01/Severance.S01E02.mkv', is_dir: false, size_bytes: 1000 },
+      ],
+    });
+    mockScanManualImport.mockResolvedValue([
+      {
+        path: '/downloads/Severance.S01/Severance.S01E01.mkv',
+        relative_path: 'Severance.S01E01.mkv',
+        name: 'Severance.S01E01.mkv',
+        size_bytes: 1000,
+        quality: 'WEBDL-1080p',
+        parsed_title: 'Severance',
+        parsed_season: 1,
+        parsed_episodes: [1],
+        version_target_id: 't-tv',
+        episode_ids: ['ep-1'],
+        rejections: [],
+      },
+      {
+        path: '/downloads/Severance.S01/Severance.S01E02.mkv',
+        relative_path: 'Severance.S01E02.mkv',
+        name: 'Severance.S01E02.mkv',
+        size_bytes: 1000,
+        quality: 'WEBDL-1080p',
+        parsed_title: 'Severance',
+        parsed_season: 1,
+        parsed_episodes: [2],
+        version_target_id: 't-tv',
+        episode_ids: ['ep-2'],
+        rejections: [],
+      },
+    ]);
+    mockManualImportTrackedDownload.mockResolvedValue({});
+
+    const entry = {
+      item: {
+        client_id: '1',
+        client_name: 'qBittorrent',
+        client_type: 'qbittorrent',
+        external_id: 'ext-batch',
+        title: 'Severance.S01.1080p',
+        protocol: 'torrent',
+        status: 'completed',
+        progress_pct: 100,
+        size_bytes: 2000,
+        remaining_bytes: 0,
+        download_speed_bps: 0,
+        is_stalled: false,
+        is_metadata_stalled: false,
+        mapped_output_path: '/downloads/Severance.S01',
+      },
+      tracked_download: {
+        id: 'td-batch',
+        client_id: '1',
+        release_title: 'Severance.S01.1080p',
+        protocol: 'torrent',
+        state: 'needs_manual_import',
+        episode_ids: ['ep-1', 'ep-2'],
+        fallback_triggered: false,
+        files_checked: true,
+        retry_count: 0,
+        grabbed_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    } as unknown as QueueEntryResponse;
+
+    const wrapper = mount(ManualImportModal, {
+      props: { open: true, entry },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    const scanBtn = wrapper.findAll('button').find((b) => b.text().includes('Scan Folder'));
+    expect(scanBtn).toBeDefined();
+    await scanBtn!.trigger('click');
+    await flushPromises();
+
+    const importBatchBtn = wrapper.findAll('button').find((b) => b.text().includes('Import Selected (2)'));
+    expect(importBatchBtn).toBeDefined();
+    await importBatchBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockManualImportTrackedDownload).toHaveBeenCalledTimes(2);
+    expect(mockManualImportTrackedDownload).toHaveBeenNthCalledWith(1, 'td-batch', {
+      file_path: '/downloads/Severance.S01/Severance.S01E01.mkv',
+      version_target_id: 't-tv',
+      episode_ids: ['ep-1'],
+      keep_open: true,
+    });
+    expect(mockManualImportTrackedDownload).toHaveBeenNthCalledWith(2, 'td-batch', {
+      file_path: '/downloads/Severance.S01/Severance.S01E02.mkv',
+      version_target_id: 't-tv',
+      episode_ids: ['ep-2'],
+      keep_open: false,
+    });
   });
 });

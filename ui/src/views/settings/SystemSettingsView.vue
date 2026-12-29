@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * System status, background tasks, backups, and live log viewer settings view (`/settings/system`).
+ * System status, background tasks, backups, live logs, and security audit log view (`/settings/system`).
  *
- * Orchestrates tab loading and SSE refresh, delegating the Updates card and Tasks/Backups/Logs
- * tabs to `components/settings/system/*`. Route requires `system.settings`; restoring backups
+ * Strictly gates `/system/*` fetches on `system.settings` and `/security/audit-logs` on
+ * `system.audit` so audit-only users never hit unauthorized system endpoints. Restoring backups
  * additionally requires an interactive Admin session (`system.users`).
  */
 import { computed, onMounted, ref, watch } from 'vue';
@@ -11,6 +11,7 @@ import { AlertTriangle, ArrowRight, CheckCircle2 } from 'lucide-vue-next';
 import { RouterLink } from 'vue-router';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import SecurityAuditLogTab from '@/components/settings/security/SecurityAuditLogTab.vue';
 import SystemBackupsTab from '@/components/settings/system/SystemBackupsTab.vue';
 import SystemLogsTab from '@/components/settings/system/SystemLogsTab.vue';
 import SystemTasksTab from '@/components/settings/system/SystemTasksTab.vue';
@@ -34,15 +35,56 @@ import {
   type SystemDiagnosticsResponse,
   type SystemStatusResponse,
 } from '@/api/system';
+import { useAuditLogTab } from '@/composables/useAuditLogTab';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatDuration } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 
-const auth = useAuthStore();
-const canRestoreBackups = computed(() => auth.hasPermission('system.users'));
+type SystemTabId = 'status' | 'tasks' | 'backups' | 'logs' | 'audit';
 
-const activeTab = ref<'status' | 'tasks' | 'backups' | 'logs'>('status');
+const auth = useAuthStore();
+const canViewSystemSettings = computed(() => auth.hasPermission('system.settings'));
+const canViewAudit = computed(() => auth.hasPermission('system.audit'));
+const canRestoreBackups = computed(
+  () =>
+    Boolean(auth.principal?.roles?.includes('Admin')) &&
+    auth.hasPermission('system.settings') &&
+    auth.hasPermission('system.users'),
+);
+
+const validTabIds = computed<SystemTabId[]>(() => {
+  const ids: SystemTabId[] = [];
+  if (canViewSystemSettings.value) {
+    ids.push('status', 'tasks', 'backups', 'logs');
+  }
+  if (canViewAudit.value) {
+    ids.push('audit');
+  }
+  return ids.length > 0 ? ids : ['status'];
+});
+
+const activeTab = useSettingsTab<SystemTabId>(
+  () => validTabIds.value,
+  () => validTabIds.value[0] ?? 'status',
+);
+
+const {
+  auditLogs,
+  knownUsers,
+  loading: auditLoading,
+  error: auditError,
+  auditCategory,
+  auditUserId,
+  auditPage,
+  auditPageSize,
+  auditTotal,
+  auditHasMore,
+  canManageUsers,
+  loadAudit,
+} = useAuditLogTab(() => activeTab.value === 'audit');
+
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
@@ -56,36 +98,65 @@ const backups = ref<BackupEntryResponse[]>([]);
 const logFiles = ref<LogFileResponse[]>([]);
 const initialLiveLogLevel = ref('info');
 const busyTaskKey = ref<string | null>(null);
+let loadSeq = 0;
 
-const tabs = computed(() => [
-  { id: 'status', label: 'Status & Health', count: healthChecks.value.length || undefined },
-  { id: 'tasks', label: 'Scheduled Tasks', count: schedules.value.length },
-  { id: 'backups', label: 'Backups', count: backups.value.length },
-  { id: 'logs', label: 'Logs', count: logFiles.value.length },
-]);
+const tabs = computed(() => {
+  const list: Array<{ id: SystemTabId; label: string; count?: number }> = [];
+  if (canViewSystemSettings.value) {
+    list.push(
+      { id: 'status', label: 'Status & Health', count: healthChecks.value.length || undefined },
+      { id: 'tasks', label: 'Scheduled Tasks', count: schedules.value.length },
+      { id: 'backups', label: 'Backups', count: backups.value.length },
+      { id: 'logs', label: 'Logs', count: logFiles.value.length },
+    );
+  }
+  if (canViewAudit.value) {
+    list.push({
+      id: 'audit',
+      label: 'Audit Log',
+      count: auditTotal.value || auditLogs.value.length || undefined,
+    });
+  }
+  return list;
+});
 
 async function loadTab(): Promise<void> {
+  const tab = activeTab.value;
+  if (tab === 'audit') {
+    loading.value = false;
+    await loadAudit();
+    return;
+  }
+  if (!canViewSystemSettings.value) {
+    loading.value = false;
+    return;
+  }
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
   try {
-    if (activeTab.value === 'status') {
+    if (tab === 'status') {
       const [st, diag, hc, ds] = await Promise.all([
         getSystemStatus(),
         getDiagnostics(),
         getSystemHealth(),
         getDiskSpace(),
       ]);
+      if (seq !== loadSeq) return;
       status.value = st;
       diagnostics.value = diag;
       healthChecks.value = hc;
       diskSpaces.value = ds;
-    } else if (activeTab.value === 'tasks') {
-      schedules.value = await listSchedules();
-    } else if (activeTab.value === 'backups') {
+    } else if (tab === 'tasks') {
+      const list = await listSchedules();
+      if (seq !== loadSeq) return;
+      schedules.value = list;
+    } else if (tab === 'backups') {
       const [list, st] = await Promise.all([
         listBackups(),
         status.value ? Promise.resolve(status.value) : getSystemStatus().catch(() => null),
       ]);
+      if (seq !== loadSeq) return;
       backups.value = list;
       if (st) {
         status.value = st;
@@ -95,15 +166,19 @@ async function loadTab(): Promise<void> {
         listLogFiles(),
         getGeneralSettings().catch(() => null),
       ]);
+      if (seq !== loadSeq) return;
       logFiles.value = files;
       if (gen) {
         initialLiveLogLevel.value = gen.log_level;
       }
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load system info.';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -122,7 +197,11 @@ async function handleRunTask(taskKey: string): Promise<void> {
 }
 
 useSseEvent('job.completed', (ev) => {
-  if (activeTab.value === 'backups' && ev.kind.toLowerCase().includes('backup')) {
+  if (
+    canViewSystemSettings.value &&
+    activeTab.value === 'backups' &&
+    ev.kind.toLowerCase().includes('backup')
+  ) {
     void loadTab();
   }
 });
@@ -134,7 +213,7 @@ onMounted(() => void loadTab());
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Inspect runtime health, storage volumes, background schedules, encrypted backups, and live log tails.
+      Inspect runtime health, storage volumes, background schedules, encrypted backups, live log tails, and the security audit log.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="System sections" />
@@ -145,11 +224,32 @@ onMounted(() => void loadTab());
       role="status"
     >
       <CheckCircle2 class="h-4 w-4 shrink-0" />
-      <span>{{ feedback }}</span>
+      <span class="min-w-0 break-words">{{ feedback }}</span>
     </div>
-    <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
+    <p v-if="activeTab === 'audit' ? auditError : error" class="alert alert-err" role="alert">
+      {{ activeTab === 'audit' ? auditError : error }}
+    </p>
 
-    <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading system data…</div>
+    <SecurityAuditLogTab
+      v-if="activeTab === 'audit'"
+      :logs="auditLogs"
+      :known-users="knownUsers"
+      :can-manage-users="canManageUsers"
+      :loading="auditLoading"
+      :total="auditTotal"
+      :has-more="auditHasMore"
+      :page="auditPage"
+      :page-size="auditPageSize"
+      :category="auditCategory"
+      :user-id="auditUserId"
+      @update:category="auditCategory = $event"
+      @update:user-id="auditUserId = $event"
+      @update:page="auditPage = $event"
+      @update:page-size="auditPageSize = $event"
+      @refresh="loadAudit"
+    />
+
+    <div v-else-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading system data…</div>
 
     <!-- Tab 1: Status & Health -->
     <section v-else-if="activeTab === 'status'" class="space-y-4">
@@ -274,7 +374,7 @@ onMounted(() => void loadTab());
       v-else-if="activeTab === 'backups'"
       :backups="backups"
       :can-restore-backups="canRestoreBackups"
-      :database-backend="status?.database_backend ?? 'sqlite'"
+      :database-backend="status?.database_backend ?? null"
       @reload="loadTab()"
       @feedback="feedback = $event"
       @error="error = $event"

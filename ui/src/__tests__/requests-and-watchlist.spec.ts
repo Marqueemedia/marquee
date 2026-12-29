@@ -4,13 +4,12 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
-import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
 import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
 import InviteAcceptView from '@/views/auth/InviteAcceptView.vue';
 import RequestsView from '@/views/activity/RequestsView.vue';
 import DashboardView from '@/views/dashboard/DashboardView.vue';
 import DiscoverDetailView from '@/views/discover/DiscoverDetailView.vue';
-import RequestsSettingsView from '@/views/settings/RequestsSettingsView.vue';
+import UsersAccessSettingsView from '@/views/settings/UsersAccessSettingsView.vue';
 import { useAuthStore } from '@/stores/auth';
 
 const mockGetRequestOptions = vi.fn();
@@ -77,6 +76,7 @@ vi.mock('@/api/requests', () => ({
   getInviteEmailStatus: vi.fn().mockResolvedValue({
     smtp_configured: false,
     public_url_configured: false,
+    public_url: null,
   }),
   listInvites: (...a: unknown[]) => mockListInvites(...a),
   createInvite: (...a: unknown[]) => mockCreateInvite(...a),
@@ -409,8 +409,8 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     expect(mockApproveRequest).toHaveBeenCalledWith('10', {});
   });
 
-  it('RequestsSettingsView renders Users tab by default and saves Global Defaults on Defaults & Roles tab', async () => {
-    setRolePermissions(['Admin'], ['system.settings', 'system.users', 'requests.manage']);
+  it('UsersAccessSettingsView renders Request Defaults tab and requester moderator Users tab', async () => {
+    setRolePermissions(['Moderator'], ['requests.manage', 'system.settings']);
     mockGetRequestSettings.mockResolvedValue({
       enabled: true,
       movie_limit: 5,
@@ -461,7 +461,7 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     ]);
     mockListInvites.mockResolvedValue([]);
 
-    const wrapper = mount(RequestsSettingsView, {
+    const wrapper = mount(UsersAccessSettingsView, {
       global: {
         plugins: [i18n],
         stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
@@ -469,15 +469,14 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     });
     await flushPromises();
 
-    // Default tab is Users showing enriched roster + Plex Watchlist pill + live quota
+    // Default tab is Users showing enriched requester roster + Plex Watchlist pill + live quota
     expect(wrapper.text()).toContain('alice');
     expect(wrapper.text()).toContain('Plex Watchlist');
     expect(wrapper.text()).toContain('Movies: 1/3 (7d)');
-    expect(wrapper.text()).toContain('Import from Plex');
     expect(wrapper.text()).toContain('Invites');
 
-    // Switch to Defaults & Roles tab and submit global defaults
-    const defaultsTab = wrapper.findAll('button').find((b) => b.text().includes('Defaults & Roles'));
+    // Switch to Request Defaults tab and submit global defaults
+    const defaultsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Request Defaults'));
     expect(defaultsTab).toBeTruthy();
     await defaultsTab!.trigger('click');
     await flushPromises();
@@ -490,8 +489,8 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     );
   });
 
-  it('RequestsSettingsView hides Admin users, prevents role changes in Edit Access, and uses friendly quota controls', async () => {
-    setRolePermissions(['Admin'], ['system.settings', 'system.users', 'requests.manage']);
+  it('UsersAccessSettingsView hides Admin users for requests.manage-only moderators and prevents role changes in Edit Access', async () => {
+    setRolePermissions(['Moderator'], ['system.settings', 'requests.manage']);
     mockGetRequestSettings.mockResolvedValue({
       enabled: true,
       movie_limit: 5,
@@ -569,7 +568,7 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     ]);
     mockListInvites.mockResolvedValue([]);
 
-    const wrapper = mount(RequestsSettingsView, {
+    const wrapper = mount(UsersAccessSettingsView, {
       global: {
         plugins: [i18n],
         stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
@@ -580,7 +579,7 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     // Admin account is excluded from requester roster; requester user is visible
     expect(wrapper.text()).toContain('alice');
     expect(wrapper.text()).not.toContain('boss_admin');
-    expect(wrapper.text()).toContain('1 admin / staff account is managed separately');
+    expect(wrapper.text()).toContain('1 admin / staff account is managed by instance administrators');
 
     // Open Edit Access for alice — must NOT have a role <select> and must NOT show "Movie Days"
     const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit Access'));
@@ -589,7 +588,7 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     await flushPromises();
 
     expect(wrapper.findAll('select').length).toBe(0);
-    expect(wrapper.text()).toContain('Manage roles in IAM');
+    expect(wrapper.text()).toContain('Manage roles');
     expect(wrapper.text()).toContain('Movie Requests');
     expect(wrapper.text()).toContain('TV Requests');
     expect(wrapper.text()).not.toContain('Movie Days');
@@ -677,101 +676,6 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     });
     await flushPromises();
     expect(expiredWrapper.text()).toContain('expired');
-  });
-
-  it('PlexWatchlistAccountCard displays status, triggers Sync Now, and updates auto-request toggles', async () => {
-    setRolePermissions(['Requester'], ['library.view', 'requests.create']);
-    mockGetAccountPlexStatus.mockResolvedValue({
-      linked: true,
-      has_token: true,
-      token_stale: false,
-      plex_username: 'alice_plex',
-      plex_email: 'alice@plex.example',
-      token_updated_at: '2026-12-18T12:00:00Z',
-      last_synced_at: '2026-12-18T13:00:00Z',
-      can_remove_identity: true,
-    });
-    mockGetAccountRequestPreferences.mockResolvedValue({
-      plex_auto_request_movies: false,
-      plex_auto_request_tv: false,
-    });
-    mockPutAccountRequestPreferences.mockResolvedValue({
-      plex_auto_request_movies: true,
-      plex_auto_request_tv: false,
-    });
-    mockGetMyRequestQuota.mockResolvedValue({
-      movie: { limit: 5, window_days: 7, used: 1, remaining: 4, unlimited: false, resets_at: null },
-      tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
-      tv_quota_mode: 'series',
-    });
-    mockSyncPlexWatchlist.mockResolvedValue({
-      job_id: '77',
-      kind: 'plex_watchlist_sync',
-      state: 'queued',
-      deduplicated: false,
-    });
-
-    const wrapper = mount(PlexWatchlistAccountCard, {
-      global: {
-        plugins: [i18n],
-        stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
-      },
-    });
-    await flushPromises();
-
-    expect(wrapper.text()).toContain('alice_plex');
-    expect(wrapper.text()).toContain('Connected');
-    expect(wrapper.text()).toContain('4 / 5 left');
-
-    const syncBtn = wrapper.findAll('button').find((b) => b.text().includes('Sync Now'));
-    expect(syncBtn).toBeTruthy();
-    await syncBtn!.trigger('click');
-    await flushPromises();
-    expect(mockSyncPlexWatchlist).toHaveBeenCalledTimes(1);
-
-    const checkboxes = wrapper.findAll('input[type="checkbox"]');
-    expect(checkboxes.length).toBe(2);
-    await checkboxes[0]!.setValue(true);
-    await flushPromises();
-    expect(mockPutAccountRequestPreferences).toHaveBeenCalledWith({
-      plex_auto_request_movies: true,
-      plex_auto_request_tv: false,
-    });
-  });
-
-  it('PlexWatchlistAccountCard surfaces Reconnect Required warning when token is stale', async () => {
-    setRolePermissions(['Requester'], ['library.view', 'requests.create']);
-    mockGetAccountPlexStatus.mockResolvedValue({
-      linked: true,
-      has_token: true,
-      token_stale: true,
-      plex_username: 'alice_plex',
-      plex_email: null,
-      token_updated_at: null,
-      last_synced_at: null,
-      can_remove_identity: false,
-    });
-    mockGetAccountRequestPreferences.mockResolvedValue({
-      plex_auto_request_movies: false,
-      plex_auto_request_tv: false,
-    });
-    mockGetMyRequestQuota.mockResolvedValue({
-      movie: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
-      tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
-      tv_quota_mode: 'series',
-    });
-
-    const wrapper = mount(PlexWatchlistAccountCard, {
-      global: {
-        plugins: [i18n],
-        stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
-      },
-    });
-    await flushPromises();
-
-    expect(wrapper.text()).toContain('Reconnect Required');
-    expect(wrapper.text()).toContain('Reconnect Plex');
-    expect(wrapper.text()).toContain('Disconnect');
   });
 
   it('RequesterDashboardView places bookmark on top-left and navigates to hero page on poster click', async () => {

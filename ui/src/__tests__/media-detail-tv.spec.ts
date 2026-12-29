@@ -77,6 +77,7 @@ vi.mock('@/api/acquisition', () => ({
   grabDelayedNow: (...args: unknown[]) => grabDelayedNowMock(...args),
   cancelDelayedGrab: (...args: unknown[]) => cancelDelayedGrabMock(...args),
   removeQueueItem: (...args: unknown[]) => removeQueueItemMock(...args),
+  listDownloadClients: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/api/mediaManagement', () => ({

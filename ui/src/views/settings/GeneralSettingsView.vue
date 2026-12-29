@@ -26,8 +26,14 @@ import {
 } from '@/api/settings';
 import { ApiClientError, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
+import { useSettingsTab } from '@/composables/useSettingsTab';
+import { useAuthStore } from '@/stores/auth';
 
 const { t } = useI18n();
+const auth = useAuthStore();
+const canEditProxySecurity = computed(
+  () => Boolean(auth.principal?.roles?.includes('Admin')) && auth.hasPermission('system.users'),
+);
 
 type NetworkTabId = 'proxy' | 'diagnostics';
 const PROXY_PRESET_STORAGE_KEY = 'marquee.proxy_preset';
@@ -91,7 +97,8 @@ const tabs = computed<PageTabItem[]>(() => [
   { id: 'diagnostics', label: t('settingsNetwork.tabDiagnostics'), icon: Activity },
 ]);
 
-const activeTab = ref<NetworkTabId>('proxy');
+const GENERAL_TAB_IDS = ['proxy', 'diagnostics'] as const;
+const activeTab = useSettingsTab<NetworkTabId>(() => GENERAL_TAB_IDS, 'proxy');
 const loading = ref(true);
 const refreshing = ref(false);
 const savingProxy = ref(false);
@@ -138,8 +145,7 @@ const isInstanceDirty = computed(() => {
   return (
     instanceForm.instance_name.trim() !== s.instance_name ||
     instanceForm.timezone.trim() !== s.timezone ||
-    instanceForm.language.trim() !== s.language ||
-    instanceForm.log_level !== s.log_level
+    instanceForm.language.trim() !== s.language
   );
 });
 
@@ -307,7 +313,7 @@ async function load(isRefresh = false): Promise<void> {
 }
 
 async function saveProxy(): Promise<void> {
-  if (!savedGeneral.value) return;
+  if (savingProxy.value || savingInstance.value || !savedGeneral.value || !canEditProxySecurity.value) return;
   savingProxy.value = true;
   error.value = '';
   feedback.value = '';
@@ -338,7 +344,7 @@ async function saveProxy(): Promise<void> {
 }
 
 async function saveInstance(): Promise<void> {
-  if (!savedGeneral.value) return;
+  if (savingProxy.value || savingInstance.value || !savedGeneral.value) return;
   savingInstance.value = true;
   error.value = '';
   feedback.value = '';
@@ -347,7 +353,7 @@ async function saveInstance(): Promise<void> {
       instance_name: instanceForm.instance_name.trim(),
       timezone: instanceForm.timezone.trim(),
       language: instanceForm.language.trim(),
-      log_level: instanceForm.log_level,
+      log_level: savedGeneral.value.log_level,
       analytics_enabled: instanceForm.analytics_enabled,
     });
     savedGeneral.value = saved;
@@ -425,6 +431,13 @@ onMounted(() => void load(false));
       </div>
 
       <div v-if="activeTab === 'proxy'" class="space-y-4">
+        <InstanceIdentityCard
+          :form="instanceForm"
+          :is-dirty="isInstanceDirty"
+          :saving="savingInstance"
+          @save="saveInstance"
+        />
+
         <ProxyConfigCard
           v-model:selected-preset="selectedPreset"
           v-model:public-url-input="publicUrlInput"
@@ -435,6 +448,7 @@ onMounted(() => void load(false));
           :diagnostics="diagnostics"
           :is-dirty="isProxyDirty"
           :saving="savingProxy"
+          :can-edit-security="canEditProxySecurity"
           :copied-key="copiedKey"
           @preset-change="onPresetChange"
           @use-current-url="useCurrentBrowserUrl"
@@ -443,13 +457,6 @@ onMounted(() => void load(false));
           @discard="discardProxyChanges"
           @save="saveProxy"
         />
-
-        <InstanceIdentityCard
-          :form="instanceForm"
-          :is-dirty="isInstanceDirty"
-          :saving="savingInstance"
-          @save="saveInstance"
-        />
       </div>
 
       <ProxyDiagnosticsTab
@@ -457,6 +464,7 @@ onMounted(() => void load(false));
         :diagnostics="diagnostics"
         :restart-required-for-subpath="restartRequiredForSubpath"
         :refreshing="refreshing"
+        :can-edit-security="canEditProxySecurity"
         :copied-key="copiedKey"
         @refresh="loadDiagnostics"
         @trust-peer-and-review="addCurrentPeerIp(true)"

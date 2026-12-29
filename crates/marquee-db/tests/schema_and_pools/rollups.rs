@@ -23,6 +23,7 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
         id: QualityProfileId::new(1),
         name: "WEB Group 1080p".to_string(),
         media_type: "any".to_string(),
+        language: "any".to_string(),
         upgrade_allowed: true,
         cutoff_quality: "WEB 1080p".to_string(),
         min_format_score: 0,
@@ -34,6 +35,7 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             },
             QualityTierConfig {
@@ -41,6 +43,7 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: Some("WEB 1080p".to_string()),
             },
             QualityTierConfig {
@@ -48,6 +51,7 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: Some("WEB 1080p".to_string()),
             },
             QualityTierConfig {
@@ -55,6 +59,7 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             },
         ],
@@ -1024,6 +1029,7 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
         id: QualityProfileId::new(999),
         name: "Anime Archival".to_string(),
         media_type: "anime".to_string(),
+        language: "any".to_string(),
         upgrade_allowed: true,
         cutoff_quality: "Bluray-1080p".to_string(),
         min_format_score: 0,
@@ -1034,6 +1040,7 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
             allowed: true,
             min_mb_per_min: None,
             max_mb_per_min: None,
+            preferred_mb_per_min: None,
             group: None,
         }],
         format_scores: Default::default(),
@@ -1076,6 +1083,7 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
         id: QualityProfileId::new(998),
         name: "TV 1080p".to_string(),
         media_type: "series".to_string(),
+        language: "any".to_string(),
         upgrade_allowed: true,
         cutoff_quality: "WEBDL-1080p".to_string(),
         min_format_score: 0,
@@ -1087,6 +1095,7 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             },
             QualityTierConfig {
@@ -1094,6 +1103,7 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             },
         ],
@@ -1120,5 +1130,209 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
     );
     assert_eq!(tv_snap.missing_monitored_count, 0);
     assert!(tv_snap.cutoff_met);
+}
+
+#[tokio::test]
+async fn rollups_advanced_offline_rescore_applies_blocking_cf_and_score_reductions() {
+    use marquee_db::entities::{libraries, media_files, media_items, root_folders, version_targets};
+    use marquee_db::DbPools;
+    use marquee_db::rollups::recompute_target_rollups_with_options;
+    use marquee_domain::quality::{CompiledRuleset, CustomFormat, FormatCondition, QualityProfile};
+    use marquee_domain::{CustomFormatId, QualityProfileId, VersionTargetId};
+    use std::collections::BTreeMap;
+
+    let pools = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    let (vt_id, file_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/movies".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let m = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Blocking CF Movie".to_string()),
+                    sort_title: Set("blocking cf movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(m.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Blocking CF Movie (2024)".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let f = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set("Blocking.CF.Movie.2024.1080p.WEB-DL.x265-LQGRP.mkv".to_string()),
+                    original_filename: Set(Some("Blocking.CF.Movie.2024.1080p.WEB-DL.x265-LQGRP.mkv".to_string())),
+                    size_bytes: Set(2_000_000_000),
+                    resolution: Set(Some("1080p".to_string())),
+                    quality_tier: Set(Some("WEBDL-1080p".to_string())),
+                    custom_format_score: Set(Some(1950)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((vt.id, f.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. Adding a -10000 blocking CF must overwrite stale score (1950 -> -10000) & clear cutoff_met.
+    let lq_cf = CustomFormat {
+        id: CustomFormatId::new(501),
+        name: "LQ".to_string(),
+        description: None,
+        category: "unwanted".to_string(),
+        include_when_renaming: false,
+        conditions: vec![FormatCondition {
+            name: "LQ group".to_string(),
+            condition_type: "release_group".to_string(),
+            pattern: "^LQGRP$".to_string(),
+            negate: false,
+            required: true,
+        }],
+        source: "custom".to_string(),
+        external_id: None,
+    };
+    let ruleset = CompiledRuleset::from_custom_formats(&[lq_cf]);
+    let mut prof = QualityProfile {
+        id: QualityProfileId::new(501),
+        name: "Adv 1080p".to_string(),
+        media_type: "movie".to_string(),
+        language: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "WEBDL-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 1000,
+        min_upgrade_increment: 1,
+        qualities: marquee_domain::quality::default_all_tiers(true),
+        format_scores: BTreeMap::from([(CustomFormatId::new(501), -10000)]),
+        source: "custom".to_string(),
+        external_id: None,
+        simple_config: None,
+    };
+
+    let snap_blocked = pools
+        .write_tx(|tx| {
+            let p = prof.clone();
+            let rs = ruleset.clone();
+            Box::pin(async move {
+                recompute_target_rollups_with_options(
+                    tx,
+                    VersionTargetId::new(vt_id),
+                    Some(&p),
+                    Some(&rs),
+                    true,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!snap_blocked.cutoff_met, "blocking CF -10000 must clear cutoff_met");
+    let f_blocked = media_files::Entity::find_by_id(file_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_blocked.custom_format_score, Some(-10000));
+
+    // 2. Removing a previously scored CF (1950 -> 0 with cutoff 1000) must also overwrite stale 1950.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let mut am: media_files::ActiveModel = media_files::Entity::find_by_id(file_id)
+                    .one(tx)
+                    .await?
+                    .unwrap()
+                    .into();
+                am.custom_format_score = Set(Some(1950));
+                am.update(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    // Keep a positive CF (502 -> +1500) that this file does not match so cutoff_format_score=1000
+    // remains reachable while the previously scored CF is removed (1950 -> 0).
+    let other_cf = CustomFormat {
+        id: CustomFormatId::new(502),
+        name: "Remux Tier 01".to_string(),
+        description: None,
+        category: "release_group".to_string(),
+        include_when_renaming: false,
+        conditions: vec![FormatCondition {
+            name: "Tier01 group".to_string(),
+            condition_type: "release_group".to_string(),
+            pattern: "^TIER01$".to_string(),
+            negate: false,
+            required: true,
+        }],
+        source: "custom".to_string(),
+        external_id: None,
+    };
+    prof.format_scores = BTreeMap::from([(CustomFormatId::new(502), 1500)]);
+    let other_rs = CompiledRuleset::from_custom_formats(&[other_cf]);
+    let snap_reduced = pools
+        .write_tx(|tx| {
+            let p = prof.clone();
+            let rs = other_rs.clone();
+            Box::pin(async move {
+                recompute_target_rollups_with_options(
+                    tx,
+                    VersionTargetId::new(vt_id),
+                    Some(&p),
+                    Some(&rs),
+                    true,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!snap_reduced.cutoff_met, "removing CF must lower score below cutoff 1000");
+    let f_reduced = media_files::Entity::find_by_id(file_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_reduced.custom_format_score, Some(0));
 }
 

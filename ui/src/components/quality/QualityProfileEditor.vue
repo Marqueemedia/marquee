@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Orchestrates Simple and Advanced quality profile editing, draft persistence, and debounced live release simulation.
+ */
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
@@ -227,6 +230,7 @@ async function runSimulation(): Promise<void> {
       draft_profile: {
         name: d.name.trim() || 'Quality Profile',
         media_type: d.media_type,
+        language: d.language || 'any',
         mode: d.mode,
         upgrade_allowed: d.upgrade_allowed,
         cutoff_quality: d.cutoff_quality,
@@ -264,6 +268,7 @@ async function saveProfile(): Promise<void> {
     await updateQualityProfile(d.id, {
       name: d.name.trim() || 'Quality Profile',
       media_type: d.media_type,
+      language: d.language || 'any',
       mode: d.mode,
       upgrade_allowed: d.upgrade_allowed,
       cutoff_quality: d.cutoff_quality,

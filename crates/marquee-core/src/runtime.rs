@@ -28,12 +28,12 @@ use crate::acquisition::{
     AcquisitionService, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
     JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
 };
+use crate::artwork::{ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC};
 use crate::auth::AuthService;
 use crate::catalog::{
     AnimeMappingSyncJobHandler, CatalogService, CollectionSyncJobHandler,
     ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC,
-    JOB_MDBLIST_RATINGS_SYNC, JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler,
-    MetadataRefreshJobHandler,
+    JOB_METADATA_REFRESH, MetadataRefreshJobHandler,
 };
 use crate::config_store::ConfigStore;
 use crate::crypto::{SecretKey, SecretKeySource};
@@ -44,14 +44,15 @@ use crate::iam::{
     SessionCleanupJobHandler,
 };
 use crate::import_lists::{
-    ImportListService, ImportListSyncJobHandler, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
+    ImportListService, ImportListSyncJobHandler, ImportListTargetLifecycleHook,
+    JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
 };
 use crate::importer::{
     CrossSeedOutboxHandler, ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
     JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler,
     RecycleBinCleanupJobHandler,
 };
-use crate::invites::{InviteEmailOutboxHandler, InviteRoleDeleteGuard, InviteService};
+use crate::invites::{InviteEmailOutboxHandler, InviteIamLifecycleHook, InviteRoleDeleteGuard, InviteService};
 use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
 use crate::libraries::LibraryService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
@@ -66,7 +67,7 @@ use crate::quality::{
     RecomputeProfileCutoffsHandler,
 };
 use crate::read_models::ReadModelService;
-use crate::requests::{RequestService, RequestTargetLifecycleHook};
+use crate::requests::{RequestService, RequestTargetLifecycleHook, RequestUserPrivilegeGuard};
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
@@ -99,6 +100,7 @@ pub struct AppRuntime {
     pub quality: QualityService,
     pub routing: RoutingService,
     pub catalog: CatalogService,
+    pub artwork: ArtworkService,
     pub targets: TargetService,
     pub scanner: ScannerService,
     pub importer: ImportService,
@@ -206,14 +208,37 @@ impl AppRuntime {
             .with_jobs(jobs.clone())
             .with_config_store(config_store.clone())
             .with_http(http_factory.clone(), http_resilience.clone());
-        let tags = TagService::new(db.clone()).with_quality(quality.clone());
-        let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
-        let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let request_target_hook = Arc::new(RequestTargetLifecycleHook);
+        let import_list_target_hook = Arc::new(ImportListTargetLifecycleHook);
+        let tags = TagService::new(db.clone()).with_quality(quality.clone());
+        let libraries = LibraryService::new(db.clone())
+            .with_data_dir(data_dir.clone())
+            .with_config_store(config_store.clone())
+            .with_events(events.clone())
+            .with_target_hook(request_target_hook.clone());
+        let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
+        let invite_iam_hook = Arc::new(InviteIamLifecycleHook::new(config_store.clone()));
+        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
+            .with_http_resilience(http_resilience.clone())
+            .with_metadata_relay_url(metadata_relay_url)
+            .with_metadata_relay_token(metadata_relay_token)
+            .with_iam_lifecycle_hook(invite_iam_hook.clone());
+        let artwork = ArtworkService::new(
+            db.clone(),
+            config_store.clone(),
+            settings.clone(),
+            secret_key.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+            data_dir.clone(),
+        );
+        let target_locks = Arc::new(TargetLockRegistry::new());
         let catalog = CatalogService::new(db.clone(), events.clone())
             .with_jobs(jobs.clone())
-            .with_target_hook(request_target_hook.clone());
-        let target_locks = Arc::new(TargetLockRegistry::new());
+            .with_artwork(artwork.clone())
+            .with_target_locks(target_locks.clone())
+            .with_target_hook(request_target_hook.clone())
+            .with_target_hook(import_list_target_hook.clone());
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),
@@ -222,14 +247,12 @@ impl AppRuntime {
         )
         .with_routing(routing.clone())
         .with_jobs(jobs.clone())
+        .with_artwork(artwork.clone())
         .with_target_locks(target_locks.clone())
-        .with_target_hook(request_target_hook.clone());
+        .with_target_hook(request_target_hook.clone())
+        .with_target_hook(import_list_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
-        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
-            .with_http_resilience(http_resilience.clone())
-            .with_metadata_relay_url(metadata_relay_url)
-            .with_metadata_relay_token(metadata_relay_token);
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),
@@ -241,7 +264,8 @@ impl AppRuntime {
             ffprobe_semaphore.clone(),
         )
         .with_target_locks(target_locks.clone())
-        .with_target_hook(request_target_hook.clone());
+        .with_target_hook(request_target_hook.clone())
+        .with_target_hook(import_list_target_hook.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -250,9 +274,11 @@ impl AppRuntime {
             ffprobe_semaphore.clone(),
         )
         .with_routing(routing.clone())
+        .with_artwork(artwork.clone())
         .with_data_dir(data_dir.clone())
         .with_target_locks(target_locks)
-        .with_target_hook(request_target_hook);
+        .with_target_hook(request_target_hook)
+        .with_target_hook(import_list_target_hook);
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -279,15 +305,21 @@ impl AppRuntime {
             secret_key_source,
             data_dir,
         )
-        .with_http_factory(http_factory.clone());
+        .with_http_factory(http_factory.clone())
+        .with_events(events.clone())
+        .with_sessions(auth.sessions().clone())
+        .with_iam_lifecycle_hook(invite_iam_hook.clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
         // auth/RBAC/identity operations strictly one-way onto Core contracts.
         let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
+        let request_privilege_guard = Arc::new(RequestUserPrivilegeGuard::new(config_store.clone()));
         let iam = IamService::new(db.clone(), auth.clone())
             .with_config_store(config_store.clone())
-            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
+            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard::new(config_store.clone())))
+            .with_iam_lifecycle_hook(invite_iam_hook)
+            .with_user_privilege_guard(request_privilege_guard.clone())
             .with_identity_hook(watchlist_identity_hook.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),
@@ -298,6 +330,7 @@ impl AppRuntime {
         )
         .with_config_store(config_store.clone())
         .with_media_servers(media_servers.clone())
+        .with_user_privilege_guard(request_privilege_guard)
         .with_identity_hook(watchlist_identity_hook);
 
         let requests = RequestService::new(
@@ -352,6 +385,7 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_LIBRARY_RESCAN, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_LIBRARY_SCAN_ALL, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_METADATA_REFRESH, Arc::new(MetadataRefreshJobHandler));
+        jobs.register_handler_sync(JOB_ARTWORK_SYNC, Arc::new(ArtworkSyncJobHandler));
         jobs.register_handler_sync(JOB_COLLECTION_SYNC, Arc::new(CollectionSyncJobHandler));
         jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
         jobs.register_handler_sync(JOB_ORGANIZE_APPLY, Arc::new(OrganizeApplyJobHandler));
@@ -398,10 +432,6 @@ impl AppRuntime {
             Arc::new(ImportListSyncJobHandler),
         );
         jobs.register_handler_sync(
-            JOB_MDBLIST_RATINGS_SYNC,
-            Arc::new(MdbListRatingsSyncJobHandler),
-        );
-        jobs.register_handler_sync(
             JOB_MDBLIST_WATCHLIST_SYNC,
             Arc::new(MdbListWatchlistSyncJobHandler),
         );
@@ -420,6 +450,7 @@ impl AppRuntime {
             quality,
             routing,
             catalog,
+            artwork,
             targets,
             scanner,
             importer,
@@ -493,6 +524,26 @@ impl AppRuntime {
         target_path: &std::path::Path,
         forbidden_message: &str,
     ) -> Result<(), crate::CoreError> {
+        self.ensure_path_within_configured_roots_for_library(
+            principal,
+            None,
+            target_path,
+            forbidden_message,
+        )
+        .await
+    }
+
+    /// Scope-aware variant of [`Self::ensure_path_within_configured_roots`]: when
+    /// `scoped_library_id` is `Some(lib_id)` and `principal` lacks `system.settings`, only that
+    /// library's root folders (plus shared remote path mappings / download client relocate dirs)
+    /// are authorized.
+    pub async fn ensure_path_within_configured_roots_for_library(
+        &self,
+        principal: &crate::AuthPrincipal,
+        scoped_library_id: Option<marquee_domain::LibraryId>,
+        target_path: &std::path::Path,
+        forbidden_message: &str,
+    ) -> Result<(), crate::CoreError> {
         if principal.has_permission("system.settings") {
             return Ok(());
         }
@@ -501,10 +552,55 @@ impl AppRuntime {
             .list()
             .await?
             .into_iter()
+            .filter(|lib| scoped_library_id.is_none_or(|id| lib.id == id))
             .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
             .collect();
-        if let Ok(mappings) = self.acquisition.list_remote_path_mappings().await {
-            allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
+        let mappings = self.acquisition.list_remote_path_mappings().await?;
+        let rpm_rules: Vec<marquee_integrations::downloads::RemotePathMappingRule> = mappings
+            .iter()
+            .map(|m| marquee_integrations::downloads::RemotePathMappingRule {
+                host: m.host.clone(),
+                remote_path: m.remote_path.clone(),
+                local_path: m.local_path.clone(),
+            })
+            .collect();
+        for m in mappings {
+            let trimmed = m.local_path.trim();
+            let p = PathBuf::from(trimmed);
+            if !trimmed.is_empty()
+                && p.parent().is_some()
+                && !crate::media_fs::is_forbidden_system_path_async(p.clone()).await?
+            {
+                allowed_roots.push(p);
+            }
+        }
+        for dc in self.acquisition.list_download_clients().await? {
+            if let Some(raw_seed) = dc
+                .seed_relocate_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let base = crate::acquisition::cdh::relocate_base_dir(raw_seed);
+                if !base.is_empty() {
+                    let cid_str = dc.id.to_string();
+                    let mapped = marquee_integrations::downloads::apply_remote_path_mappings(
+                        &dc.base_url,
+                        &cid_str,
+                        &base,
+                        &rpm_rules,
+                    );
+                    let mapped_trimmed = mapped.trim();
+                    let mapped_path = PathBuf::from(mapped_trimmed);
+                    if !mapped_trimmed.is_empty()
+                        && mapped_path.parent().is_some()
+                        && !crate::media_fs::is_forbidden_system_path_async(mapped_path.clone())
+                            .await?
+                    {
+                        allowed_roots.push(mapped_path);
+                    }
+                }
+            }
         }
         let check_path = target_path.to_path_buf();
         let within_allowed = tokio::task::spawn_blocking(move || {
@@ -524,6 +620,12 @@ impl AppRuntime {
             return Err(crate::CoreError::Forbidden(forbidden_message.to_string()));
         }
         Ok(())
+    }
+
+    /// Propagates whether `TRUSTED_PROXIES` env fallback is configured on the HTTP server so
+    /// usable-login lockout checks know whether Forward-Auth can accept requests.
+    pub fn set_env_trusted_proxies_configured(&self, configured: bool) {
+        self.auth.set_env_trusted_proxies_configured(configured);
     }
 
     /// Initiate cooperative shutdown and wait up to `drain_timeout` for background

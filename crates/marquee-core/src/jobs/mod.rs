@@ -1,9 +1,11 @@
 //! Persistent background job queue, scheduler, and declarative [`JobSpec`] registry.
 //!
-//! Owns [`JobEngine`], deduplicated enqueue/cancel lifecycle, schedule triggering/sync, and
-//! [`JobSpec`] metadata (queue class, priority, dedup keys, RBAC visibility).
-//! Does *not* own domain-specific handler implementations (each domain registers its `JobHandler`
-//! in `runtime.rs`).
+//! Owns [`JobEngine`], deduplicated enqueue/cancel lifecycle, schedule listing/triggering/sync,
+//! and re-exports [`JobSpec`], `housekeeping`, and `types`.
+//! Does *not* own worker execution (`worker.rs`), schedule loops (`scheduler.rs`), or domain
+//! handler implementations (registered in `runtime.rs`).
+//! Invariants: `active_cancellations` tracks `(attempt, user_cancel, exec_cancel)` so stale-lease
+//! recovery cancels attempt N without invalidating attempt N+1's token.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,143 +13,75 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{job_schedules, jobs};
-use marquee_db::{DbPools, PageRequest, Paginated};
+use marquee_db::{DbPools, PageRequest, Paginated, acquire_tx_advisory_locks};
 use marquee_domain::{JobId, JobState, UserId};
 use moka::future::Cache;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
 
+mod housekeeping;
+mod scheduler;
 mod spec;
+#[cfg(test)]
+mod tests;
 mod types;
 mod worker;
 
+pub use housekeeping::{HousekeepingPruneSummary, HousekeepingPruningJobHandler};
 pub use spec::{
-    ALL_JOB_SPECS, DEDUP_ANIME_MAPPING_SYNC, DEDUP_AUDIT_LOG_PRUNING, DEDUP_CDH,
-    DEDUP_COLLECTION_SYNC, DEDUP_CONFIG_BACKUP, DEDUP_HOUSEKEEPING_PRUNING,
+    ALL_JOB_SPECS, DEDUP_ANIME_MAPPING_SYNC, DEDUP_ARTWORK_SYNC, DEDUP_AUDIT_LOG_PRUNING,
+    DEDUP_CDH, DEDUP_COLLECTION_SYNC, DEDUP_CONFIG_BACKUP, DEDUP_HOUSEKEEPING_PRUNING,
     DEDUP_IMDB_RATINGS_SYNC, DEDUP_IMPORT_LIST_SYNC_ALL, DEDUP_LIBRARY_SCAN_ALL,
-    DEDUP_MDBLIST_RATINGS_SYNC, DEDUP_MDBLIST_WATCHLIST_SYNC, DEDUP_METADATA_REFRESH,
-    DEDUP_MISSING_UPGRADE_SWEEP, DEDUP_PLEX_WATCHLIST_SYNC, DEDUP_PROCESS_DELAYED_GRABS,
-    DEDUP_PROFILE_SYNC, DEDUP_PROWLARR_SYNC, DEDUP_RECYCLE_BIN_CLEANUP, DEDUP_RSS_SYNC,
-    DEDUP_SESSION_CLEANUP, DEDUP_TRAKT_WATCHLIST_SYNC, JOB_HOUSEKEEPING_PRUNING, JobSpec,
-    JobVisibility, canonical_schedule_dedup_key, find_job_spec, is_library_job_kind,
-    is_queue_job_kind, job_visibility, schedule_priority, schedule_queue_class,
+    DEDUP_MDBLIST_WATCHLIST_SYNC, DEDUP_METADATA_REFRESH, DEDUP_MISSING_UPGRADE_SWEEP,
+    DEDUP_PLEX_WATCHLIST_SYNC, DEDUP_PROCESS_DELAYED_GRABS, DEDUP_PROFILE_SYNC,
+    DEDUP_PROWLARR_SYNC, DEDUP_RECYCLE_BIN_CLEANUP, DEDUP_RSS_SYNC, DEDUP_SESSION_CLEANUP,
+    DEDUP_TRAKT_WATCHLIST_SYNC, JOB_HOUSEKEEPING_PRUNING, JobSpec, JobVisibility,
+    canonical_schedule_dedup_key, cdh_path_scan_dedup_key, find_job_spec,
+    import_list_sync_dedup_key, is_library_job_kind, is_queue_job_kind, job_visibility,
+    library_scan_dedup_key, organize_apply_bulk_dedup_key, organize_apply_bulk_scope_dedup_key,
+    organize_apply_dedup_key,
+    routing_reconcile_dedup_key, schedule_priority, schedule_queue_class, target_move_dedup_key,
+    target_search_dedup_key, target_search_scoped_dedup_key,
 };
 pub use types::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobHandler, JobScheduleView, JobView,
 };
-pub use worker::{HousekeepingPruneSummary, HousekeepingPruningJobHandler};
+pub(crate) use types::redact_json_value;
 
+use scheduler::advance_schedule_from_payload_in_tx;
 use types::row_to_view;
-
-pub fn target_search_dedup_key(target_id: impl std::fmt::Display) -> String {
-    format!("target_search:{target_id}")
-}
-
-pub fn library_scan_dedup_key(library_id: impl std::fmt::Display) -> String {
-    format!("scan:library:{library_id}")
-}
-
-pub fn target_move_dedup_key(target_id: impl std::fmt::Display) -> String {
-    format!("target_move:{target_id}")
-}
-
-pub fn organize_apply_dedup_key(target_id: impl std::fmt::Display) -> String {
-    format!("organize_apply:{target_id}")
-}
-
-pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
-    format!("import_list_sync:{list_id}")
-}
-
-/// Deterministic, length-bounded dedup key for path-scoped completed-download scans
-/// (`DownloadedMoviesScan` / `DownloadedEpisodesScan` with an explicit `path`).
-pub fn cdh_path_scan_dedup_key(
-    scan_path: &str,
-    scope_tag: &str,
-    arr_command: &str,
-    library_id: Option<i64>,
-) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut collapsed = String::with_capacity(scan_path.len());
-    let mut prev_slash = false;
-    for ch in scan_path.trim().chars() {
-        let c = if ch == '\\' { '/' } else { ch };
-        if c == '/' {
-            if !prev_slash {
-                collapsed.push('/');
-            }
-            prev_slash = true;
-        } else {
-            collapsed.push(c);
-            prev_slash = false;
-        }
-    }
-    let trimmed = if collapsed.len() > 1 {
-        collapsed.trim_end_matches('/')
-    } else {
-        collapsed.as_str()
-    };
-    let mut hasher = Sha256::new();
-    hasher.update(arr_command.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(scope_tag.as_bytes());
-    hasher.update(b"\0");
-    if let Some(lib_id) = library_id {
-        hasher.update(lib_id.to_string().as_bytes());
-    }
-    hasher.update(b"\0");
-    hasher.update(trimmed.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    format!("cdh:path:{}", &digest[..32])
-}
-
-pub(super) async fn advance_schedule_from_payload_in_tx(
-    tx: &DatabaseTransaction,
-    payload_json: &str,
-    now_fixed: chrono::DateTime<chrono::FixedOffset>,
-    status: &str,
-    message: Option<String>,
-) -> Result<(), CoreError> {
-    let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
-    let Some(sk) = payload
-        .get("schedule_task_key")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
-    if let Some(sched) = job_schedules::Entity::find_by_id(sk).one(tx).await? {
-        let next_run = (Utc::now() + Duration::seconds(i64::from(sched.interval_secs.max(15))))
-            .fixed_offset();
-        let mut active: job_schedules::ActiveModel = sched.into();
-        active.last_run_at = Set(Some(now_fixed));
-        active.next_run_at = Set(next_run);
-        active.last_status = Set(Some(status.to_string()));
-        active.last_message = Set(message);
-        active.update(tx).await?;
-    }
-    Ok(())
-}
 
 const MAX_JOB_KIND_CHARS: usize = 64;
 const MAX_DEDUP_KEY_CHARS: usize = 128;
+const MAX_JOB_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_JOB_ATTEMPTS: i32 = 20;
+const MAX_SCHEDULE_INTERVAL_SECS: i32 = 30 * 86_400;
+
+/// Per-attempt cancellation tokens for an actively running job.
+///
+/// `user_cancel` is triggered only by explicit user cancellation; `exec_cancel` is a child of
+/// `user_cancel` and may also be triggered by stale-lease recovery or server shutdown.
+#[derive(Clone)]
+pub(super) struct ActiveJobCancel {
+    pub(super) attempt: i32,
+    pub(super) user_cancel: CancellationToken,
+    pub(super) exec_cancel: CancellationToken,
+}
 
 #[derive(Clone)]
 pub struct JobEngine {
     pub(super) db: DbPools,
     pub(super) events: EventBus,
     pub(super) notify: Arc<Notify>,
-    pub(super) active_cancellations: Arc<RwLock<HashMap<JobId, CancellationToken>>>,
+    pub(super) active_cancellations: Arc<RwLock<HashMap<JobId, ActiveJobCancel>>>,
     pub(super) pending_cancellations: Cache<JobId, ()>,
     pub(super) handlers: Arc<RwLock<HashMap<String, Arc<dyn JobHandler>>>>,
 }
@@ -178,6 +112,13 @@ impl JobEngine {
             .insert(kind.into(), handler);
     }
 
+    /// Returns the sorted list of registered job handler kinds (used by parity guard tests).
+    pub async fn registered_handler_kinds(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = self.handlers.read().await.keys().cloned().collect();
+        kinds.sort();
+        kinds
+    }
+
     pub async fn enqueue(&self, req: EnqueueJobRequest) -> Result<EnqueueJobResult, CoreError> {
         if req.kind.chars().any(char::is_control) {
             return Err(CoreError::validation(
@@ -197,6 +138,12 @@ impl JobEngine {
         let now = Utc::now().fixed_offset();
         let payload_json =
             serde_json::to_string(&req.payload).map_err(|e| CoreError::Internal(e.into()))?;
+        if payload_json.len() > MAX_JOB_PAYLOAD_BYTES {
+            return Err(CoreError::validation(
+                format!("Job payload exceeds maximum size of {MAX_JOB_PAYLOAD_BYTES} bytes"),
+                Some("payload"),
+            ));
+        }
         let max_attempts = req.max_attempts.clamp(1, MAX_JOB_ATTEMPTS);
         if let Some(raw_dk) = req.dedup_key.as_deref()
             && raw_dk.chars().any(char::is_control)
@@ -230,15 +177,31 @@ impl JobEngine {
             let mut attempt = 0u8;
             loop {
                 attempt += 1;
-                let insert_res = self
+                let tx_res = self
                     .db
-                    .write_tx(|tx| {
+                    .write_tx_retry(|tx| {
                         let kind = kind.clone();
                         let dedup = dedup_key.clone();
                         let payload_json = payload_json.clone();
                         let created_by = req.created_by_user_id.map(|u| u.to_string());
                         Box::pin(async move {
-                            jobs::ActiveModel {
+                            // Serialize concurrent deduplicated enqueues on PostgreSQL to avoid
+                            // unique-violation transaction aborts and log noise.
+                            if let Some(ref dk) = dedup {
+                                let lock_key = format!("job_dedup:{dk}");
+                                acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+                                if let Some(existing) = jobs::Entity::find()
+                                    .filter(jobs::Column::DedupKey.eq(dk.as_str()))
+                                    .filter(jobs::Column::State.is_in(["queued", "running"]))
+                                    .one(tx)
+                                    .await?
+                                {
+                                    return Ok::<InsertOutcome, sea_orm::DbErr>(
+                                        InsertOutcome::Deduplicated(existing),
+                                    );
+                                }
+                            }
+                            let row = jobs::ActiveModel {
                                 kind: Set(kind),
                                 queue_class: Set(req.queue_class.as_str().to_string()),
                                 dedup_key: Set(dedup),
@@ -261,15 +224,15 @@ impl JobEngine {
                                 ..Default::default()
                             }
                             .insert(tx)
-                            .await
+                            .await?;
+                            Ok(InsertOutcome::Inserted(row))
                         })
                     })
                     .await;
 
-                match insert_res {
-                    Ok(row) => break InsertOutcome::Inserted(row),
+                match tx_res {
+                    Ok(out) => break out,
                     Err(e) if is_unique_violation(&e) && dedup_key.is_some() => {
-                        // Query outside the rolled-back write_tx so PostgreSQL does not return 25P02.
                         let key = dedup_key.as_deref().unwrap();
                         if let Some(existing) = jobs::Entity::find()
                             .filter(jobs::Column::DedupKey.eq(key))
@@ -279,7 +242,7 @@ impl JobEngine {
                         {
                             break InsertOutcome::Deduplicated(existing);
                         }
-                        if attempt < 2 {
+                        if attempt < 3 {
                             continue;
                         }
                         return Err(CoreError::Internal(anyhow::anyhow!(
@@ -366,10 +329,17 @@ impl JobEngine {
     }
 
     pub async fn cancel(&self, id: JobId) -> Result<JobView, CoreError> {
+        let (view, _) = self.cancel_with_outcome(id).await?;
+        Ok(view)
+    }
+
+    /// Cancels a queued or running job, returning `(view, cancelled_now)` where `cancelled_now` is
+    /// `false` if the job was already in a terminal state (`succeeded`, `failed`, `cancelled`).
+    pub async fn cancel_with_outcome(&self, id: JobId) -> Result<(JobView, bool), CoreError> {
         let now = Utc::now().fixed_offset();
         let (updated, transitioned_queued_to_cancelled) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     let Some(row) = jobs::Entity::find_by_id(id.as_i64()).one(tx).await? else {
                         return Err(CoreError::NotFound(format!("Job {} not found", id.as_i64())));
@@ -411,6 +381,7 @@ impl JobEngine {
                                 now,
                                 "cancelled",
                                 Some("Job cancelled".to_string()),
+                                None,
                             )
                             .await?;
                             return Ok((updated_row, true));
@@ -423,34 +394,38 @@ impl JobEngine {
             })
             .await?;
 
+        let mut cancelled_now = transitioned_queued_to_cancelled;
         if transitioned_queued_to_cancelled {
             self.events.publish(DomainEvent::JobFailed {
                 job_id: id,
                 kind: updated.kind.clone(),
                 error: "Job cancelled".to_string(),
             });
-        } else if let Some(token) = self.active_cancellations.read().await.get(&id) {
-            token.cancel();
         } else if updated.state == JobState::Running.as_str() {
-            // Close the window between `claim_next` committing `running` and `execute_claimed_job`
-            // inserting its `CancellationToken`.
-            self.pending_cancellations.insert(id, ()).await;
-            if let Some(token) = self.active_cancellations.read().await.get(&id) {
-                token.cancel();
-                self.pending_cancellations.invalidate(&id).await;
+            cancelled_now = true;
+            if let Some(entry) = self.active_cancellations.read().await.get(&id) {
+                entry.user_cancel.cancel();
             } else {
-                // Re-verify DB state so a concurrent completion does not strand `id`.
-                let still_running = jobs::Entity::find_by_id(id.as_i64())
-                    .one(self.db.read().conn())
-                    .await?
-                    .is_some_and(|r| r.state == JobState::Running.as_str());
-                if !still_running {
+                // Close the window between `claim_next` committing `running` and
+                // `execute_claimed_job` inserting its `ActiveJobCancel`.
+                self.pending_cancellations.insert(id, ()).await;
+                if let Some(entry) = self.active_cancellations.read().await.get(&id) {
+                    entry.user_cancel.cancel();
                     self.pending_cancellations.invalidate(&id).await;
+                } else {
+                    let still_running = jobs::Entity::find_by_id(id.as_i64())
+                        .one(self.db.read().conn())
+                        .await?
+                        .is_some_and(|r| r.state == JobState::Running.as_str());
+                    if !still_running {
+                        self.pending_cancellations.invalidate(&id).await;
+                        cancelled_now = false;
+                    }
                 }
             }
         }
 
-        row_to_view(updated)
+        Ok((row_to_view(updated)?, cancelled_now))
     }
 
     pub async fn list_schedules(&self) -> Result<Vec<JobScheduleView>, CoreError> {
@@ -501,8 +476,8 @@ impl JobEngine {
         .await
     }
 
-    /// Updates an existing scheduled task's `enabled` flag and `interval_secs` (clamping to at
-    /// least 60 seconds and pulling `next_run_at` forward if enabling or shortening the interval).
+    /// Updates an existing scheduled task's `enabled` flag and `interval_secs` (clamping to
+    /// `[60s, 30d]` and pulling `next_run_at` forward if enabling or shortening the interval).
     ///
     /// Canonical Core entry point so sidecars (such as `watchlist`) and `system::backups` never
     /// mutate `job_schedules` directly.
@@ -513,8 +488,8 @@ impl JobEngine {
         interval_secs: i32,
     ) -> Result<(), CoreError> {
         let clean = task_key.trim().to_string();
-        let interval = interval_secs.clamp(60, 86_400);
-        db.write_tx(|tx| {
+        let interval = interval_secs.clamp(60, MAX_SCHEDULE_INTERVAL_SECS);
+        db.write_tx_retry(|tx| {
             let clean = clean.clone();
             Box::pin(async move {
                 let Some(row) = job_schedules::Entity::find_by_id(&clean).one(tx).await? else {
@@ -535,446 +510,5 @@ impl JobEngine {
             })
         })
         .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use async_trait::async_trait;
-    use marquee_db::entities::{outbox_events, pending_delayed_grabs};
-    use marquee_domain::{OutboxState, QueueClass};
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::crypto::SecretKey;
-    use crate::runtime::AppRuntime;
-
-    #[test]
-    fn schedule_queue_class_maps_disk_external_and_fast_tasks() {
-        assert_eq!(schedule_queue_class("library_rescan"), QueueClass::DiskIo);
-        assert_eq!(schedule_queue_class("config_backup"), QueueClass::DiskIo);
-        assert_eq!(
-            schedule_queue_class("completed_download_handling"),
-            QueueClass::DiskIo
-        );
-        assert_eq!(
-            schedule_queue_class("metadata_refresh"),
-            QueueClass::ExternalApi
-        );
-        assert_eq!(
-            schedule_queue_class("collection_sync"),
-            QueueClass::ExternalApi
-        );
-        assert_eq!(schedule_queue_class("session_cleanup"), QueueClass::Fast);
-        assert_eq!(
-            schedule_queue_class("housekeeping_pruning"),
-            QueueClass::Fast
-        );
-    }
-
-    #[test]
-    fn canonical_dedup_keys_align_across_schedules_and_routes() {
-        assert_eq!(
-            canonical_schedule_dedup_key("completed_download_handling"),
-            DEDUP_CDH
-        );
-        assert_eq!(canonical_schedule_dedup_key("rss_sync"), DEDUP_RSS_SYNC);
-        assert_eq!(
-            canonical_schedule_dedup_key("library_rescan"),
-            DEDUP_LIBRARY_SCAN_ALL
-        );
-        assert_eq!(
-            canonical_schedule_dedup_key("library_scan_all"),
-            DEDUP_LIBRARY_SCAN_ALL
-        );
-        assert_eq!(target_search_dedup_key(42), "target_search:42");
-        assert_eq!(library_scan_dedup_key(7), "scan:library:7");
-        assert!(
-            schedule_priority("completed_download_handling")
-                > schedule_priority("collection_sync")
-        );
-        assert!(
-            schedule_priority("process_delayed_grabs")
-                > schedule_priority("profile_sync")
-        );
-    }
-
-    async fn temp_runtime() -> (TempDir, Arc<AppRuntime>) {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("jobs_unit.sqlite");
-        let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
-        let key = Arc::new(SecretKey::ephemeral_for_tests());
-        let rt = Arc::new(AppRuntime::new(pools, key));
-        (dir, rt)
-    }
-
-    #[tokio::test]
-    async fn cancel_queued_scheduled_job_advances_schedule_next_run_at() {
-        let (_dir, rt) = temp_runtime().await;
-        let past = (Utc::now() - Duration::minutes(10)).fixed_offset();
-        rt.db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let sched = job_schedules::Entity::find_by_id("rss_sync")
-                        .one(tx)
-                        .await?
-                        .unwrap();
-                    let mut am: job_schedules::ActiveModel = sched.into();
-                    am.next_run_at = Set(past);
-                    am.update(tx).await?;
-                    Ok::<(), CoreError>(())
-                })
-            })
-            .await
-            .unwrap();
-
-        let enqueued = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
-        assert_eq!(
-            rt.jobs.get(enqueued.job_id).await.unwrap().dedup_key.as_deref(),
-            Some(DEDUP_RSS_SYNC)
-        );
-        let cancelled = rt.jobs.cancel(enqueued.job_id).await.unwrap();
-        assert_eq!(cancelled.state, JobState::Cancelled);
-
-        let sched = job_schedules::Entity::find_by_id("rss_sync")
-            .one(rt.db.read().conn())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            sched.next_run_at.with_timezone(&Utc) > Utc::now() + Duration::seconds(60),
-            "cancelling queued scheduled job must advance next_run_at"
-        );
-    }
-
-    #[tokio::test]
-    async fn startup_recovery_reclaims_unexpired_running_jobs_and_advances_schedule() {
-        let (_dir, rt) = temp_runtime().await;
-        let now = Utc::now().fixed_offset();
-        let future_lease = (Utc::now() + Duration::minutes(5)).fixed_offset();
-        let past = (Utc::now() - Duration::minutes(10)).fixed_offset();
-
-        let (retryable_id, single_attempt_id) = rt
-            .db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let sched = job_schedules::Entity::find_by_id("config_backup")
-                        .one(tx)
-                        .await?
-                        .unwrap();
-                    let mut am: job_schedules::ActiveModel = sched.into();
-                    am.next_run_at = Set(past);
-                    am.update(tx).await?;
-
-                    let j1 = jobs::ActiveModel {
-                        kind: Set("session_cleanup".to_string()),
-                        queue_class: Set("fast".to_string()),
-                        dedup_key: Set(None),
-                        priority: Set(0),
-                        payload_json: Set("{}".to_string()),
-                        state: Set(JobState::Running.as_str().to_string()),
-                        progress_current: Set(0),
-                        progress_total: Set(0),
-                        progress_message: Set(None),
-                        result_json: Set(None),
-                        error_message: Set(None),
-                        attempts: Set(1),
-                        max_attempts: Set(3),
-                        run_after: Set(now),
-                        leased_until: Set(Some(future_lease)),
-                        created_by_user_id: Set(None),
-                        created_at: Set(now),
-                        started_at: Set(Some(now)),
-                        finished_at: Set(None),
-                        ..Default::default()
-                    }
-                    .insert(tx)
-                    .await?;
-
-                    let j2 = jobs::ActiveModel {
-                        kind: Set("config_backup".to_string()),
-                        queue_class: Set("disk_io".to_string()),
-                        dedup_key: Set(Some(DEDUP_CONFIG_BACKUP.to_string())),
-                        priority: Set(0),
-                        payload_json: Set(json!({ "schedule_task_key": "config_backup" }).to_string()),
-                        state: Set(JobState::Running.as_str().to_string()),
-                        progress_current: Set(0),
-                        progress_total: Set(0),
-                        progress_message: Set(None),
-                        result_json: Set(None),
-                        error_message: Set(None),
-                        attempts: Set(1),
-                        max_attempts: Set(1),
-                        run_after: Set(now),
-                        leased_until: Set(Some(future_lease)),
-                        created_by_user_id: Set(None),
-                        created_at: Set(now),
-                        started_at: Set(Some(now)),
-                        finished_at: Set(None),
-                        ..Default::default()
-                    }
-                    .insert(tx)
-                    .await?;
-
-                    Ok::<(i64, i64), CoreError>((j1.id, j2.id))
-                })
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(rt.jobs.recover_stale_leases().await.unwrap(), 0);
-        assert_eq!(rt.jobs.recover_all_in_flight_on_startup().await.unwrap(), 2);
-
-        assert_eq!(
-            rt.jobs.get(JobId::new(retryable_id)).await.unwrap().state,
-            JobState::Queued
-        );
-        assert_eq!(
-            rt.jobs.get(JobId::new(single_attempt_id)).await.unwrap().state,
-            JobState::Failed
-        );
-        let sched = job_schedules::Entity::find_by_id("config_backup")
-            .one(rt.db.read().conn())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            sched.next_run_at.with_timezone(&Utc) > Utc::now() + Duration::hours(1),
-            "reaping single-attempt scheduled job must advance next_run_at"
-        );
-    }
-
-    #[tokio::test]
-    async fn housekeeping_pruning_deletes_old_terminal_rows_and_preserves_recent() {
-        let (_dir, rt) = temp_runtime().await;
-        let now = Utc::now().fixed_offset();
-        let old_20d = (Utc::now() - Duration::days(20)).fixed_offset();
-        let old_70d = (Utc::now() - Duration::days(70)).fixed_offset();
-
-        rt.db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    // Old terminal job -> pruned; recent terminal job -> kept
-                    for (ts, state) in [(old_20d, "succeeded"), (now, "succeeded"), (old_20d, "queued")] {
-                        jobs::ActiveModel {
-                            kind: Set("session_cleanup".to_string()),
-                            queue_class: Set("fast".to_string()),
-                            dedup_key: Set(None),
-                            priority: Set(0),
-                            payload_json: Set("{}".to_string()),
-                            state: Set(state.to_string()),
-                            progress_current: Set(0),
-                            progress_total: Set(0),
-                            progress_message: Set(None),
-                            result_json: Set(None),
-                            error_message: Set(None),
-                            attempts: Set(1),
-                            max_attempts: Set(1),
-                            run_after: Set(ts),
-                            leased_until: Set(None),
-                            created_by_user_id: Set(None),
-                            created_at: Set(ts),
-                            started_at: Set(Some(ts)),
-                            finished_at: Set((state != "queued").then_some(ts)),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
-                    }
-
-                    // Outbox: old sent (20d -> pruned), recent sent (now -> kept), old dead (70d -> pruned), dead 20d -> kept
-                    for (ts, state) in [
-                        (old_20d, OutboxState::Sent.as_str()),
-                        (now, OutboxState::Sent.as_str()),
-                        (old_70d, OutboxState::Dead.as_str()),
-                        (old_20d, OutboxState::Dead.as_str()),
-                    ] {
-                        outbox_events::ActiveModel {
-                            topic: Set("test".to_string()),
-                            dedup_key: Set(None),
-                            payload_json: Set("{}".to_string()),
-                            state: Set(state.to_string()),
-                            attempts: Set(1),
-                            next_attempt_at: Set(ts),
-                            leased_until: Set(None),
-                            last_error: Set(None),
-                            created_at: Set(ts),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
-                    }
-
-                    // Verify pending_delayed_grabs query works cleanly on empty/populated table
-                    let _ = pending_delayed_grabs::Entity::find().count(tx).await?;
-                    Ok::<(), CoreError>(())
-                })
-            })
-            .await
-            .unwrap();
-
-        let summary = rt
-            .jobs
-            .prune_housekeeping(&CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(summary.jobs_pruned, 1);
-        assert_eq!(summary.outbox_sent_pruned, 1);
-        assert_eq!(summary.outbox_dead_pruned, 1);
-        assert_eq!(summary.delayed_grabs_pruned, 0);
-
-        assert_eq!(jobs::Entity::find().count(rt.db.read().conn()).await.unwrap(), 2);
-        assert_eq!(
-            outbox_events::Entity::find()
-                .count(rt.db.read().conn())
-                .await
-                .unwrap(),
-            2
-        );
-    }
-
-    struct CooperativeCancelOkHandler;
-    #[async_trait]
-    impl JobHandler for CooperativeCancelOkHandler {
-        async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-            ctx.cancel.cancel();
-            Ok(Some(json!({ "partial": true })))
-        }
-    }
-
-    #[tokio::test]
-    async fn handler_returning_ok_after_cancellation_records_cancelled_state() {
-        let (_dir, rt) = temp_runtime().await;
-        rt.jobs
-            .register_handler("coop_cancel_test", Arc::new(CooperativeCancelOkHandler))
-            .await;
-        let enq = rt
-            .jobs
-            .enqueue(EnqueueJobRequest {
-                kind: "coop_cancel_test".to_string(),
-                queue_class: QueueClass::Fast,
-                dedup_key: None,
-                priority: 0,
-                payload: json!({}),
-                max_attempts: 1,
-                created_by_user_id: None,
-            })
-            .await
-            .unwrap();
-        rt.jobs.dispatch_due_once(&rt).await.unwrap();
-        assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
-
-        let view = rt.jobs.get(enq.job_id).await.unwrap();
-        assert_eq!(view.state, JobState::Cancelled);
-        assert_eq!(view.result, Some(json!({ "partial": true })));
-    }
-
-    struct WaitForShutdownHandler(Arc<tokio::sync::Notify>);
-    #[async_trait]
-    impl JobHandler for WaitForShutdownHandler {
-        async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-            self.0.notify_one();
-            ctx.cancel.cancelled().await;
-            anyhow::bail!("interrupted by shutdown")
-        }
-    }
-
-    #[tokio::test]
-    async fn shutdown_requeues_running_job_without_burning_attempts_or_advancing_schedule() {
-        let (_dir, rt) = temp_runtime().await;
-        let started_notify = Arc::new(tokio::sync::Notify::new());
-        rt.jobs
-            .register_handler(
-                "rss_sync",
-                Arc::new(WaitForShutdownHandler(started_notify.clone())),
-            )
-            .await;
-
-        let past = (Utc::now() - Duration::minutes(10)).fixed_offset();
-        rt.db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let sched = job_schedules::Entity::find_by_id("rss_sync")
-                        .one(tx)
-                        .await?
-                        .unwrap();
-                    let mut am: job_schedules::ActiveModel = sched.into();
-                    am.next_run_at = Set(past);
-                    am.update(tx).await?;
-                    Ok::<(), CoreError>(())
-                })
-            })
-            .await
-            .unwrap();
-
-        let enq = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
-        rt.jobs.dispatch_due_once(&rt).await.unwrap();
-        started_notify.notified().await;
-
-        assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
-
-        let view = rt.jobs.get(enq.job_id).await.unwrap();
-        assert_eq!(
-            view.state,
-            JobState::Queued,
-            "shutdown-interrupted job must be requeued cleanly"
-        );
-        assert_eq!(
-            view.attempts, 0,
-            "shutdown-interrupted job must not burn attempts"
-        );
-        assert!(view.error_message.is_none());
-
-        let sched = job_schedules::Entity::find_by_id("rss_sync")
-            .one(rt.db.read().conn())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            sched.next_run_at.with_timezone(&Utc) < Utc::now(),
-            "shutdown-interrupted scheduled job must not advance schedule next_run_at"
-        );
-    }
-
-    struct SecretLeakingHandler;
-    #[async_trait]
-    impl JobHandler for SecretLeakingHandler {
-        async fn handle(&self, _ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-            anyhow::bail!(
-                "Upstream failed at https://admin:topsecret@indexer.local/api?apikey=supersecret12345"
-            )
-        }
-    }
-
-    #[tokio::test]
-    async fn failing_job_redacts_secrets_in_error_message_and_schedule_last_message() {
-        let (_dir, rt) = temp_runtime().await;
-        rt.jobs
-            .register_handler("rss_sync", Arc::new(SecretLeakingHandler))
-            .await;
-
-        let enq = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
-        rt.jobs.dispatch_due_once(&rt).await.unwrap();
-        assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
-
-        let view = rt.jobs.get(enq.job_id).await.unwrap();
-        assert_eq!(view.state, JobState::Failed);
-        let err_msg = view.error_message.unwrap_or_default();
-        assert!(
-            !err_msg.contains("topsecret") && !err_msg.contains("supersecret12345"),
-            "job error_message leaked secrets: {err_msg}"
-        );
-
-        let sched = job_schedules::Entity::find_by_id("rss_sync")
-            .one(rt.db.read().conn())
-            .await
-            .unwrap()
-            .unwrap();
-        let last_msg = sched.last_message.unwrap_or_default();
-        assert!(
-            !last_msg.contains("topsecret") && !last_msg.contains("supersecret12345"),
-            "job_schedules.last_message leaked secrets: {last_msg}"
-        );
     }
 }

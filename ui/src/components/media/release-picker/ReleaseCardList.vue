@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Mobile card list layout for evaluated releases inside InteractiveReleasePickerModal.
+ */
 import { ExternalLink } from 'lucide-vue-next';
 import type { EvaluatedReleaseResponse } from '@/api/acquisition';
 import { formatBytes } from '@/lib/format';
@@ -18,6 +21,7 @@ defineProps<{
   grabbingKey: string | null;
   grabStatus: Record<string, GrabStatusEntry>;
   canGrab: boolean;
+  disabledReason?: string;
 }>();
 
 const emit = defineEmits<{
@@ -43,6 +47,7 @@ const emit = defineEmits<{
           rel="noopener noreferrer"
           class="text-muted hover:text-accent shrink-0 mt-0.5"
           title="Open release details"
+          aria-label="Open release details"
         >
           <ExternalLink class="h-3.5 w-3.5" />
         </a>
@@ -106,6 +111,7 @@ const emit = defineEmits<{
           :status="grabStatus[releaseKey(rel)]"
           :grabbing-key="grabbingKey"
           :can-grab="canGrab"
+          :disabled-reason="disabledReason"
           @grab="(r, bypass) => emit('grab', r, bypass)"
         />
       </div>

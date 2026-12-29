@@ -70,6 +70,7 @@ pub enum DomainEvent {
     },
     ImportListSynced {
         import_list_id: ImportListId,
+        owner_user_id: Option<UserId>,
         item_count: i32,
     },
 }
@@ -103,7 +104,7 @@ pub struct EventBus {
 
 impl EventBus {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(2048);
         Self { tx }
     }
 
@@ -184,6 +185,7 @@ mod tests {
             },
             DomainEvent::ImportListSynced {
                 import_list_id: ImportListId::new(1),
+                owner_user_id: None,
                 item_count: 1,
             },
         ];

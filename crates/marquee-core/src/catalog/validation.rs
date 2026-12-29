@@ -381,10 +381,24 @@ pub(super) async fn replace_aliases(
             });
         }
     }
-    for chunk in to_insert.chunks(CATALOG_BATCH_CHUNK_SIZE) {
-        media_aliases::Entity::insert_many(chunk.to_vec())
+    // 5 columns per row => 180 rows keeps SQLite bind params <= 900.
+    for chunk in to_insert.chunks(180) {
+        match media_aliases::Entity::insert_many(chunk.to_vec())
+            .on_conflict(
+                OnConflict::columns([
+                    media_aliases::Column::MediaItemId,
+                    media_aliases::Column::NormalizedAlias,
+                    media_aliases::Column::Source,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
             .exec(tx)
-            .await?;
+            .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -417,10 +431,23 @@ pub(super) async fn sync_aliases(
             });
         }
     }
-    for chunk in to_insert.chunks(CATALOG_BATCH_CHUNK_SIZE) {
-        media_aliases::Entity::insert_many(chunk.to_vec())
+    for chunk in to_insert.chunks(180) {
+        match media_aliases::Entity::insert_many(chunk.to_vec())
+            .on_conflict(
+                OnConflict::columns([
+                    media_aliases::Column::MediaItemId,
+                    media_aliases::Column::NormalizedAlias,
+                    media_aliases::Column::Source,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
             .exec(tx)
-            .await?;
+            .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -430,22 +457,31 @@ pub(super) async fn sync_genres(
     media_item_id: i64,
     genre_names: &[String],
 ) -> Result<(), CoreError> {
-    media_item_genres::Entity::delete_many()
-        .filter(media_item_genres::Column::MediaItemId.eq(media_item_id))
-        .exec(tx)
-        .await?;
     if genre_names.is_empty() {
+        media_item_genres::Entity::delete_many()
+            .filter(media_item_genres::Column::MediaItemId.eq(media_item_id))
+            .exec(tx)
+            .await?;
         return Ok(());
     }
 
-    let lower_names: Vec<String> = genre_names.iter().map(|g| g.to_lowercase()).collect();
+    let lower_names: Vec<String> = genre_names
+        .iter()
+        .map(|g| g.to_lowercase())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     // Match existing genres case-insensitively first so "sci-fi" reuses "Sci-Fi"
     // rather than creating case-duplicate rows in `genres`.
-    let existing_rows = genres::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(genres::Column::Name))).is_in(lower_names.clone()))
-        .all(tx)
-        .await?;
+    let mut existing_rows = Vec::new();
+    for chunk in lower_names.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+        let mut batch = genres::Entity::find()
+            .filter(Expr::expr(Func::lower(Expr::col(genres::Column::Name))).is_in(chunk.to_vec()))
+            .all(tx)
+            .await?;
+        existing_rows.append(&mut batch);
+    }
     let mut id_by_lower: HashMap<String, i64> = HashMap::with_capacity(existing_rows.len());
     for row in existing_rows {
         id_by_lower
@@ -473,16 +509,25 @@ pub(super) async fn sync_genres(
                 Err(e) => return Err(e.into()),
             }
         }
-        let refreshed = genres::Entity::find()
-            .filter(Expr::expr(Func::lower(Expr::col(genres::Column::Name))).is_in(lower_names))
-            .all(tx)
-            .await?;
-        for row in refreshed {
-            id_by_lower
-                .entry(row.name.to_lowercase())
-                .or_insert(row.id);
+        for chunk in lower_names.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            let refreshed = genres::Entity::find()
+                .filter(
+                    Expr::expr(Func::lower(Expr::col(genres::Column::Name))).is_in(chunk.to_vec()),
+                )
+                .all(tx)
+                .await?;
+            for row in refreshed {
+                id_by_lower
+                    .entry(row.name.to_lowercase())
+                    .or_insert(row.id);
+            }
         }
     }
+
+    media_item_genres::Entity::delete_many()
+        .filter(media_item_genres::Column::MediaItemId.eq(media_item_id))
+        .exec(tx)
+        .await?;
 
     let genre_ids: BTreeSet<i64> = genre_names
         .iter()
@@ -568,7 +613,8 @@ pub(super) async fn sync_credits(
         })
         .collect();
 
-    for chunk in people_models.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+    // 6 columns per row => 150 rows keeps SQLite bind params <= 900.
+    for chunk in people_models.chunks(150) {
         people::Entity::insert_many(chunk.to_vec())
             .on_conflict(
                 OnConflict::column(people::Column::TmdbId)
@@ -586,10 +632,14 @@ pub(super) async fn sync_credits(
     }
 
     let tmdb_ids: Vec<i32> = unique_people.keys().copied().collect();
-    let person_rows = people::Entity::find()
-        .filter(people::Column::TmdbId.is_in(tmdb_ids))
-        .all(tx)
-        .await?;
+    let mut person_rows = Vec::new();
+    for chunk in tmdb_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+        let mut batch = people::Entity::find()
+            .filter(people::Column::TmdbId.is_in(chunk.to_vec()))
+            .all(tx)
+            .await?;
+        person_rows.append(&mut batch);
+    }
     let person_id_by_tmdb: HashMap<i32, i64> =
         person_rows.into_iter().map(|p| (p.tmdb_id, p.id)).collect();
 
@@ -618,7 +668,8 @@ pub(super) async fn sync_credits(
         })
         .collect();
 
-    for chunk in credit_models.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+    // 7 columns per row => 125 rows keeps SQLite bind params <= 875.
+    for chunk in credit_models.chunks(125) {
         media_item_credits::Entity::insert_many(chunk.to_vec())
             .exec(tx)
             .await?;

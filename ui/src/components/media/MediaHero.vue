@@ -5,7 +5,7 @@
  * Renders permission-gated actions (monitor, search, refresh, edit, delete, watchlist/request)
  * and emits user intent to `MediaDetailView` / `useMediaActions`.
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   ArrowLeft,
@@ -28,6 +28,7 @@ import {
 } from 'lucide-vue-next';
 import { type LifecycleTone, toneColorVar, toneSoftVar } from '@/components/primitives/types';
 import type { MediaCreditResponse, MediaItemDetailResponse } from '@/api/media';
+import { mediaBackdropUrl, mediaClearlogoUrl, mediaPosterUrl } from '@/lib/artwork';
 import tmdbLogo from '@/assets/attributions/tmdb-blue-short.svg';
 import tvdbLogo from '@/assets/attributions/tvdb.svg';
 import { formatRuntime } from '@/lib/format';
@@ -108,6 +109,11 @@ onBeforeUnmount(() => {
 
 const effectiveCanDelete = computed(() => props.canDelete);
 const isBusy = computed(() => Boolean(props.busyAction));
+const clearlogoUrl = computed(() => mediaClearlogoUrl(props.media));
+const clearlogoFailed = ref(false);
+watch(clearlogoUrl, () => {
+  clearlogoFailed.value = false;
+});
 
 const hasMetadataId = computed(() => {
   if (props.media.media_type === 'movie') {
@@ -258,15 +264,15 @@ function triggerMenuAction(action: () => void): void {
 </script>
 
 <template>
-  <section class="relative overflow-hidden rounded-xl border border-border bg-card shadow-xs">
+  <section class="relative rounded-xl border border-border bg-card shadow-xs">
     <!-- v1 Cinematic Backdrop Hero -->
     <div
-      class="pointer-events-none absolute inset-0 overflow-hidden"
+      class="pointer-events-none absolute inset-0 overflow-hidden rounded-xl"
       aria-hidden="true"
     >
       <img
-        v-if="media.backdrop_url"
-        :src="media.backdrop_url"
+        v-if="mediaBackdropUrl(media, 'full')"
+        :src="mediaBackdropUrl(media, 'full')!"
         alt=""
         decoding="async"
         fetchpriority="low"
@@ -327,6 +333,7 @@ function triggerMenuAction(action: () => void): void {
             "
             :disabled="watchlistBusy"
             :aria-pressed="inWatchlist"
+            :aria-label="inWatchlist ? 'Remove from watchlist' : 'Add to watchlist'"
             @click="emit('toggleWatchlist')"
           >
             <Loader2 v-if="watchlistBusy" class="h-3.5 w-3.5 animate-spin" />
@@ -351,6 +358,7 @@ function triggerMenuAction(action: () => void): void {
             class="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 bg-bg/60 px-2.5 text-xs font-medium text-fg backdrop-blur-xs hover:bg-bg/85 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             :disabled="isBusy"
             title="Rescan disk folders"
+            aria-label="Rescan disk folders"
             @click="emit('rescan')"
           >
             <Loader2 v-if="busyAction === 'rescan'" class="h-3.5 w-3.5 animate-spin" />
@@ -390,7 +398,7 @@ function triggerMenuAction(action: () => void): void {
                 v-if="menuOpen"
                 role="menu"
                 aria-label="Title actions"
-                class="absolute right-0 mt-1.5 w-56 rounded-xl border border-border bg-card shadow-lg py-1 z-30 text-xs overflow-hidden"
+                class="absolute right-0 mt-1.5 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card shadow-lg py-1 z-30 text-xs overflow-hidden"
                 @keydown="handleMenuKeydown"
               >
               <button
@@ -465,8 +473,8 @@ function triggerMenuAction(action: () => void): void {
         >
           <div class="relative aspect-[2/3] w-full bg-obi flex items-center justify-center">
             <img
-              v-if="media.poster_url"
-              :src="media.poster_url"
+              v-if="mediaPosterUrl(media, 500)"
+              :src="mediaPosterUrl(media, 500)!"
               :alt="media.title"
               decoding="async"
               fetchpriority="high"
@@ -516,7 +524,17 @@ function triggerMenuAction(action: () => void): void {
             </template>
           </div>
 
-          <h1 class="text-xl sm:text-2xl font-semibold tracking-tight text-fg break-words">
+          <template v-if="clearlogoUrl && !clearlogoFailed">
+            <img
+              :src="clearlogoUrl"
+              :alt="media.title"
+              decoding="async"
+              class="max-h-14 sm:max-h-16 w-auto max-w-[260px] sm:max-w-[340px] object-contain object-left drop-shadow-[0_1px_6px_rgba(0,0,0,0.45)]"
+              @error="clearlogoFailed = true"
+            />
+            <h1 class="sr-only">{{ media.title }}</h1>
+          </template>
+          <h1 v-else class="text-xl sm:text-2xl font-semibold tracking-tight text-fg break-words">
             {{ media.title }}
           </h1>
 

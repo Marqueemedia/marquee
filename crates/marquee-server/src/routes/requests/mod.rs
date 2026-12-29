@@ -153,6 +153,21 @@ impl FromRequestParts<Arc<ServerState>> for SessionWatchlistWriteAccess {
     }
 }
 
+pub(super) struct SessionRequestAccess(pub marquee_core::AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for SessionRequestAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let SessionUser(principal) = SessionUser::from_request_parts(parts, state).await?;
+        require_request_access(&principal)?;
+        Ok(Self(principal))
+    }
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(handlers::list_requests, handlers::create_request))

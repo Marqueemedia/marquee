@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Configured community sync sources list with enable/sync/remove controls.
+ */
 import { KeyRound, Play, Plus, Trash2 } from 'lucide-vue-next';
 import { onMounted, reactive, ref } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
@@ -252,7 +255,7 @@ async function confirmDelete(): Promise<void> {
           <input
             v-model="githubTokenInput"
             type="password"
-            autocomplete="off"
+            autocomplete="new-password"
             aria-label="GitHub Personal Access Token"
             :placeholder="githubTokenConfigured ? 'Enter new token to replace…' : 'ghp_… (raises GitHub API quota to 5,000 req/hr)'"
             class="field flex-1 font-mono text-base sm:text-xs"

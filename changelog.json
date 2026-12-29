@@ -1,5 +1,414 @@
 [
   {
+    "version": "2.0.0-rc.30",
+    "date": "2026-12-29",
+    "title": "12-Slice Deep Security, Concurrency, MediaFS, Relocation, Artwork & Arr v3 Hardening",
+    "new": [],
+    "improved": [
+      "Hardened the acquisition, search, indexer, blocklist, and CDH pipelines with Move rollback safety, Submitting CAS, delayed-grab atomicity, infohash/protocol/Unicode blocklist parity, tier-override/anime scoring, ongoing-series RSS/sweep rollups, Prowlarr partial-error preservation, and GUID/param redaction",
+      "Hardened Radarr/Sonarr Arr v3 compatibility and RBAC across commands, calendar, filesystem confinement, media add/editor root moves, collection scoping, delayed queue pagination, MediaCover artwork parity, Recyclarr quality/indexer parity, and strict bulk ID validation",
+      "Hardened auth, IAM, sessions, invites, requests, and backup control plane with live-DB anti-escalation and UserPrivilegeGuard, Forward-Auth proxy lockout guards, session revocation and provider reconciliation, 6-path pre-auth rate-limit cooldown, method-aware CSRF, and signed backup snapshots with restore RBAC/lockout",
+      "Hardened dual SQLite + PostgreSQL concurrency and migrations with canonical PG lock ordering, compile-time advisory lock witnesses across cross-module transactions, pg_concurrent_* parity tests, sorted multi-row locks, write_tx_retry, sqlite_rebuild TX safety, and populated-FK down() parity",
+      "Hardened media_fs, scanner, importer, target relocation, and routing pipelines with cross-device move/recycle-bin/bind-mount safety, relocation preflight/rollback/sidecar exclusion guards, bounded routing collision evaluation and auto-retag protection, detached sync import, and bulk organize/exclusions RBAC",
+      "Hardened external HTTP integrations and local artwork caching with SSRF proxy/redirect invariants, bounded DNS resolution, resilient ETag caching, URL/text secret redaction, strict image decoder limits, and safe media-folder sidecar ownership handling"
+    ],
+    "fixed": [
+      "Fixed PostgreSQL 500 errors on /api/v1/wanted/missing, /api/v1/wanted/cutoff, and artwork cache BIGINT byte-sum queries",
+      "Fixed mid-scan NAS unmount pruning in the library scanner and stale/concurrent-rematch import exclusion handling across scanner, importer, and target lifecycle flows",
+      "Fixed catalog merge and rematch concurrency hazards including active-download guards, sidecar request/watchlist hook reconciliation, ascending-PK delayed-grab locking, and orphaned artwork cleanup",
+      "Fixed artwork cache slot parent/eviction races, cache_epoch TOCTOU checks, Forward-Auth login loops, auth modal secret retention, destructive Move rollback data loss, and bulk organize cancellation races"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.29",
+    "date": "2026-12-27",
+    "title": "Full Acquisition Pipeline Hardening, Metadata Parity & Schema m0032",
+    "new": [
+      "Added migration m0032 with dual SQLite + PostgreSQL parity: activity_history_episodes and download_blocklist_episodes multi-episode join tables, pending_delayed_grabs.download_client_id client pinning (with ON DELETE SET NULL), and TV/movie metadata parity columns",
+      "Added interactive search download-client selector (protocol-filtered and permission-gated) with instant bypass_delay: true manual grabs and multi-file folder scan batch import in ManualImportModal"
+    ],
+    "improved": [
+      "Hardened the end-to-end acquisition pipeline across add-title options, whole-series auto-search (including Season 0 and cross-season coverage tracking), monotonic RSS watermarking, delayed-grab client preservation, blackhole category-folder scanning/removal, and rolling CDH fallback search retry caps",
+      "Improved Arr v3 compatibility and parity: post-routing duplicate-library checks, secondary episode attribution on /history?episodeId=, original_language propagation into file/manual-import custom-format scoring, and live grabbed flags on episode updates",
+      "Strengthened importer, target, and RBAC invariants: iterative multi-episode supersede protection, bidirectional protected-root cleanup validation, sidecar move/season-pack guards, cross-type series/anime exclusion clearing, blocklist episode ownership checks, and system.settings gating on anime mapping sync triggers"
+    ],
+    "fixed": [
+      "Fixed persisted quality_tier overrides leaving stale 'is not allowed in profile' rejections on clean filenames during upgrade evaluation",
+      "Fixed MonitorPreset::None with monitor_new_items: all not monitoring newly synced non-special episodes on monitored series, and relative vs. root-prefixed folder-path collision detection",
+      "Fixed blackhole completed directories stalling on dotfiles/.torrent/.nzb metadata files, permanent HTTP 404/410 download URLs falling back instead of failing fast, and stale folder-scan race conditions in ManualImportModal"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.28",
+    "date": "2026-12-27",
+    "title": "Settings IA Revamp & nzb360 Arr v3 Compatibility",
+    "new": [
+      "Added Arr v3 operational endpoints for nzb360 and companion apps: /ping probes across all Arr scopes, /credit, /extrafile, DELETE /moviefile/bulk and /episodefile/bulk, POST /queue/grab/{id} and /queue/grab/bulk, DELETE /command/{id}, PUT /collection bulk editor, /indexer/status, /indexerflag, /system/task, /system/task/{id}, /system/backup, /log, /log/file, /log/file/{filename}, local-only /update, /filesystem, and /filesystem/type",
+      "Added pending delayed-grab visibility in Arr v3 /queue and /queue/status with cancellation on DELETE /queue/* and instant dispatch via /queue/grab/*",
+      "Added an instance-owned in-memory release GUID cache in marquee-core so standard Arr POST /release grabs ({ guid, indexerId, downloadClientId }) work without requiring movieId or seriesId"
+    ],
+    "improved": [
+      "Reorganized Settings into a cleaner 4-group, 15-page information architecture with consolidated tabs (Profiles, Release & Delay, Download Handling, File Hygiene, Import Exclusions, Users & Access, and RBAC-isolated Audit Log), legacy route redirects, and removal of 14 retired UI files",
+      "Enriched Arr v3 movie, series, episode, calendar, history, blocklist, manual import, and collection payloads: movie alternateTitles, RT/Metacritic/Trakt ratings, collection, and releaseDate; episode runtime, scene numbers, and ?includeSeries=true; bounded concurrent /series/lookup enrichment; calendar movie deduplication and ?tags= filter; history data.* fields, sorting, and ?downloadId= lookup; and collection movies[], rootFolderPath resolution, and tags",
+      "Split oversized Arr v3 modules into cohesive submodules (activity/queue/{mod,delayed,mapping}, integrations/{notifications,collections}, media/credits, system/ops) and added comprehensive nzb360 parity and negative RBAC integration tests"
+    ],
+    "fixed": [
+      "Fixed Sonarr v4 unaired-episode counting so future un-aired monitored episodes no longer deflate series completion percentages or appear missing in nzb360",
+      "Fixed /ping and /signalr/* requests falling through to SPA 200 HTML instead of JSON probe responses or 404 Not Found, and prefixed urlBase and MediaCover image URLs with the configured PUBLIC_URL subpath",
+      "Fixed activity history queries not hydrating tracked_downloads.external_id into details or matching numeric tracked_download_id values on ?downloadId= filters",
+      "Fixed Radarr RenameFiles command detection for movieIds, PUT /series/{id} seriesType updates, raw torrent client status normalization in /queue, and /manualimport ?downloadId= resolution"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.27",
+    "date": "2026-12-27",
+    "title": "Rust Module Splits & MediaFS, Scanner & Acquisition Hardening",
+    "new": [],
+    "improved": [
+      "Split all 18 remaining oversized non-test Rust modules (>800 lines) into cohesive submodules across marquee-integrations (mediainfo/, quality_sync/sync/, metadata/tmdb/dto/) and marquee-core (quality/validation/, media_fs/{permissions.rs,transfer/}, importer/{nfo.rs,transfer/,import_flow/}, scanner/{discovery/,tmdb_match/,metadata_upsert/}, acquisition/cdh/{tests.rs,manual_import/,path_scan/,queue/}, acquisition/search/{push/,target_search/,rss_sync/,matching/upgrade/}) so zero non-test Rust source files exceed 800 lines",
+      "Hardened ffprobe execution, quality sync bundle fetching, and release profile validation with bounded stderr/stdout capture, configurable timeouts, strict manifest path hygiene, and capped regex literal/flag parsing",
+      "Hardened media_fs, importer, and scanner pipelines with unified Unix permission/ownership application, safe recycle-bin and fallback transfer handling, symlink/path traversal guards, and accurate series metadata sync timestamping",
+      "Hardened CDH and release search acquisition pipelines with bounded path scanning, safer manual import and queue recovery, cleaner push/RSS/target search scoping, updated CODEBASE_MAP.md, and full regression test coverage"
+    ],
+    "fixed": [
+      "Fixed newly scanned series missing last_metadata_sync_at stamps after successful season and episode synchronization",
+      "Fixed release profile regex literal parsing accepting oversized or duplicate regex flag suffixes",
+      "Fixed residual media_fs transfer/permission edge cases and scanner/CDH error-handling hygiene across split modules"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.26",
+    "date": "2026-12-27",
+    "title": "Frontend Security, RBAC, SSE, Splits & Accessibility Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized frontend views and modals (SecuritySettingsView, IamSettingsView, MetadataSettingsView, QualitySettingsView, AdvancedModeEditor, MassEditModal) into cohesive composables and tab/step components so zero non-test files in ui/src/ exceed 800 lines",
+      "Hardened frontend RBAC and interactive-session gating across General, Auth, System Backups, IAM, Requests, Search, Queue, and Manual Import flows with fail-closed Admin checks and safe optional chaining",
+      "Hardened SSE, OAuth, polling, and async state hygiene with abort/generation-guarded session recovery, initial running-job hydration, monotonic sequence guards, debounced SSE reloads, timer cleanup, and unmount aborts",
+      "Completed responsive, CSS, accessibility, and documentation polish: --err-fg/--warn-fg tokens across all 14 themes, reduced-motion pulse/transform guards, focus-visible rings on all flagged controls, aria-labels across 61 form controls (0 remaining), WAI-ARIA arrow/roving-tabindex navigation, safe-area mobile sheets, single h1 per page, 48 backfilled JSDoc headers, and updated CODEBASE_MAP.md"
+    ],
+    "fixed": [
+      "Fixed HTML 502/503 error responses leaking raw markup into UI alerts, capped plain-text error messages at 240 chars, and guarded external commit/OAuth URLs with isSafeHttpUrl",
+      "Fixed prototype-lookup hazards in theme-init.js and themes.ts legacy preset/radius maps, toast double-pause duration drift, and duplicate dashboard preferences.onLoaded listeners on reset()",
+      "Fixed destructive field clobbering and partial-save bugs: DownloadsSettingsView preserving client options on toggle, SystemLogsTab omitting proxy security fields on log_level changes, QualitySettingsView preserving profile language on mode toggle, CustomFormatsTab requiring non-empty conditions, and RequestMediaModal normalizing anime watchlist items to series",
+      "Fixed MediaHero overflow menu clipping, dead mobile A–Z scrubber toggle, nested checkboxes inside role='button' library cards, non-semantic table row clicks in LibraryLedgerTable, and premature saved emission before MassEditModal post-edit routing preview"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.25",
+    "date": "2026-12-27",
+    "title": "HTTP Transport, Indexers, Local Artwork & Quality Routes Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized HTTP, indexer, acquisition, artwork, and quality modules into cohesive submodules (http/{body,client,redact/}, indexers/{client/transport,prowlarr/}, acquisition/{validation/,indexers/}, artwork/{slots,revisions,sidecar/writer}, routes/acquisition/{indexers/,queue/}, routes/quality/sync/, marquee-arr-v3/quality/custom_formats/) so every audited non-test source file stays well below 800 lines",
+      "Hardened outbound HTTP/SSRF transport, resilience, indexers, Prowlarr sync, Cross-Seed, update checks, and acquisition validation/routes with DNS/redirect checks, secret redaction, bounded readers, and migration m0030 widening indexers.base_url to TEXT for dual SQLite/PostgreSQL parity",
+      "Hardened local artwork caching and sidecars with PublicOnly SSRF/redirect/16 MP pixel guards, cancellable resilience, PG advisory slot locking, m0031 'evicted' state avoiding sync thrashing, v2 expiring lowercase-hex HMAC proxy tokens, byte-weighted 32 MiB proxy cache with single-flight coalescing and clear-cache invalidation, TOCTOU-safe orphan pruning, and non-replacing sidecar writes",
+      "Hardened native and Arr v3 quality and mediacover routes with pre-path/pre-body RBAC extractors, JsonObject/body.is_object() validation, SecretString GitHub sync tokens, spawn_blocking scoring/raw-import parsing with a 256 KiB payload cap, ops/interactive rate limits, redacted audit logs, and complete OpenAPI ErrorEnvelope annotations"
+    ],
+    "fixed": [
+      "Fixed on-demand artwork prefetch failing immediately when colliding with a background drain fetching the same row by adding ProcessRowOutcome::AlreadyActive with bounded waiting and ReadDb state confirmation",
+      "Fixed MediaCover library-scoped middleware exposing a 404-vs-403 library-existence oracle to callers without any Arr v3 permission",
+      "Fixed Arr v3 quality endpoints silently falling back on items: [], ignoring malformed specifications/formatItems, or coercing invalid preferredProtocol and negative delays instead of returning 400 Bad Request",
+      "Fixed artwork stats() SeaORM aggregation and prune_orphans TOCTOU safety, export_import_sidecars stale non-cached disk exports, and clone-advanced silently ignoring malformed JSON bodies"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.24",
+    "date": "2026-12-27",
+    "title": "Settings, DB Pools, Crypto & Server Edge Hardening",
+    "new": [],
+    "improved": [
+      "Split marquee-db/src/pools/mod.rs into pools/{mod,tx,sqlite_fs,tests}.rs, marquee-core/src/settings/types.rs into settings/types/{mod,general,auth,automation,metadata,email}.rs, and marquee-server/src/main.rs into main.rs + cli.rs so every audited non-test source file stays well below 800 lines",
+      "Upgraded AEAD encryption to v3: with a domain-separated HMAC-SHA256 subkey (preserving seamless v1:/v2: decryption), added encrypt_secret_with_aad, enforced 16-hex-char minimum domain HMAC lengths, and deduplicated identical MARQUEE_PREVIOUS_SECRET_KEY values",
+      "Hardened SQLite and PostgreSQL pools with a dedicated non-pooled PG startup migration advisory lock connection, split MARQUEE_DB_MAX_CONNECTIONS budget across PG writer/reader pools, disabled SQLite pool idle/lifetime cache eviction, tightened -wal/-shm 0600 permissions after migrations, and rejected symlinks in VACUUM INTO",
+      "Hardened ConfigStore, http_cache, and settings persistence with VARCHAR(255) dual-DB ETag/key parity, bounded housekeeping pruning of expired HTTP ETags, write_tx_retry across all settings mutations, single-pass metadata secret loading, OIDC allow_insecure_tls secret-binding protection, strict public_url subpath canonicalization, and ops rate limiting on external-user discovery"
+    ],
+    "fixed": [
+      "Fixed transient DB error classification falsely retrying bare '40001' substrings, External/Io errors, or suppressing retries on words ending in 'io('",
+      "Fixed graceful shutdown task-drain race and ensured SQLite WAL TRUNCATE checkpoint runs even when the HTTP server exits with an error",
+      "Fixed MediaCoverProxy library-scoped routes exposing a 404-vs-403 library-existence oracle to callers without library.view and missing failure rate-limiting on disabled API keys",
+      "Fixed HEAD error responses re-sending JSON bodies, malformed /MediaCover* URLs falling back to the SPA HTML shell, protocol-relative <base href> injection, Host header accepting port 0, and unredacted SMTP/metadata constructor errors",
+      "Fixed CLI recover-admin running when a staged SQLite restore is pending and ensured stdin password buffers are zeroized; hardened Forward-Auth disallowed header lists, OIDC/Jellyfin required fields, group_role_map key bounds, and IPv6 ::ffff:0:0/96 CIDR validation"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.23",
+    "date": "2026-12-27",
+    "title": "Libraries, Routing, Tags, Read Models & Dashboard Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Libraries, Routing, Tags, Read Models, Dashboard, Media, and Media Management with 8 cohesive module splits (marquee-domain/routing/, marquee-core/{libraries,routing,read_models/{browse/text_match,lookup,people}}, marquee-server/routes/{routing,media/targets}) so every non-test source file stays at or below 800 lines",
+      "Moved wanted_missing and wanted_cutoff filtering, sorting, counting, and pagination into dual SQLite/PostgreSQL UNION ALL SQL pushdown queries, added 500-item SQL IN chunking and 2-wave concurrent facet/tag hydration, and added bounded concurrent TVDB lookups with timeout and URL redaction",
+      "Enforced interactive session checks on PUT /api/v1/media-management/config and POST /api/v1/media-management/recycle-bin/cleanup, typed RBAC extractors before Path/Query/JsonObject parsing across all audited routes, library.delete on rematch merge_if_exists, queue.manage on create_target search_on_add, and JsonObject strict validation",
+      "Added PostgreSQL advisory and row locking across library defaults, root-folder overlap checks, routing rule order/updates, and tag mutations, deterministic sorted-target-ID SHA-256 job dedup keys for bulk routing reconcile and organize, per-user rate limits, and enriched audit logs"
+    ],
+    "fixed": [
+      "Fixed standalone video file suffix placement in routing collision assessment, HDR token matching parity, edition regex control-character rejection, and intra-batch routing collision projection",
+      "Fixed LibraryService::delete to block active importing/relocating downloads, fire TargetLifecycleHook callbacks for targets and orphaned media items, and promote fallback default libraries and root folders",
+      "Fixed cross-media_type quality profile assignment checks (allowing 'any' profiles), empty-condition routing rule re-enablement, unscoped Discover shelf access to user/list shelves, non-library-viewer person detail redaction, browse scrubber offset drift for non-ASCII titles, and RFC 5545 75-octet iCalendar line folding"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.22",
+    "date": "2026-12-26",
+    "title": "Import Lists, Personal Lists & List Providers Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Import Lists, Personal Lists, and List Providers with cohesive module splits (lists/http_fetch/, lists/tmdb/, import_lists/personal/, import_lists/oauth/{start,poll,grants}, import_lists/sync/{mod,library_add,request_dispatch}), pooled DNS-rebinding-safe SSRF pinning via PublicOnlyDnsResolver, and explicit ImportListFetchResult truncation tracking across all providers",
+      "Blocked Custom JSON and Custom RSS providers on personal lists (backend create/update/test and UI), added per-user advisory locking and in-transaction cap reads, enforced live-DB RBAC inside write transactions on personal/shared/global mutations, and required library.delete when AddToLibrary uses RemoveAndKeepFiles",
+      "Hardened OAuth and token handling with atomic poll consumption, ciphertext CAS persistence, PG row locks, per-grant refresh locks, Zeroizing secrets, relay URL/handle validation, removal of duplicate legacy Trakt OAuth caches/endpoints, and manual secret_override isolation from OAuth parsing",
+      "Added per-list sync locks, CancellationToken select handling during fetches and 401 retries, 500-item SQL IN chunking eliminating full-table scans, DestinationCache and profile-grant caching, interactive/ops rate limits, JsonObject strict validation, redacting Debug impls, enriched audit entries, and complete OpenAPI Import Lists annotations"
+    ],
+    "fixed": [
+      "Fixed destructive import-list reconciliation running on truncated, unresolved, or empty fetches and stopped swallowing DB errors during reconciliation",
+      "Fixed AniList GraphQL HTTP 200 error/null-data blind spots, AniList/MyAnimeList/Simkl rating scale mismatches, MyAnimeList remaining-count pagination stops, Simkl null-array deserialization and AniList ID deduplication, MDBList username/slug path traversal and cross-page deduplication, and Plex RSS percent-decoded secret redaction",
+      "Fixed personal list out-of-range max_items_per_sync and sync_interval_minutes silently clamping instead of failing closed with validation errors, and fixed viewer delete_personal returning NotFound before checking lists.personal"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.21",
+    "date": "2026-12-26",
+    "title": "Requests, Invites & Watchlists Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Requests, Invites, and Watchlists with cohesive module splits (requests/policy/{mod,evaluation,role_policies,user_policies}, requests/service/{mod,create,moderation,queries}, invites/preview, routes/requests/dto/), live-DB principal re-verification inside write transactions, normalized TV duplicate/lock namespaces covering series and anime, and SQL GROUP BY summaries and watchlist pagination",
+      "Closed quota, profile-grant, and target-role anti-escalation bypasses across role policies, user policies, and invites (capping finite limits at 10,000, checking held quality profiles and auto-approve/quota bounds against live actor privileges, enforcing interactive sessions on PUT /api/v1/account/request-preferences, and failing closed on unreadable invite override JSON)",
+      "Added advisory locks, canonical roles -> user_invites PG lock ordering, active-token/user re-checks and token-unchanged stale guards across Plex/MDBList/Trakt watchlist syncs, 500-item SQL IN chunking, SecretString handling, and redacted Debug/error output",
+      "Added JsonObject/parse_optional_json_object validation rejecting non-object JSON arrays on policy/invite/approve/decline routes, interactive and ops rate limits across request/watchlist/account-link/invite endpoints, transactional audit logs, and OpenAPI Account/Invites tag registration"
+    ],
+    "fixed": [
+      "Stripped metadata and email addresses from unauthenticated invite previews (and hid target_plex_email from non-system.users invite listings) and masked cross-user request_id in GET /api/v1/requests/options",
+      "Fixed concurrent fulfillment target-creation conflicts and Processing -> Failed clobbering, missing PG row locking during request reconciliation, TBA episode availability drift, orphaned processing requests on target/media deletion, and dropped CancellationToken in single-user Plex watchlist sync jobs",
+      "Fixed MDBList account-switch stale watchlist cleanup, exact-1,000-item truncation false positives, premature Plex invite PIN deletion before upstream checks, and silent DB-error swallowing in auto-request loops"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.20",
+    "date": "2026-12-26",
+    "title": "Notifications, Email & Media Server Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Notifications, Email, and Media Server adapters and services with cohesive module splits (notifications/{capabilities,types,formatting}, media_servers/plex/{headers,cloud/}, core notifications/{crypto,testing}, core media_servers/{service,testing}), PostgreSQL row locking on updates/deletes, and stronger SecretString/error redaction",
+      "Enforced interactive session checks for Email notification channels and live-DB Admin session verification inside write transactions for Custom Script channels, plus ops rate limits and Arr v3 audit logging across notification and media server routes",
+      "Isolated Custom Script execution in Unix process groups with descendant cleanup on timeout, canonicalized executable paths, optional MARQUEE_SCRIPTS_DIR allowlist, and bounded pipe draining",
+      "Added dual-stack SMTP IP fallback (preserving TLS SNI), DNS/session timeouts, SASL base64 error redaction, space-preserving header sanitization, and rendered detail fields in notification emails",
+      "Hardened Plex.tv, Jellyfin/Emby, Silo, Apprise, Telegram, Gotify, ntfy, Discord, and Pushover adapters with strict URL/token validation, HttpResilience retries, best-effort Jellyfin session logout, Silo JSON capabilities checks, and mixed permanent/transient outbox fan-out splitting"
+    ],
+    "fixed": [
+      "Bound Plex login and invite OAuth PIN cookies with a constant-time verified cryptographic nonce to prevent sequential PIN ID hijacking",
+      "Fixed Import Lists Plex OAuth passing an empty base URL to PlexTvClient by defaulting to https://plex.tv with atomic pending-state consumption",
+      "Fixed Plex Watchlist sync treating HTTP 200 responses missing MediaContainer as empty/exhausted, preventing accidental pruning of synced watchlist items",
+      "Fixed dual-stack SMTP connections failing on IPv4-only hosts when DNS returns an AAAA address first, and fixed Apprise URL parsing/error redaction to preserve commas and scrub credential sub-components"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.19",
+    "date": "2026-12-26",
+    "title": "System, Backups, Jobs, SSE & Arr v3 Hardening",
+    "new": [],
+    "improved": [
+      "Hardened System, Backups, DB Restore, Key Rotation, ConfigStore & Settings with cohesive module splits (settings/metadata/, system/backups/{archive,config_restore,db_restore/,validation/}, system/{health,topology}), atomic restore/key-rotation validation, and stricter settings/backup registry safety",
+      "Hardened Jobs Engine, Outbox Dispatcher & Real-Time SSE with cohesive splits (bootstrap/, jobs/{housekeeping,scheduler}, outbox/), attempt-scoped cancellation, batched ReadDb housekeeping, PII masking on dead letters, and resilient SSE auth reconnection",
+      "Hardened the Arr v3 compatibility bridge with module splits (lib/auth/extractors/router, media/{formatting,mappers,scope_queries,series/}, activity/commands/), pre-body RBAC extractors, full ArrScope isolation across quality definitions/profiles/delay & release profiles/collections/commands, and batched ReadDb loaders eliminating N+1 scans"
+    ],
+    "fixed": [
+      "Fixed a race condition in clear_all_cache_files where background artwork writes could trigger ENOTEMPTY during cache clearing by atomically renaming cache buckets before deletion",
+      "Fixed Arr v3 Backup privilege scoping (downgrading non-admin system.settings callers to config_json), GET /command* per-job visibility, custom-format Round-Trip mapping for ReleaseType/Year/AudioChannels, quality profile language/group/MB-per-min preservation, series monitored/preset handling, applyTags defaulting to add, and strict notification/indexer/release/manual-import validation"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.18",
+    "date": "2026-12-26",
+    "title": "Media-Folder Sidecar Artwork Export",
+    "new": [
+      "Added optional Kodi/Jellyfin/Emby media-folder artwork sidecar export (poster.jpg, fanart.jpg, banner.jpg, clearlogo.png, season-specials-poster.jpg, seasonXX-poster.jpg, and stem-prefixed standalone movie files) copied directly from the local media_cover/ cache on import, artwork cache completion, and Artwork Sync backfill",
+      "Added Local Artwork Sidecars controls (master toggle, Movies, TV Series, Season Posters, Overwrite existing files, and Sync Existing Library Artwork trigger) in Media Management → Importing & Safety"
+    ],
+    "improved": [],
+    "fixed": []
+  },
+  {
+    "version": "2.0.0-rc.17",
+    "date": "2026-12-26",
+    "title": "Artwork Banners, Clearlogos & Signed MediaCoverProxy",
+    "new": [
+      "Added local banner (banner.jpg / banner-70.jpg) and alpha-preserving PNG clearlogo (clearlogo.png) extraction and caching from TheTVDB v4 extended metadata (direct & relay) and TMDB direct-mode images responses",
+      "Added authenticated, domain-separated HMAC-SHA256 /MediaCoverProxy/{token}/{filename} routes (and Arr-scoped /radarr, /sonarr, /arr/library/{id} aliases) restricted to allowlisted HTTPS artwork CDNs with bounded in-memory caching and key-rotation support",
+      "Rendered cached transparent PNG clearlogos in the Media Detail hero header with automatic fallback to the text title"
+    ],
+    "improved": [],
+    "fixed": []
+  },
+  {
+    "version": "2.0.0-rc.16",
+    "date": "2026-12-26",
+    "title": "Local Artwork Cache (MediaCover) & Arr v3 Parity",
+    "new": [
+      "Added local JPEG artwork caching under media_cover/ for movie/series posters, backdrops/fanart, TV season posters, and collection artwork, decoded and resized purely in Rust (JPEG/PNG/WebP input -> JPEG variants) with SSRF-safe fetching, decompression limits, and automatic orphan cleanup",
+      "Added authenticated /api/v1/artwork/* endpoints and scoped Radarr/Sonarr v3 /MediaCover/* and /api/v3/mediacover/* aliases with ETag/304 validation, immutable revisioned Cache-Control headers, ArrScope isolation, and single-flight cache-miss prefetching outside HTTP GET DB transactions",
+      "Added Local Artwork Cache controls in Metadata Settings (enable toggle, season poster toggle, soft MB cap, live cache stats, manual Sync Missing job trigger, and interactive Admin-only Clear & Rebuild Cache)"
+    ],
+    "improved": [],
+    "fixed": []
+  },
+  {
+    "version": "2.0.0-rc.15",
+    "date": "2026-12-26",
+    "title": "Auth, IAM, External Auth & Security Middleware Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized auth, IAM, external auth, and server security modules into cohesive submodules under 800 lines (auth/{mod,principal,session_store,validation,lockout,sessions,local_login,passwords}, iam/{anti_escalation,user_views,user_overrides,users}, external_auth/identity/{mod,role_sync}, external_auth/oidc/{mod,jwt}, middleware/{mod,rate_limit,csrf,headers_audit,extractors}, proxy/{mod,validation,context,tests}, and router/{mod,layers}) with synced CODEBASE_MAP.md",
+      "Unified canonical PostgreSQL row-lock ordering (Admin role -> settings(auth) -> sorted roles -> sorted users) across auth, IAM, settings, and external auth write transactions, plus advisory locks and idempotent role inserts on concurrent external identity provisioning",
+      "Added get_auth_public() to avoid decrypting OIDC secrets on hot paths, single-pass build_user_view queries, cancellation-aware batched session/audit pruning, and SecretString wrapping across SetupRequest, CreateUserInput, UpdateUserInput, OidcCallbackBody.code, PKCE verifiers, Plex PIN/discovery tokens, and Jellyfin login passwords"
+    ],
+    "fixed": [
+      "Fixed SessionStore revocation ordering so cache eviction and run_pending_tasks() complete before bumping invalidation_epoch, added get_with_epoch under invalidation_lock.read(), and collapsed >64-item batch invalidations into a single AuthInvalidation::All event",
+      "Hardened IAM & RBAC: scoped API keys with all 14 permissions are never is_effective_admin, revoking a user's last provider identity prunes orphaned IdP-synced roles while protecting the last Admin, live authorization checks run before target-state 409 conflicts, Forward-Auth settings changes atomically delete forward_auth sessions in write_tx, and role matching/fallbacks are Unicode-safe and SQLite-gated",
+      "Hardened OIDC & external auth: required non-empty matching discovery issuer cached only after validation, blocked public-to-private back-channel SSRF, failed closed on userinfo errors/SSRF when group_role_map requires userinfo groups, enforced JWK key-type/curve matching and required iat claims, serialized JWKS refreshes via session_lock, gated global Plex discovery credential persistence to effective Admins via ConfigStore with audit logs, enforced Jellyfin issuer origin checks, and prevented non-login providers from resolving in get_provider_token",
+      "Hardened proxy/CSP/SSE/middleware: strict CSP3 frame-ancestors validation and CIDR host-bit truncation, empty GeneralSettings.frame_ancestors default so explicit 'self' tightens env defaults (and requires interactive Admin session), SSE personal ImportListSynced gated to interactive sessions with lists.personal plus capped ?events= filters and resync payloads without missed counts, Arr v3 429 audit logging, per-IP failed-cookie rate limiting, constant-time OIDC state cookie comparison, and OriginalUri audit paths"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.14",
+    "date": "2026-12-26",
+    "title": "Download Clients, Grab Failover, CDH Polling & Arr v3 Client Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized download client and orchestration modules into cohesive submodules under 800 lines (downloads/{mod,types,infohash,path_mapping,payload}, qbittorrent/{mod,auth,queue,tests}, deluge/{mod,rpc,tests}, rtorrent/{mod,xmlrpc,tests}, sabnzbd/{mod,tests}, nzbget/{mod,tests}, blackhole/{mod,tests}, acquisition/clients/{mod,mappings}, and acquisition/grab/{mod,submit,finalize}) with synced living docs",
+      "Added instance-owned read-only HttpResilience retries and circuit breakers (5 / 30s) plus single-flight session_lock login/negotiation across qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, and NZBGet, with concurrent bounded CDH queue polling (buffer_unordered(4)) and per-client timeouts",
+      "Added ordered tag-based download client failover on transient grab rejections, batched CDH poll status updates, zeroized secrets on SaveDownloadClientInput and ClientConnection drop, secret redaction via redact_secrets_in_text, and spawn_blocking async local path validation",
+      "Streamlined qBittorrent .torrent uploads via zero-copy Bytes streaming, NZBGet concurrent status/listgroups/history polling with typed deserialization, O(1) SABnzbd history merging, and Blackhole queue scanning (5,000-entry cap skipping in-progress markers)"
+    ],
+    "fixed": [
+      "Hardened download client credential reuse (requiring matching origin, URL path, client_type, and non-downgraded ignore_tls_errors on updates and config tests), blocked client_type changes while active downloads exist, and enforced Arr v3 pre-body RBAC, port/host/IPv6 checks, Blackhole/SABnzbd fields, preserved client options on update, and HTTP 400 on failed /downloadclient/test",
+      "Fixed rTorrent stopped multi-file torrent path resolution (d.is_multi_file=), XML-RPC <ex:nil/>/<base64/>/faultCode parsing, qBittorrent setShareLimits aborting on snapshot errors instead of clobbering -2, preserving SID on setLocation 403s, rejecting HTTP 200 HTML add responses, Transmission semver RPC header parsing, and Deluge null URL/duplicate recovery",
+      "Fixed SABnzbd addfile placing apikey/params in multipart fields instead of URL query strings, NZBGet UsenetPriority::Paused passing AddPaused=true with priority 0 and mapping DELETED/FETCH and DELETED/DUPE as failed, and strict JSON array/slot checks across SABnzbd and NZBGet",
+      "Hardened Blackhole writes to reuse SSRF/redirect/size-capped payload prefetching and reject HTML/invalid payloads, disambiguate regular file collisions with persist_noclobber, confine removals with cap_std refusing symlinks and ambiguous stems while cleaning unconsumed watch files, protect CDH vanish detection with unverified_missing_ids, handle uq_td_active_client_ext conflicts with claim cleanup, and transition Importing -> ImportedSeeding -> Imported so terminal Imported is never reversed"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.13",
+    "date": "2026-12-26",
+    "title": "Catalog, Metadata Refresh, Anime/TVDB/TMDB Sync, Targets & Rollups Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized catalog, targets, rollups, and metadata modules into cohesive submodules under 600 lines (rollups/{mod,profile_loader,scoring,tests}, metadata/tmdb/tests, metadata/tvdb/tests, metadata/mdblist/{mod,dto,tests}, catalog/jobs/{mod,metadata_refresh,collection_sync}, catalog/collections/{mod,queries,sync,tests}, catalog/episodes/{mod,sync,anime_correlation,file_links,queries,tests}, catalog/refresh/{mod,shared,tests,series/{mod,persist,tmdb,tvdb}}, catalog/media_items/{mod,upsert,mutations,tests}, targets/crud/{mod,update,routing_eval,tests}, and targets/relocation/{mod,preflight,commit,disk,cleanup}) with updated living docs",
+      "Isolated circuit breakers by provider_label:origin so TMDB /3 and TVDB /v4 sharing a relay origin fail independently, tuned relay-safe metadata RPS caps, batched AniList cour fetches via id_in GraphQL queries, streamlined Fribb JSON parsing without double serde_json::Value allocation, and added zero-alloc ASCII fast-path IMDb TSV parsing",
+      "Retired unused global catalog MDBList ratings sync (keeping per-user /api/v1/account/mdblist/sync intact and deprecated serde no-op settings fields for backup compatibility) and moved apply_imdb_ratings out of read-only media_queries.rs into media_items/mutations.rs",
+      "Added sorted PostgreSQL advisory locks and SQLite-safe chunking across catalog merges, collections, external ID upserts, episode syncing, target bulk edits, and exclusions, plus skipped redundant rollup writes when computed snapshots are unchanged"
+    ],
+    "fixed": [
+      "Hardened redirect SSRF validation (validate_redirect_target) to block https-to-http downgrades, embedded URL credentials, control characters, and public-to-private/loopback/CGNAT/metadata IP pivots across TVMaze, IMDb, and Fribb fetches",
+      "Fixed TVDB incremental updates cursor advancing on truncated or failed sweeps, fixed absolute-ordering episodes missing seasonNumber, prevented future TBA episodes from disabling ETag caching while still backfilling aired/undated rows, fixed overview language fallback to English when prefer_english_titles is false, and fixed repeated double series_extended fetches on 304 when cached_eps_etag is missing",
+      "Fixed TheXEM string data miss responses being misclassified as transient failures, anime correlation matching Season 0 specials or blind offset=0 after unknown prior cours, Fribb object TMDB IDs on movies, and media_item_genres unique constraint violations on genre re-sync",
+      "Fixed merge hook events being dropped instead of published post-commit, target relocation noreplace/chown_group/case-only sidecar moves, ReplaceExisting sibling file cleanup when move_files is false, redundant relocation refresh outbox events, tag-filtered media-server delete refreshes, and Advanced-mode rollup language gating"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.12",
+    "date": "2026-12-25",
+    "title": "Release Parser, Quality Scorer & TRaSH/Profilarr/SeaDex Sync Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized parser and quality modules into focused submodules (metadata/{mod,tech,language,edition}, episodes/{mod,standard,anime}, simple/{mod,catalog,rules}, scorer/{mod,tests}, quality/sync/{mod,sources,bad_groups,catalog,job}, and quality/simple_clone) with updated docs/CODEBASE_MAP.md",
+      "Optimized release parsing and scoring with O(1) tech/language token scans, O(N) unclosed-delimiter tracking, pre-parsed CompiledSpec conditions, cost-sorted CF evaluation with optional-group short-circuiting, zero-clone score_parsed_release_owned, skip_unscored_cfs across evaluation/upgrade/rollup paths, spawn_blocking CF compilation, and chunked DB is_in/insert_many operations",
+      "Added per-URL ETag caching and partial-fetch guards for community bad-group feeds, content-hashed <= 4 KiB chunked regexes for Simple-to-Advanced profile cloning, PostgreSQL advisory locks on sync and default delay-profile writes, and URL redaction in sync job errors"
+    ],
+    "fixed": [
+      "Fixed Profilarr regex_patterns/*.yml lookup resolution, TRaSH IndexerFlagSpecification divergence between Sonarr v4 and Radarr v5, exceptLanguage negation handling, promoted BR-DISK/Raw-HD tier ordering in merge_tier_entry, deterministic non-ASCII slugify hashing, inverted year/size bounds failing closed, and SeaDex infoHash validation and tie-breaking",
+      "Fixed release parser edge cases including slash titles (DV/HDR10, Fate/Zero, Face/Off), .TS Telesync tags, Usenet re-tag and revision stripping (-Obfuscated, PROPER2/v2, .REPACK after -GROUP), compound-token group guards, single-episode anime ReleaseType::SingleEpisode matching, S01-S05/S01.E05/Season N Episode M parsing, subtitle-only exclusion from audio languages, and Dublado/Latino search terms",
+      "Fixed non-inverted global size-limit clamping, custom SeaDex bonus cutoff propagation, tightened profile/custom-format/delay-profile validation (canonical tier names, enabled global 'any' default, tagless defaults), and simulator runtime_mins handling"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.11",
+    "date": "2026-12-25",
+    "title": "Importer, Organize/Rename, MediaFS, MediaInfo & Naming Hardening",
+    "new": [],
+    "improved": [
+      "Split media_fs/paths into paths/{mod,validation,filters} and importer/organize into organize/{mod,preview,bulk,fs_ops} with lock-before-load, deduped old+new parent media-server refreshes, original_filename backfill, indexer_flags_json/DB metadata preservation, movie part_number stacking, and two-phase sibling-safe sidecar relocation",
+      "Enhanced ffprobe MediaInfo inspection with typed ProbeError reporting, bounded child termination (preventing D-state NFS/SMB semaphore deadlocks), per-frame SMPTE2094-40 HDR10+ detection using -select_streams V:0, DV Profile 5 vs 8.1/7 detection, case-insensitive MKV tags, und/unk filtering, and rare audio channel layouts",
+      "Fed normalized probed stream metadata (preserving Atmos, DTS-X, HDR10+, and Multi/Dual Audio) into Custom Format and Simple Profile language scoring, and improved naming templates with compound subtitle truncation, per-level folder / sanitization, non-contiguous multi-episode formatting, 2..=N split brackets, and accented/punctuated TitleFirstCharacter folding"
+    ],
+    "fixed": [
+      "Fixed ENAMETOOLONG 140-byte fallback silently overwriting colliding files and desyncing Organize DB/disk/rollback/sidecars; Organize Phase 2 now uses RENAME_NOREPLACE and propagates actual truncated destination paths back to DB commits and reports",
+      "Fixed ffprobe timeouts, transient I/O errors, and stdout caps being misclassified as corrupt media (which triggered false auto-blocklist and download deletion), and prevented raw ISO 639-2 container codes from breaking Simple Profile language rules",
+      "Fixed Read-Only Safe Mode directory pruning bypass in TargetService::move_target, path-scoped CDH scanning breaking seeding torrents, premature deletion of 0-claim moved multi-file season packs on manual import, false-positive video/extra/directory filters (.trailer, Trailer episodes, Sample People, 5 cm per Second, The Menu 2, top-level Extras/Shorts, scene -OTHER/-SHORT/-TRAILER groups), dangling/relative symlink canonicalization, and Arr v3/v1 import guard gaps"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.10",
+    "date": "2026-12-25",
+    "title": "Pipeline Hardening: Library Scanner, Release Search & Completed Download Handling",
+    "new": [],
+    "improved": [
+      "Consolidated release evaluation into a shared search evaluator, added lazy indexer <caps> probing with negative caching, ordered multi-ID fallback (including ID-only searches and Stage 1 movie year appends), cross-feed ranked RSS syncing, and SweepMode-aware scoped backlog sweeps that prioritize missing seasons ahead of upgrade-only seasons",
+      "Consolidated post-import finalization across automatic CDH, manual import, and Unpackerr path scans with per-cycle download-client adapter reuse, stricter single-episode/sample/extra discovery guards, season-pack delayed-hold protection, and hourly caps/max-age bounds on due delayed grabs",
+      "Parallelized disk-scan ffprobe verification with scan-session caching and split oversized scanner, search, and delayed-grab modules into focused submodules"
+    ],
+    "fixed": [
+      "Fixed RSS sync sorting across targets with mixed delay-profile protocol preferences using a strict total order so multi-target feeds cannot panic",
+      "Fixed library scanner multi-part movie collision handling, TVDB episode_ordering persistence, self-healing 24h probe-failed retry, and root-folder walk error/default-tag handling",
+      "Fixed TorrentBlackhole getting stuck in ImportedSeeding under seed limits, false slow/stalled kills on multi-slot Usenet downloads and waiting/allocating client states (SABnzbd Propagating/Fetching, NZBGet FETCHING, Deluge Allocating), Blackhole 5–10m premature timeouts, untracked path-scan wrong-year overwrites, manual-import single-file root checks and multi-episode claim safety when clients are offline, Cross-Seed pack root paths, and PostgreSQL queue-removal CAS races"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.9",
+    "date": "2026-12-25",
+    "title": "Sonarr & Radarr Feature Parity: Per-Media Size Limits, Regional Languages, NFO Sidecars & Client Options",
+    "new": [
+      "Split global Quality Definitions by media type (Movies vs. TV Series) with TV-calibrated size presets and optional preferred MB/min target tie-breaking across global definitions and per-profile tier overrides",
+      "Added Advanced quality profile language gating, Year and Audio Channels custom format conditions (including TRaSH Guides mapping), and regional language parsing/matching for Portuguese (Brazil) and Spanish (Latino)",
+      "Added Media Management custom colon replacement, multi-level movie/series folder templates, {OriginalTitle}/{OriginalTitleThe}/{Certification}/{SubtitleLanguages} naming tokens, Unix chown_group ownership on copies/moves/created dirs (never hardlinks), and Kodi-compatible local .nfo sidecar generation",
+      "Added movie availability delay days, Episode Title Required (TBA guard with 48h post-air bypass), and Import List sync_level reconciliation (disabled, log_only, unmonitor, remove_and_keep_files) backed by import_list_managed_targets provenance and empty-fetch protection",
+      "Added typed per-client Download Client options: qBittorrent sequential download, first/last piece priority, force start, content layout, static tags, and post-import category; SABnzbd and NZBGet recent/older Usenet priorities and recent age threshold"
+    ],
+    "improved": [
+      "Extended normalize_external_quality with lossless legacy alias mappings (raw-hd/hdtv-1080i, br-disk, dvd-r/dvd-screener/regional, remux-720p) while preserving the 17 canonical quality tiers",
+      "Scoped Arr v3 /qualitydefinition list responses to movie definitions for Radarr and series definitions for Sonarr, and added ColonReplacement::Custom mapping in Arr v3 naming config"
+    ],
+    "fixed": []
+  },
+  {
+    "version": "2.0.0-rc.8",
+    "date": "2026-12-23",
+    "title": "Unified 1-Click OAuth Import Lists & Simkl / AniList / MyAnimeList Providers",
+    "new": [
+      "Added 3 new OAuth Import List providers in Settings → Import Lists: Simkl (Watchlist, Watching, Completed, On Hold, Dropped across Movies/TV/Anime), AniList (GraphQL anime lists), and MyAnimeList (v2 anime lists with automatic token refresh)",
+      "Added unified 1-click OAuth sign-in across Import List providers: direct Sign in with Plex PIN flow, TMDB v4 personal Watchlist / Favorites / Rated / Private List OAuth, relay-backed Trakt & MDBList OAuth, and live capability discovery via GET /api/v1/import-lists/oauth/providers",
+      "Added zero-network local anime_id_mappings resolution in Import List syncs to map AniList and MyAnimeList IDs directly to TMDB/TVDB/IMDb IDs before spending TMDB lookup budget",
+      "Added Multi-User Import Lists: personal lists for every user with the lists.personal permission (up to 15 per user across all 10 providers, folded into Account Profile → My Lists with automatic migration of legacy MDBList/Trakt watchlist links), private-by-default admin global lists when a second user joins with a one-time sharing banner, and per-user Show/Hide preferences on Discover"
+    ],
+    "improved": [
+      "Added reusable OAuthConnectCard and useImportListOAuth frontend primitives supporting both browser-redirect and device/PIN activation flows with actor-bound server-side grant IDs so plaintext OAuth tokens never reach the browser",
+      "Added MDBList OAuth Bearer authentication support alongside existing API-key overrides",
+      "Expanded Sonarr/Radarr parity across the stack: per-media-type delay & release profiles, independent enable_usenet/enable_torrent toggles, propers & repacks upgrade policy, monitor_new_items (all/none) on series/anime targets, ReleaseType & Language (Except) custom-format conditions, HDTV-2160p quality tier, TVDB-only import exclusions, optional tag scoping on notification channels and media servers, persisted indexer flags and release revisions, additional naming tokens ({Air Date}, {Movie Collection}, {TitleFirstCharacter}, {CleanTitleThe}, truncation, and CF exclusion filters), and expanded target language options"
+    ],
+    "fixed": [
+      "Fixed Release Profiles editing silently clearing indexer and tag assignments by exposing and preserving media_type, indexer_id, and tag_ids on save and enable/disable toggles",
+      "Fixed TRaSH Guides exceptLanguage custom-format mapping to emit language_except without inverting negate"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.7",
+    "date": "2026-12-22",
+    "title": "Import Lists Expansion (TMDB, Plex, Letterboxd, Custom JSON & RSS) & Security Hardening",
+    "new": [
+      "Added 5 new Import List providers in Settings → Import Lists: TMDB (Lists, Popular, Upcoming, Top Rated, Now Playing, On The Air, Airing Today, Company, Person, Keyword), system-wide Plex Watchlist (encrypted X-Plex-Token or Watchlist RSS), Letterboxd official RSS feeds, Radarr/Sonarr/StevenLu-compatible Custom JSON lists, and generic RSS 2.0 / Atom feeds",
+      "Added bounded TVDB-to-TMDB external ID resolution during import list syncs alongside existing IMDb lookups and local catalog caching"
+    ],
+    "improved": [
+      "Rebuilt the Import Lists modal around a modular 7-provider registry with dedicated provider field cards, in-modal test feedback, sticky mobile action footers, and saved-secret origin/downgrade/header-name warnings",
+      "Hardened outbound feed fetches with per-hop cloud-metadata SSRF blocking, monotonic HTTPS and cross-origin auth-header redirect latching, strict 4 MiB response caps, linear bounded XML/HTML parsing, and full secret redaction"
+    ],
+    "fixed": [
+      "Hardened SQLite backup downloads and deletes behind effective Admin session + system.users gating, eliminated SMTP DNS-rebinding TOCTOU, zeroized notification channel secrets in memory, and preserved multiline Apprise URLs across Show/Hide toggles",
+      "Enforced pre-body Arr v3 permission extractors, corrected Arr v3 Apprise and Custom Script mappings, and added account preference rollback on failed saves",
+      "Completed deep Auth, RBAC, IAM, Crypto, Proxy, and SSE security hardening: restricted auth settings mutations to effective Admin sessions, enforced unconditional passwordless-Admin lockout protection, revoked stale Forward-Auth sessions and promoted preserved last-Admin roles cleanly, closed SessionStore and SSE revocation/expiry TOCTOU windows, enforced session-only access on IAM/audit/auth control-plane reads and CSRF-protected POST Plex PIN polling",
+      "Fixed Plex discovery token AAD alignment for secret key rotation and JSON backups, re-encrypted previous-key backup secrets onto the active primary key on restore, required library.manage + library.delete on Arr v3 path-scoped download scans, hardened X-Forwarded-For/Proto raw-byte parsing against obs-text poisoning, revoked prior browser sessions on invite redemption, normalized router auth guards, and prevented password manager autofill on integration API-key fields"
+    ]
+  },
+  {
     "version": "2.0.0-rc.6",
     "date": "2026-12-22",
     "title": "Outbound SMTP Email, Apprise & Custom Script Channels, and Full SQLite Backups",

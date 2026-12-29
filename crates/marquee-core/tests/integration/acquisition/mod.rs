@@ -74,6 +74,7 @@ pub(super) async fn setup_movie_target(
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Movie 4K".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -84,6 +85,7 @@ pub(super) async fn setup_movie_target(
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Remux-2160p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -91,6 +93,7 @@ pub(super) async fn setup_movie_target(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -98,6 +101,7 @@ pub(super) async fn setup_movie_target(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -168,6 +172,7 @@ pub(super) async fn setup_movie_target(
             quality_profile_id: Some(prof.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -175,6 +180,7 @@ pub(super) async fn setup_movie_target(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -246,6 +246,7 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
                 air_date: Some("2023-09-29".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -274,6 +275,7 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
                 air_date: Some("2023-09-29".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -359,6 +361,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
     let switched = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Cutoff Profile".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Advanced,
@@ -368,6 +371,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "Bluray-1080p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,
@@ -557,6 +561,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             quality_profile_id: Some(switched.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -564,6 +569,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(escaped_target, Err(CoreError::Validation { .. })));
@@ -579,6 +585,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             quality_profile_id: Some(switched.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -586,6 +593,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -602,6 +610,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             quality_profile_id: Some(switched.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -609,6 +618,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(colon_title_vt.is_ok(), "movie titles with colons should not be rejected as drive prefixes");
@@ -624,6 +634,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             quality_profile_id: Some(switched.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -631,6 +642,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(drive_rel_vt, Err(CoreError::Validation { .. })));
@@ -654,6 +666,8 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             custom_format_score: Some(0),
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })
@@ -680,6 +694,8 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             custom_format_score: Some(0),
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })
@@ -751,6 +767,7 @@ async fn refresh_metadata_sets_last_sync_populates_network_preserves_anime_corre
                 air_date: Some("2023-09-29".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: Some(1),
                     scene_episode_number: Some(1),
@@ -983,6 +1000,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -995,6 +1013,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1023,6 +1042,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1030,6 +1050,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1072,6 +1093,8 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
             custom_format_score: None,
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![ep1.episode_id],
         })
@@ -1467,6 +1490,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1474,6 +1498,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1497,6 +1522,8 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             custom_format_score: None,
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })
@@ -1573,6 +1600,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::Existing,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1580,6 +1608,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1613,6 +1642,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
                     air_date: Some("2025-01-01".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1632,6 +1662,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1675,6 +1706,8 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             custom_format_score: None,
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![ep1_id],
         })
@@ -1699,6 +1732,8 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             custom_format_score: None,
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })

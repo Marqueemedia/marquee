@@ -1,6 +1,13 @@
 //! Wave 1B RBAC/scope isolation, Wave 3A ecosystem parity, Seerr case-insensitive routes, presets, and nzb360 tests.
 
 use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use marquee_core::{CreateVersionTargetInput, UpsertMovieInput};
+use marquee_domain::{ExternalIdProvider, SourceKind};
+use tower::ServiceExt;
+use crate::common::send;
 
 #[tokio::test]
 async fn wave_1b_arr_v3_rbac_and_scope_isolation() {
@@ -499,6 +506,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -519,6 +527,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: Some(1),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -531,6 +540,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: Some(2),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -716,6 +726,8 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
             custom_format_score: Some(50),
             edition: None,
             original_filename: Some("Andor.S01E01.1080p.WEB-DL.DDP5.1-NTb.mkv".to_string()),
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![marquee_domain::EpisodeId::new(ep1_id)],
         })
@@ -984,6 +996,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: Some(m1_target.summary.media_item_id),
+            episode_ids: Vec::new(),
             indexer_name: Some("TestIdx".to_string()),
             protocol: DownloadProtocol::Torrent,
             release_title: "Inception.2010.BAD.mkv".to_string(),
@@ -996,6 +1009,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: Some(s1_target.summary.media_item_id),
+            episode_ids: Vec::new(),
             indexer_name: Some("TestIdx".to_string()),
             protocol: DownloadProtocol::Usenet,
             release_title: "Andor.S01E01.BAD.nzb".to_string(),
@@ -1164,6 +1178,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
             allowed: true,
             min_mb_per_min: None,
             max_mb_per_min: None,
+            preferred_mb_per_min: None,
             group: None,
         })
         .collect();
@@ -1172,6 +1187,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
         .create_profile(SaveQualityProfileInput {
             name: "Simple H265 Profile".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Simple,
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
@@ -1636,11 +1652,13 @@ async fn nzb360_dashboard_widgets_payload_contract() {
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             minimum_availability: MinimumAvailability::Released,
             use_season_folders: false,
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1706,6 +1724,7 @@ async fn nzb360_dashboard_widgets_payload_contract() {
                 air_date: Some(release_day.clone()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1738,11 +1757,13 @@ async fn nzb360_dashboard_widgets_payload_contract() {
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             minimum_availability: MinimumAvailability::Released,
             use_season_folders: true,
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1778,8 +1799,44 @@ async fn nzb360_dashboard_widgets_payload_contract() {
     assert!(m["inCinemas"].as_str().unwrap().contains('T'));
     assert!(m.get("physicalRelease").is_none(), "unset date must be omitted rather than null");
     assert_eq!(m["images"].as_array().unwrap().len(), 2);
+    let m_poster_url = m["images"][0]["url"].as_str().unwrap();
+    assert!(
+        m_poster_url.starts_with("/radarr/MediaCover/") && m_poster_url.contains("lastWrite="),
+        "expected Radarr local MediaCover URL with lastWrite, got {m_poster_url}"
+    );
+    assert!(m["images"][0]["remoteUrl"].as_str().unwrap().starts_with("https://"));
     assert_eq!(m["certification"], "PG-13");
     assert!(m["imdbId"].is_string());
+
+    // MediaCover root & /api/v3 endpoints enforce auth (401) and ArrScope isolation (404 cross-scope).
+    let unauth_cover = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(m_poster_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_cover.status(), StatusCode::UNAUTHORIZED);
+
+    let cross_scope_cover = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/sonarr/MediaCover/{}/poster.jpg?apikey={api_key}",
+                    movie_target.summary.id.as_i64()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_scope_cover.status(), StatusCode::NOT_FOUND);
 
     // 2. GET /radarr/api/v3/history?includeMovie=true ("Downloaded Recently")
     let (st, radarr_hist) = arr_req(
@@ -1848,4 +1905,674 @@ async fn nzb360_dashboard_widgets_payload_contract() {
     assert_eq!(sc0["series"]["tvdbId"], 371980);
     assert!(sc0["series"]["ratings"].is_object());
     assert_eq!(sc0["series"]["images"].as_array().unwrap().len(), 2);
+    let s_poster_url = sc0["series"]["images"][0]["url"].as_str().unwrap();
+    assert!(
+        s_poster_url.starts_with("/sonarr/MediaCover/") && s_poster_url.contains("lastWrite="),
+        "expected Sonarr local MediaCover URL with lastWrite, got {s_poster_url}"
+    );
+}
+
+#[tokio::test]
+async fn local_artwork_cache_v1_and_mediacover_end_to_end() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TINY_JPEG: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00,
+        0x48, 0x00, 0x48, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02,
+        0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04,
+        0x05, 0x0A, 0x07, 0x07, 0x06, 0x08, 0x0C, 0x0A, 0x0C, 0x0C, 0x0B, 0x0A, 0x0B, 0x0B, 0x0D,
+        0x0E, 0x12, 0x10, 0x0D, 0x0E, 0x11, 0x0E, 0x0B, 0x0B, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14,
+        0x15, 0x15, 0x15, 0x0C, 0x0F, 0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xFF,
+        0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00,
+        0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08,
+        0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x37, 0xFF, 0xD9,
+    ];
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/poster.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(TINY_JPEG))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fanart.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(TINY_JPEG))
+        .mount(&mock_server)
+        .await;
+
+    let (dir, runtime, app, _admin, api_key) =
+        boot_admin_env("artwork_http_e2e.sqlite", ProxyConfig::default()).await;
+    runtime.artwork.set_allow_local_fetch_for_tests(true);
+    marquee_core::ArtworkService::spawn_worker(runtime.clone());
+
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("admin login");
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+
+    let movies_root = dir.path().join("movies_art");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Art".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let poster_url = format!("{}/poster.jpg", mock_server.uri());
+    let fanart_url = format!("{}/fanart.jpg", mock_server.uri());
+    let movie = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Artwork E2E".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: Some(poster_url.clone()),
+            backdrop_url: Some(fanart_url),
+            runtime_mins: Some(115),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "515151".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            edition: None,
+            preferred_language: None,
+            folder_path: "Artwork E2E (2025)".to_string(),
+            quality_profile_id: movie_lib.default_quality_profile_id,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. GET /api/v1/artwork/media/{media_id}/poster?size=250 -> 200 image/jpeg + ETag + nosniff
+    let art_uri = format!("/api/v1/artwork/media/{}/poster?size=250", movie.id.as_i64());
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&art_uri)
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        res.headers().get(axum::http::header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let etag = res
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header")
+        .to_string();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(&[0xFF, 0xD8]), "expected JPEG SOI header");
+
+    // 2. GET /api/v1/media/{media_id} exposes 12-hex poster_rev while preserving canonical poster_url
+    let (st, media_json) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/media/{}", movie.id.as_i64()),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let poster_rev = media_json["poster_rev"].as_str().expect("poster_rev");
+    assert_eq!(poster_rev.len(), 12);
+    assert!(poster_rev.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(media_json["poster_url"].as_str(), Some(poster_url.as_str()));
+
+    // 3. Revisioned URL sets immutable Cache-Control and honors If-None-Match -> 304
+    let rev_uri = format!(
+        "/api/v1/artwork/media/{}/poster?size=250&v={poster_rev}",
+        movie.id.as_i64()
+    );
+    let rev_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&rev_uri)
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_res.status(), StatusCode::OK);
+    assert_eq!(
+        rev_res
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
+
+    let not_mod = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&rev_uri)
+                .header("X-Api-Key", &api_key)
+                .header(axum::http::header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. Radarr /movie images[] URL & both /MediaCover and /api/v3/mediacover serve JPEG
+    let (st, movies) = arr_req(&app, Method::GET, "/radarr/api/v3/movie", Some(&api_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let m_url = movies[0]["images"][0]["url"].as_str().unwrap();
+    let expected_prefix = format!("/radarr/MediaCover/{}/poster.jpg?lastWrite=", target.summary.id.as_i64());
+    assert!(m_url.starts_with(&expected_prefix), "unexpected url: {m_url}");
+
+    let mc_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{m_url}&apikey={api_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mc_res.status(), StatusCode::OK);
+    assert_eq!(
+        mc_res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+
+    let v3_mc_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/radarr/api/v3/mediacover/{}/poster-250.jpg",
+                    target.summary.id.as_i64()
+                ))
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v3_mc_res.status(), StatusCode::OK);
+    assert_eq!(
+        v3_mc_res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+
+    // 5. GET /api/v1/system/artwork/stats
+    let (st, stats_json) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/system/artwork/stats",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(stats_json["cached_items"].as_u64().unwrap() >= 1);
+    assert!(stats_json["total_bytes"].as_u64().unwrap() > 0);
+
+    // 6. POST /api/v1/system/artwork/sync -> 202 Accepted
+    let (st, sync_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/system/artwork/sync",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(sync_json.get("job_id").is_some());
+
+    // 7. DELETE /api/v1/system/artwork/cache rejects API key (403) and succeeds for Admin session (200)
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        "/api/v1/system/artwork/cache",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, cleared_json) = send(
+        &app,
+        Method::DELETE,
+        "/api/v1/system/artwork/cache",
+        &[("Cookie", admin_cookie.as_str()), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cleared_json["cleared_rows"].as_u64().unwrap() >= 1);
+
+    // 8. Phase 2: banner & clearlogo caching, collection rejection, and MediaCoverProxy security.
+    Mock::given(method("GET"))
+        .and(path("/banner.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(TINY_JPEG))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/clearlogo.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(TINY_JPEG))
+        .mount(&mock_server)
+        .await;
+    let banner_url = format!("{}/banner.jpg", mock_server.uri());
+    let clearlogo_url = format!("{}/clearlogo.png", mock_server.uri());
+    {
+        use marquee_db::entities::media_artwork;
+        use marquee_db::migration::sea_orm::{ActiveModelTrait, Set};
+        let now = chrono::Utc::now().fixed_offset();
+        let mid = movie.id.as_i64();
+        let b_url = banner_url.clone();
+        let c_url = clearlogo_url.clone();
+        runtime
+            .db
+            .write_tx_retry(|tx| {
+                let b_url = b_url.clone();
+                let c_url = c_url.clone();
+                Box::pin(async move {
+                    for (kind, url) in [("banner", b_url), ("clearlogo", c_url)] {
+                        let hash = marquee_core::crypto::sha256_hex(&url);
+                        media_artwork::ActiveModel {
+                            media_item_id: Set(Some(mid)),
+                            season_id: Set(None),
+                            collection_id: Set(None),
+                            kind: Set(kind.to_string()),
+                            source_url: Set(url),
+                            source_url_hash: Set(hash),
+                            state: Set("pending".to_string()),
+                            byte_size: Set(0),
+                            variants_mask: Set(0),
+                            failure_count: Set(0),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                    Ok::<(), marquee_core::CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    // Native v1 serves banner-70 (JPEG) and clearlogo (PNG with alpha preserved).
+    let b_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/artwork/media/{}/banner?size=70", movie.id.as_i64()))
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_res.status(), StatusCode::OK);
+    assert_eq!(
+        b_res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let b_bytes = b_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(b_bytes.starts_with(&[0xFF, 0xD8]));
+
+    let c_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/artwork/media/{}/clearlogo", movie.id.as_i64()))
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_res.status(), StatusCode::OK);
+    assert_eq!(
+        c_res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let c_bytes = c_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(c_bytes.starts_with(b"\x89PNG"));
+
+    // Arr v3 /MediaCover serves banner-70.jpg and clearlogo.png.
+    let arr_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/radarr/MediaCover/{}/banner-70.jpg?apikey={api_key}",
+                    target.summary.id.as_i64()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(arr_b.status(), StatusCode::OK);
+    assert_eq!(
+        arr_b.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+
+    let arr_c = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/radarr/MediaCover/{}/clearlogo.png?apikey={api_key}",
+                    target.summary.id.as_i64()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(arr_c.status(), StatusCode::OK);
+    assert_eq!(
+        arr_c.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+
+    // Collections reject clearlogo & banner (400 Bad Request).
+    let (col_logo_st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/artwork/collections/1/clearlogo",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(col_logo_st, StatusCode::BAD_REQUEST);
+
+    // MediaCoverProxy enforces auth (401), RBAC (403), and rejects tampered tokens (404).
+    let valid_token = runtime
+        .artwork
+        .sign_proxy_token("https://image.tmdb.org/t/p/w500/example.jpg", "poster.jpg")
+        .expect("signed proxy token");
+    let proxy_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/radarr/MediaCoverProxy/{valid_token}/poster.jpg"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let (_, narrow_key) = runtime
+        .auth
+        .create_api_key(
+            _admin.user_id,
+            "QueueOnlyProxyTest",
+            Some(vec!["queue.view".to_string()]),
+        )
+        .await
+        .unwrap();
+    let proxy_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/radarr/MediaCoverProxy/{valid_token}/poster.jpg"))
+                .header("X-Api-Key", &narrow_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Library-scoped MediaCoverProxy must enforce library.view BEFORE checking library existence (no 404 oracle).
+    let scoped_proxy_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/arr/library/999999/MediaCoverProxy/{valid_token}/poster.jpg"
+                ))
+                .header("X-Api-Key", &narrow_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_proxy_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let mut bad_token = valid_token.clone();
+    bad_token.replace_range(0..1, if bad_token.starts_with('0') { "1" } else { "0" });
+    let proxy_tampered = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/radarr/MediaCoverProxy/{bad_token}/poster.jpg"))
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_tampered.status(), StatusCode::NOT_FOUND);
+
+    // Unadded Radarr movie lookup emits signed /radarr/MediaCoverProxy URL for TMDB poster.
+    let lookup_movie = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Proxy Preview Film".to_string(),
+            year: Some(2026),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: Some("https://image.tmdb.org/t/p/w500/proxy_preview.jpg".to_string()),
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "626262".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    assert!(lookup_movie.id.as_i64() > 0);
+    let (st, lookup_arr) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/movie/lookup?term=tmdb:626262",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lp_url = lookup_arr[0]["images"][0]["url"].as_str().expect("lookup url");
+    assert!(
+        lp_url.starts_with("/radarr/MediaCoverProxy/") && lp_url.ends_with("/poster.jpg"),
+        "expected signed MediaCoverProxy URL, got {lp_url}"
+    );
+    assert_eq!(
+        lookup_arr[0]["images"][0]["remoteUrl"].as_str(),
+        Some("https://image.tmdb.org/t/p/w500/proxy_preview.jpg")
+    );
+
+    // 9. Library-scoped /arr/library/{library_id}/api/v3/mediacover* routes + zero-perm oracle check
+    let (st, lib_mc) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/arr/library/{}/api/v3/mediacover/{}/poster-250.jpg",
+            movie_lib.id.as_i64(),
+            movie.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "library-scoped mediacover failed: {lib_mc}");
+
+    let (st, lib_col_mc) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/arr/library/{}/api/v3/mediacover/collection/999999/poster.jpg",
+            movie_lib.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "library-scoped collection mediacover should route and 404: {lib_col_mc}");
+
+    let proxy_token = lp_url
+        .split('/')
+        .nth(3)
+        .expect("proxy token segment");
+    let (st, lib_proxy) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/arr/library/{}/api/v3/mediacoverproxy/{proxy_token}/poster.jpg",
+            movie_lib.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_ne!(st, StatusCode::UNAUTHORIZED, "library-scoped proxy must auth: {lib_proxy}");
+    assert_ne!(st, StatusCode::FORBIDDEN, "library-scoped proxy must authorize: {lib_proxy}");
+
+    // Zero-permission caller must get 403 (not 404 library-existence oracle) on unknown library ID.
+    let zero_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "zero_mc".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                role_ids: vec![],
+                disabled: false,
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, zero_key) = runtime
+        .auth
+        .create_api_key(zero_user.id, "zero-mc-key", None)
+        .await
+        .unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/arr/library/999999/api/v3/mediacover/1/poster.jpg",
+        Some(&zero_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "zero-perm caller must not probe library existence");
+
+    // 10. Arr v3 quality endpoints reject non-object bodies, invalid preferredProtocol, and negative delays with 400.
+    for (method, path, body) in [
+        (Method::POST, "/radarr/api/v3/qualityprofile", json!([])),
+        (Method::POST, "/radarr/api/v3/customformat", json!([])),
+        (
+            Method::POST,
+            "/radarr/api/v3/delayprofile",
+            json!({ "preferredProtocol": "pigeon" }),
+        ),
+        (
+            Method::POST,
+            "/radarr/api/v3/delayprofile",
+            json!({ "preferredProtocol": "usenet", "usenetDelay": -10 }),
+        ),
+    ] {
+        let (st, resp) = arr_req(&app, method.clone(), path, Some(&api_key), Some(body)).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{method} {path} must reject invalid payload with 400: {resp}"
+        );
+    }
+
+    // 11. Clean shutdown of background artwork workers
+    runtime.shutdown.cancel();
+    runtime.tasks.close();
+    runtime.tasks.wait().await;
 }

@@ -7,6 +7,7 @@
 
 mod facets;
 mod filters;
+mod text_match;
 
 use std::str::FromStr;
 
@@ -26,11 +27,10 @@ use super::{MAX_PAGE_NUMBER, ReadModelService};
 use crate::error::CoreError;
 
 use self::facets::{query_browse_facets, query_browse_scrubber};
-use self::filters::{
-    BrowseFilterScope, BrowseSqlFilters, resolve_browse_filters, sql_is_missing_expr,
-};
+use self::filters::{BrowseFilterScope, BrowseSqlFilters, resolve_browse_filters};
+use self::text_match::sql_is_missing_expr;
 
-pub(super) use self::filters::{escape_like_contains, sql_flexible_text_match};
+pub(super) use self::text_match::{escape_like_contains, sql_flexible_text_match};
 
 impl ReadModelService {
     /// Executes a filtered, sorted, paginated library browse query against `ReadDb`.
@@ -389,6 +389,12 @@ async fn query_browse_page(
     let rows = BrowsePageRow::find_by_statement(backend.build(&page_stmt))
         .all(conn)
         .await?;
+    let mut media_ids: Vec<i64> = rows.iter().map(|r| r.media_item_id).collect();
+    media_ids.sort_unstable();
+    media_ids.dedup();
+    let revs = crate::artwork::load_media_artwork_revs_conn(conn, &media_ids)
+        .await
+        .unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|r| BrowseTargetCard {
@@ -406,6 +412,7 @@ async fn query_browse_page(
             imdb_votes: r.imdb_votes,
             status: r.status,
             poster_url: r.poster_url,
+            poster_rev: revs.get(&r.media_item_id).and_then(|rv| rv.poster_rev.clone()),
             label: r.label,
             monitored: r.monitored,
             quality_profile_id: r.quality_profile_id.map(QualityProfileId::new),

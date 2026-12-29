@@ -23,6 +23,8 @@ pub struct Model {
     pub custom_format_score: Option<i32>,
     pub edition: Option<String>,
     pub original_filename: Option<String>,
+    pub indexer_flags_json: Option<String>,
+    pub revision: Option<String>,
     pub media_info_json: Option<String>,
     pub discovered_at: DateTimeWithTimeZone,
 }

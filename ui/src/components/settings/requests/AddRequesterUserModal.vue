@@ -97,14 +97,17 @@ async function saveNewUser(): Promise<void> {
       draft.plex_auto_request_tv;
 
     if (hasPolicy) {
+      const movieLimit = parseOptionalInt(draft.movie_limit);
+      const tvLimit = parseOptionalInt(draft.tv_limit);
       try {
         await putUserRequestPolicy(String(created.id), {
           profile_overrides: draft.profileOverrides,
           quota_override: {
-            movie_limit: parseOptionalInt(draft.movie_limit),
-            movie_window_days: parseOptionalInt(draft.movie_window_days),
-            tv_limit: parseOptionalInt(draft.tv_limit),
-            tv_window_days: parseOptionalInt(draft.tv_window_days),
+            movie_limit: movieLimit,
+            movie_window_days:
+              movieLimit === null ? null : parseOptionalInt(draft.movie_window_days),
+            tv_limit: tvLimit,
+            tv_window_days: tvLimit === null ? null : parseOptionalInt(draft.tv_window_days),
           },
           plex_auto_request_movies: draft.plex_auto_request_movies,
           plex_auto_request_tv: draft.plex_auto_request_tv,
@@ -121,6 +124,7 @@ async function saveNewUser(): Promise<void> {
     }
 
     emit('created', `Created user "${created.username}".`);
+    emit('close');
   } catch (err) {
     modalError.value = errorMessage(err, 'Failed to create user.');
   } finally {
@@ -150,7 +154,7 @@ async function saveNewUser(): Promise<void> {
         <div class="space-y-1">
           <label class="text-xs font-medium text-fg">Username</label>
           <input
-            v-model="draft.username"
+            v-model="draft.username" aria-label="Username"
             type="text"
             required
             minlength="2"
@@ -162,7 +166,7 @@ async function saveNewUser(): Promise<void> {
         <div class="space-y-1">
           <label class="text-xs font-medium text-fg">Email <span class="text-muted font-normal">(optional)</span></label>
           <input
-            v-model="draft.email"
+            v-model="draft.email" aria-label="Email address"
             type="email"
             class="field w-full text-base sm:text-sm"
             placeholder="sarah@example.com"
@@ -171,7 +175,7 @@ async function saveNewUser(): Promise<void> {
         <div class="space-y-1">
           <label class="text-xs font-medium text-fg">Password</label>
           <input
-            v-model="draft.password"
+            v-model="draft.password" aria-label="Password"
             type="password"
             required
             minlength="8"
@@ -184,7 +188,7 @@ async function saveNewUser(): Promise<void> {
           <label class="text-xs font-medium text-fg">Requester Role</label>
           <select
             v-if="requesterRolePolicies.length > 1"
-            v-model="draft.roleId"
+            v-model="draft.roleId" aria-label="Requester role"
             class="field w-full text-base sm:text-sm"
           >
             <option v-for="r in requesterRolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">

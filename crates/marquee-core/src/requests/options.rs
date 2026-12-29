@@ -20,6 +20,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use super::RequestService;
 use super::policy::{compute_user_quota_conn, resolve_principal_profile_grants_conn};
+use super::service::request_target_media_scope;
 use super::types::{
     GrantedProfileOption, RequestOptionsView, SeasonProfileStatus, SeasonRequestOption,
     SeasonRequestOptionStatus,
@@ -81,9 +82,10 @@ impl RequestService {
             Vec::new()
         };
 
-        // Active requests for this (media_type, tmdb_id) across all users (so duplicates are clear).
+        // Active requests for this (media_type scope, tmdb_id) across all users (so duplicates are clear).
+        let (_, scope_types) = request_target_media_scope(media_type);
         let active_reqs = media_requests::Entity::find()
-            .filter(media_requests::Column::MediaType.eq(media_type.as_str()))
+            .filter(media_requests::Column::MediaType.is_in(scope_types.iter().copied()))
             .filter(media_requests::Column::TmdbId.eq(tmdb_id))
             .filter(media_requests::Column::Status.is_in([
                 RequestStatus::Pending.as_str(),
@@ -97,28 +99,32 @@ impl RequestService {
             .await?;
 
         let active_req_ids: Vec<i64> = active_reqs.iter().map(|r| r.id).collect();
-        let active_req_seasons = if active_req_ids.is_empty() {
-            Vec::new()
-        } else {
-            media_request_seasons::Entity::find()
-                .filter(media_request_seasons::Column::RequestId.is_in(active_req_ids))
+        let mut active_req_seasons = Vec::new();
+        for chunk in active_req_ids.chunks(500) {
+            let rows = media_request_seasons::Entity::find()
+                .filter(media_request_seasons::Column::RequestId.is_in(chunk.to_vec()))
                 .all(conn)
-                .await?
-        };
+                .await?;
+            active_req_seasons.extend(rows);
+        }
 
+        let can_manage = principal.has_permission("requests.manage");
+        let principal_uid = principal.user_id.to_string();
         let req_by_id: HashMap<i64, &media_requests::Model> =
             active_reqs.iter().map(|r| (r.id, r)).collect();
 
-        // Map (profile_id, season_number) -> (request_id, status)
-        let mut active_season_req: HashMap<(i64, i32), (MediaRequestId, RequestStatus)> =
+        // Map (profile_id, season_number) -> (visible_request_id, status)
+        let mut active_season_req: HashMap<(i64, i32), (Option<MediaRequestId>, RequestStatus)> =
             HashMap::new();
         for sr in &active_req_seasons {
             if let Some(parent) = req_by_id.get(&sr.request_id)
                 && let Ok(st) = RequestStatus::from_str(&sr.status)
             {
+                let visible_rid = (can_manage || parent.user_id == principal_uid)
+                    .then_some(MediaRequestId::new(parent.id));
                 active_season_req
                     .entry((parent.quality_profile_id, sr.season_number))
-                    .or_insert((MediaRequestId::new(parent.id), st));
+                    .or_insert((visible_rid, st));
             }
         }
 
@@ -189,7 +195,7 @@ impl RequestService {
         tmdb_id: i32,
         targets: &[version_targets::Model],
         grants: &[marquee_domain::EffectiveProfileGrant],
-        active_season_req: &HashMap<(i64, i32), (MediaRequestId, RequestStatus)>,
+        active_season_req: &HashMap<(i64, i32), (Option<MediaRequestId>, RequestStatus)>,
     ) -> Result<Vec<SeasonRequestOption>, CoreError> {
         let conn = self.db.read().conn();
         let mut season_meta: BTreeMap<i32, SeasonMetaEntry> = BTreeMap::new();
@@ -295,14 +301,25 @@ impl RequestService {
                                     .unwrap_or(0);
                                 if max_have >= ep_ids.len() {
                                     (SeasonRequestOptionStatus::Available, None)
-                                } else if let Some(&(rid, _)) = active_season_req.get(&(pid, sn)) {
-                                    (SeasonRequestOptionStatus::Requested, Some(rid))
+                                } else if let Some(&(rid_opt, st)) =
+                                    active_season_req.get(&(pid, sn))
+                                {
+                                    let opt_st = match st {
+                                        RequestStatus::Available => {
+                                            SeasonRequestOptionStatus::Available
+                                        }
+                                        RequestStatus::PartiallyAvailable => {
+                                            SeasonRequestOptionStatus::PartiallyAvailable
+                                        }
+                                        _ => SeasonRequestOptionStatus::Requested,
+                                    };
+                                    (opt_st, rid_opt)
                                 } else if max_have > 0 {
                                     (SeasonRequestOptionStatus::PartiallyAvailable, None)
                                 } else {
                                     (SeasonRequestOptionStatus::Unrequested, None)
                                 }
-                            } else if let Some(&(rid, st)) = active_season_req.get(&(pid, sn)) {
+                            } else if let Some(&(rid_opt, st)) = active_season_req.get(&(pid, sn)) {
                                 let opt_st = match st {
                                     RequestStatus::Available => {
                                         SeasonRequestOptionStatus::Available
@@ -312,7 +329,7 @@ impl RequestService {
                                     }
                                     _ => SeasonRequestOptionStatus::Requested,
                                 };
-                                (opt_st, Some(rid))
+                                (opt_st, rid_opt)
                             } else {
                                 (SeasonRequestOptionStatus::Unrequested, None)
                             };

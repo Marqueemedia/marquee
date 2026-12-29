@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Pending delayed grabs tab with Grab Now and Cancel actions.
+ */
 import { Clock, Trash2, Zap } from 'lucide-vue-next';
 import type { PendingDelayedGrabResponse } from '@/api/acquisition';
 import { formatRelative } from '@/lib/format';

@@ -18,11 +18,14 @@ import type { AuthFormState } from './types';
 
 const props = defineProps<{
   form: AuthFormState;
+  canEditSettings?: boolean;
   canManageUsers: boolean;
   busy: boolean;
   busyRevokeId: string | null;
   serverNames: Record<string, string>;
 }>();
+
+const canEdit = computed(() => props.canEditSettings ?? props.canManageUsers);
 
 const emit = defineEmits<{
   add: [];
@@ -86,7 +89,7 @@ onMounted(() => {
       </p>
     </div>
 
-    <div v-if="canManageUsers" class="flex flex-wrap items-center gap-1.5 shrink-0">
+    <div v-if="canEdit" class="flex flex-wrap items-center gap-1.5 shrink-0">
       <button
         v-if="isConfigured"
         type="button"
@@ -145,8 +148,9 @@ onMounted(() => {
         Add one or more Plex servers to let friends and family sign in with Plex and manage explicit access grants.
       </p>
     </div>
-    <div v-if="canManageUsers" class="flex flex-wrap items-center justify-center gap-2">
+    <div v-if="canEdit || (canManageUsers && form.plex.enabled)" class="flex flex-wrap items-center justify-center gap-2">
       <button
+        v-if="canEdit"
         type="button"
         class="btn btn-primary btn-sm"
         :disabled="busy"
@@ -156,10 +160,9 @@ onMounted(() => {
         <span>Add Plex Server</span>
       </button>
       <button
-        v-if="form.plex.enabled"
+        v-if="canManageUsers && form.plex.enabled"
         type="button"
         class="btn btn-sm"
-        :disabled="busy"
         @click="emit('viewUsers', null)"
       >
         <Users class="h-3.5 w-3.5" />
@@ -201,17 +204,18 @@ onMounted(() => {
           </div>
         </div>
 
-        <div v-if="canManageUsers" class="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div v-if="canManageUsers || canEdit" class="flex flex-wrap items-center gap-1.5 shrink-0">
           <button
+            v-if="canManageUsers"
             type="button"
             class="btn btn-sm"
-            :disabled="busy"
             @click="emit('viewUsers', mid)"
           >
             <Users class="h-3.5 w-3.5" />
             <span>Users</span>
           </button>
           <button
+            v-if="canEdit"
             type="button"
             class="btn btn-sm"
             :disabled="busy"
@@ -221,6 +225,7 @@ onMounted(() => {
             <span>Edit</span>
           </button>
           <button
+            v-if="canEdit"
             type="button"
             class="btn btn-sm text-err hover:border-err/50"
             :disabled="busy"

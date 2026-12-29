@@ -111,6 +111,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
                     quality_profile_id: Some(movie_all_prof),
                     monitored: true,
                     monitor_preset: MonitorPreset::All,
+                    monitor_new_items: marquee_domain::MonitorNewItems::All,
                     edition: None,
                     preferred_language: None,
                     minimum_availability: MinimumAvailability::Released,
@@ -118,6 +119,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
                     source_kind: SourceKind::Manual,
                     tag_ids: vec![],
                     inherit_library_defaults: false,
+                    inherit_library_default_tags: None,
                 })
                 .await
                 .unwrap();
@@ -155,6 +157,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
                     quality_profile_id: Some(movie_all_prof),
                     monitored: true,
                     monitor_preset: MonitorPreset::All,
+                    monitor_new_items: marquee_domain::MonitorNewItems::All,
                     edition: None,
                     preferred_language: None,
                     minimum_availability: MinimumAvailability::Released,
@@ -162,6 +165,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
                     source_kind: SourceKind::Manual,
                     tag_ids: vec![],
                     inherit_library_defaults: false,
+                    inherit_library_default_tags: None,
                 })
                 .await
                 .unwrap();
@@ -362,6 +366,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
             quality_profile_id: Some(movie_all_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: Some("IMAX".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -369,6 +374,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -688,6 +694,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             quality_profile_id: Some(movie_all_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -695,6 +702,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -801,6 +809,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             quality_profile_id: Some(movie_1080_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: Some("Theatrical".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -808,6 +817,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -822,6 +832,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             quality_profile_id: Some(movie_1080_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: Some("Extended".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -829,6 +840,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

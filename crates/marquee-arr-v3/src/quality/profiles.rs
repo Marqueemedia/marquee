@@ -5,7 +5,7 @@
 //! scoring/upgrades (`marquee-domain::quality`) or persistence (`marquee-core::quality`).
 //! Invariant: requires `library.view` for reads, `system.settings` for writes, and infers scope media type safely.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
@@ -21,8 +21,26 @@ use marquee_domain::{
     CustomFormatId, MediaType, ProfileMode, QualityProfileId, VirtualMediaType,
 };
 
-use super::{canonical_quality_id, quality_name_from_arr_id, quality_object_json};
-use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+use super::{
+    MAX_FORMAT_SCORES, MAX_QUALITIES, canonical_quality_id, quality_name_from_arr_id,
+    quality_object_json,
+};
+use crate::{
+    ArrAuditContext, ArrError, ArrId, ArrRequireLibraryView, ArrRequireSystemSettings, ArrScope,
+    ArrScopeExt,
+};
+
+fn arr_language_json(lang: &str) -> Value {
+    let trimmed = lang.trim();
+    if let Some((id, name)) = crate::system::LANGUAGES
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(trimmed))
+    {
+        json!({ "id": id, "name": name })
+    } else {
+        json!({ "id": -1, "name": "Any" })
+    }
+}
 
 fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> Value {
     // Arr lists qualities from lowest to highest rank (reverse of Marquee's highest-first order),
@@ -38,22 +56,31 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         if let Some(ref gname) = q.group {
             let gid = next_group_id;
             next_group_id += 1;
-            let mut sub_items = Vec::new();
-            let group_allowed = q.allowed;
+            let mut members = Vec::new();
             while idx < rev_qualities.len()
                 && rev_qualities[idx].group.as_deref() == Some(gname.as_str())
             {
-                let member = rev_qualities[idx];
-                if member.name.eq_ignore_ascii_case(&p.cutoff_quality) {
-                    cutoff_id = gid;
-                }
-                sub_items.push(json!({
-                    "quality": quality_object_json(&member.name),
-                    "items": [],
-                    "allowed": group_allowed,
-                }));
+                members.push(rev_qualities[idx]);
                 idx += 1;
             }
+            let group_allowed = members.iter().any(|m| m.allowed);
+            let group_is_cutoff = p.cutoff_quality.eq_ignore_ascii_case(gname)
+                || members
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&p.cutoff_quality));
+            if group_is_cutoff {
+                cutoff_id = gid;
+            }
+            let sub_items: Vec<Value> = members
+                .iter()
+                .map(|member| {
+                    json!({
+                        "quality": quality_object_json(&member.name),
+                        "items": [],
+                        "allowed": member.allowed,
+                    })
+                })
+                .collect();
             items.push(json!({
                 "id": gid,
                 "name": gname,
@@ -92,7 +119,7 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         "cutoffFormatScore": p.cutoff_format_score,
         "minUpgradeFormatScore": p.min_upgrade_increment,
         "formatItems": format_items,
-        "language": { "id": 1, "name": "English" },
+        "language": arr_language_json(&p.language),
     })
 }
 
@@ -112,7 +139,14 @@ fn resolve_arr_quality_name(qobj: &serde_json::Map<String, Value>) -> Option<Str
 fn parse_quality_profile_input(
     body: &Value,
     media_type: VirtualMediaType,
+    existing: Option<&QualityProfileView>,
 ) -> Result<SaveQualityProfileInput, ArrError> {
+    let existing_qualities = existing.map(|e| e.qualities.as_slice());
+    if !body.is_object() {
+        return Err(ArrError::bad_request(
+            "Quality profile payload must be a JSON object",
+        ));
+    }
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -141,71 +175,131 @@ fn parse_quality_profile_input(
         .unwrap_or(1)
         .clamp(1, i64::from(i32::MAX)) as i32;
 
+    let find_existing_limits = |qname: &str| {
+        existing_qualities
+            .and_then(|qs| qs.iter().find(|eq| eq.name.eq_ignore_ascii_case(qname)))
+            .map(|eq| (eq.min_mb_per_min, eq.max_mb_per_min, eq.preferred_mb_per_min))
+            .unwrap_or((None, None, None))
+    };
+
     // Parse items (Arr sends lowest-first; we store highest-first).
     let mut qualities_rev: Vec<QualityTierConfig> = Vec::new();
     let mut group_id_to_first_quality: BTreeMap<i64, String> = BTreeMap::new();
-    if let Some(items) = body.get("items").and_then(Value::as_array) {
-        for entry in items {
-            let allowed = entry
-                .get("allowed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Some(qobj) = entry.get("quality").and_then(Value::as_object) {
-                if let Some(cname) = resolve_arr_quality_name(qobj) {
-                    qualities_rev.push(QualityTierConfig {
-                        name: cname,
-                        allowed,
-                        min_mb_per_min: None,
-                        max_mb_per_min: None,
-                        group: None,
-                    });
+    let mut quality_id_to_name: BTreeMap<i64, String> = BTreeMap::new();
+    let items_present = match body.get("items") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => {
+            for entry in items {
+                if !entry.is_object() {
+                    return Err(ArrError::bad_request(
+                        "Each quality profile 'items' entry must be a JSON object",
+                    ));
                 }
-            } else if let Some(sub_items) = entry.get("items").and_then(Value::as_array) {
-                let group_name = entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let group_id = entry.get("id").and_then(Value::as_i64);
-                for sub in sub_items {
-                    if let Some(qobj) = sub.get("quality").and_then(Value::as_object)
-                        && let Some(cname) = resolve_arr_quality_name(qobj)
-                    {
-                        if let Some(gid) = group_id {
-                            group_id_to_first_quality
-                                .entry(gid)
+                let allowed = entry
+                    .get("allowed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(qobj) = entry.get("quality").and_then(Value::as_object) {
+                    if let Some(cname) = resolve_arr_quality_name(qobj) {
+                        if qualities_rev.len() >= MAX_QUALITIES {
+                            return Err(ArrError::bad_request(format!(
+                                "Quality profile cannot exceed {MAX_QUALITIES} quality entries"
+                            )));
+                        }
+                        if let Some(qid) = qobj.get("id").and_then(Value::as_i64) {
+                            quality_id_to_name
+                                .entry(qid)
                                 .or_insert_with(|| cname.clone());
                         }
+                        let (min_mb, max_mb, pref_mb) = find_existing_limits(&cname);
                         qualities_rev.push(QualityTierConfig {
                             name: cname,
                             allowed,
-                            min_mb_per_min: None,
-                            max_mb_per_min: None,
-                            group: group_name.clone(),
+                            min_mb_per_min: min_mb,
+                            max_mb_per_min: max_mb,
+                            preferred_mb_per_min: pref_mb,
+                            group: None,
                         });
+                    }
+                } else if let Some(sub_items) = entry.get("items").and_then(Value::as_array) {
+                    let group_name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let group_id = entry.get("id").and_then(Value::as_i64);
+                    for sub in sub_items {
+                        if let Some(qobj) = sub.get("quality").and_then(Value::as_object)
+                            && let Some(cname) = resolve_arr_quality_name(qobj)
+                        {
+                            if qualities_rev.len() >= MAX_QUALITIES {
+                                return Err(ArrError::bad_request(format!(
+                                    "Quality profile cannot exceed {MAX_QUALITIES} quality entries"
+                                )));
+                            }
+                            if let Some(gid) = group_id {
+                                group_id_to_first_quality
+                                    .entry(gid)
+                                    .or_insert_with(|| cname.clone());
+                            }
+                            if let Some(qid) = qobj.get("id").and_then(Value::as_i64) {
+                                quality_id_to_name
+                                    .entry(qid)
+                                    .or_insert_with(|| cname.clone());
+                            }
+                            let (min_mb, max_mb, pref_mb) = find_existing_limits(&cname);
+                            qualities_rev.push(QualityTierConfig {
+                                name: cname,
+                                allowed,
+                                min_mb_per_min: min_mb,
+                                max_mb_per_min: max_mb,
+                                preferred_mb_per_min: pref_mb,
+                                group: group_name.clone(),
+                            });
+                        }
                     }
                 }
             }
+            true
         }
-    }
+        Some(_) => {
+            return Err(ArrError::bad_request(
+                "Quality profile 'items' must be a JSON array",
+            ));
+        }
+    };
 
     qualities_rev.reverse();
-    // Deduplicate while preserving rank order
-    let mut seen = HashSet::new();
-    let mut qualities: Vec<QualityTierConfig> = qualities_rev
-        .into_iter()
-        .filter(|q| seen.insert(q.name.clone()))
-        .collect();
+    // Deduplicate while preserving rank order and merging `allowed` across Arr alias tiers.
+    let mut seen_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut qualities: Vec<QualityTierConfig> = Vec::with_capacity(qualities_rev.len());
+    for q in qualities_rev {
+        if let Some(&pos) = seen_idx.get(&q.name) {
+            qualities[pos].allowed |= q.allowed;
+        } else {
+            seen_idx.insert(q.name.clone(), qualities.len());
+            qualities.push(q);
+        }
+    }
     if qualities.is_empty() {
+        if items_present {
+            return Err(ArrError::bad_request(
+                "Quality profile 'items' must contain at least one valid quality tier",
+            ));
+        }
         qualities = CANONICAL_QUALITIES
             .iter()
-            .map(|q| QualityTierConfig {
-                name: (*q).to_string(),
-                allowed: true,
-                min_mb_per_min: None,
-                max_mb_per_min: None,
-                group: None,
+            .map(|q| {
+                let (min_mb, max_mb, pref_mb) = find_existing_limits(q);
+                QualityTierConfig {
+                    name: (*q).to_string(),
+                    allowed: true,
+                    min_mb_per_min: min_mb,
+                    max_mb_per_min: max_mb,
+                    preferred_mb_per_min: pref_mb,
+                    group: None,
+                }
             })
             .collect();
     }
@@ -214,12 +308,16 @@ fn parse_quality_profile_input(
         .get("cutoff")
         .and_then(Value::as_i64)
         .and_then(|cid| {
-            group_id_to_first_quality.get(&cid).cloned().or_else(|| {
-                i32::try_from(cid)
-                    .ok()
-                    .and_then(quality_name_from_arr_id)
-                    .map(str::to_string)
-            })
+            group_id_to_first_quality
+                .get(&cid)
+                .cloned()
+                .or_else(|| quality_id_to_name.get(&cid).cloned())
+                .or_else(|| {
+                    i32::try_from(cid)
+                        .ok()
+                        .and_then(quality_name_from_arr_id)
+                        .map(str::to_string)
+                })
         })
         .or_else(|| {
             qualities
@@ -230,22 +328,75 @@ fn parse_quality_profile_input(
         .unwrap_or_else(|| qualities[0].name.clone());
 
     let mut format_scores: BTreeMap<CustomFormatId, i32> = BTreeMap::new();
-    if let Some(fitems) = body.get("formatItems").and_then(Value::as_array) {
-        for fi in fitems {
-            if let (Some(fid), Some(score)) = (
-                fi.get("format").and_then(Value::as_i64).filter(|v| *v > 0),
-                fi.get("score").and_then(Value::as_i64),
-            ) && score != 0
-            {
-                let clamped = score.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                format_scores.insert(CustomFormatId::new(fid), clamped);
+    match body.get("formatItems") {
+        None | Some(Value::Null) => {
+            if let Some(ex) = existing {
+                format_scores = ex.format_scores.clone();
             }
         }
+        Some(Value::Array(fitems)) => {
+            if fitems.len() > MAX_FORMAT_SCORES {
+                return Err(ArrError::bad_request(format!(
+                    "Quality profile 'formatItems' cannot exceed {MAX_FORMAT_SCORES} entries"
+                )));
+            }
+            for fi in fitems {
+                if !fi.is_object() {
+                    return Err(ArrError::bad_request(
+                        "Each entry in 'formatItems' must be a JSON object",
+                    ));
+                }
+                let fid = fi
+                    .get("format")
+                    .and_then(Value::as_i64)
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| {
+                        ArrError::bad_request(
+                            "Each entry in 'formatItems' requires a positive integer 'format' ID",
+                        )
+                    })?;
+                if let Some(score) = fi.get("score").and_then(Value::as_i64)
+                    && score != 0
+                {
+                    let clamped = score.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    format_scores.insert(CustomFormatId::new(fid), clamped);
+                }
+            }
+        }
+        Some(_) => {
+            return Err(ArrError::bad_request(
+                "Quality profile 'formatItems' must be a JSON array",
+            ));
+        }
     }
+
+    let language = body
+        .get("language")
+        .and_then(|v| {
+            v.get("name")
+                .and_then(Value::as_str)
+                .or_else(|| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    v.get("id")
+                        .and_then(Value::as_i64)
+                        .and_then(|id| i32::try_from(id).ok())
+                        .and_then(|id32| {
+                            crate::system::LANGUAGES
+                                .iter()
+                                .find(|(lid, _)| *lid == id32)
+                                .map(|(_, name)| (*name).to_string())
+                        })
+                })
+        })
+        .unwrap_or_else(|| "any".to_string());
 
     Ok(SaveQualityProfileInput {
         name,
         media_type,
+        language,
         mode: ProfileMode::Advanced,
         upgrade_allowed,
         cutoff_quality,
@@ -258,11 +409,20 @@ fn parse_quality_profile_input(
     })
 }
 
-fn default_media_type_for_scope(scope: ArrScope) -> VirtualMediaType {
+fn default_media_type_for_scope(
+    scope: ArrScope,
+    library_media_type: Option<MediaType>,
+) -> VirtualMediaType {
     match scope {
         ArrScope::Radarr => VirtualMediaType::Movie,
         ArrScope::Sonarr => VirtualMediaType::Series,
-        ArrScope::Unified | ArrScope::Library(_) => VirtualMediaType::Any,
+        ArrScope::Unified => VirtualMediaType::Any,
+        ArrScope::Library(_) => match library_media_type {
+            Some(MediaType::Movie) => VirtualMediaType::Movie,
+            Some(MediaType::Series) => VirtualMediaType::Series,
+            Some(MediaType::Anime) => VirtualMediaType::Anime,
+            None => VirtualMediaType::Any,
+        },
     }
 }
 
@@ -306,9 +466,8 @@ async fn resolve_scope_library_media_type(
 pub async fn list_quality_profiles(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let lib_media_type = resolve_scope_library_media_type(&runtime, scope).await?;
     let profiles = runtime.quality.list_profiles().await?;
     let cfs = runtime.quality.list_custom_formats().await?;
@@ -323,9 +482,8 @@ pub async fn list_quality_profiles(
 
 pub async fn quality_profile_schema(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let cfs = runtime.quality.list_custom_formats().await?;
     let items: Vec<Value> = CANONICAL_QUALITIES
         .iter()
@@ -364,10 +522,9 @@ pub async fn quality_profile_schema(
 pub async fn get_quality_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let lib_media_type = resolve_scope_library_media_type(&runtime, scope).await?;
     let p = runtime
         .quality
@@ -385,12 +542,31 @@ pub async fn get_quality_profile(
 pub async fn create_quality_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("system.settings")?;
-    let input = parse_quality_profile_input(&body, default_media_type_for_scope(scope))?;
+    let lib_media_type = resolve_scope_library_media_type(&runtime, scope).await?;
+    let input = parse_quality_profile_input(
+        &body,
+        default_media_type_for_scope(scope, lib_media_type),
+        None,
+    )?;
     let created = runtime.quality.create_profile(input).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "quality_profile.created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "quality_profile_id": created.id.as_i64(),
+                "name": created.name,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     let cfs = runtime.quality.list_custom_formats().await?;
     Ok((StatusCode::CREATED, Json(profile_to_arr_json(&created, &cfs))))
 }
@@ -398,11 +574,11 @@ pub async fn create_quality_profile(
 pub async fn update_quality_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let lib_media_type = resolve_scope_library_media_type(&runtime, scope).await?;
     let existing = runtime
         .quality
@@ -413,9 +589,9 @@ pub async fn update_quality_profile(
             "Quality profile {id} not found in scope"
         )));
     }
-    // Preserve the profile's existing media_type so updating a shared `Any` profile via
-    // `/radarr/api/v3/qualityprofile/{id}` does not silently narrow it to `Movie` only.
-    let mut input = parse_quality_profile_input(&body, existing.media_type)?;
+    // Preserve the profile's existing media_type, per-tier MB/min overrides, and omitted
+    // formatItems so updating via `/radarr/api/v3/qualityprofile/{id}` does not silently wipe fields.
+    let mut input = parse_quality_profile_input(&body, existing.media_type, Some(&existing))?;
 
     // Audit 11 P1-2: Protect Simple profiles from silent conversion to Advanced mode.
     if existing.mode == ProfileMode::Simple {
@@ -433,6 +609,20 @@ pub async fn update_quality_profile(
         .quality
         .update_profile(QualityProfileId::new(id), input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "quality_profile.updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "quality_profile_id": updated.id.as_i64(),
+                "name": updated.name,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     let cfs = runtime.quality.list_custom_formats().await?;
     Ok(Json(profile_to_arr_json(&updated, &cfs)))
 }
@@ -440,10 +630,10 @@ pub async fn update_quality_profile(
 pub async fn delete_quality_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("system.settings")?;
     let lib_media_type = resolve_scope_library_media_type(&runtime, scope).await?;
     let existing = runtime
         .quality
@@ -458,6 +648,16 @@ pub async fn delete_quality_profile(
         .quality
         .delete_profile(QualityProfileId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "quality_profile.deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "quality_profile_id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
@@ -476,12 +676,10 @@ mod tests {
                 { "quality": { "id": 3, "name": "WEBDL-2160p" }, "allowed": true, "items": [] }
             ],
             "formatItems": [
-                { "format": 0, "score": 500 },
-                { "format": -5, "score": 500 },
                 { "format": 7, "score": 9_999_999_999_i64 }
             ]
         });
-        let parsed = parse_quality_profile_input(&body, VirtualMediaType::Any).unwrap();
+        let parsed = parse_quality_profile_input(&body, VirtualMediaType::Any, None).unwrap();
         assert_eq!(parsed.qualities.len(), 1);
         assert_eq!(parsed.qualities[0].name, "WEBDL-2160p");
         assert_eq!(parsed.cutoff_quality, "WEBDL-2160p");
@@ -489,6 +687,28 @@ mod tests {
         assert_eq!(
             parsed.format_scores.get(&CustomFormatId::new(7)),
             Some(&i32::MAX)
+        );
+
+        assert!(parse_quality_profile_input(&json!([]), VirtualMediaType::Any, None).is_err());
+        assert!(
+            parse_quality_profile_input(
+                &json!({ "name": "Empty Items", "items": [] }),
+                VirtualMediaType::Any,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_quality_profile_input(
+                &json!({
+                    "name": "Bad Format Id",
+                    "items": [{ "quality": { "id": 3, "name": "WEBDL-2160p" }, "allowed": true, "items": [] }],
+                    "formatItems": [{ "format": 0, "score": 500 }]
+                }),
+                VirtualMediaType::Any,
+                None
+            )
+            .is_err()
         );
     }
 }

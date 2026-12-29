@@ -1,7 +1,11 @@
-//! Virtual library CRUD HTTP handlers (delegating to `LibraryService`) and DTOs.
+//! Virtual library CRUD HTTP endpoints (`/libraries/virtual/*`) and DTOs.
+//!
+//! Delegates persistence to `marquee-core::libraries`. Does *not* own rule evaluation during
+//! browse (`dashboard::browse` / `marquee-core::read_models`).
+//! Invariants: reads require `library.view`; mutations require `library.manage` before `Path`/JSON
+//! extraction, reject non-object JSON arrays, rate-limit, and emit `audit_logs`.
 
 use super::*;
-use crate::middleware::{RequireLibraryManage};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct VirtualLibraryRulesDto {
@@ -118,6 +122,28 @@ pub struct SaveVirtualLibraryBody {
 }
 
 
+const MAX_VL_ELEMENT_LEN: usize = 64;
+
+fn validate_vl_str_list(field: &str, items: &[String]) -> Result<(), ApiError> {
+    if items.len() > MAX_VL_LIST {
+        return Err(ApiError::validation(
+            field,
+            format!("{field} must contain at most {MAX_VL_LIST} entries"),
+        ));
+    }
+    for item in items {
+        if item.chars().any(char::is_control) || item.trim().chars().count() > MAX_VL_ELEMENT_LEN {
+            return Err(ApiError::validation(
+                field,
+                format!(
+                    "{field} entries must be at most {MAX_VL_ELEMENT_LEN} characters and contain no control characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_virtual_library_body(body: &SaveVirtualLibraryBody) -> Result<(), ApiError> {
     if body.name.chars().any(char::is_control) || body.name.chars().count() > 128 {
         return Err(ApiError::validation(
@@ -130,9 +156,6 @@ fn validate_virtual_library_body(body: &SaveVirtualLibraryBody) -> Result<(), Ap
         ("rules.tag_ids", body.rules.tag_ids.len()),
         ("rules.genre_ids", body.rules.genre_ids.len()),
         ("rules.quality_profile_ids", body.rules.quality_profile_ids.len()),
-        ("rules.resolutions", body.rules.resolutions.len()),
-        ("rules.hdr_formats", body.rules.hdr_formats.len()),
-        ("rules.content_ratings", body.rules.content_ratings.len()),
     ] {
         if len > MAX_VL_LIST {
             return Err(ApiError::validation(
@@ -141,6 +164,9 @@ fn validate_virtual_library_body(body: &SaveVirtualLibraryBody) -> Result<(), Ap
             ));
         }
     }
+    validate_vl_str_list("rules.resolutions", &body.rules.resolutions)?;
+    validate_vl_str_list("rules.hdr_formats", &body.rules.hdr_formats)?;
+    validate_vl_str_list("rules.content_ratings", &body.rules.content_ratings)?;
     validate_opt_filter_text("rules.status", body.rules.status.as_deref())?;
     validate_opt_filter_text("rules.search", body.rules.search.as_deref())?;
     Ok(())
@@ -153,14 +179,15 @@ fn validate_virtual_library_body(body: &SaveVirtualLibraryBody) -> Result<(), Ap
     tag = "Libraries",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "List virtual libraries", body = [VirtualLibraryResponse])
+        (status = 200, description = "List virtual libraries", body = [VirtualLibraryResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn list_virtual_libraries(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<Vec<VirtualLibraryResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let rows = state.runtime.libraries.list_virtual_libraries().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -173,15 +200,22 @@ pub(super) async fn list_virtual_libraries(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Virtual library created", body = VirtualLibraryResponse),
-        (status = 409, description = "Conflict", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn create_virtual_library(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<SaveVirtualLibraryBody>,
+    JsonObject(body): JsonObject<SaveVirtualLibraryBody>,
 ) -> Result<(StatusCode, Json<VirtualLibraryResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("virtual_libraries.create", principal.user_id)
+        .await?;
     validate_virtual_library_body(&body)?;
     let saved = state
         .runtime
@@ -193,6 +227,19 @@ pub(super) async fn create_virtual_library(
             enabled: body.enabled,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "virtual_library.created",
+            None,
+            &ctx,
+            serde_json::json!({
+                "virtual_library_id": saved.id.as_i64(),
+                "name": saved.name,
+                "media_type": saved.media_type,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -204,15 +251,16 @@ pub(super) async fn create_virtual_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Virtual library details", body = VirtualLibraryResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_virtual_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
 ) -> Result<Json<VirtualLibraryResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let vl = state
         .runtime
         .libraries
@@ -230,16 +278,24 @@ pub(super) async fn get_virtual_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Virtual library updated", body = VirtualLibraryResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn update_virtual_library(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<SaveVirtualLibraryBody>,
+    JsonObject(body): JsonObject<SaveVirtualLibraryBody>,
 ) -> Result<Json<VirtualLibraryResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("virtual_libraries.update", principal.user_id)
+        .await?;
     validate_virtual_library_body(&body)?;
     let updated = state
         .runtime
@@ -254,6 +310,19 @@ pub(super) async fn update_virtual_library(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "virtual_library.updated",
+            None,
+            &ctx,
+            serde_json::json!({
+                "virtual_library_id": updated.id.as_i64(),
+                "name": updated.name,
+                "enabled": updated.enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -265,20 +334,35 @@ pub(super) async fn update_virtual_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Virtual library deleted"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn delete_virtual_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("virtual_libraries.delete", principal.user_id)
+        .await?;
     state
         .runtime
         .libraries
         .delete_virtual_library(VirtualLibraryId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "virtual_library.deleted",
+            None,
+            &ctx,
+            serde_json::json!({ "virtual_library_id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

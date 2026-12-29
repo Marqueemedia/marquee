@@ -3,6 +3,7 @@
 //! Organizes thin Axum handlers and `utoipa` DTOs by domain; each submodule delegates business
 //! logic and transactions to `marquee-core` services and enforces explicit RBAC/session policies.
 
+pub mod account_lists;
 pub mod acquisition;
 pub mod auth;
 pub mod dashboard;

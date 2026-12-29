@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -30,8 +30,9 @@ use marquee_domain::{
 
 use super::{deserialize_double_option, validate_image_url_opt, validate_overview_opt};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireLibraryManage};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireLibraryManage, RequireLibraryView, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -69,6 +70,10 @@ pub struct CollectionSummaryResponse {
     pub overview: Option<String>,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_rev: Option<String>,
     pub monitored: bool,
     pub library_id: Option<LibraryId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -94,6 +99,8 @@ impl From<CollectionSummary> for CollectionSummaryResponse {
             overview: v.overview,
             poster_url: v.poster_url,
             backdrop_url: v.backdrop_url,
+            poster_rev: v.poster_rev,
+            backdrop_rev: v.backdrop_rev,
             monitored: v.monitored,
             library_id: v.library_id,
             root_folder_id: v.root_folder_id,
@@ -170,15 +177,17 @@ pub struct UpdateCollectionBody {
     params(PageRequest),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Paginated movie collections", body = Paginated<CollectionSummaryResponse>)
+        (status = 200, description = "Paginated movie collections", body = Paginated<CollectionSummaryResponse>),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 async fn list_collections(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Query(page): Query<PageRequest>,
 ) -> Result<Json<Paginated<CollectionSummaryResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let cols = state.runtime.catalog.list_collections(page).await?;
     Ok(Json(Paginated {
         items: cols.items.into_iter().map(Into::into).collect(),
@@ -197,15 +206,22 @@ async fn list_collections(
     request_body = UpsertCollectionBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 201, description = "Collection upserted", body = CollectionDetailResponse)
+        (status = 201, description = "Collection upserted", body = CollectionDetailResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn upsert_collection(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<UpsertCollectionBody>,
+    JsonObject(body): JsonObject<UpsertCollectionBody>,
 ) -> Result<(StatusCode, Json<CollectionDetailResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("collections.upsert", principal.user_id)
+        .await?;
     if body.tmdb_id <= 0 {
         return Err(ApiError::validation(
             "tmdb_id",
@@ -251,6 +267,19 @@ async fn upsert_collection(
                 .collect(),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "collection.upserted",
+            None,
+            &ctx,
+            json!({
+                "collection_id": col.summary.id.as_i64(),
+                "tmdb_id": col.summary.tmdb_id,
+                "title": col.summary.title,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(col.into())))
 }
 
@@ -262,15 +291,17 @@ async fn upsert_collection(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Collection detail", body = CollectionDetailResponse),
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 async fn get_collection(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let col = state
         .runtime
         .catalog
@@ -288,16 +319,23 @@ async fn get_collection(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Collection updated", body = CollectionDetailResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn update_collection(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<UpdateCollectionBody>,
+    JsonObject(body): JsonObject<UpdateCollectionBody>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("collections.update", principal.user_id)
+        .await?;
     let col = state
         .runtime
         .catalog
@@ -313,6 +351,18 @@ async fn update_collection(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "collection.updated",
+            None,
+            &ctx,
+            json!({
+                "collection_id": id,
+                "monitored": col.summary.monitored,
+            }),
+        )
+        .await;
     Ok(Json(col.into()))
 }
 
@@ -323,14 +373,19 @@ async fn update_collection(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Collection discovery and sync job queued", body = AsyncJobAcceptedResponse),
-        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn sync_collections(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("collections.sync_all", principal.user_id)
+        .await?;
     let enqueued = state
         .runtime
         .jobs
@@ -344,6 +399,15 @@ async fn sync_collections(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "collection.sync_all_queued",
+            None,
+            &ctx,
+            json!({ "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
@@ -355,21 +419,37 @@ async fn sync_collections(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Collection refreshed from TMDB", body = CollectionDetailResponse),
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
         (status = 503, description = "Upstream TMDB service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn sync_collection(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("collections.sync_one", principal.user_id)
+        .await?;
     let col = state
         .runtime
         .catalog
         .sync_collection(CollectionId::new(id), &state.runtime.settings)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "collection.synced",
+            None,
+            &ctx,
+            json!({ "collection_id": id }),
+        )
+        .await;
     Ok(Json(col.into()))
 }
 

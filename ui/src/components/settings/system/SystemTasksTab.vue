@@ -75,6 +75,10 @@ const TASK_META: Record<string, { label: string; description: string }> = {
     label: 'Metadata Refresh',
     description: 'Refresh catalog titles, episode air dates, and artwork from TMDB/TVMaze.',
   },
+  artwork_sync: {
+    label: 'Artwork Cache Sync',
+    description: 'Download, validate, and resize missing or updated local MediaCover artwork.',
+  },
   library_rescan: {
     label: 'Library Disk Rescan',
     description: 'Scan configured root folders for new, moved, or removed files.',
@@ -97,7 +101,7 @@ const TASK_META: Record<string, { label: string; description: string }> = {
   },
   import_list_sync_all: {
     label: 'Import Lists Sweep',
-    description: 'Sync due MDBList and Trakt import lists into Discover shelves, libraries, or requests.',
+    description: 'Sync due MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON, and Custom RSS import lists into Discover shelves, libraries, or requests.',
   },
 };
 

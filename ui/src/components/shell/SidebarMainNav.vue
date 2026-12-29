@@ -99,7 +99,7 @@ function activityIcon(icon: ActivityIconName) {
   >
     <button
       type="button"
-      :aria-label="t('nav.items.dashboard')"
+      :aria-label="auth.isRequesterMode ? t('nav.items.home') : t('nav.items.dashboard')"
       :aria-current="isActive('/') ? 'page' : undefined"
       class="relative flex items-center rounded-md transition-colors cursor-pointer"
       :class="[

@@ -2,8 +2,8 @@
 //!
 //! Owns user/role/override DTOs and delegates user CRUD, role CRUD, anti-escalation checks,
 //! admin session inspection, and external identity unlinking to `marquee-core::iam`.
-//! Invariants: requires `system.users`; all mutations and session/identity management require an
-//! interactive `SessionUser` (rejecting `AuthMethod::ApiKey`).
+//! Invariants: requires `system.users`; all `/iam/*` reads, mutations, and session/identity
+//! management endpoints require an interactive `SessionUser` (rejecting `AuthMethod::ApiKey`).
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -26,7 +26,7 @@ use marquee_core::{
 use marquee_domain::{PermissionEffect, RoleId, UserId, UserIdentityId};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser};
+use crate::middleware::{SESSION_COOKIE_NAME, ServerState, SessionUser};
 use crate::middleware::{SessionSystemUsers};
 use crate::proxy::RequestContext;
 use crate::routes::security::SessionResponse;
@@ -231,12 +231,12 @@ pub struct SaveRoleBody {
     get,
     path = "/iam/users",
     tag = "IAM",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses((status = 200, description = "List users with roles and effective permissions", body = [UserResponse]))
 )]
 async fn list_users(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<Vec<UserResponse>>, ApiError> {
     principal.require_permission("system.users")?;
     let rows = state.runtime.iam.list_users().await?;
@@ -261,7 +261,6 @@ async fn create_user(
     SessionSystemUsers(principal): SessionSystemUsers,
     Json(body): Json<CreateUserBody>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
-    principal.require_permission("system.users")?;
     if body.role_ids.len() > MAX_ROLE_IDS {
         return Err(ApiError::validation(
             "role_ids",
@@ -275,7 +274,7 @@ async fn create_user(
             CreateUserInput {
                 username: body.username,
                 email: body.email,
-                password: body.password.map(|s| s.expose_secret().to_string()),
+                password: body.password,
                 role_ids: body.role_ids,
                 disabled: body.disabled,
             },
@@ -292,7 +291,7 @@ async fn create_user(
     path = "/iam/users/{id}",
     tag = "IAM",
     params(("id" = UserId, Path, description = "User UUID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "User detail", body = UserResponse),
         (status = 404, description = "Not found", body = ErrorEnvelope)
@@ -300,7 +299,7 @@ async fn create_user(
 )]
 async fn get_user(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<UserResponse>, ApiError> {
     principal.require_permission("system.users")?;
@@ -328,7 +327,6 @@ async fn update_user(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateUserBody>,
 ) -> Result<Json<UserResponse>, ApiError> {
-    principal.require_permission("system.users")?;
     if body
         .role_ids
         .as_ref()
@@ -347,7 +345,7 @@ async fn update_user(
             UpdateUserInput {
                 username: body.username,
                 email: body.email,
-                password: body.password.map(|s| s.expose_secret().to_string()),
+                password: body.password,
                 role_ids: body.role_ids,
                 disabled: body.disabled,
             },
@@ -432,12 +430,12 @@ async fn set_user_overrides(
     get,
     path = "/iam/roles",
     tag = "IAM",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses((status = 200, description = "List roles and permissions", body = [RoleResponse]))
 )]
 async fn list_roles(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<Vec<RoleResponse>>, ApiError> {
     principal.require_permission("system.users")?;
     let rows = state.runtime.iam.list_roles().await?;
@@ -571,9 +569,11 @@ async fn list_user_sessions_admin(
 ) -> Result<Json<Vec<SessionResponse>>, ApiError> {
     principal.require_permission("system.users")?;
     let target_uid = UserId::new(id);
-    // Ensure target user exists before returning sessions.
-    let _ = state.runtime.iam.get_user(target_uid).await?;
-    let rows = state.runtime.iam.list_user_sessions(target_uid).await?;
+    let rows = state
+        .runtime
+        .iam
+        .list_user_sessions_for_actor(target_uid, &principal)
+        .await?;
     let current_sid = if target_uid == principal.user_id {
         match jar.get(SESSION_COOKIE_NAME) {
             Some(cookie) => state

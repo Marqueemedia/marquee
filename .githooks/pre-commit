@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Versioned Git pre-commit hook (enabled via `git config core.hooksPath .githooks`).
+# Runs fast staged-file sanity checks; full CI gate runs in `.githooks/pre-push`.
+
+set -euo pipefail
+
+if [ "${MARQUEE_SKIP_HOOKS:-0}" = "1" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec "$REPO_ROOT/scripts/ci-check.sh" --mode pre-commit

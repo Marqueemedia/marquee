@@ -5,7 +5,9 @@
 //! (`email::mod`) or DB persistence (`marquee-core`).
 //! Invariant: all dynamic user/media strings are HTML-escaped before interpolation.
 
-use crate::notifications::NotificationPayload;
+use crate::notifications::{NotificationPayload, extract_detail_fields};
+
+const MAX_HEADER_VALUE_CHARS: usize = 256;
 
 /// Rendered email subject plus plain-text and HTML bodies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,14 +17,29 @@ pub struct RenderedEmail {
     pub html_body: String,
 }
 
-/// Strips CR, LF, and NUL bytes from single-line email headers (subjects, display names)
-/// to prevent SMTP header injection.
+/// Replaces CR/LF with spaces, strips other control characters (including NUL), trims,
+/// and caps single-line email headers at 256 characters to prevent SMTP header injection.
 pub fn sanitize_header_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(raw.len().min(MAX_HEADER_VALUE_CHARS));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        prev_space = ch == ' ';
+        out.push(ch);
+        if out.chars().count() >= MAX_HEADER_VALUE_CHARS {
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Escapes special HTML characters so untrusted strings render safely inside HTML email bodies.
@@ -110,17 +127,41 @@ pub fn render_notification_email(
     };
     let subject = sanitize_header_value(&format!("[{brand}] {}", payload.title));
     let event_label = payload.event.as_str().replace('_', " ");
-    let text_body = format!(
-        "{}\n\n{}\n\nEvent: {}\nTime: {}",
-        payload.title,
-        payload.message,
+    let detail_fields = extract_detail_fields(payload.details.as_ref());
+    let mut text_body = format!("{}\n\n{}", payload.title, payload.message);
+    if !detail_fields.is_empty() {
+        text_body.push('\n');
+        for (k, v) in &detail_fields {
+            text_body.push_str(&format!("\n{k}: {v}"));
+        }
+    }
+    text_body.push_str(&format!(
+        "\n\nEvent: {}\nTime: {}",
         event_label,
         payload.timestamp.to_rfc3339()
-    );
+    ));
+
     let safe_message = escape_html(&payload.message).replace('\n', "<br />");
     let safe_time = escape_html(&payload.timestamp.format("%Y-%m-%d %H:%M UTC").to_string());
+    let details_html = if detail_fields.is_empty() {
+        String::new()
+    } else {
+        let rows: String = detail_fields
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    r#"<tr><td style="padding:4px 12px 4px 0;font-size:13px;color:#94a3b8;white-space:nowrap;">{}</td><td style="padding:4px 0;font-size:13px;color:#e2e8f0;word-break:break-word;">{}</td></tr>"#,
+                    escape_html(k),
+                    escape_html(v)
+                )
+            })
+            .collect();
+        format!(
+            r#"<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 16px 0;padding:10px 14px;background-color:#0f172a;border-radius:8px;border:1px solid #334155;">{rows}</table>"#
+        )
+    };
     let body_html = format!(
-        r#"<p style="margin:0 0 16px 0;">{safe_message}</p><div style="font-size:12px;color:#94a3b8;">Event: <strong>{}</strong> &middot; {safe_time}</div>"#,
+        r#"<p style="margin:0 0 16px 0;">{safe_message}</p>{details_html}<div style="font-size:12px;color:#94a3b8;">Event: <strong>{}</strong> &middot; {safe_time}</div>"#,
         escape_html(&event_label)
     );
     let html_body = wrap_html_layout(brand, "Notification", &payload.title, &body_html);
@@ -161,17 +202,21 @@ pub fn render_invite_email(params: &InviteEmailParams<'_>) -> RenderedEmail {
         .map(|e| format!("\nExpires: {e}"))
         .unwrap_or_default();
 
-    let text_body = format!(
-        "{inviter_line}\nRole: {}{expiry_text}\n\nAccept your invitation:\n{}\n",
-        params.role_name, params.invite_url
-    );
-
-    let safe_inviter = escape_html(&inviter_line);
-    let safe_role = escape_html(params.role_name);
     let trimmed_url = params.invite_url.trim();
     let has_safe_http_scheme = url::Url::parse(trimmed_url)
         .ok()
         .is_some_and(|u| matches!(u.scheme(), "https" | "http"));
+    let text_body = if has_safe_http_scheme {
+        format!(
+            "{inviter_line}\nRole: {}{expiry_text}\n\nAccept your invitation:\n{trimmed_url}\n",
+            params.role_name
+        )
+    } else {
+        format!("{inviter_line}\nRole: {}{expiry_text}\n", params.role_name)
+    };
+
+    let safe_inviter = escape_html(&inviter_line);
+    let safe_role = escape_html(params.role_name);
     let safe_url = escape_html(trimmed_url);
     let expiry_html = params
         .expires_label
@@ -227,7 +272,7 @@ mod tests {
     fn sanitize_header_strips_crlf_and_nul() {
         assert_eq!(
             sanitize_header_value("Hello\r\nBcc: evil@example.com\0 "),
-            "HelloBcc: evil@example.com"
+            "Hello Bcc: evil@example.com"
         );
     }
 
@@ -265,5 +310,23 @@ mod tests {
         });
         assert!(!rendered.html_body.contains("href="));
         assert!(!rendered.html_body.contains("javascript:"));
+        assert!(!rendered.text_body.contains("javascript:"));
+    }
+
+    #[test]
+    fn render_notification_email_includes_escaped_detail_fields() {
+        let payload = NotificationPayload::new(
+            crate::notifications::NotificationEvent::Import,
+            "Imported <Dune>",
+            "Ready to watch",
+            Some(serde_json::json!({
+                "release_title": "Dune.2021.<2160p>",
+                "quality": "Bluray-2160p"
+            })),
+        );
+        let rendered = render_notification_email("Marquee", &payload);
+        assert!(rendered.text_body.contains("Release: Dune.2021.<2160p>"));
+        assert!(rendered.html_body.contains("Dune.2021.&lt;2160p&gt;"));
+        assert!(rendered.html_body.contains("Bluray-2160p"));
     }
 }

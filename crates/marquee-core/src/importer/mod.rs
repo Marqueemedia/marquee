@@ -9,6 +9,7 @@ mod cross_seed;
 mod import_flow;
 mod jobs;
 mod naming;
+mod nfo;
 mod organize;
 mod relocation;
 mod scan;
@@ -21,8 +22,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use marquee_db::DbPools;
 use marquee_db::entities::{
-    activity_history, episodes, media_external_ids, media_file_episodes, media_files, media_items,
-    root_folders, series_details, version_targets,
+    activity_history, collections, episodes, media_aliases, media_external_ids,
+    media_file_episodes, media_files, media_items, root_folders, series_details, version_targets,
 };
 use marquee_domain::hygiene::HygienePolicy;
 use marquee_domain::naming::MediaManagementConfig;
@@ -42,7 +43,7 @@ use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::events::EventBus;
 use crate::media_fs::{
-    RecycleBinCleanupSummary, TransferOutcome, cleanup_expired_recycle_bin_with_data_dir,
+    RecycleBinCleanupSummary, TransferOutcome,
     load_hygiene_policy, load_media_management_config, save_hygiene_policy,
     save_media_management_config_with_data_dir,
 };
@@ -184,11 +185,35 @@ pub(super) struct TargetImportContext {
     pub(super) root_folder: root_folders::Model,
     pub(super) media_item: media_items::Model,
     pub(super) series_detail: Option<series_details::Model>,
+    pub(super) collection_name: Option<String>,
+    pub(super) original_title: Option<String>,
     pub(super) external_ids: Vec<media_external_ids::Model>,
     pub(super) item_episodes: Vec<episodes::Model>,
     pub(super) existing_files: Vec<media_files::Model>,
     pub(super) file_ep_map: HashMap<i64, Vec<i64>>,
     pub(super) sibling_target_count: u64,
+}
+
+fn pick_original_title(
+    item: &media_items::Model,
+    aliases: &[media_aliases::Model],
+) -> Option<String> {
+    let orig_lang = item
+        .original_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    aliases
+        .iter()
+        .find(|a| {
+            a.source == "tmdb"
+                && a.language
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(orig_lang))
+                && !a.alias.trim().is_empty()
+                && !a.alias.trim().eq_ignore_ascii_case(&item.title)
+        })
+        .map(|a| a.alias.trim().to_string())
 }
 
 use crate::hooks::TargetLifecycleHook;
@@ -201,6 +226,7 @@ pub struct ImportService {
     pub(super) events: EventBus,
     pub(super) prober: MediaInfoProber,
     pub(super) routing: Option<RoutingService>,
+    pub(super) artwork: Option<crate::artwork::ArtworkService>,
     pub(super) data_dir: Option<PathBuf>,
     pub(super) target_locks: Arc<crate::targets::TargetLockRegistry>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
@@ -221,6 +247,7 @@ impl ImportService {
             events,
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
             routing: None,
+            artwork: None,
             data_dir: None,
             target_locks: Arc::new(crate::targets::TargetLockRegistry::new()),
             target_hooks: Vec::new(),
@@ -229,6 +256,11 @@ impl ImportService {
 
     pub fn with_routing(mut self, routing: RoutingService) -> Self {
         self.routing = Some(routing);
+        self
+    }
+
+    pub fn with_artwork(mut self, artwork: crate::artwork::ArtworkService) -> Self {
+        self.artwork = Some(artwork);
         self
     }
 
@@ -294,6 +326,13 @@ impl ImportService {
     }
 
     pub async fn cleanup_recycle_bin(&self) -> Result<RecycleBinCleanupSummary, CoreError> {
+        self.cleanup_recycle_bin_with_cancel(None).await
+    }
+
+    pub async fn cleanup_recycle_bin_with_cancel(
+        &self,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<RecycleBinCleanupSummary, CoreError> {
         let cfg = load_media_management_config(&self.config_store).await?;
         if cfg.read_only_mode {
             return Err(CoreError::Forbidden(
@@ -318,12 +357,17 @@ impl ImportService {
         let cleanup_days = cfg.recycle_bin_cleanup_days;
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
-            cleanup_expired_recycle_bin_with_data_dir(&path_buf, cleanup_days, data_dir.as_deref())
+            crate::media_fs::cleanup_expired_recycle_bin_with_cancel(
+                &path_buf,
+                cleanup_days,
+                data_dir.as_deref(),
+                cancel.as_ref(),
+            )
         })
-            .await
-            .map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Recycle bin cleanup task panicked: {e}"))
-            })?
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Recycle bin cleanup task panicked: {e}"))
+        })?
     }
 
     pub(super) async fn load_target_context(
@@ -353,6 +397,30 @@ impl ImportService {
             series_details::Entity::find_by_id(media_item.id)
                 .one(conn)
                 .await?
+        } else {
+            None
+        };
+        let collection_name = if let Some(cid) = media_item.collection_id {
+            collections::Entity::find_by_id(cid)
+                .one(conn)
+                .await?
+                .map(|c| c.title)
+        } else {
+            None
+        };
+        let original_title = if media_item
+            .original_language
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            let tmdb_aliases = media_aliases::Entity::find()
+                .filter(media_aliases::Column::MediaItemId.eq(media_item.id))
+                .filter(media_aliases::Column::Source.eq("tmdb"))
+                .filter(media_aliases::Column::Language.is_not_null())
+                .order_by_asc(media_aliases::Column::Id)
+                .all(conn)
+                .await?;
+            pick_original_title(&media_item, &tmdb_aliases)
         } else {
             None
         };
@@ -401,6 +469,8 @@ impl ImportService {
             root_folder,
             media_item,
             series_detail,
+            collection_name,
+            original_title,
             external_ids,
             item_episodes,
             existing_files,
@@ -457,6 +527,24 @@ impl ImportService {
             .map(|m| (m.id, m))
             .collect();
 
+        let mut collection_ids: Vec<i64> = media_map
+            .values()
+            .filter_map(|m| m.collection_id)
+            .collect();
+        collection_ids.sort_unstable();
+        collection_ids.dedup();
+        let collection_name_map: HashMap<i64, String> = if collection_ids.is_empty() {
+            HashMap::new()
+        } else {
+            collections::Entity::find()
+                .filter(collections::Column::Id.is_in(collection_ids))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|c| (c.id, c.title))
+                .collect()
+        };
+
         let non_movie_ids: Vec<i64> = media_map
             .values()
             .filter(|m| m.media_type != "movie")
@@ -474,6 +562,18 @@ impl ImportService {
                 .map(|sd| (sd.media_item_id, sd))
                 .collect()
         };
+
+        let mut alias_map: HashMap<i64, Vec<media_aliases::Model>> = HashMap::new();
+        for alias in media_aliases::Entity::find()
+            .filter(media_aliases::Column::MediaItemId.is_in(media_ids.clone()))
+            .filter(media_aliases::Column::Source.eq("tmdb"))
+            .filter(media_aliases::Column::Language.is_not_null())
+            .order_by_asc(media_aliases::Column::Id)
+            .all(conn)
+            .await?
+        {
+            alias_map.entry(alias.media_item_id).or_default().push(alias);
+        }
 
         let mut ext_map: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
         for ext in media_external_ids::Entity::find()
@@ -554,6 +654,13 @@ impl ImportService {
             }
             let media_id = media_item.id;
             let series_detail = series_map.get(&media_id).cloned();
+            let collection_name = media_item
+                .collection_id
+                .and_then(|cid| collection_name_map.get(&cid).cloned());
+            let original_title = pick_original_title(
+                &media_item,
+                alias_map.get(&media_id).map_or(&[], Vec::as_slice),
+            );
             let external_ids = ext_map.get(&media_id).cloned().unwrap_or_default();
             let item_episodes = eps_map.get(&media_id).cloned().unwrap_or_default();
             let sibling_target_count = sibling_counts.get(&media_id).copied().unwrap_or(1);
@@ -563,6 +670,8 @@ impl ImportService {
                 root_folder,
                 media_item,
                 series_detail,
+                collection_name,
+                original_title,
                 external_ids,
                 item_episodes,
                 existing_files,
@@ -598,18 +707,27 @@ impl ImportService {
 
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let source_title = source_title.clone();
                 let protocol = protocol.clone();
                 let indexer_name = indexer_name.clone();
                 let client_name = client_name.clone();
                 let details_json = details_json.clone();
                 Box::pin(async move {
-                    activity_history::ActiveModel {
+                    let ep_ids = if let Some(td_id) = tracked_download_id {
+                        crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                            tx, td_id,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let hist = activity_history::ActiveModel {
                         event_type: Set(ActivityEventType::ImportFailed.as_str().to_string()),
                         media_item_id: Set(Some(media_item_id)),
                         version_target_id: Set(Some(target_id)),
-                        episode_id: Set(None),
+                        episode_id: Set(ep_ids.first().copied()),
                         tracked_download_id: Set(tracked_download_id),
                         source_title: Set(source_title),
                         quality: Set(None),
@@ -623,9 +741,21 @@ impl ImportService {
                     }
                     .insert(tx)
                     .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx, hist.id, &ep_ids,
+                    )
+                    .await?;
                     Ok::<_, CoreError>(())
                 })
             })
-            .await;
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    target_id,
+                    media_item_id,
+                    error = %err,
+                    "Failed recording import_failed activity history event"
+                );
+            });
     }
 }

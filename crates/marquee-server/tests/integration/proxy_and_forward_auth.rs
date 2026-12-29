@@ -287,11 +287,21 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     assert_eq!(save_status, StatusCode::OK);
 
     // 2. Configure Forward-Auth with Authentik preset + pipe-delimited groups_header + group_role_map.
-    let (get_auth_status, mut auth_payload) = send_json(
+    let (api_key_get_auth_status, _) = send_json(
         &app,
         Method::GET,
         "/api/v1/settings/auth",
         Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(api_key_get_auth_status, StatusCode::FORBIDDEN);
+    let session_cookie = format!("marquee_v2_session={session_token}");
+    let (get_auth_status, _, mut auth_payload) = send(
+        &app,
+        Method::GET,
+        "/api/v1/settings/auth",
+        &[("Cookie", session_cookie.as_str())],
         None,
     )
     .await;
@@ -379,14 +389,15 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     .await;
     assert_eq!(ts_gen_status, StatusCode::OK);
 
-    let (_, mut ts_auth) = send_json(
+    let (ts_get_status, _, mut ts_auth) = send(
         &app,
         Method::GET,
         "/api/v1/settings/auth",
-        Some(&api_key),
+        &[("Cookie", session_cookie.as_str())],
         None,
     )
     .await;
+    assert_eq!(ts_get_status, StatusCode::OK);
     ts_auth["forward_auth"] = json!({
         "enabled": true,
         "preset": "tailscale",
@@ -432,14 +443,15 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     assert_eq!(ts_json["roles"], json!(["User"]));
 
     // 4. Cloudflare Access preset (Cf-Access-Authenticated-User-Email).
-    let (_, mut cf_auth) = send_json(
+    let (cf_get_status, _, mut cf_auth) = send(
         &app,
         Method::GET,
         "/api/v1/settings/auth",
-        Some(&api_key),
+        &[("Cookie", session_cookie.as_str())],
         None,
     )
     .await;
+    assert_eq!(cf_get_status, StatusCode::OK);
     cf_auth["forward_auth"] = json!({
         "enabled": true,
         "preset": "cloudflare",
@@ -876,7 +888,12 @@ async fn part_6b_system_health_rbac_and_route_validation_bounds() {
         ("X-Requested-With", "Marquee"),
     ];
 
-    let (st, roles) = send_json(&app, Method::GET, "/api/v1/iam/roles", Some(&admin_key), None).await;
+    // API key is forbidden from reading or mutating IAM (`F-03`/`IAM-01`).
+    let (st_api_roles, _) =
+        send_json(&app, Method::GET, "/api/v1/iam/roles", Some(&admin_key), None).await;
+    assert_eq!(st_api_roles, StatusCode::FORBIDDEN);
+    let (st, _, roles) =
+        send(&app, Method::GET, "/api/v1/iam/roles", &admin_sess_headers, None).await;
     assert_eq!(st, StatusCode::OK);
     let viewer_role_id = roles
         .as_array()
@@ -1079,8 +1096,33 @@ async fn wave_1b_general_settings_preserves_env_proxy_defaults() {
     assert_eq!(updated_omit["trusted_proxies"], json!(["172.16.0.0/12"]));
     assert_eq!(updated_omit["frame_ancestors"], "'self' https://dash.env.test");
 
-    // 3. PUT /sub/api/v1/settings/general sending empty/default proxy fields ALSO preserves env defaults!
+    // 3. PUT /sub/api/v1/settings/general sending empty proxy fields ALSO preserves env defaults!
     let (st, updated_empty) = send_json(
+        &app,
+        Method::PUT,
+        "/sub/api/v1/settings/general",
+        Some(&admin_key),
+        Some(json!({
+            "instance_name": "Marquee Env 2",
+            "public_url": "",
+            "trusted_proxies": [],
+            "frame_ancestors": "",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "warn",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT with empty proxy fields failed: {updated_empty}");
+    assert_eq!(updated_empty["log_level"], "warn");
+    assert_eq!(updated_empty["public_url"], "https://marquee.env.test/sub");
+    assert_eq!(updated_empty["trusted_proxies"], json!(["172.16.0.0/12"]));
+    assert_eq!(updated_empty["frame_ancestors"], "'self' https://dash.env.test");
+
+    // 3b. Explicitly sending "'self'" tightens frame_ancestors (a security-field change),
+    //     so an API key must be rejected with 403 Forbidden.
+    let (st, _tighten_rejected) = send_json(
         &app,
         Method::PUT,
         "/sub/api/v1/settings/general",
@@ -1097,11 +1139,11 @@ async fn wave_1b_general_settings_preserves_env_proxy_defaults() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "PUT with empty proxy fields failed: {updated_empty}");
-    assert_eq!(updated_empty["log_level"], "warn");
-    assert_eq!(updated_empty["public_url"], "https://marquee.env.test/sub");
-    assert_eq!(updated_empty["trusted_proxies"], json!(["172.16.0.0/12"]));
-    assert_eq!(updated_empty["frame_ancestors"], "'self' https://dash.env.test");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "explicitly tightening frame_ancestors to 'self' via API key must be rejected"
+    );
 
     // 4. Diagnostics still reflect all env defaults.
     let (st, diag) = send_json(

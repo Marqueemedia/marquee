@@ -28,6 +28,7 @@ import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
 import { toneColorVar } from '@/components/primitives/types';
 import { formatShortDay, useCalendarState } from '@/composables/useCalendarState';
 import { episodeCode, formatDate } from '@/lib/format';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { useShellStore } from '@/stores/shell';
 
 const shell = useShellStore();
@@ -444,6 +445,9 @@ const {
                 v-for="cell in calendarCells"
                 :key="`m-${cell.iso}`"
                 type="button"
+                :aria-label="`${formatShortDay(cell.iso)}${cell.events.length ? `, ${cell.events.length} release${cell.events.length === 1 ? '' : 's'}` : ''}`"
+                :aria-pressed="cell.iso === selectedDayIso"
+                :aria-current="cell.isToday ? 'date' : undefined"
                 class="h-12 flex flex-col items-center justify-center gap-1 rounded-ui transition-colors cursor-pointer"
                 :class="[
                   cell.iso === selectedDayIso
@@ -587,8 +591,8 @@ const {
         <div class="flex items-start gap-3">
           <div class="w-20 aspect-[2/3] shrink-0 border border-border bg-obi rounded-ui overflow-hidden flex items-center justify-center">
             <img
-              v-if="inspected.poster_url"
-              :src="inspected.poster_url"
+              v-if="mediaPosterUrl(inspected, 250)"
+              :src="mediaPosterUrl(inspected, 250)!"
               :alt="inspected.title"
               loading="lazy"
               decoding="async"

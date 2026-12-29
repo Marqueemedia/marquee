@@ -16,6 +16,7 @@ pub(super) fn extract_clean_title_fast(
     air_date_idx: Option<usize>,
     precomputed_tech_idx: Option<usize>,
     has_anime_ep: bool,
+    strip_trailing_anime_number: bool,
 ) -> String {
     let mut working = stem;
     let mut had_leading_group = false;
@@ -100,11 +101,18 @@ pub(super) fn extract_clean_title_fast(
         }
     }
 
-    // Truncate at parenthesized technical/batch metadata like `(1080p)` or `(01-12)` or `(BD 1080p)`
-    if let Some(idx) = working.find('(')
-        && idx >= 1
-        && let Some(rel_end) = working[idx + 1..].find(')')
-    {
+    // Truncate at the first parenthesized technical/batch/dual-audio metadata span
+    // (scanning past legitimate title parens like `(US)` or `(TV)`).
+    let mut scan_from = 0usize;
+    while let Some(rel_open) = working[scan_from..].find('(') {
+        let idx = scan_from + rel_open;
+        if idx < 1 {
+            scan_from = idx + 1;
+            continue;
+        }
+        let Some(rel_end) = working[idx + 1..].find(')') else {
+            break;
+        };
         let inner = working[idx + 1..idx + 1 + rel_end].trim();
         let inner_upper = inner.to_ascii_uppercase();
         if inner.is_empty()
@@ -117,11 +125,14 @@ pub(super) fn extract_clean_title_fast(
             || inner_upper.contains("1920X1080")
         {
             working = &working[..idx];
+            break;
         }
+        scan_from = idx + 1 + rel_end + 1;
     }
 
-    // Strip Pattern 3 trailing anime episode number (`One Piece 1071v2` -> `One Piece`).
-    if had_leading_group && has_anime_ep {
+    // Strip Pattern 3 trailing anime episode number (`One Piece 1071v2` -> `One Piece`)
+    // ONLY when Pattern 3 actually matched (never mangling `Mob Psycho 100 - 01` or `Steins;Gate 0 - 01`).
+    if had_leading_group && strip_trailing_anime_number {
         let trimmed = working.trim_end();
         if let Some((head, last_tok)) = trimmed.rsplit_once(char::is_whitespace)
             && !head.trim().is_empty()

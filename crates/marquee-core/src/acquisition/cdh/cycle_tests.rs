@@ -27,6 +27,7 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::super::CdhCycleSummary;
     use super::super::hygiene::{
         SlowOrStalledReason, classify_slow_or_stalled, has_recovered_from_stall,
         is_download_stalled,
@@ -287,6 +288,7 @@ mod tests {
         let claimed = HashSet::new();
         let c1 = find_matching_external_id_candidates(
             1,
+            Some(DownloadClientType::Qbittorrent),
             "Shared.Release.2025.1080p",
             Some("movies"),
             &live_items,
@@ -297,6 +299,7 @@ mod tests {
 
         let c3 = find_matching_external_id_candidates(
             3,
+            Some(DownloadClientType::Qbittorrent),
             "Shared.Release.2025.1080p",
             Some("movies"),
             &live_items,
@@ -599,11 +602,15 @@ mod tests {
         assert_eq!(after1.state, DownloadState::Queued.as_str());
 
         // Cycle 2: External client drops single-file output `Inception.2010.1080p.BluRay.mkv`.
-        std::fs::write(
-            completed_dir.join("Inception.2010.1080p.BluRay.mkv"),
-            b"inception-video",
-        )
-        .unwrap();
+        let out_file = completed_dir.join("Inception.2010.1080p.BluRay.mkv");
+        std::fs::write(&out_file, b"inception-video").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&out_file)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
         let s2 = rt
             .acquisition
             .process_completed_downloads(CancellationToken::new())
@@ -634,6 +641,15 @@ mod tests {
         let e02_src = pack_dir.join("Show.S02E01.1080p.WEB-DL.mkv");
         std::fs::write(&e01_src, b"ep1-bytes").unwrap();
         std::fs::write(&e02_src, b"ep2-bytes").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for p in [&e01_src, &e02_src] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
 
         // Configure deterministic naming and block Season 02 directory creation with a regular file
         // so S01E01 imports cleanly while S02E01 fails inside `import_file`.
@@ -1109,6 +1125,7 @@ mod tests {
             .create_profile(crate::quality::SaveQualityProfileInput {
                 name: "1080p Fallback".to_string(),
                 media_type: marquee_domain::VirtualMediaType::Series,
+                language: "any".to_string(),
                 mode: marquee_domain::ProfileMode::Advanced,
                 upgrade_allowed: true,
                 cutoff_quality: "WEBDL-1080p".to_string(),
@@ -1121,6 +1138,7 @@ mod tests {
                         allowed: true,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        preferred_mb_per_min: None,
                         group: None,
                     },
                     marquee_domain::quality::QualityTierConfig {
@@ -1128,6 +1146,7 @@ mod tests {
                         allowed: true,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        preferred_mb_per_min: None,
                         group: None,
                     },
                 ],
@@ -1305,6 +1324,7 @@ mod tests {
                 quality_profile_id: Some(marquee_domain::QualityProfileId::new(qp_id)),
                 monitored: true,
                 monitor_preset: marquee_domain::MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: marquee_domain::MinimumAvailability::Released,
@@ -1312,6 +1332,7 @@ mod tests {
                 source_kind: marquee_domain::SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -1340,9 +1361,30 @@ mod tests {
             .await
             .unwrap();
 
-        rt.acquisition
-            .try_trigger_fallback_search(&td_row, &ep_ids)
+        let mut summary = CdhCycleSummary::default();
+        let queued = rt
+            .acquisition
+            .queue_fallback_search_if_eligible(&td_row, &ep_ids, &mut summary)
             .await;
+        assert!(queued);
+        assert_eq!(summary.fallback_searches.len(), 1);
+        let spec = summary.fallback_searches[0];
+        assert_eq!(spec.version_target_id.as_i64(), target_id);
+        assert_eq!(spec.season, Some(2));
+        assert_eq!(spec.episode, None);
+
+        let td_after = tracked_downloads::Entity::find_by_id(td_row.id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(td_after.fallback_triggered);
+
+        // Execute the scoped search just as TargetSearchJobHandler does on QueueClass::ExternalApi.
+        rt.acquisition
+            .auto_search_and_grab_detailed(spec.version_target_id, spec.season, spec.episode)
+            .await
+            .unwrap();
 
         let delayed_rows = pending_delayed_grabs::Entity::find()
             .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target_id))
@@ -1351,9 +1393,294 @@ mod tests {
             .unwrap();
         assert_eq!(delayed_rows.len(), 1);
         assert!(
-            delayed_rows[0].fallback_triggered,
-            "newly created delayed fallback grab must be marked fallback_triggered=true"
+            !delayed_rows[0].fallback_triggered,
+            "async fallback retry grab starts fresh so the 3-in-2h rolling cap governs further retries"
         );
+    }
+
+    #[tokio::test]
+    async fn queue_fallback_search_caps_at_three_retries_per_episode_in_two_hours() {
+        let (_dir, rt) = setup_test_runtime("fallback_cap.db").await;
+        let now = Utc::now().fixed_offset();
+        let (target_id, ep1_id, ep2_id) = rt
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set("TV".to_string()),
+                        media_type: Set("series".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set("/tmp/tv_cap".to_string()),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let media = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("CapShow".to_string()),
+                        sort_title: Set("capshow".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let s1 = seasons::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_number: Set(1),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep1 = episodes::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_id: Set(s1.id),
+                        season_number: Set(1),
+                        episode_number: Set(1),
+                        title: Set(Some("E1".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep2 = episodes::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_id: Set(s1.id),
+                        season_number: Set(1),
+                        episode_number: Set(2),
+                        title: Set(Some("E2".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target = version_targets::ActiveModel {
+                        media_item_id: Set(media.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("CapShow".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, crate::error::CoreError>((target.id, ep1.id, ep2.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        let make_failed_td = |ep_id: i64, idx: i32| {
+            let db = rt.db.clone();
+            async move {
+                db.write_tx(|tx| {
+                    Box::pin(async move {
+                        let td = tracked_downloads::ActiveModel {
+                            version_target_id: Set(Some(target_id)),
+                            protocol: Set("usenet".to_string()),
+                            release_title: Set(format!("CapShow.S01E01.Attempt{idx}")),
+                            state: Set(DownloadState::Failed.as_str().to_string()),
+                            fallback_triggered: Set(false),
+                            grabbed_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                        marquee_db::entities::tracked_download_episodes::ActiveModel {
+                            tracked_download_id: Set(td.id),
+                            episode_id: Set(ep_id),
+                        }
+                        .insert(tx)
+                        .await?;
+                        Ok::<_, crate::error::CoreError>(td)
+                    })
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        for i in 1..=3 {
+            let td = make_failed_td(ep1_id, i).await;
+            let mut cycle_summary = CdhCycleSummary::default();
+            assert!(
+                rt.acquisition
+                    .queue_fallback_search_if_eligible(
+                        &td,
+                        &[EpisodeId::new(ep1_id)],
+                        &mut cycle_summary
+                    )
+                    .await,
+                "attempt {i} for ep1 should queue fallback"
+            );
+        }
+        let mut summary = CdhCycleSummary::default();
+        let td4 = make_failed_td(ep1_id, 4).await;
+        assert!(
+            !rt.acquisition
+                .queue_fallback_search_if_eligible(&td4, &[EpisodeId::new(ep1_id)], &mut summary)
+                .await,
+            "4th failure within 2h for ep1 must be suppressed"
+        );
+        // Different episode on the same target is still eligible.
+        let td_ep2 = make_failed_td(ep2_id, 1).await;
+        assert!(
+            rt.acquisition
+                .queue_fallback_search_if_eligible(
+                    &td_ep2,
+                    &[EpisodeId::new(ep2_id)],
+                    &mut summary
+                )
+                .await,
+            "different episode must not be blocked by ep1 retry cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_tracked_download_failed_removes_from_client_and_returns_episode_scope() {
+        let (_dir, rt) = setup_test_runtime("mark_failed_remove.db").await;
+        let qbit_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(&qbit_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .expect(1)
+            .mount(&qbit_srv)
+            .await;
+
+        let now = Utc::now().fixed_offset();
+        let qbit_uri = qbit_srv.uri();
+        let (td_id, ep_id) = rt
+            .db
+            .write_tx(|tx| {
+                let qbit_uri = qbit_uri.clone();
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set("TV".to_string()),
+                        media_type: Set("series".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set("/tmp/tv_mf".to_string()),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let media = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("MFShow".to_string()),
+                        sort_title: Set("mfshow".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let s2 = seasons::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_number: Set(2),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep = episodes::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_id: Set(s2.id),
+                        season_number: Set(2),
+                        episode_number: Set(5),
+                        title: Set(Some("Five".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target = version_targets::ActiveModel {
+                        media_item_id: Set(media.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("MFShow".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let dc = download_clients::ActiveModel {
+                        name: Set("QbitMF".to_string()),
+                        client_type: Set("qbittorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(qbit_uri),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(true),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(dc.id)),
+                        external_id: Set(Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())),
+                        media_item_id: Set(Some(media.id)),
+                        version_target_id: Set(Some(target.id)),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("MFShow.S02E05.1080p.WEB-DL".to_string()),
+                        state: Set(DownloadState::Downloading.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    marquee_db::entities::tracked_download_episodes::ActiveModel {
+                        tracked_download_id: Set(td.id),
+                        episode_id: Set(ep.id),
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, crate::error::CoreError>((td.id, ep.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        let res = rt
+            .acquisition
+            .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(td_id), true)
+            .await
+            .unwrap();
+        assert_eq!(res.episode_ids, vec![EpisodeId::new(ep_id)]);
+        assert_eq!(res.season_number, Some(2));
+        assert_eq!(res.episode_number, Some(5));
     }
 
     #[test]
@@ -1632,6 +1959,139 @@ mod tests {
         assert!(
             blocklist_rows.is_empty(),
             "auto_blocklist_on_failure=false must prevent auto-blocklisting failed downloads"
+        );
+    }
+
+    #[test]
+    fn secondary_usenet_slot_at_zero_speed_is_not_flagged_while_client_downloads() {
+        let cfg = crate::settings::AutomationSettings {
+            stalled_cleanup_enabled: true,
+            min_download_speed_kbps: 100,
+            max_stalled_mins: 5,
+            ..Default::default()
+        };
+        let mut item = make_queue_item(
+            "10",
+            DownloadClientType::Sabnzbd,
+            "nzo_2",
+            "Show.S01E02.1080p",
+            "downloading",
+        );
+        item.protocol = DownloadProtocol::Usenet;
+        item.download_speed_bps = 0;
+        item.progress_pct = 10.0;
+        item.is_stalled = false;
+        item.seeder_count = None;
+
+        // Without active sibling speed, 0 B/s < 100 KB/s triggers SlowSpeed.
+        assert_eq!(
+            crate::acquisition::cdh::hygiene::classify_slow_or_stalled_with_client_state(
+                "downloading",
+                &item,
+                &cfg,
+                false,
+            ),
+            Some(crate::acquisition::cdh::hygiene::SlowOrStalledReason::SlowSpeed)
+        );
+        // With another slot on the same Usenet client actively downloading, skip eviction.
+        assert_eq!(
+            crate::acquisition::cdh::hygiene::classify_slow_or_stalled_with_client_state(
+                "downloading",
+                &item,
+                &cfg,
+                true,
+            ),
+            None
+        );
+        assert!(
+            crate::acquisition::cdh::hygiene::has_recovered_from_stall_with_client_state(
+                "downloading",
+                &item,
+                &cfg,
+                true,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn list_queue_surfaces_needs_manual_and_blackhole_queued_rows() {
+        let (dir, rt) = setup_test_runtime("list_queue_synth.db").await;
+        let watch_dir = dir.path().join("bh_watch");
+        let completed_dir = dir.path().join("bh_completed");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        std::fs::create_dir_all(&completed_dir).unwrap();
+        let now = Utc::now().fixed_offset();
+        let watch_str = watch_dir.to_string_lossy().to_string();
+        let comp_str = completed_dir.to_string_lossy().to_string();
+
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let bh = download_clients::ActiveModel {
+                        name: Set("BH".to_string()),
+                        client_type: Set("torrent_blackhole".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(watch_str),
+                        seed_relocate_path: Set(Some(comp_str)),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    tracked_downloads::ActiveModel {
+                        client_id: Set(Some(bh.id)),
+                        external_id: Set(Some("Pending.Watch.Job".to_string())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Pending.Watch.Job.1080p".to_string()),
+                        state: Set(DownloadState::Queued.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    tracked_downloads::ActiveModel {
+                        client_id: Set(Some(bh.id)),
+                        external_id: Set(Some("Manual.Import.Job".to_string())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Manual.Import.Job.1080p".to_string()),
+                        state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                        status_message: Set(Some("Needs episode mapping".to_string())),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, crate::error::CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let queue = rt.acquisition.list_queue().await.unwrap();
+        assert_eq!(queue.len(), 2);
+        let pending = queue
+            .iter()
+            .find(|e| e.item.title == "Pending.Watch.Job.1080p")
+            .expect("pending blackhole row must appear in list_queue");
+        assert_eq!(pending.item.status, "queued");
+        let manual = queue
+            .iter()
+            .find(|e| e.item.title == "Manual.Import.Job.1080p")
+            .expect("NeedsManualImport row must appear in list_queue");
+        assert_eq!(manual.item.status, "completed");
+        assert_eq!(manual.item.progress_pct, 100.0);
+        assert_eq!(
+            manual.item.error_message.as_deref(),
+            Some("Needs episode mapping")
         );
     }
 }

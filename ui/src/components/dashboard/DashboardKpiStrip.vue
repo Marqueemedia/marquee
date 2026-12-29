@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Top-line KPI summary strip rendered on the operator dashboard.
+ */
 import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { DashboardResponse } from '@/api/dashboard';

@@ -16,6 +16,7 @@ import {
   testMediaServer,
   type MediaServerResponse,
 } from '@/api/integrations';
+import { listTags, type TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { MEDIA_SERVER_PROVIDERS } from '@/lib/integrationDescriptors';
@@ -28,6 +29,12 @@ const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 const servers = ref<MediaServerResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
+const tagNameMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const t of tags.value) map[String(t.id)] = t.name;
+  return map;
+});
 const busyId = ref<string | null>(null);
 const busyAction = ref<'test' | 'refresh' | null>(null);
 const refreshingAll = ref(false);
@@ -61,7 +68,12 @@ async function load(silent = false): Promise<void> {
     error.value = '';
   }
   try {
-    servers.value = await listMediaServers();
+    const [srvList, tagList] = await Promise.all([
+      listMediaServers(),
+      listTags().catch(() => [] as TagResponse[]),
+    ]);
+    servers.value = srvList;
+    tags.value = tagList;
   } catch (err) {
     if (!silent || !error.value) {
       error.value = err instanceof ApiClientError ? err.message : 'Failed to load media servers.';
@@ -226,6 +238,15 @@ onMounted(() => void load());
                 ID {{ s.machine_id }}
               </span>
             </div>
+            <div v-if="s.tag_ids && s.tag_ids.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <span
+                v-for="tid in s.tag_ids"
+                :key="String(tid)"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-fg rounded-chip"
+              >
+                #{{ tagNameMap[String(tid)] ?? tid }}
+              </span>
+            </div>
             <div class="font-mono text-xs text-muted break-all">{{ s.base_url }}</div>
             <div v-if="s.last_synced_at" class="font-mono text-[11px] text-muted">
               Last checked {{ formatRelative(s.last_synced_at) }}
@@ -275,6 +296,7 @@ onMounted(() => void load());
     <MediaServerFormModal
       :open="modalOpen"
       :editing="editingServer"
+      :tags="tags"
       @close="modalOpen = false"
       @saved="load()"
     />

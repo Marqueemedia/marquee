@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Settings tab for movie/episode naming templates, custom colon replacement, presets, token insertion, and live path preview.
+ */
 import { computed, ref } from 'vue';
 import {
   ChevronDown,
@@ -98,6 +101,31 @@ const movieMultiVersionHint = computed(() => {
   return `Tip: Including ${missing.join(' and ')} helps prevent filename collisions when storing multiple versions or editions of the same movie.`;
 });
 
+function handleTokenTabKeydown(ev: KeyboardEvent, idx: number): void {
+  const len = TOKEN_CATEGORIES.length;
+  let nextIdx = idx;
+  if (ev.key === 'ArrowRight') {
+    ev.preventDefault();
+    nextIdx = (idx + 1) % len;
+  } else if (ev.key === 'ArrowLeft') {
+    ev.preventDefault();
+    nextIdx = (idx - 1 + len) % len;
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    nextIdx = 0;
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    nextIdx = len - 1;
+  } else {
+    return;
+  }
+  const cat = TOKEN_CATEGORIES[nextIdx];
+  if (!cat) return;
+  tokenCategory.value = cat.id;
+  const tabs = (ev.currentTarget as HTMLElement)?.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  tabs?.[nextIdx]?.focus();
+}
+
 function insertToken(token: string): void {
   const key = activeTemplateField.value;
   const current = props.config[key] ?? '';
@@ -175,7 +203,17 @@ function insertToken(token: string): void {
             <option value="space_dash">Space Dash ( -)</option>
             <option value="dash">Dash (-)</option>
             <option value="delete">Delete</option>
+            <option value="custom">Custom</option>
           </select>
+          <input
+            v-if="config.colon_replacement === 'custom'"
+            v-model="config.custom_colon_replacement"
+            type="text"
+            maxlength="16"
+            placeholder="Replacement text (e.g. ' - ')"
+            aria-label="Custom colon replacement"
+            class="field font-mono text-base sm:text-sm mt-1.5"
+          />
         </label>
         <label class="block space-y-1">
           <span class="micro-label">Multi-Episode Style</span>
@@ -353,11 +391,12 @@ function insertToken(token: string): void {
             </p>
             <div class="flex flex-wrap gap-1" role="tablist" aria-label="Filter naming tokens by category">
               <button
-                v-for="cat in TOKEN_CATEGORIES"
+                v-for="(cat, catIdx) in TOKEN_CATEGORIES"
                 :key="cat.id"
                 type="button"
                 role="tab"
                 :aria-selected="tokenCategory === cat.id"
+                :tabindex="tokenCategory === cat.id ? 0 : -1"
                 class="px-2 py-0.5 text-[11px] font-mono rounded-chip border cursor-pointer transition-colors"
                 :class="
                   tokenCategory === cat.id
@@ -365,6 +404,7 @@ function insertToken(token: string): void {
                     : 'border-border bg-card text-muted hover:text-fg hover:border-accent/50'
                 "
                 @click="tokenCategory = cat.id"
+                @keydown="handleTokenTabKeydown($event, catIdx)"
               >
                 {{ cat.label }}
               </button>

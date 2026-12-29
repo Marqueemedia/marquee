@@ -247,7 +247,7 @@ async function save(): Promise<void> {
               {{ res }}
             </button>
           </div>
-          <input v-model="form.custom_resolutions" type="text" placeholder="Extra (comma-separated)" class="field font-mono text-base sm:text-xs" />
+          <input v-model="form.custom_resolutions" aria-label="Custom resolutions" type="text" placeholder="Extra (comma-separated)" class="field font-mono text-base sm:text-xs" />
         </div>
 
         <div class="space-y-1.5">
@@ -264,7 +264,7 @@ async function save(): Promise<void> {
               {{ hdr }}
             </button>
           </div>
-          <input v-model="form.custom_hdr_formats" type="text" placeholder="Extra (comma-separated)" class="field font-mono text-base sm:text-xs" />
+          <input v-model="form.custom_hdr_formats" aria-label="Custom HDR formats" type="text" placeholder="Extra (comma-separated)" class="field font-mono text-base sm:text-xs" />
         </div>
       </div>
 
@@ -282,7 +282,7 @@ async function save(): Promise<void> {
             {{ rating }}
           </button>
         </div>
-        <input v-model="form.custom_content_ratings" type="text" placeholder="Extra ratings (comma-separated, e.g. U, 12A)" class="field font-mono text-base sm:text-xs" />
+        <input v-model="form.custom_content_ratings" aria-label="Custom content ratings" type="text" placeholder="Extra ratings (comma-separated, e.g. U, 12A)" class="field font-mono text-base sm:text-xs" />
       </div>
 
       <div v-if="profiles.length" class="space-y-1.5">

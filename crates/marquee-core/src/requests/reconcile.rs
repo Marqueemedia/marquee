@@ -11,15 +11,17 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    episodes, media_request_seasons, media_requests, version_target_episodes, version_targets,
+    episodes, media_external_ids, media_items, media_request_seasons, media_requests,
+    version_target_episodes, version_targets,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaType, RequestStatus, UserId, VersionTargetId,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
 };
 use serde_json::json;
 
@@ -42,8 +44,8 @@ fn is_episode_aired(ep: &episodes::Model, now: DateTime<Utc>) -> bool {
             return dt.with_timezone(&Utc) <= now;
         }
     }
-    // Episodes without air dates are treated as aired/available for matching.
-    true
+    // Episodes without air dates (TBA) are not yet aired unless a file already exists for them.
+    false
 }
 
 /// Evaluates whether any open (`approved`, `processing`, `partially_available`) requests linked
@@ -64,6 +66,8 @@ pub(crate) async fn reconcile_requests_for_target_tx(
             RequestStatus::Processing.as_str(),
             RequestStatus::PartiallyAvailable.as_str(),
         ]))
+        .order_by_asc(media_requests::Column::Id)
+        .lock_exclusive_pg(tx)
         .all(tx)
         .await?;
 
@@ -91,6 +95,7 @@ pub(crate) async fn reconcile_requests_for_target_tx(
 
     let mut episodes_by_season: HashMap<i32, Vec<episodes::Model>> = HashMap::new();
     let mut have_file_ep_ids: HashSet<i64> = HashSet::new();
+    let mut seasons_by_req: HashMap<i64, Vec<media_request_seasons::Model>> = HashMap::new();
     if needs_episodes {
         let ep_rows = episodes::Entity::find()
             .filter(episodes::Column::MediaItemId.eq(target.media_item_id))
@@ -109,6 +114,25 @@ pub(crate) async fn reconcile_requests_for_target_tx(
             .await?;
         for vte in vte_rows {
             have_file_ep_ids.insert(vte.episode_id);
+        }
+        let tv_req_ids: Vec<i64> = open_requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    MediaType::from_str(&r.media_type),
+                    Ok(MediaType::Series | MediaType::Anime)
+                )
+            })
+            .map(|r| r.id)
+            .collect();
+        for chunk in tv_req_ids.chunks(500) {
+            let srows = media_request_seasons::Entity::find()
+                .filter(media_request_seasons::Column::RequestId.is_in(chunk.to_vec()))
+                .all(tx)
+                .await?;
+            for s in srows {
+                seasons_by_req.entry(s.request_id).or_default().push(s);
+            }
         }
     }
 
@@ -131,13 +155,14 @@ pub(crate) async fn reconcile_requests_for_target_tx(
                 }
             }
             MediaType::Series | MediaType::Anime => {
-                let season_rows = media_request_seasons::Entity::find()
-                    .filter(media_request_seasons::Column::RequestId.eq(req.id))
-                    .all(tx)
-                    .await?;
+                let season_rows = seasons_by_req.remove(&req.id).unwrap_or_default();
                 if season_rows.is_empty() {
-                    if target.file_count > 0 || target.available_episode_count > 0 {
+                    if target.available_episode_count > 0
+                        && target.missing_monitored_count == 0
+                    {
                         RequestStatus::Available
+                    } else if target.available_episode_count > 0 {
+                        RequestStatus::PartiallyAvailable
                     } else {
                         old_status
                     }
@@ -158,14 +183,17 @@ pub(crate) async fn reconcile_requests_for_target_tx(
                         let new_s_status = if eps.is_empty() {
                             old_s_status
                         } else {
-                            let aired: Vec<&episodes::Model> = eps
+                            let aired_or_present: Vec<&episodes::Model> = eps
                                 .iter()
-                                .filter(|e| is_episode_aired(e, now_utc))
+                                .filter(|e| {
+                                    is_episode_aired(e, now_utc)
+                                        || have_file_ep_ids.contains(&e.id)
+                                })
                                 .collect();
-                            let eligible: Vec<&episodes::Model> = if aired.is_empty() {
+                            let eligible: Vec<&episodes::Model> = if aired_or_present.is_empty() {
                                 eps.iter().collect()
                             } else {
-                                aired
+                                aired_or_present
                             };
                             let have_count = eligible
                                 .iter()
@@ -301,6 +329,33 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         tx: &DatabaseTransaction,
         version_target_id: VersionTargetId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
+        // Keep `media_requests.target_library_id` in sync after cross-library relocations.
+        if let Some(target) = version_targets::Entity::find_by_id(version_target_id.as_i64())
+            .one(tx)
+            .await?
+        {
+            let locked_reqs = media_requests::Entity::find()
+                .filter(media_requests::Column::VersionTargetId.eq(version_target_id.as_i64()))
+                .order_by_asc(media_requests::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            let stale_ids: Vec<i64> = locked_reqs
+                .into_iter()
+                .filter(|r| r.target_library_id != Some(target.library_id))
+                .map(|r| r.id)
+                .collect();
+            for chunk in stale_ids.chunks(400) {
+                media_requests::Entity::update_many()
+                    .col_expr(
+                        media_requests::Column::TargetLibraryId,
+                        Expr::value(Some(target.library_id)),
+                    )
+                    .filter(media_requests::Column::Id.is_in(chunk.to_vec()))
+                    .exec(tx)
+                    .await?;
+            }
+        }
         let changed = reconcile_requests_for_target_tx(tx, version_target_id).await?;
         Ok(changed
             .into_iter()
@@ -319,6 +374,17 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         new_target_id: VersionTargetId,
         new_library_id: LibraryId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
+        // Lock requests for both targets in ascending `id` order before updating to avoid
+        // PostgreSQL AB/BA deadlocks with ascending request lockers.
+        let _locked = media_requests::Entity::find()
+            .filter(
+                media_requests::Column::VersionTargetId
+                    .is_in([replaced_target_id.as_i64(), new_target_id.as_i64()]),
+            )
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
         media_requests::Entity::update_many()
             .col_expr(
                 media_requests::Column::VersionTargetId,
@@ -339,16 +405,47 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         tx: &DatabaseTransaction,
         version_target_id: VersionTargetId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
-        let rows: Vec<(i64, String, String)> = media_requests::Entity::find()
-            .select_only()
-            .column(media_requests::Column::Id)
-            .column(media_requests::Column::UserId)
-            .column(media_requests::Column::Status)
+        let rows = media_requests::Entity::find()
             .filter(media_requests::Column::VersionTargetId.eq(version_target_id.as_i64()))
-            .into_tuple()
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
             .all(tx)
             .await?;
-        Ok(rows_to_request_events(rows))
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().fixed_offset();
+        let mut events_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status_out = if row.status == RequestStatus::Processing.as_str() {
+                let req_id = row.id;
+                let uid = row.user_id.clone();
+                let mut am: media_requests::ActiveModel = row.into();
+                am.version_target_id = Set(None);
+                am.status = Set(RequestStatus::Failed.as_str().to_string());
+                am.failure_reason = Set(Some("Linked media target was deleted".to_string()));
+                am.updated_at = Set(now);
+                am.update(tx).await?;
+                media_request_seasons::Entity::update_many()
+                    .col_expr(
+                        media_request_seasons::Column::Status,
+                        Expr::value(RequestStatus::Failed.as_str().to_string()),
+                    )
+                    .col_expr(media_request_seasons::Column::UpdatedAt, Expr::value(now))
+                    .filter(media_request_seasons::Column::RequestId.eq(req_id))
+                    .filter(
+                        media_request_seasons::Column::Status
+                            .eq(RequestStatus::Processing.as_str()),
+                    )
+                    .exec(tx)
+                    .await?;
+                (req_id, uid, RequestStatus::Failed.as_str().to_string())
+            } else {
+                (row.id, row.user_id, row.status)
+            };
+            events_rows.push(status_out);
+        }
+        Ok(rows_to_request_events(events_rows))
     }
 
     async fn before_media_deleted_tx(
@@ -356,16 +453,48 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         tx: &DatabaseTransaction,
         media_item_id: MediaItemId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
-        let rows: Vec<(i64, String, String)> = media_requests::Entity::find()
-            .select_only()
-            .column(media_requests::Column::Id)
-            .column(media_requests::Column::UserId)
-            .column(media_requests::Column::Status)
+        let rows = media_requests::Entity::find()
             .filter(media_requests::Column::MediaItemId.eq(media_item_id.as_i64()))
-            .into_tuple()
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
             .all(tx)
             .await?;
-        Ok(rows_to_request_events(rows))
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().fixed_offset();
+        let mut events_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status_out = if row.status == RequestStatus::Processing.as_str() {
+                let req_id = row.id;
+                let uid = row.user_id.clone();
+                let mut am: media_requests::ActiveModel = row.into();
+                am.media_item_id = Set(None);
+                am.version_target_id = Set(None);
+                am.status = Set(RequestStatus::Failed.as_str().to_string());
+                am.failure_reason = Set(Some("Linked media item was deleted".to_string()));
+                am.updated_at = Set(now);
+                am.update(tx).await?;
+                media_request_seasons::Entity::update_many()
+                    .col_expr(
+                        media_request_seasons::Column::Status,
+                        Expr::value(RequestStatus::Failed.as_str().to_string()),
+                    )
+                    .col_expr(media_request_seasons::Column::UpdatedAt, Expr::value(now))
+                    .filter(media_request_seasons::Column::RequestId.eq(req_id))
+                    .filter(
+                        media_request_seasons::Column::Status
+                            .eq(RequestStatus::Processing.as_str()),
+                    )
+                    .exec(tx)
+                    .await?;
+                (req_id, uid, RequestStatus::Failed.as_str().to_string())
+            } else {
+                (row.id, row.user_id, row.status)
+            };
+            events_rows.push(status_out);
+        }
+        Ok(rows_to_request_events(events_rows))
     }
 
     async fn on_media_merged_tx(
@@ -374,14 +503,136 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         from_media_item_id: MediaItemId,
         to_media_item_id: MediaItemId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
-        media_requests::Entity::update_many()
-            .col_expr(
-                media_requests::Column::MediaItemId,
-                Expr::value(Some(to_media_item_id.as_i64())),
-            )
+        let locked_rows = media_requests::Entity::find()
             .filter(media_requests::Column::MediaItemId.eq(from_media_item_id.as_i64()))
-            .exec(tx)
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
             .await?;
-        Ok(Vec::new())
+        if locked_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let dest_item = media_items::Entity::find_by_id(to_media_item_id.as_i64())
+            .one(tx)
+            .await?;
+        let dest_ext = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::MediaItemId.eq(to_media_item_id.as_i64()))
+            .all(tx)
+            .await?;
+        let dest_tmdb_provider = dest_item.as_ref().map(|d| {
+            if d.media_type == MediaType::Movie.as_str() {
+                "tmdb_movie"
+            } else {
+                "tmdb_tv"
+            }
+        });
+        let dest_tmdb_id = dest_tmdb_provider.and_then(|prov| {
+            dest_ext
+                .iter()
+                .find(|e| e.provider == prov)
+                .and_then(|e| e.external_id.parse::<i32>().ok())
+                .filter(|&v| v > 0)
+        });
+        let dest_tvdb_id = dest_ext
+            .iter()
+            .find(|e| e.provider == "tvdb")
+            .and_then(|e| e.external_id.parse::<i32>().ok())
+            .filter(|&v| v > 0);
+        let dest_imdb_id = dest_ext
+            .iter()
+            .find(|e| e.provider == "imdb")
+            .map(|e| e.external_id.clone());
+
+        let now = Utc::now().fixed_offset();
+        let mut events_rows = Vec::with_capacity(locked_rows.len());
+        for row in locked_rows {
+            let rid = row.id;
+            let uid = row.user_id.clone();
+            let status_str = row.status.clone();
+            let mut active: media_requests::ActiveModel = row.into();
+            active.media_item_id = Set(Some(to_media_item_id.as_i64()));
+            if let Some(ref dest) = dest_item {
+                if let Some(tid) = dest_tmdb_id {
+                    active.tmdb_id = Set(tid);
+                }
+                active.tvdb_id = Set(dest_tvdb_id);
+                active.imdb_id = Set(dest_imdb_id.clone());
+                active.title = Set(dest.title.clone());
+                active.year = Set(dest.year);
+                active.poster_url = Set(dest.poster_url.clone());
+            }
+            active.updated_at = Set(now);
+            active.update(tx).await?;
+            events_rows.push((rid, uid, status_str));
+        }
+        Ok(rows_to_request_events(events_rows))
+    }
+
+    async fn on_media_rematched_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_item_id: MediaItemId,
+        new_tmdb_id: Option<i32>,
+        new_tvdb_id: Option<i32>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let locked_rows = media_requests::Entity::find()
+            .filter(media_requests::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
+        if locked_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = Utc::now().fixed_offset();
+        let mut events_rows = Vec::new();
+        for row in locked_rows {
+            let identity_changed = match (new_tmdb_id, new_tvdb_id) {
+                (Some(tid), _) => row.tmdb_id != tid,
+                (None, Some(tvdb)) => row.tvdb_id != Some(tvdb),
+                (None, None) => false,
+            };
+            if !identity_changed {
+                continue;
+            }
+            let rid = row.id;
+            let uid = row.user_id.clone();
+            let status_str = row.status.clone();
+            let was_processing = status_str == RequestStatus::Processing.as_str();
+            let mut active: media_requests::ActiveModel = row.into();
+            active.media_item_id = Set(None);
+            active.version_target_id = Set(None);
+            active.updated_at = Set(now);
+            let status_out = if was_processing {
+                active.status = Set(RequestStatus::Failed.as_str().to_string());
+                active.failure_reason = Set(Some(
+                    "Linked media item was rematched to a different title".to_string(),
+                ));
+                media_request_seasons::Entity::update_many()
+                    .col_expr(
+                        media_request_seasons::Column::Status,
+                        Expr::value(RequestStatus::Failed.as_str()),
+                    )
+                    .col_expr(
+                        media_request_seasons::Column::UpdatedAt,
+                        Expr::value(now),
+                    )
+                    .filter(media_request_seasons::Column::RequestId.eq(rid))
+                    .filter(
+                        media_request_seasons::Column::Status
+                            .eq(RequestStatus::Processing.as_str()),
+                    )
+                    .exec(tx)
+                    .await?;
+                (rid, uid, RequestStatus::Failed.as_str().to_string())
+            } else {
+                (rid, uid, status_str)
+            };
+            active.update(tx).await?;
+            events_rows.push(status_out);
+        }
+        Ok(rows_to_request_events(events_rows))
     }
 }

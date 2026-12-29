@@ -24,6 +24,30 @@ use super::{
     FETCH_CONCURRENCY, MAX_CUSTOM_FORMAT_URLS, MAX_PROFILE_URLS, QualitySyncClient, SYNC_TIMEOUT,
 };
 
+fn check_github_rate_limit(res: &reqwest::Response) -> Result<()> {
+    if res.status() == StatusCode::TOO_MANY_REQUESTS
+        || (res.status() == StatusCode::FORBIDDEN
+            && res
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                == Some("0"))
+    {
+        let reset_hint = res
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .map(|ts| format!(" (resets at unix {ts})"))
+            .unwrap_or_default();
+        bail!(
+            "GitHub API rate limit exceeded (HTTP {}){reset_hint}; configure a GitHub Personal Access Token in Quality Sync Settings",
+            res.status().as_u16()
+        );
+    }
+    Ok(())
+}
+
 impl QualitySyncClient {
     fn apply_github_auth(
         &self,
@@ -105,23 +129,10 @@ impl QualitySyncClient {
         {
             return Ok((true, Some(tag.to_string())));
         }
-        if res.status() == StatusCode::TOO_MANY_REQUESTS
-            || (res.status() == StatusCode::FORBIDDEN
-                && res
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    == Some("0"))
-        {
-            let reset_hint = res
-                .headers()
-                .get("x-ratelimit-reset")
-                .and_then(|v| v.to_str().ok())
-                .map(|ts| format!(" (resets at unix {ts})"))
-                .unwrap_or_default();
+        check_github_rate_limit(&res)?;
+        if matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY) {
             bail!(
-                "GitHub API rate limit exceeded (HTTP {}){reset_hint}; configure a GitHub Personal Access Token in Quality Sync Settings",
+                "GitHub repository or branch '{owner}/{repo}@{branch}' not found (HTTP {})",
                 res.status().as_u16()
             );
         }
@@ -156,6 +167,7 @@ impl QualitySyncClient {
         dir: &str,
         branch: &str,
         extensions: &[&str],
+        required: bool,
     ) -> Result<Vec<String>> {
         if !valid_github_seg(owner) || !valid_github_seg(repo) {
             bail!("Invalid GitHub owner or repository name");
@@ -181,7 +193,11 @@ impl QualitySyncClient {
             .await
             .with_context(|| format!("GitHub API request failed for {owner}/{repo}/{dir}"))?;
 
+        check_github_rate_limit(&res)?;
         if res.status() == StatusCode::NOT_FOUND {
+            if required {
+                bail!("GitHub directory '{owner}/{repo}/{dir}' (branch '{branch}') not found (HTTP 404)");
+            }
             return Ok(Vec::new());
         }
         if !res.status().is_success() {
@@ -265,10 +281,16 @@ impl QualitySyncClient {
                 }
 
                 let profile_urls = self
-                    .list_github_dir(owner, repo, profiles_dir, branch, extensions)
+                    .list_github_dir(owner, repo, profiles_dir, branch, extensions, true)
                     .await?;
                 let cf_urls = if let Some(dir) = cf_dir {
-                    self.list_github_dir(owner, repo, dir, branch, extensions)
+                    self.list_github_dir(owner, repo, dir, branch, extensions, false)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let regex_pattern_urls = if cf_dir == Some("custom_formats") {
+                    self.list_github_dir(owner, repo, "regex_patterns", branch, extensions, false)
                         .await?
                 } else {
                     Vec::new()
@@ -278,6 +300,7 @@ impl QualitySyncClient {
                     etag,
                     cf_urls,
                     profile_urls,
+                    regex_pattern_urls,
                     warnings: Vec::new(),
                 });
             }
@@ -425,12 +448,23 @@ impl QualitySyncClient {
             "profiles",
             &mut warnings,
         )?;
+        let regex_pattern_urls = if cf_dir == Some("custom_formats") {
+            resolve_entries(
+                manifest.regex_patterns,
+                MAX_CUSTOM_FORMAT_URLS,
+                "regex patterns",
+                &mut warnings,
+            )?
+        } else {
+            Vec::new()
+        };
 
         Ok(SourceListing::Files {
             allow_github_auth: false,
             etag: new_etag,
             cf_urls,
             profile_urls,
+            regex_pattern_urls,
             warnings,
         })
     }

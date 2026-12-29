@@ -1,10 +1,13 @@
 //! System status, health, diskspace, diagnostics, filesystem browser, and dead-outbox HTTP routes (`/system/*`).
 //!
 //! Coordinates `router()` and owns core system telemetry/outbox/browse handlers. Delegates
-//! backup/restore routes to `system::backups`, log routes to `system::logs`, and changelog/update
-//! routes to `system::updates`.
-//! Invariants: `/system/status` requires `library.view`; operational endpoints require `system.settings`.
+//! artwork cache routes to `system::artwork`, backup/restore routes to `system::backups`,
+//! log routes to `system::logs`, and changelog/update routes to `system::updates`.
+//! Invariants: `/system/status` requires `library.view`; dead-outbox endpoints require an
+//! interactive `SessionSystemSettings` session (plus `system.users` for email/invite topics);
+//! other operational endpoints require `system.settings`.
 
+mod artwork;
 mod backups;
 mod logs;
 mod updates;
@@ -30,9 +33,10 @@ use marquee_core::{
 use marquee_domain::OutboxEventId;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionSystemSettings};
 use crate::proxy::RequestContext;
 
+pub use self::artwork::{ArtworkCacheClearResponse, ArtworkCacheStatsResponse};
 pub use self::backups::{
     BackupEntryResponse, BackupKindDto, BackupRestoreResponse, CreateBackupBody,
     RestoreBackupUploadBody, StagedDbRestoreResponse,
@@ -255,22 +259,22 @@ impl From<DeadOutboxEventView> for DeadOutboxEventResponse {
     path = "/system/outbox/dead",
     tag = "System",
     params(DeadOutboxQuery),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = [])),
     responses(
         (status = 200, description = "List dead-lettered outbox events", body = [DeadOutboxEventResponse]),
-        (status = 403, description = "Missing system.settings permission", body = ErrorEnvelope)
+        (status = 403, description = "Missing interactive system.settings session", body = ErrorEnvelope)
     )
 )]
 async fn list_dead_outbox(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionSystemSettings(principal): SessionSystemSettings,
     Query(q): Query<DeadOutboxQuery>,
 ) -> Result<Json<Vec<DeadOutboxEventResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
+    let allow_user_topics = principal.has_permission("system.users");
     let rows = state
         .runtime
         .outbox
-        .list_dead_events(q.limit.unwrap_or(100))
+        .list_dead_events(q.limit.unwrap_or(100), allow_user_topics)
         .await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -280,23 +284,28 @@ async fn list_dead_outbox(
     path = "/system/outbox/dead/{id}/replay",
     tag = "System",
     params(("id" = OutboxEventId, Path, description = "Dead outbox event ID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = [])),
     responses(
         (status = 200, description = "Dead outbox event re-queued for delivery", body = DeadOutboxEventResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 403, description = "Missing interactive system.settings session or system.users for email/invite topics", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 async fn replay_dead_outbox(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionSystemSettings(principal): SessionSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<Json<DeadOutboxEventResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("system.outbox_replay", principal.user_id)
+        .await?;
+    let allow_user_topics = principal.has_permission("system.users");
     let replayed = state
         .runtime
         .outbox
-        .replay_dead_event(OutboxEventId::new(id))
+        .replay_dead_event(OutboxEventId::new(id), allow_user_topics)
         .await?;
     state
         .record_audit(
@@ -315,23 +324,24 @@ async fn replay_dead_outbox(
     path = "/system/outbox/dead/{id}",
     tag = "System",
     params(("id" = OutboxEventId, Path, description = "Dead outbox event ID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = [])),
     responses(
         (status = 204, description = "Dead outbox event dismissed"),
+        (status = 403, description = "Missing interactive system.settings session or system.users for email/invite topics", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 async fn dismiss_dead_outbox(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionSystemSettings(principal): SessionSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    let allow_user_topics = principal.has_permission("system.users");
     state
         .runtime
         .outbox
-        .dismiss_dead_event(OutboxEventId::new(id))
+        .dismiss_dead_event(OutboxEventId::new(id), allow_user_topics)
         .await?;
     state
         .record_audit(
@@ -483,4 +493,5 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(logs::list_log_files))
         .routes(routes!(logs::download_log_file))
         .routes(routes!(logs::tail_logs))
+        .merge(artwork::router())
 }

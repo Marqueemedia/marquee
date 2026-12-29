@@ -360,7 +360,7 @@ onMounted(() => {
 
           <div v-if="rows[String(item.version_target_id)]" class="flex flex-wrap items-center gap-2 min-w-0">
             <select
-              v-model="rows[String(item.version_target_id)]!.resolution"
+              v-model="rows[String(item.version_target_id)]!.resolution" aria-label="Collision resolution"
               class="field !w-auto max-w-full min-w-0 text-base sm:text-xs py-1"
             >
               <option value="keep_both">
@@ -376,7 +376,7 @@ onMounted(() => {
             </select>
 
             <input
-              v-if="rows[String(item.version_target_id)]!.resolution === 'keep_both'"
+              v-if="rows[String(item.version_target_id)]!.resolution === 'keep_both'" aria-label="New version label for kept copy"
               v-model="rows[String(item.version_target_id)]!.customLabel"
               type="text"
               class="field !w-36 text-base sm:text-xs py-1"

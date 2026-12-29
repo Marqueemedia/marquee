@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Modal form for creating, editing, and connection-testing torrent and Usenet download clients.
+ * Delegates provider-specific qBittorrent/Usenet option controls to
+ * `DownloadClientAdvancedOptions.vue`.
+ */
 import { computed, reactive, ref, watch } from 'vue';
 import {
   CheckCircle2,
@@ -10,6 +15,7 @@ import {
 } from 'lucide-vue-next';
 import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import DownloadClientAdvancedOptions from './DownloadClientAdvancedOptions.vue';
 import {
   createDownloadClient,
   testDownloadClientConfig,
@@ -163,6 +169,15 @@ const form = reactive({
   add_paused: false,
   ignore_tls_errors: false,
   seed_relocate_path: '',
+  post_import_category: '',
+  qbit_sequential_download: false,
+  qbit_first_last_piece_prio: false,
+  qbit_force_start: false,
+  qbit_content_layout: '' as '' | 'original' | 'subfolder' | 'no_subfolder',
+  qbit_tags_text: '',
+  usenet_recent_priority: 'default' as 'default' | 'paused' | 'low' | 'normal' | 'high' | 'force',
+  usenet_older_priority: 'default' as 'default' | 'paused' | 'low' | 'normal' | 'high' | 'force',
+  usenet_recent_age_days: 14,
   tag_ids: [] as string[],
 });
 
@@ -233,10 +248,32 @@ watch(
       form.add_paused = c.add_paused;
       form.ignore_tls_errors = c.ignore_tls_errors;
       form.seed_relocate_path = c.seed_relocate_path ?? '';
+      const opts = c.options;
+      form.post_import_category = opts?.post_import_category ?? '';
+      form.qbit_sequential_download = Boolean(opts?.qbit_sequential_download);
+      form.qbit_first_last_piece_prio = Boolean(opts?.qbit_first_last_piece_prio);
+      form.qbit_force_start = Boolean(opts?.qbit_force_start);
+      form.qbit_content_layout = opts?.qbit_content_layout ?? '';
+      form.qbit_tags_text = (opts?.qbit_tags ?? []).join(', ');
+      form.usenet_recent_priority = opts?.usenet_recent_priority ?? 'default';
+      form.usenet_older_priority = opts?.usenet_older_priority ?? 'default';
+      form.usenet_recent_age_days = opts?.usenet_recent_age_days ?? 14;
       form.tag_ids = (c.tag_ids ?? []).map((id) => String(id));
       qbitAuthMode.value = c.client_type === 'qbittorrent' && !c.username ? 'api_key' : 'login';
       categoriesOpen.value = false;
-      advancedOpen.value = Boolean(c.seed_relocate_path || c.add_paused || c.ignore_tls_errors);
+      advancedOpen.value = Boolean(
+        c.seed_relocate_path ||
+          c.add_paused ||
+          c.ignore_tls_errors ||
+          opts?.post_import_category ||
+          opts?.qbit_sequential_download ||
+          opts?.qbit_first_last_piece_prio ||
+          opts?.qbit_force_start ||
+          opts?.qbit_content_layout ||
+          (opts?.qbit_tags?.length ?? 0) > 0 ||
+          (opts?.usenet_recent_priority && opts.usenet_recent_priority !== 'default') ||
+          (opts?.usenet_older_priority && opts.usenet_older_priority !== 'default'),
+      );
     } else {
       const kind = initType ?? 'qbittorrent';
       const preset = PRESETS[kind];
@@ -255,6 +292,15 @@ watch(
       form.add_paused = false;
       form.ignore_tls_errors = false;
       form.seed_relocate_path = '';
+      form.post_import_category = '';
+      form.qbit_sequential_download = false;
+      form.qbit_first_last_piece_prio = false;
+      form.qbit_force_start = false;
+      form.qbit_content_layout = '';
+      form.qbit_tags_text = '';
+      form.usenet_recent_priority = 'default';
+      form.usenet_older_priority = 'default';
+      form.usenet_recent_age_days = 14;
       form.tag_ids = [];
       qbitAuthMode.value = 'login';
       categoriesOpen.value = false;
@@ -320,6 +366,39 @@ async function submit(): Promise<void> {
         activePreset.value.supportsRelocate || isBlackhole.value
           ? form.seed_relocate_path.trim() || null
           : null,
+      options: {
+        post_import_category:
+          form.client_type === 'qbittorrent' ? form.post_import_category.trim() || null : null,
+        qbit_sequential_download:
+          form.client_type === 'qbittorrent' ? form.qbit_sequential_download : false,
+        qbit_first_last_piece_prio:
+          form.client_type === 'qbittorrent' ? form.qbit_first_last_piece_prio : false,
+        qbit_force_start:
+          form.client_type === 'qbittorrent' ? form.qbit_force_start : false,
+        qbit_content_layout:
+          form.client_type === 'qbittorrent' && form.qbit_content_layout
+            ? form.qbit_content_layout
+            : null,
+        qbit_tags:
+          form.client_type === 'qbittorrent'
+            ? form.qbit_tags_text
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [],
+        usenet_recent_priority:
+          form.client_type === 'sabnzbd' || form.client_type === 'nzbget'
+            ? form.usenet_recent_priority
+            : 'default',
+        usenet_older_priority:
+          form.client_type === 'sabnzbd' || form.client_type === 'nzbget'
+            ? form.usenet_older_priority
+            : 'default',
+        usenet_recent_age_days:
+          form.client_type === 'sabnzbd' || form.client_type === 'nzbget'
+            ? toFiniteInt(form.usenet_recent_age_days, 14, { min: 1, max: 3650 })
+            : null,
+      },
       tag_ids: form.tag_ids,
     };
     const saved = props.editing
@@ -431,7 +510,7 @@ async function submit(): Promise<void> {
         <span class="micro-label block">{{ isBlackhole ? 'Watch Folder Path' : 'Base URL' }}</span>
         <div class="flex gap-2">
           <input
-            v-model="form.base_url"
+            v-model="form.base_url" aria-label="Download client base URL"
             :type="isBlackhole ? 'text' : 'url'"
             class="field flex-1 font-mono text-base sm:text-sm"
             :placeholder="activePreset.defaultUrl"
@@ -480,13 +559,13 @@ async function submit(): Promise<void> {
       <div v-if="!isBlackhole" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label v-if="showUsername" class="block space-y-1">
           <span class="micro-label">Username</span>
-          <input v-model="form.username" type="text" class="field text-base sm:text-sm" />
+          <input v-model="form.username" type="text" autocomplete="off" class="field text-base sm:text-sm" />
         </label>
         <label v-if="activePreset.needsSecret" class="block space-y-1" :class="showUsername ? '' : 'sm:col-span-2'">
           <span class="micro-label">
             {{ activeSecretLabel }} {{ editing?.has_secret ? '(leave blank to keep)' : '' }}
           </span>
-          <input v-model="form.secret" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
+          <input v-model="form.secret" type="password" class="field font-mono text-base sm:text-sm" autocomplete="new-password" />
         </label>
       </div>
 
@@ -510,7 +589,7 @@ async function submit(): Promise<void> {
           </button>
         </div>
         <p class="text-[11px] text-muted">
-          {{ tags.length > 0 ? 'Leave empty for a general-purpose client, or select tags to route matching titles here.' : 'No tags configured yet. Create tags in Settings → Libraries to route downloads by tag.' }}
+          {{ tags.length > 0 ? 'Leave empty for a general-purpose client, or select tags to route matching titles here.' : 'No tags configured yet. Create tags in Settings → Libraries → Tags to route downloads by tag.' }}
         </p>
       </div>
 
@@ -589,6 +668,7 @@ async function submit(): Promise<void> {
                 v-model="form.seed_relocate_path"
                 type="text"
                 placeholder="/downloads/blackhole/completed"
+                aria-label="Blackhole completed downloads folder"
                 class="field flex-1 font-mono text-base sm:text-xs"
               />
               <button
@@ -616,7 +696,7 @@ async function submit(): Promise<void> {
             <input
               v-model="form.seed_relocate_path"
               type="text"
-              placeholder="/data/torrents/seeding/{category}"
+              aria-label="Seed relocate path template" placeholder="/data/torrents/seeding/{category}"
               class="field w-full font-mono text-base sm:text-xs"
             />
             <p class="text-[11px] text-muted leading-relaxed">
@@ -629,6 +709,19 @@ async function submit(): Promise<void> {
               </template>
             </p>
           </div>
+
+          <DownloadClientAdvancedOptions
+            v-model:qbit-sequential-download="form.qbit_sequential_download"
+            v-model:qbit-first-last-piece-prio="form.qbit_first_last_piece_prio"
+            v-model:qbit-force-start="form.qbit_force_start"
+            v-model:qbit-content-layout="form.qbit_content_layout"
+            v-model:qbit-tags-text="form.qbit_tags_text"
+            v-model:post-import-category="form.post_import_category"
+            v-model:usenet-recent-priority="form.usenet_recent_priority"
+            v-model:usenet-older-priority="form.usenet_older_priority"
+            v-model:usenet-recent-age-days="form.usenet_recent_age_days"
+            :client-type="form.client_type"
+          />
         </div>
       </div>
 

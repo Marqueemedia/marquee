@@ -13,14 +13,17 @@ pub const SUPPORTED_TARGET_LANGUAGES: &[&str] = &[
     "English",
     "French",
     "Spanish",
+    "Spanish (Latino)",
     "German",
     "Italian",
     "Japanese",
     "Korean",
     "Chinese",
     "Portuguese",
+    "Portuguese (Brazil)",
     "Russian",
     "Dutch",
+    "Flemish",
     "Polish",
     "Swedish",
     "Norwegian",
@@ -45,15 +48,22 @@ pub fn normalize_target_language(raw: &str) -> Option<&'static str> {
         "fr" | "fra" | "fre" | "french" | "truefrench" | "vff" | "vfq" | "vfi" | "vf2" => {
             Some("French")
         }
-        "es" | "spa" | "esp" | "spanish" | "espanol" | "castellano" | "latino" => Some("Spanish"),
+        "es" | "spa" | "esp" | "spanish" | "espanol" | "castellano" => Some("Spanish"),
+        "es-419" | "es-la" | "es_la" | "es-mx" | "spanish (latino)" | "latino" => {
+            Some("Spanish (Latino)")
+        }
         "de" | "deu" | "ger" | "german" | "deutsch" => Some("German"),
         "it" | "ita" | "italian" | "italiano" => Some("Italian"),
         "ja" | "jpn" | "jap" | "japanese" => Some("Japanese"),
         "ko" | "kor" | "korean" => Some("Korean"),
         "zh" | "zho" | "chi" | "chinese" | "mandarin" | "cantonese" => Some("Chinese"),
-        "pt" | "por" | "portuguese" | "brazilian" | "ptbr" | "pt-br" => Some("Portuguese"),
+        "pt" | "por" | "portuguese" => Some("Portuguese"),
+        "pt-br" | "pt_br" | "ptbr" | "portuguese (brazil)" | "brazilian" => {
+            Some("Portuguese (Brazil)")
+        }
         "ru" | "rus" | "russian" => Some("Russian"),
-        "nl" | "nld" | "dut" | "dutch" | "flemish" => Some("Dutch"),
+        "nl" | "nld" | "dut" | "dutch" => Some("Dutch"),
+        "vls" | "nl-be" | "nl_be" | "flemish" => Some("Flemish"),
         "pl" | "pol" | "polish" => Some("Polish"),
         "sv" | "swe" | "swedish" => Some("Swedish"),
         "no" | "nor" | "nb" | "nn" | "norwegian" => Some("Norwegian"),
@@ -69,7 +79,7 @@ pub fn normalize_target_language(raw: &str) -> Option<&'static str> {
         "th" | "tha" | "thai" => Some("Thai"),
         "vi" | "vie" | "vietnamese" => Some("Vietnamese"),
         "uk" | "ukr" | "ukrainian" => Some("Ukrainian"),
-        _ => None,
+        _ => crate::quality::conditions::normalize_language_code_or_name(raw),
     }
 }
 
@@ -96,13 +106,13 @@ pub fn release_matches_target_language(
             || parsed
                 .languages
                 .iter()
-                .any(|l| l.eq_ignore_ascii_case("English"));
+                .any(|l| l.eq_ignore_ascii_case("English") || l.eq_ignore_ascii_case("Multi"));
     }
 
     if !parsed
         .languages
         .iter()
-        .any(|l| l.eq_ignore_ascii_case(canonical))
+        .any(|l| crate::quality::conditions::language_token_matches(l, canonical))
     {
         return false;
     }
@@ -162,7 +172,7 @@ fn canonical_edition_family(tokens: &[String]) -> Option<&'static str> {
         ["anniversary", "edition"] => Some("anniversary_edition"),
         ["criterion"] | ["criterion", "collection"] | ["criterion", "edition"] => Some("criterion"),
         ["open", "matte"] => Some("open_matte"),
-        ["remastered"] => Some("remastered"),
+        ["remastered"] | ["remaster"] => Some("remastered"),
         ["rogue", "cut"] => Some("rogue_cut"),
         ["assembly", "cut"] => Some("assembly_cut"),
         ["redux"] => Some("redux"),
@@ -215,27 +225,56 @@ pub fn release_matches_target_edition(
         }
     }
 
-    // Inspect the release's metadata region (after title/year) for explicit scene abbreviations
-    // or custom edition phrases (e.g. `DC` for Director's Cut, or `Black and Chrome`).
+    // Inspect the release's metadata region (excluding any trailing `-GROUP` like `-DC`).
     let meta_start = metadata_start_offset(raw_title);
-    let meta_slice = raw_title.get(meta_start..).unwrap_or("");
+    let stem = super::types::strip_known_extension(raw_title);
+    let stem_offset = stem.as_ptr() as usize - raw_title.as_ptr() as usize;
+    let rel_meta_start = meta_start.saturating_sub(stem_offset).min(stem.len());
+    let upper = stem.to_ascii_uppercase();
+    let tok_spans = tokenize_alnum(&upper);
+    let first_tech_idx = super::metadata::find_first_technical_token(&upper);
+    let (_, trailing_group_start) =
+        super::release_group::extract_release_group_with_span(stem, &tok_spans, first_tech_idx);
+    let rel_meta_end = trailing_group_start
+        .unwrap_or(stem.len())
+        .max(rel_meta_start);
+    let meta_slice = stem.get(rel_meta_start..rel_meta_end).unwrap_or("");
     if meta_slice.is_empty() {
         return false;
     }
     let meta_tokens = edition_tokens(meta_slice);
 
-    if target_family == Some("directors_cut")
-        && meta_tokens.iter().any(|t| t == "dc")
-    {
-        return true;
-    }
-    if target_family == Some("extended")
-        && meta_tokens.iter().any(|t| t == "extended")
-    {
-        return true;
-    }
-    if target_family == Some("imax") && meta_tokens.iter().any(|t| t == "imax") {
-        return true;
+    if let Some(tf) = target_family {
+        let family_aliases: &[&[&str]] = match tf {
+            "directors_cut" => &[&["directors", "cut"], &["director", "cut"], &["dc"]],
+            "extended" => &[&["extended"], &["extended", "cut"], &["extended", "edition"]],
+            "imax" => &[&["imax"]],
+            "imax_enhanced" => &[&["imax", "enhanced"]],
+            "theatrical" => &[&["theatrical"], &["theatrical", "cut"], &["theatrical", "edition"]],
+            "unrated" => &[&["unrated"], &["unrated", "cut"], &["unrated", "edition"]],
+            "uncut" => &[&["uncut"], &["uncut", "edition"]],
+            "final_cut" => &[&["final", "cut"]],
+            "ultimate" => &[&["ultimate"], &["ultimate", "cut"], &["ultimate", "edition"]],
+            "special_edition" => &[&["special", "edition"]],
+            "collectors_edition" => &[&["collectors", "edition"], &["collector", "edition"]],
+            "anniversary_edition" => &[&["anniversary", "edition"]],
+            "criterion" => &[&["criterion"], &["criterion", "collection"], &["criterion", "edition"]],
+            "open_matte" => &[&["open", "matte"]],
+            "remastered" => &[&["remastered"], &["remaster"]],
+            "rogue_cut" => &[&["rogue", "cut"]],
+            "assembly_cut" => &[&["assembly", "cut"]],
+            "redux" => &[&["redux"]],
+            "hybrid" => &[&["hybrid"]],
+            _ => &[],
+        };
+        if family_aliases.iter().any(|alias| {
+            meta_tokens.len() >= alias.len()
+                && meta_tokens
+                    .windows(alias.len())
+                    .any(|win| win.iter().zip(alias.iter()).all(|(a, b)| a == b))
+        }) {
+            return true;
+        }
     }
 
     has_contiguous_tokens(&meta_tokens, &target_tokens)
@@ -247,7 +286,7 @@ pub fn release_matches_target_edition(
 ///
 /// `"English"` is intentionally omitted because standard English scene/P2P release titles rarely
 /// include the literal word `"English"` — appending it to an indexer text query causes false
-/// zero-result searches.
+/// zero-result searches. Regional variants emit scene-friendly tokens (`"Dublado"`, `"Latino"`).
 pub fn build_target_search_terms(
     preferred_language: Option<&str>,
     edition: Option<&str>,
@@ -259,7 +298,12 @@ pub fn build_target_search_terms(
     {
         let canonical = normalize_target_language(lang).unwrap_or(lang);
         if !canonical.eq_ignore_ascii_case("English") {
-            parts.push(canonical.to_string());
+            let term = match canonical {
+                "Portuguese (Brazil)" => "Dublado",
+                "Spanish (Latino)" => "Latino",
+                other => other,
+            };
+            parts.push(term.to_string());
         }
     }
     if let Some(ed) = edition.map(str::trim).filter(|s| !s.is_empty()) {
@@ -402,5 +446,99 @@ mod tests {
             build_target_search_terms(Some("French"), Some("Director's Cut")).as_deref(),
             Some("French Directors Cut")
         );
+    }
+
+    #[test]
+    fn regional_language_token_boundaries_and_matching() {
+        for bad in [
+            "Movie.2024.1080p.CONCEPT-BR.WEB-DL-GRP",
+            "Movie.2024.1080p.APTES-LA.WEB-DL-GRP",
+        ] {
+            let parsed = parse_release_name(bad);
+            assert!(
+                !parsed
+                    .languages
+                    .iter()
+                    .any(|l| l == "Portuguese (Brazil)" || l == "Spanish (Latino)"),
+                "unexpected regional language for {bad}: {:?}",
+                parsed.languages
+            );
+        }
+
+        let pt_br = "Movie.2024.1080p.PT-BR.WEB-DL-GRP";
+        let pt_br_parsed = parse_release_name(pt_br);
+        assert!(
+            pt_br_parsed
+                .languages
+                .iter()
+                .any(|l| l == "Portuguese (Brazil)"),
+            "expected Portuguese (Brazil) for {pt_br}: {:?}",
+            pt_br_parsed.languages
+        );
+
+        let es_419 = "Movie.2024.1080p.ES-419.WEB-DL-GRP";
+        let es_419_parsed = parse_release_name(es_419);
+        assert!(
+            es_419_parsed
+                .languages
+                .iter()
+                .any(|l| l == "Spanish (Latino)"),
+            "expected Spanish (Latino) for {es_419}: {:?}",
+            es_419_parsed.languages
+        );
+
+        let pt_plain = "Movie.2024.1080p.PORTUGUESE.WEB-DL-GRP";
+        let pt_plain_parsed = parse_release_name(pt_plain);
+        let es_plain = "Movie.2024.1080p.SPANISH.WEB-DL-GRP";
+        let es_plain_parsed = parse_release_name(es_plain);
+
+        // Base language matches regional variants.
+        assert!(release_matches_target_language(
+            pt_br,
+            &pt_br_parsed,
+            "Portuguese"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "Spanish"
+        ));
+
+        // Regional targets match regional releases and reject plain base-only releases.
+        assert!(release_matches_target_language(
+            pt_br,
+            &pt_br_parsed,
+            "Portuguese (Brazil)"
+        ));
+        assert!(release_matches_target_language(
+            pt_br,
+            &pt_br_parsed,
+            "pt-br"
+        ));
+        assert!(!release_matches_target_language(
+            pt_plain,
+            &pt_plain_parsed,
+            "Portuguese (Brazil)"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "Spanish (Latino)"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "es-419"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "latino"
+        ));
+        assert!(!release_matches_target_language(
+            es_plain,
+            &es_plain_parsed,
+            "Spanish (Latino)"
+        ));
     }
 }

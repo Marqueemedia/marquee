@@ -452,14 +452,14 @@ function personInitials(name: string): string {
               type="search"
               aria-label="Filter filmography"
               placeholder="Filter credits…"
-              class="h-10 sm:h-8 w-full border border-border bg-card pl-8 pr-2.5 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+              class="h-10 sm:h-8 w-full border border-border bg-card pl-8 pr-2.5 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
             />
           </div>
 
           <select
             v-model="mediaFilter"
             aria-label="Media type filter"
-            class="h-10 sm:h-8 border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
+            class="h-10 sm:h-8 min-w-0 max-w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
           >
             <option value="all">All Media</option>
             <option value="movie">Movies</option>
@@ -470,7 +470,7 @@ function personInitials(name: string): string {
             v-if="availableRoles.length > 1"
             v-model="roleFilter"
             aria-label="Role filter"
-            class="h-10 sm:h-8 border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
+            class="h-10 sm:h-8 min-w-0 max-w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
           >
             <option value="all">All Roles</option>
             <option v-for="r in availableRoles" :key="r" :value="r">
@@ -481,7 +481,7 @@ function personInitials(name: string): string {
           <select
             v-model="sortMode"
             aria-label="Sort credits"
-            class="h-10 sm:h-8 border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
+            class="h-10 sm:h-8 min-w-0 max-w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
           >
             <option value="year_desc">Newest First</option>
             <option value="year_asc">Oldest First</option>

@@ -6,8 +6,14 @@
  * Plex sync status, and SSE refresh subscriptions (`watchlist.updated`, `request.created`,
  * `request.updated`). Does *not* own modal state or router navigation (handled by `DiscoverView.vue`).
  */
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import { useLocalStorage } from '@vueuse/core';
+import {
+  getAccountList,
+  listAccountLists,
+  setSharedListVisibility,
+  updateAccountList,
+} from '@/api/accountLists';
 import {
   getDiscoverShelves,
   getDiscoverShelvesCatalog,
@@ -31,6 +37,8 @@ export type ShelfId = string;
 export interface ShelfDef {
   id: ShelfId;
   label: string;
+  import_list_id?: string | null;
+  owner_scope?: string | null;
 }
 
 const DEFAULT_SHELVES: ShelfDef[] = [
@@ -48,10 +56,22 @@ export function useDiscoverShelves(initialFilterQuery = '') {
   const toasts = useToastStore();
 
   const allShelves = ref<ShelfDef[]>([...DEFAULT_SHELVES]);
-  const enabledShelves = useLocalStorage<ShelfId[]>(
+  const storedBuiltinShelves = useLocalStorage<ShelfId[]>(
     'marquee.discover.shelves.v1',
     DEFAULT_SHELVES.map((s) => s.id),
   );
+  const enabledShelves = ref<ShelfId[]>(
+    storedBuiltinShelves.value.filter((id) => !id.startsWith('list:')),
+  );
+  let loadAbort: AbortController | null = null;
+  let sseLoadTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseWatchlistTimer: ReturnType<typeof setTimeout> | null = null;
+  let hasLoadedOnce = false;
+  let unmounted = false;
+
+  function persistBuiltinShelves(ids: ShelfId[]): void {
+    storedBuiltinShelves.value = ids.filter((id) => !id.startsWith('list:'));
+  }
   const hideOwned = ref(false);
   const filterQuery = ref(initialFilterQuery);
   const focusedShelf = ref<ShelfId | null>(null);
@@ -122,34 +142,97 @@ export function useDiscoverShelves(initialFilterQuery = '') {
     });
   }
 
+  function isCustomShelf(id: ShelfId): boolean {
+    return id.startsWith('list:');
+  }
+
   function toggleShelf(id: ShelfId): void {
     const current = enabledShelves.value;
+    const def = allShelves.value.find((s) => s.id === id);
     if (current.includes(id)) {
+      const prevAll = allShelves.value;
+      const prevEnabled = current;
+      const prevFocused = focusedShelf.value;
       enabledShelves.value = current.filter((x) => x !== id);
+      persistBuiltinShelves(enabledShelves.value);
       if (focusedShelf.value === id) {
         focusedShelf.value = null;
       }
+      if (def?.owner_scope === 'global' && def.import_list_id) {
+        const listId = def.import_list_id;
+        allShelves.value = allShelves.value.filter((s) => s.id !== id);
+        void setSharedListVisibility(listId, true).catch((err) => {
+          allShelves.value = prevAll;
+          enabledShelves.value = prevEnabled;
+          focusedShelf.value = prevFocused;
+          toasts.error(errorMessage(err, 'Failed to hide server list.'));
+        });
+      } else if (def?.owner_scope === 'personal' && def.import_list_id) {
+        const listId = def.import_list_id;
+        allShelves.value = allShelves.value.filter((s) => s.id !== id);
+        void getAccountList(listId)
+          .then((existing) =>
+            updateAccountList(listId, {
+              name: existing.name,
+              enabled: existing.enabled,
+              action: existing.action === 'create_request' ? 'create_request' : 'browse_only',
+              media_filter: existing.media_filter,
+              config: existing.config,
+              show_on_discover: false,
+              discover_sort_order: existing.discover_sort_order,
+              min_rating: existing.min_rating ?? null,
+              min_year: existing.min_year ?? null,
+              max_items_per_sync: Math.min(100, existing.max_items_per_sync),
+              sync_interval_minutes: Math.max(60, existing.sync_interval_minutes),
+            }),
+          )
+          .catch((err) => {
+            allShelves.value = prevAll;
+            enabledShelves.value = prevEnabled;
+            focusedShelf.value = prevFocused;
+            toasts.error(errorMessage(err, 'Failed to hide personal list.'));
+          });
+      }
     } else {
       enabledShelves.value = [...current, id];
+      persistBuiltinShelves(enabledShelves.value);
+      if (def?.owner_scope === 'global' && def.import_list_id) {
+        void setSharedListVisibility(def.import_list_id, false).catch(() => {});
+      }
       if ((shelfData.value[id]?.length ?? 0) === 0) {
         void loadShelf(id, 1);
       }
     }
   }
 
-  function restoreDefaultShelves(): void {
-    enabledShelves.value = allShelves.value.map((s) => s.id);
+  async function restoreDefaultShelves(): Promise<void> {
+    enabledShelves.value = DEFAULT_SHELVES.map((s) => s.id);
+    persistBuiltinShelves(enabledShelves.value);
     focusedShelf.value = null;
-    void loadAll();
+    try {
+      const overview = await listAccountLists();
+      const hiddenShared = overview.shared_lists.filter((s) => s.hidden);
+      await Promise.allSettled(
+        hiddenShared.map((s) => setSharedListVisibility(s.id, false)),
+      );
+    } catch {
+      // Best-effort unhide; still reload Discover catalog below.
+    }
+    await loadAll();
   }
 
-  async function loadShelf(id: ShelfId, page = 1, seq = loadSeq): Promise<void> {
+  async function loadShelf(
+    id: ShelfId,
+    page = 1,
+    seq = loadSeq,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const nextErrors = { ...shelfErrors.value };
     delete nextErrors[id];
     shelfErrors.value = nextErrors;
     try {
-      const items = await getDiscoverShelves({ shelf: id, page });
-      if (seq !== loadSeq) return;
+      const items = await getDiscoverShelves({ shelf: id, page }, signal);
+      if (signal?.aborted || seq !== loadSeq || unmounted) return;
       if (page === 1) {
         shelfData.value = {
           ...shelfData.value,
@@ -172,7 +255,7 @@ export function useDiscoverShelves(initialFilterQuery = '') {
         };
       }
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (signal?.aborted || seq !== loadSeq || unmounted) return;
       if (page === 1) {
         shelfData.value = { ...shelfData.value, [id]: [] };
       }
@@ -189,40 +272,50 @@ export function useDiscoverShelves(initialFilterQuery = '') {
     loadingMore.value = true;
     try {
       const nextPage = (shelfPage.value[id] ?? 1) + 1;
-      await loadShelf(id, nextPage, loadSeq);
+      await loadShelf(id, nextPage, loadSeq, loadAbort?.signal);
     } finally {
       loadingMore.value = false;
     }
   }
 
-  async function loadAll(): Promise<void> {
+  async function runLoadAll(background: boolean): Promise<void> {
+    if (loadAbort) loadAbort.abort();
+    const controller = new AbortController();
+    loadAbort = controller;
+    const signal = controller.signal;
     const seq = ++loadSeq;
-    loading.value = true;
+    if (!background || !hasLoadedOnce) {
+      loading.value = true;
+    }
     if (auth.hasPermission('system.settings')) {
       try {
         const meta = await getMetadataSettings();
-        if (seq !== loadSeq) return;
+        if (signal.aborted || seq !== loadSeq || unmounted) return;
         tmdbConfigured.value = meta.tmdb_mode ? meta.tmdb_mode !== 'disabled' : meta.has_tmdb_api_key;
       } catch {
-        if (seq !== loadSeq) return;
+        if (signal.aborted || seq !== loadSeq || unmounted) return;
         tmdbConfigured.value = null;
       }
     }
     try {
-      const catalog = await getDiscoverShelvesCatalog();
-      if (seq === loadSeq && catalog.length > 0) {
-        const prevIds = new Set(allShelves.value.map((s) => s.id));
-        allShelves.value = catalog.map((c) => ({ id: c.id, label: c.label }));
-        // Auto-enable newly configured custom Discover shelves on first discovery.
-        const newlyAddedCustom = catalog
-          .filter((c) => !c.builtin && !prevIds.has(c.id))
-          .map((c) => c.id);
-        if (newlyAddedCustom.length > 0) {
-          const merged = Array.from(new Set([...enabledShelves.value, ...newlyAddedCustom]));
-          enabledShelves.value = merged;
-        }
+      const catalog = await getDiscoverShelvesCatalog(signal);
+      if (signal.aborted || seq !== loadSeq || unmounted) return;
+      if (catalog.length > 0) {
+        allShelves.value = catalog.map((c) => ({
+          id: c.id,
+          label: c.label,
+          import_list_id: c.import_list_id ?? null,
+          owner_scope: c.owner_scope ?? null,
+        }));
+        // Built-in shelves remain localStorage-controlled; custom `list:*` shelves follow the
+        // backend catalog as the single source of truth so Profile Show/Hide changes sync cleanly.
+        const enabledBuiltins = enabledShelves.value.filter((id) => !isCustomShelf(id));
+        const customIds = catalog.filter((c) => !c.builtin).map((c) => c.id);
+        enabledShelves.value = Array.from(new Set([...enabledBuiltins, ...customIds]));
+        persistBuiltinShelves(enabledBuiltins);
       }
     } catch {
+      if (signal.aborted || seq !== loadSeq || unmounted) return;
       // Fall back to default shelves if catalog fails.
     }
 
@@ -233,27 +326,31 @@ export function useDiscoverShelves(initialFilterQuery = '') {
       }
       return true;
     });
-    await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq)));
-    if (seq === loadSeq) {
-      // If non-admins hit TMDB-unconfigured errors on all TMDB shelves, collapse into the single notice.
-      const tmdbShelfIds = toLoad
-        .map((s) => s.id)
-        .filter((id) => id !== 'watchlist' && !id.startsWith('list:'));
-      if (
-        tmdbConfigured.value === null &&
-        tmdbShelfIds.length > 0 &&
-        tmdbShelfIds.every((id) => {
-          const msg = (shelfErrors.value[id] ?? '').toLowerCase();
-          return msg.includes('tmdb') && (msg.includes('not configured') || msg.includes('disabled'));
-        })
-      ) {
-        tmdbConfigured.value = false;
-        for (const id of tmdbShelfIds) {
-          delete shelfErrors.value[id];
-        }
+    await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq, signal)));
+    if (signal.aborted || seq !== loadSeq || unmounted) return;
+    // If non-admins hit TMDB-unconfigured errors on all TMDB shelves, collapse into the single notice.
+    const tmdbShelfIds = toLoad
+      .map((s) => s.id)
+      .filter((id) => id !== 'watchlist' && !id.startsWith('list:'));
+    if (
+      tmdbConfigured.value === null &&
+      tmdbShelfIds.length > 0 &&
+      tmdbShelfIds.every((id) => {
+        const msg = (shelfErrors.value[id] ?? '').toLowerCase();
+        return msg.includes('tmdb') && (msg.includes('not configured') || msg.includes('disabled'));
+      })
+    ) {
+      tmdbConfigured.value = false;
+      for (const id of tmdbShelfIds) {
+        delete shelfErrors.value[id];
       }
-      loading.value = false;
     }
+    hasLoadedOnce = true;
+    loading.value = false;
+  }
+
+  function loadAll(): Promise<void> {
+    return runLoadAll(false);
   }
 
   function setShelfWatchlistFlag(mediaType: string, tmdbId: number, val: boolean): void {
@@ -267,6 +364,7 @@ export function useDiscoverShelves(initialFilterQuery = '') {
   }
 
   async function toggleBookmark(entry: DiscoverEntryResponse): Promise<void> {
+    if (!auth.canWriteWatchlist) return;
     const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
     const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
     const prevVal = entry.in_watchlist;
@@ -298,14 +396,15 @@ export function useDiscoverShelves(initialFilterQuery = '') {
 
   async function loadPlexStatus(): Promise<void> {
     try {
-      plexStatus.value = await getAccountPlexStatus();
+      const status = await getAccountPlexStatus(loadAbort?.signal);
+      if (!unmounted) plexStatus.value = status;
     } catch {
-      plexStatus.value = null;
+      if (!unmounted) plexStatus.value = null;
     }
   }
 
   async function handleSyncPlexWatchlist(): Promise<void> {
-    if (syncingPlex.value) return;
+    if (!auth.canWriteWatchlist || syncingPlex.value) return;
     syncingPlex.value = true;
     try {
       await syncPlexWatchlist();
@@ -323,18 +422,45 @@ export function useDiscoverShelves(initialFilterQuery = '') {
     }
   }
 
-  useSseEvent('watchlist.updated', () => {
-    if (enabledShelves.value.includes('watchlist')) {
-      void loadShelf('watchlist', 1, loadSeq);
+  function scheduleAllReload(): void {
+    if (sseLoadTimer !== null) clearTimeout(sseLoadTimer);
+    sseLoadTimer = setTimeout(() => {
+      sseLoadTimer = null;
+      if (!unmounted) void runLoadAll(true);
+    }, 350);
+  }
+
+  function scheduleWatchlistReload(): void {
+    if (sseWatchlistTimer !== null) clearTimeout(sseWatchlistTimer);
+    sseWatchlistTimer = setTimeout(() => {
+      sseWatchlistTimer = null;
+      if (unmounted) return;
+      if (enabledShelves.value.includes('watchlist')) {
+        void loadShelf('watchlist', 1, loadSeq, loadAbort?.signal);
+      }
+      void loadPlexStatus();
+    }, 350);
+  }
+
+  onBeforeUnmount(() => {
+    unmounted = true;
+    if (sseLoadTimer !== null) {
+      clearTimeout(sseLoadTimer);
+      sseLoadTimer = null;
     }
-    void loadPlexStatus();
+    if (sseWatchlistTimer !== null) {
+      clearTimeout(sseWatchlistTimer);
+      sseWatchlistTimer = null;
+    }
+    if (loadAbort) {
+      loadAbort.abort();
+      loadAbort = null;
+    }
   });
-  useSseEvent('request.created', () => {
-    void loadAll();
-  });
-  useSseEvent('request.updated', () => {
-    void loadAll();
-  });
+
+  useSseEvent('watchlist.updated', scheduleWatchlistReload);
+  useSseEvent('request.created', scheduleAllReload);
+  useSseEvent('request.updated', scheduleAllReload);
 
   return {
     allShelves,

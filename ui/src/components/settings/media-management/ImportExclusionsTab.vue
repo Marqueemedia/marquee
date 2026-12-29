@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+/**
+ * Settings tab managing TMDB/TVDB import exclusions to prevent excluded titles from being re-added by lists or searches.
+ */
+import { computed, reactive, ref } from 'vue';
 import { Plus, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -9,6 +12,10 @@ import {
   type ImportExclusionResponse,
 } from '@/api/mediaManagement';
 import { ApiClientError } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
+
+const auth = useAuthStore();
+const canManageLibrary = computed(() => auth.hasPermission('library.manage'));
 
 const props = defineProps<{
   exclusions: ImportExclusionResponse[];
@@ -31,14 +38,28 @@ const removeError = ref<string | null>(null);
 const form = reactive({
   media_type: 'movie' as 'movie' | 'series' | 'anime',
   tmdb_id: '' as string | number,
+  tvdb_id: '' as string | number,
   title: '',
   year: '' as string | number,
 });
 
+function formatExclusionIds(ex: ImportExclusionResponse): string {
+  const parts: string[] = [];
+  if (ex.tmdb_id != null) parts.push(`TMDB #${ex.tmdb_id}`);
+  if (ex.tvdb_id != null) parts.push(`TVDB #${ex.tvdb_id}`);
+  return parts.join(' · ') || 'No ID';
+}
+
 async function handleAdd(): Promise<void> {
-  const tmdbNum = Number(form.tmdb_id);
-  if (!Number.isFinite(tmdbNum) || tmdbNum <= 0 || !form.title.trim()) {
-    modalError.value = 'Enter a valid TMDB ID and title.';
+  if (adding.value || !canManageLibrary.value) return;
+  const tmdbStr = String(form.tmdb_id ?? '').trim();
+  const tvdbStr = String(form.tvdb_id ?? '').trim();
+  const tmdbNum = tmdbStr ? Number(tmdbStr) : null;
+  const tvdbNum = tvdbStr ? Number(tvdbStr) : null;
+  const validTmdb = tmdbNum != null && Number.isFinite(tmdbNum) && tmdbNum > 0;
+  const validTvdb = tvdbNum != null && Number.isFinite(tvdbNum) && tvdbNum > 0;
+  if ((!validTmdb && !validTvdb) || !form.title.trim()) {
+    modalError.value = 'Enter a title and at least one positive TMDB or TVDB ID.';
     return;
   }
   adding.value = true;
@@ -50,12 +71,14 @@ async function handleAdd(): Promise<void> {
     const yearNum = yearStr ? Number(yearStr) : null;
     const saved = await addImportExclusion({
       media_type: form.media_type,
-      tmdb_id: Math.trunc(tmdbNum),
+      tmdb_id: validTmdb ? Math.trunc(tmdbNum!) : null,
+      tvdb_id: validTvdb ? Math.trunc(tvdbNum!) : null,
       title: form.title.trim(),
       year: yearNum && Number.isFinite(yearNum) ? Math.trunc(yearNum) : null,
     });
     emit('update:exclusions', [saved, ...props.exclusions]);
     form.tmdb_id = '';
+    form.tvdb_id = '';
     form.title = '';
     form.year = '';
     addOpen.value = false;
@@ -68,6 +91,7 @@ async function handleAdd(): Promise<void> {
 }
 
 function requestRemove(ex: ImportExclusionResponse): void {
+  if (!canManageLibrary.value) return;
   removeError.value = null;
   removeTarget.value = ex;
 }
@@ -79,7 +103,7 @@ function closeRemoveModal(): void {
 }
 
 async function confirmRemove(): Promise<void> {
-  if (!removeTarget.value || removing.value) return;
+  if (!removeTarget.value || removing.value || !canManageLibrary.value) return;
   const target = removeTarget.value;
   const id = String(target.id);
   removing.value = true;
@@ -105,7 +129,12 @@ async function confirmRemove(): Promise<void> {
   <section class="border border-border bg-card rounded-ui overflow-hidden">
     <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
       <span class="micro-label">IMPORT EXCLUSIONS ({{ exclusions.length }})</span>
-      <button type="button" class="btn btn-sm btn-primary" @click="modalError = ''; addOpen = true">
+      <button
+        v-if="canManageLibrary"
+        type="button"
+        class="btn btn-sm btn-primary"
+        @click="modalError = ''; addOpen = true"
+      >
         <Plus class="h-3.5 w-3.5" />
         <span>Add Exclusion</span>
       </button>
@@ -122,9 +151,10 @@ async function confirmRemove(): Promise<void> {
         <div class="min-w-0">
           <span class="font-medium text-fg">{{ ex.title }}</span>
           <span v-if="ex.year" class="font-mono text-muted ml-1">({{ ex.year }})</span>
-          <span class="font-mono text-[10px] uppercase text-muted ml-2">{{ ex.media_type }} · TMDB #{{ ex.tmdb_id }}</span>
+          <span class="font-mono text-[10px] uppercase text-muted ml-2">{{ ex.media_type }} · {{ formatExclusionIds(ex) }}</span>
         </div>
         <button
+          v-if="canManageLibrary"
           type="button"
           class="btn btn-sm text-err"
           :aria-label="`Remove exclusion for ${ex.title}`"
@@ -152,10 +182,16 @@ async function confirmRemove(): Promise<void> {
             <option value="anime">Anime</option>
           </select>
         </label>
-        <label class="block space-y-1">
-          <span class="micro-label">TMDB ID</span>
-          <input v-model="form.tmdb_id" type="number" min="1" class="field font-mono text-base sm:text-sm" required />
-        </label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">TMDB ID (optional if TVDB set)</span>
+            <input v-model="form.tmdb_id" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">TVDB ID (optional if TMDB set)</span>
+            <input v-model="form.tvdb_id" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+        </div>
         <label class="block space-y-1">
           <span class="micro-label">Title</span>
           <input v-model="form.title" type="text" class="field text-base sm:text-sm" required />
@@ -178,7 +214,7 @@ async function confirmRemove(): Promise<void> {
       title="Remove Import Exclusion"
       :message="
         removeTarget
-          ? `Remove '${removeTarget.title}'${removeTarget.year ? ` (${removeTarget.year})` : ''} (TMDB #${removeTarget.tmdb_id}) from import exclusions? This title may be re-imported automatically by future scans or sync lists.`
+          ? `Remove '${removeTarget.title}'${removeTarget.year ? ` (${removeTarget.year})` : ''} (${formatExclusionIds(removeTarget)}) from import exclusions? This title may be re-imported automatically by future scans or sync lists.`
           : null
       "
       confirm-label="Remove"

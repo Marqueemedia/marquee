@@ -70,16 +70,18 @@ pub(super) fn is_transient_rename_lock_error(err: &std::io::Error) -> bool {
 }
 
 /// Opens an existing regular file for reading without following symbolic links at the leaf
-/// (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC` on Unix), then verifies `fstat` reports a regular file.
+/// (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` on Unix), verifies `fstat` reports a regular
+/// file, then clears `O_NONBLOCK` so callers get standard blocking regular-file semantics without
+/// risking an indefinite hang on a FIFO.
 ///
 /// Eliminates the TOCTOU window between `symlink_metadata` and `File::open`.
 pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, OFlags, open};
+        use rustix::fs::{Mode, OFlags, fcntl_setfl, open};
         let fd = open(
             path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         )
         .map_err(std::io::Error::from)?;
@@ -91,6 +93,7 @@ pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File>
                 format!("'{}' is not a regular file", path.display()),
             ));
         }
+        fcntl_setfl(&file, OFlags::empty()).map_err(std::io::Error::from)?;
         Ok(file)
     }
     #[cfg(not(unix))]
@@ -191,7 +194,7 @@ pub fn rename_noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::rename(src, dest)
 }
 
-pub(super) fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
     for &delay_ms in RENAME_LOCK_BACKOFF_MS {
         match rename_noreplace(src, dest) {
             Ok(()) => return Ok(()),
@@ -204,7 +207,7 @@ pub(super) fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::R
     rename_noreplace(src, dest)
 }
 
-pub(super) fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
     for &delay_ms in RENAME_LOCK_BACKOFF_MS {
         match std::fs::rename(src, dest) {
             Ok(()) => return Ok(()),
@@ -225,4 +228,82 @@ pub(super) fn try_ficlone(src_file: &std::fs::File, dest_file: &std::fs::File) -
 #[cfg(not(target_os = "linux"))]
 pub(super) fn try_ficlone(_src_file: &std::fs::File, _dest_file: &std::fs::File) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_rename_lock_classifier_detects_ebusy_and_eacces() {
+        let ebusy = std::io::Error::from_raw_os_error(rustix::io::Errno::BUSY.raw_os_error());
+        let eacces = std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error());
+        let enoent = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+        assert!(is_transient_rename_lock_error(&ebusy));
+        assert!(is_transient_rename_lock_error(&eacces));
+        assert!(!is_transient_rename_lock_error(&enoent));
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_to_overwrite_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        let dst = tmp.path().join("dst.mkv");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&dst, b"existing").unwrap();
+
+        let err = rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        assert!(src.exists());
+
+        let fresh = tmp.path().join("fresh.mkv");
+        rename_noreplace(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlinks_and_dirs_and_sync_parent_dir_succeeds() {
+        use std::io::Read;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("real.txt");
+        let link_path = tmp.path().join("link.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+
+        let mut f = open_regular_file_nofollow(&file_path).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello");
+
+        let link_err = open_regular_file_nofollow(&link_path).unwrap_err();
+        assert_eq!(
+            link_err.raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error())
+        );
+
+        assert!(open_regular_file_nofollow(tmp.path()).is_err());
+        sync_parent_dir(&file_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_and_apply_permissions_do_not_block_on_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe.mkv");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo command should be available on Unix");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let err = open_regular_file_nofollow(&fifo).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // Must return immediately without hanging.
+        super::super::permissions::apply_file_permissions(&fifo, Some(("755", "644")));
+    }
 }

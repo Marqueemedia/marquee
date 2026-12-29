@@ -17,7 +17,7 @@ use marquee_domain::{
 };
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
-const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
+pub(crate) const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
     "submitting",
     "queued",
     "downloading",
@@ -113,16 +113,29 @@ impl ImportService {
         }
 
         let remapped_folder = if Path::new(old_folder_path).is_absolute() {
-            Path::new(old_folder_path)
-                .strip_prefix(old_root_path)
-                .ok()
-                .map(|rel| {
-                    Path::new(&dest_rf_path)
-                        .join(rel)
-                        .to_string_lossy()
-                        .to_string()
-                })
-                .unwrap_or_else(|| old_folder_path.to_string())
+            let old_p = PathBuf::from(old_folder_path);
+            let old_root_owned = PathBuf::from(old_root_path);
+            let dest_rf_owned = dest_rf_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let old_root_canon = std::fs::canonicalize(&old_root_owned).ok();
+                old_p
+                    .strip_prefix(&old_root_owned)
+                    .ok()
+                    .or_else(|| {
+                        old_root_canon
+                            .as_deref()
+                            .and_then(|c| old_p.strip_prefix(c).ok())
+                    })
+                    .map(|rel| {
+                        Path::new(&dest_rf_owned)
+                            .join(rel)
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| old_p.to_string_lossy().to_string())
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("relocation remap panicked: {e}")))?
         } else {
             old_folder_path.to_string()
         };
@@ -134,14 +147,38 @@ impl ImportService {
             .unwrap_or(CollisionLevel::None);
 
         if collision_level == CollisionLevel::None {
+            let new_label = eval_out
+                .resolved_label
+                .unwrap_or_else(|| ctx.target.label.clone());
+            let new_label = new_label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let new_label = if new_label.is_empty() {
+                "Default".to_string()
+            } else {
+                new_label
+            };
+            if remapped_folder.chars().count() > 512
+                || remapped_folder.chars().any(char::is_control)
+                || remapped_folder.split(['/', '\\']).any(|s| s == "..")
+            {
+                tracing::warn!(
+                    target_id = ctx.target.id,
+                    rule_id = rule_id.as_i64(),
+                    "Import-time routing destination folder exceeds bounds or contains invalid characters; keeping current library"
+                );
+                return Ok(None);
+            }
             return Ok(Some(ImportRelocationPlan {
                 new_library_id: dest_lib_id.as_i64(),
                 new_root_folder_id: dest_rf_id.as_i64(),
                 new_root_path: PathBuf::from(&dest_rf_path),
                 new_folder_path: remapped_folder,
-                new_label: eval_out
-                    .resolved_label
-                    .unwrap_or_else(|| ctx.target.label.clone()),
+                new_label,
                 rule_id,
                 replace_sibling_id: None,
                 replace_sibling_files: Vec::new(),
@@ -173,6 +210,7 @@ impl ImportService {
                     &eval_out.existing_siblings,
                     Some(VersionTargetId::new(ctx.target.id)),
                     dest_rf_id,
+                    Some(dest_rf_path.as_str()),
                     &remapped_folder,
                     base_label,
                     effective_edition,
@@ -180,10 +218,32 @@ impl ImportService {
                 );
                 let new_label = reassessment
                     .suggested_label
-                    .unwrap_or_else(|| base_label.to_string());
+                    .unwrap_or_else(|| base_label.to_string())
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                let new_label = if new_label.is_empty() {
+                    "Default".to_string()
+                } else {
+                    new_label
+                };
                 let new_folder_path = reassessment
                     .suggested_folder_path
                     .unwrap_or(remapped_folder);
+                if new_folder_path.chars().count() > 512
+                    || new_folder_path.chars().any(char::is_control)
+                    || new_folder_path.split(['/', '\\']).any(|s| s == "..")
+                {
+                    tracing::warn!(
+                        target_id = ctx.target.id,
+                        rule_id = rule_id.as_i64(),
+                        "Import-time KeepBoth folder exceeds bounds or contains invalid characters; keeping current library"
+                    );
+                    return Ok(None);
+                }
                 Ok(Some(ImportRelocationPlan {
                     new_library_id: dest_lib_id.as_i64(),
                     new_root_folder_id: dest_rf_id.as_i64(),
@@ -215,6 +275,17 @@ impl ImportService {
                     return Ok(None);
                 };
 
+                if remapped_folder.chars().count() > 512
+                    || remapped_folder.chars().any(char::is_control)
+                    || remapped_folder.split(['/', '\\']).any(|s| s == "..")
+                {
+                    tracing::warn!(
+                        target_id = ctx.target.id,
+                        rule_id = rule_id.as_i64(),
+                        "Import-time ReplaceExisting destination folder exceeds bounds or contains invalid characters; keeping current library"
+                    );
+                    return Ok(None);
+                }
                 let sib_active_downloads = tracked_downloads::Entity::find()
                     .filter(tracked_downloads::Column::VersionTargetId.eq(sib_model.id))
                     .filter(tracked_downloads::Column::State.is_in(ACTIVE_DOWNLOAD_STATES))
@@ -238,18 +309,30 @@ impl ImportService {
                     .filter(media_files::Column::VersionTargetId.eq(sib_model.id))
                     .all(conn)
                     .await?;
-                let mut retire_pairs = Vec::new();
-                if let Some(srf) = sib_rf {
+                let retire_pairs = if let Some(srf) = sib_rf {
                     let sroot = PathBuf::from(&srf.path);
-                    if let Ok((sdir, _)) = resolve_target_base_dir(&sroot, &sib_model.folder_path) {
-                        for sf in sib_files {
-                            let abs = sdir.join(&sf.relative_path);
-                            if let Ok(checked) = ensure_within_root(&sroot, &abs) {
-                                retire_pairs.push((checked, sroot.clone()));
+                    let sib_folder = sib_model.folder_path.clone();
+                    let rel_paths: Vec<String> = sib_files
+                        .into_iter()
+                        .map(|sf| sf.relative_path)
+                        .collect();
+                    tokio::task::spawn_blocking(move || {
+                        let mut pairs = Vec::new();
+                        if let Ok((sdir, _)) = resolve_target_base_dir(&sroot, &sib_folder) {
+                            for rel in rel_paths {
+                                let abs = sdir.join(&rel);
+                                if let Ok(checked) = ensure_within_root(&sroot, &abs) {
+                                    pairs.push((checked, sroot.clone()));
+                                }
                             }
                         }
-                    }
-                }
+                        pairs
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 Ok(Some(ImportRelocationPlan {
                     new_library_id: dest_lib_id.as_i64(),
                     new_root_folder_id: dest_rf_id.as_i64(),

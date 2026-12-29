@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Recently added and discover horizontal poster shelves for the dashboard.
+ */
 import { ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next';
@@ -7,6 +10,7 @@ import type { DiscoverEntryResponse } from '@/api/dashboard';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import type { WatchlistItemResponse } from '@/api/watchlist';
 import { browseCardTone } from '@/api/search';
+import { mediaPosterUrl } from '@/lib/artwork';
 
 defineProps<{
   kind: 'recent' | 'discover' | 'watchlist';
@@ -69,7 +73,7 @@ function scrollRail(direction: -1 | 1): void {
           <ObiPosterPlate
             :title="item.title"
             :year="item.year"
-            :poster-url="item.poster_url"
+            :poster-url="mediaPosterUrl(item, 250)"
             :media-type="item.media_type"
             :status="browseCardTone(item)"
             :monitored="item.monitored"
@@ -174,7 +178,7 @@ function scrollRail(direction: -1 | 1): void {
         >
           <ObiPosterPlate
             :title="entry.title"
-            :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
+            :year="entry.year ?? (entry.release_date ? (Number(entry.release_date.slice(0, 4)) || null) : null)"
             :poster-url="entry.poster_url"
             :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
             :status="entry.in_library ? 'ok' : 'accent'"

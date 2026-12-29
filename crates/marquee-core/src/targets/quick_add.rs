@@ -9,9 +9,9 @@
 use serde_json::json;
 
 use marquee_domain::{
-    ExternalIdProvider, JobId, LibraryId, MediaType, MinimumAvailability, MonitorPreset,
-    QualityProfileId, QueueClass, RootFolderId, RoutingMode, RoutingStage, SeriesType, SourceKind,
-    TagId, UserId,
+    EpisodeOrdering, ExternalIdProvider, JobId, LibraryId, MediaType, MinimumAvailability,
+    MonitorNewItems, MonitorPreset, QualityProfileId, QueueClass, RootFolderId, RoutingMode,
+    RoutingStage, SeriesType, SourceKind, TagId, UserId,
 };
 
 use crate::acquisition::JOB_TARGET_SEARCH;
@@ -41,6 +41,9 @@ pub struct QuickAddMediaInput {
     pub quality_profile_id: Option<QualityProfileId>,
     pub monitored: bool,
     pub monitor_preset: Option<MonitorPreset>,
+    pub monitor_new_items: Option<MonitorNewItems>,
+    pub series_type: Option<SeriesType>,
+    pub episode_ordering: Option<EpisodeOrdering>,
     pub minimum_availability: Option<MinimumAvailability>,
     pub use_season_folders: bool,
     pub tag_ids: Vec<TagId>,
@@ -80,7 +83,7 @@ impl AppRuntime {
             external_ids.push((ExternalIdProvider::Imdb, imdb.trim().to_string()));
         }
 
-        let media_item = match input.media_type {
+        let mut media_item = match input.media_type {
             MediaType::Movie => {
                 self.catalog
                     .upsert_movie(UpsertMovieInput {
@@ -118,14 +121,16 @@ impl AppRuntime {
                         runtime_mins: None,
                         content_rating: None,
                         original_language: None,
-                        series_type: if input.media_type == MediaType::Anime {
-                            SeriesType::Anime
-                        } else {
-                            SeriesType::Standard
-                        },
+                        series_type: input.series_type.unwrap_or(
+                            if input.media_type == MediaType::Anime {
+                                SeriesType::Anime
+                            } else {
+                                SeriesType::Standard
+                            },
+                        ),
                         broadcast_type: None,
                         network_name: None,
-                        episode_ordering: default_ordering,
+                        episode_ordering: input.episode_ordering.unwrap_or(default_ordering),
                         tmdb_episode_group_id: None,
                         external_ids,
                         aliases: Vec::new(),
@@ -135,6 +140,45 @@ impl AppRuntime {
                     .await?
             }
         };
+
+        // Hydrate metadata before evaluating routing rules so metadata-conditioned rules
+        // (original language, genres, certification) see the real title metadata on add.
+        if media_item.last_metadata_sync_at.is_none()
+            && media_item.external_ids.iter().any(|e| {
+                matches!(
+                    e.provider,
+                    ExternalIdProvider::TmdbMovie
+                        | ExternalIdProvider::TmdbTv
+                        | ExternalIdProvider::Tvdb
+                )
+            })
+        {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.catalog.refresh_media_metadata(
+                    media_item.id,
+                    Some(&self.quality),
+                    &self.settings,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(refreshed)) => media_item = refreshed,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        media_item_id = %media_item.id,
+                        error = %err,
+                        "quick_add metadata refresh failed before routing evaluation; continuing"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        media_item_id = %media_item.id,
+                        "quick_add metadata refresh timed out before routing evaluation; continuing"
+                    );
+                }
+            }
+        }
 
         // Resolve target library: explicit -> routing rules -> default enabled library for media_type -> first enabled/matching library.
         let libs = self.libraries.list().await?;
@@ -227,15 +271,11 @@ impl AppRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                let safe_title: String = media_item
-                    .title
-                    .chars()
-                    .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-                    .collect();
-                match media_item.year {
-                    Some(y) => format!("{} ({y})", safe_title.trim()),
-                    None => safe_title.trim().to_string(),
-                }
+                crate::targets::sanitize_default_folder_name(
+                    &media_item.title,
+                    media_item.year,
+                    media_item.id.as_i64(),
+                )
             });
 
         let target = self
@@ -252,16 +292,18 @@ impl AppRuntime {
                     folder_path,
                     quality_profile_id: input.quality_profile_id.or(lib.default_quality_profile_id),
                     monitored: input.monitored,
-                    monitor_preset: input.monitor_preset.unwrap_or(MonitorPreset::All),
+                    monitor_preset: input.monitor_preset.unwrap_or(lib.default_monitor_preset),
+                    monitor_new_items: input.monitor_new_items.unwrap_or(MonitorNewItems::All),
                     edition: None,
                     preferred_language: None,
                     minimum_availability: input
                         .minimum_availability
-                        .unwrap_or(MinimumAvailability::Released),
+                        .unwrap_or(lib.default_minimum_availability),
                     use_season_folders: input.use_season_folders,
                     source_kind: SourceKind::Manual,
                     tag_ids: input.tag_ids,
                     inherit_library_defaults: true,
+                    inherit_library_default_tags: Some(true),
                 },
                 RoutingMode::Auto,
                 routed_by_rule_id,
@@ -269,7 +311,7 @@ impl AppRuntime {
             .await?;
 
         let mut search_job_id = None;
-        if input.search_on_add {
+        if input.search_on_add && target.summary.monitored {
             let tid = target.summary.id;
             if let Ok(enqueued) = self
                 .jobs

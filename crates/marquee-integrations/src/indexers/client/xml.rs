@@ -15,12 +15,18 @@ use tracing::warn;
 use marquee_domain::{DownloadProtocol, IndexerProtocol};
 
 use crate::downloads::{extract_magnet_infohash, normalize_infohash};
+use crate::http::{redact_secrets_in_text, redact_urls_in_text};
 use crate::indexers::{IndexerCapabilities, IndexerCategory, IndexerError, RawRelease};
 
 use super::query::{normalize_imdb_digits, push_unique_flag};
+use super::transport::MAX_ERROR_CHARS;
 
 const MAX_CAPS_CATEGORIES: usize = 5_000;
 const MAX_RSS_ITEMS: usize = 10_000;
+const MAX_XML_DEPTH: usize = 64;
+const MAX_TEXT_FIELD_BYTES: usize = 16 * 1024;
+const MAX_ITEM_CATEGORIES: usize = 64;
+const MAX_SUPPORTED_PARAMS: usize = 64;
 
 fn download_protocol_for(protocol: IndexerProtocol) -> DownloadProtocol {
     match protocol {
@@ -108,14 +114,30 @@ fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, target_name: &str) -> Op
     None
 }
 
+fn sanitize_xml_error_description(raw: &str) -> String {
+    let no_ctrl: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let redacted = redact_secrets_in_text(&no_ctrl);
+    if redacted.chars().count() > MAX_ERROR_CHARS {
+        redacted.chars().take(MAX_ERROR_CHARS).collect()
+    } else {
+        redacted
+    }
+}
+
 fn check_root_error_element(
     e: &quick_xml::events::BytesStart<'_>,
 ) -> std::result::Result<(), IndexerError> {
     let code = read_xml_attr(e, "code")
         .and_then(|c| c.trim().parse::<i32>().ok())
         .unwrap_or(0);
+    // Standard Newznab/Torznab quota/rate-limit codes sent inside HTTP 200 XML envelopes.
+    if matches!(code, 429 | 500 | 501) {
+        return Err(IndexerError::RateLimited {
+            retry_after_secs: None,
+        });
+    }
     let description = read_xml_attr(e, "description")
-        .map(|d| d.trim().to_string())
+        .map(|d| sanitize_xml_error_description(&d))
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| "Unknown indexer error".to_string());
     Err(IndexerError::ApiError { code, description })
@@ -138,6 +160,7 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
         movie_search_params: Vec::new(),
         tv_search_params: Vec::new(),
     };
+    let mut seen_caps_root = false;
     let mut seen_cats = HashSet::new();
 
     loop {
@@ -148,14 +171,25 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
                 }
+                if depth == 0 && local.eq_ignore_ascii_case("caps") {
+                    seen_caps_root = true;
+                }
                 apply_caps_element(local, e, &mut caps, &mut seen_cats);
                 depth = depth.saturating_add(1);
+                if depth > MAX_XML_DEPTH {
+                    return Err(IndexerError::InvalidXml(
+                        "XML nesting depth exceeded maximum limit".to_string(),
+                    ));
+                }
             }
             Ok(Event::Empty(ref e)) => {
                 let qname = e.name();
                 let local = local_xml_name(qname.as_ref());
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
+                }
+                if depth == 0 && local.eq_ignore_ascii_case("caps") {
+                    seen_caps_root = true;
                 }
                 apply_caps_element(local, e, &mut caps, &mut seen_cats);
             }
@@ -168,15 +202,25 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
         }
     }
 
+    if !seen_caps_root {
+        return Err(IndexerError::InvalidXml(
+            "Expected <caps> root element".to_string(),
+        ));
+    }
+
     Ok(caps)
 }
 
 fn parse_supported_params_attr(e: &quick_xml::events::BytesStart<'_>) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     if let Some(raw) = read_xml_attr(e, "supportedParams") {
         for part in raw.split(',') {
+            if out.len() >= MAX_SUPPORTED_PARAMS {
+                break;
+            }
             let norm = part.trim().to_ascii_lowercase();
-            if !norm.is_empty() && !out.contains(&norm) {
+            if !norm.is_empty() && seen.insert(norm.clone()) {
                 out.push(norm);
             }
         }
@@ -304,6 +348,7 @@ pub fn parse_rss_xml(
     let mut item_depth: Option<usize> = None;
     let mut active_tag: Option<ItemTextTag> = None;
     let mut current_text = String::new();
+    let mut seen_feed_root = false;
 
     loop {
         match reader.read_event() {
@@ -312,6 +357,13 @@ pub fn parse_rss_xml(
                 let local = local_xml_name(qname.as_ref());
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
+                }
+                if depth == 0
+                    && (local.eq_ignore_ascii_case("rss")
+                        || local.eq_ignore_ascii_case("feed")
+                        || local.eq_ignore_ascii_case("rdf"))
+                {
+                    seen_feed_root = true;
                 }
                 if local.eq_ignore_ascii_case("item") && current.is_none() {
                     current = Some(PendingRssItem::default());
@@ -331,12 +383,24 @@ pub fn parse_rss_xml(
                     current_text.clear();
                 }
                 depth = depth.saturating_add(1);
+                if depth > MAX_XML_DEPTH {
+                    return Err(IndexerError::InvalidXml(
+                        "XML nesting depth exceeded maximum limit".to_string(),
+                    ));
+                }
             }
             Ok(Event::Empty(ref e)) => {
                 let qname = e.name();
                 let local = local_xml_name(qname.as_ref());
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
+                }
+                if depth == 0
+                    && (local.eq_ignore_ascii_case("rss")
+                        || local.eq_ignore_ascii_case("feed")
+                        || local.eq_ignore_ascii_case("rdf"))
+                {
+                    seen_feed_root = true;
                 }
                 if let (Some(item), Some(id_depth)) = (current.as_mut(), item_depth)
                     && depth == id_depth.saturating_add(1)
@@ -346,17 +410,17 @@ pub fn parse_rss_xml(
             }
             Ok(Event::Text(ref e)) => {
                 if active_tag.is_some() {
-                    current_text.push_str(e.as_ref());
+                    push_bounded_text(&mut current_text, e.as_ref());
                 }
             }
             Ok(Event::CData(ref e)) => {
                 if active_tag.is_some() {
-                    current_text.push_str(e.as_ref());
+                    push_bounded_text(&mut current_text, e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
                 if active_tag.is_some() {
-                    current_text.push_str(&decode_general_ref(e));
+                    push_bounded_text(&mut current_text, &decode_general_ref(e));
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -416,7 +480,29 @@ pub fn parse_rss_xml(
         }
     }
 
+    if !seen_feed_root {
+        return Err(IndexerError::InvalidXml(
+            "Expected <rss> or <feed> root element".to_string(),
+        ));
+    }
+
     Ok(releases)
+}
+
+fn push_bounded_text(buf: &mut String, s: &str) {
+    if buf.len() >= MAX_TEXT_FIELD_BYTES {
+        return;
+    }
+    let remaining = MAX_TEXT_FIELD_BYTES - buf.len();
+    if s.len() <= remaining {
+        buf.push_str(s);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&s[..end]);
+    }
 }
 
 fn handle_item_element_attrs(
@@ -447,7 +533,9 @@ fn handle_item_element_attrs(
         }
         match attr_name.as_str() {
             "category" => {
-                if let Ok(cat) = attr_val.parse::<i32>()
+                if item.categories.len() < MAX_ITEM_CATEGORIES
+                    && let Ok(cat) = attr_val.parse::<i32>()
+                    && cat > 0
                     && !item.categories.contains(&cat)
                 {
                     item.categories.push(cat);
@@ -501,9 +589,10 @@ fn handle_item_element_attrs(
             "downloadvolumefactor" => {
                 if let Ok(factor) = attr_val.parse::<f64>()
                     && factor.is_finite()
+                    && factor >= 0.0
                 {
                     item.download_volume_factor = Some(factor);
-                    if factor <= 0.0 {
+                    if factor == 0.0 {
                         push_unique_flag(&mut item.flags, "G_Freeleech");
                     } else if (factor - 0.25).abs() < 0.01 {
                         push_unique_flag(&mut item.flags, "G_Freeleech75");
@@ -537,14 +626,14 @@ fn handle_item_element_attrs(
                     item.imdb_id = Some(format!("tt{digits}"));
                 }
             }
-            "tmdbid" => {
+            "tmdbid" | "tmdb" => {
                 if let Ok(id) = attr_val.parse::<i32>()
                     && id > 0
                 {
                     item.tmdb_id = Some(id);
                 }
             }
-            "tvdbid" => {
+            "tvdbid" | "tvdb" => {
                 if let Ok(id) = attr_val.parse::<i32>()
                     && id > 0
                 {
@@ -557,30 +646,68 @@ fn handle_item_element_attrs(
 }
 
 fn parse_rss_datetime(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc2822(raw)
-        .or_else(|_| DateTime::parse_from_rfc3339(raw))
+    let trimmed = raw.trim();
+    let normalized = trimmed
+        .strip_suffix(" UTC")
+        .map(|prefix| format!("{prefix} +0000"));
+    let rfc2822_candidate = normalized.as_deref().unwrap_or(trimmed);
+    DateTime::parse_from_rfc2822(rfc2822_candidate)
+        .or_else(|_| DateTime::parse_from_rfc3339(trimmed))
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
 }
 
+fn sanitize_http_info_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(&trimmed).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn is_valid_download_url(raw: &str, protocol: DownloadProtocol) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some(),
+        "magnet" => protocol == DownloadProtocol::Torrent,
+        _ => false,
+    }
+}
+
 fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option<RawRelease> {
     let title = item.title.trim().to_string();
-    let download_url = if !item.enclosure_url.is_empty() {
-        item.enclosure_url
-    } else if !item.link.is_empty() {
-        item.link
-    } else {
-        item.magnet_attr.clone()
-    };
-    if title.is_empty() || download_url.trim().is_empty() {
+    let download_url = [
+        item.enclosure_url.as_str(),
+        item.link.as_str(),
+        item.magnet_attr.as_str(),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .find(|candidate| is_valid_download_url(candidate, protocol))?
+    .to_string();
+    if title.is_empty() {
         return None;
     }
 
-    let guid = if item.guid.trim().is_empty() {
+    let raw_guid = if item.guid.trim().is_empty() {
         download_url.clone()
     } else {
         item.guid
     };
+    let guid = redact_urls_in_text(&redact_secrets_in_text(&raw_guid));
+
+    let info_url = sanitize_http_info_url(item.info_url);
 
     let info_hash = item
         .info_hash
@@ -591,7 +718,7 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
                 .flatten()
         });
 
-    let is_freeleech = item.download_volume_factor.is_some_and(|v| v <= 0.0)
+    let is_freeleech = item.download_volume_factor.is_some_and(|v| v == 0.0)
         || item
             .flags
             .iter()
@@ -612,7 +739,7 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
         guid,
         title,
         download_url,
-        info_url: item.info_url,
+        info_url,
         protocol,
         size_bytes: item.size_bytes,
         seeders: item.seeders,

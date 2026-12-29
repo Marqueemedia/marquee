@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Plain-English summary banner explaining what a quality profile will grab and upgrade.
+ */
 import { Loader2, RotateCcw, Save, Trash2 } from 'lucide-vue-next';
 import type { SimulationResponse } from '@/api/quality';
 import type { DraftState } from './presets';

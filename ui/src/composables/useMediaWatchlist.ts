@@ -8,6 +8,7 @@ import { computed, ref, watch, type Ref } from 'vue';
 import type { MediaItemDetailResponse } from '@/api/media';
 import { addWatchlistItem, listWatchlist, removeWatchlistItem } from '@/api/watchlist';
 import { errorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
 import { useToastStore } from '@/stores/toasts';
 
 function normalizeWatchlistMediaType(mediaType: 'movie' | 'series' | 'anime'): 'movie' | 'series' {
@@ -15,6 +16,7 @@ function normalizeWatchlistMediaType(mediaType: 'movie' | 'series' | 'anime'): '
 }
 
 export function useMediaWatchlist(media: Ref<MediaItemDetailResponse | null>) {
+  const auth = useAuthStore();
   const toasts = useToastStore();
 
   const inWatchlist = ref(false);
@@ -58,7 +60,9 @@ export function useMediaWatchlist(media: Ref<MediaItemDetailResponse | null>) {
   );
 
   async function handleToggleWatchlist(): Promise<void> {
-    if (!media.value || !mediaTmdbId.value || watchlistBusy.value) return;
+    if (!auth.canWriteWatchlist || !media.value || !mediaTmdbId.value || watchlistBusy.value) return;
+    const capturedMediaId = media.value.id;
+    const seq = ++watchlistSeq;
     const prevVal = inWatchlist.value;
     const prevMatchedType = matchedWatchlistMediaType.value;
     const nextVal = !prevVal;
@@ -75,16 +79,20 @@ export function useMediaWatchlist(media: Ref<MediaItemDetailResponse | null>) {
           year: media.value.year ?? null,
           poster_url: media.value.poster_url ?? null,
         });
+        if (seq !== watchlistSeq || media.value?.id !== capturedMediaId) return;
         matchedWatchlistMediaType.value = canonicalType;
         toasts.success('Added to Watchlist', title);
       } else {
         await removeWatchlistItem(prevMatchedType ?? canonicalType, mediaTmdbId.value);
+        if (seq !== watchlistSeq || media.value?.id !== capturedMediaId) return;
         matchedWatchlistMediaType.value = null;
         toasts.info('Removed from Watchlist', title);
       }
     } catch (err) {
-      inWatchlist.value = prevVal;
-      matchedWatchlistMediaType.value = prevMatchedType;
+      if (seq === watchlistSeq && media.value?.id === capturedMediaId) {
+        inWatchlist.value = prevVal;
+        matchedWatchlistMediaType.value = prevMatchedType;
+      }
       toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
     } finally {
       watchlistBusy.value = false;

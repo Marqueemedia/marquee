@@ -10,6 +10,7 @@ const props = defineProps<{
   diagnostics: ProxyDiagnosticsResponse | null;
   restartRequiredForSubpath: boolean;
   refreshing: boolean;
+  canEditSecurity?: boolean;
   copiedKey: string | null;
 }>();
 
@@ -70,7 +71,7 @@ const detectedForwardAuthList = computed(() => {
               <span>{{ t('settingsNetwork.suggestionsTitle') }}</span>
             </div>
             <button
-              v-if="!diagnostics.matched_trusted_proxy && diagnostics.observed_peer_ip"
+              v-if="!diagnostics.matched_trusted_proxy && diagnostics.observed_peer_ip && canEditSecurity !== false"
               type="button"
               class="btn btn-sm h-9 sm:h-7"
               @click="emit('trustPeerAndReview')"

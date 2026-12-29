@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Active downloads queue tab with per-item progress and removal controls.
+ */
 import { computed, ref } from 'vue';
 import { AlertTriangle, FolderInput, Search, Trash2 } from 'lucide-vue-next';
 import type { QueueEntryResponse } from '@/api/acquisition';

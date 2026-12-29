@@ -2,7 +2,7 @@
 
 > **Purpose:** Single local reference for every external HTTP/RPC API Marquee v2 calls. For each API, this catalog records official documentation links, **Current Usage** (exact endpoints, auth, caching/resilience, and known gaps), **Possible Future Usage**, and **Never Use** (deprecated, retired, unsafe, or invariant-violating endpoints/patterns).
 >
-> **Last audited:** 2026-12-21 (TheTVDB v4 & Marquee Metadata Relay primary TV/Anime metadata integration + Trakt API v2 support & hardening + Step 4 external API hardening)
+> **Last audited:** 2026-12-22 (Import Lists Expansion W5: TMDB lists/charts/company/person/keyword, Plex Watchlist token & RSS, Letterboxd official RSS, Custom JSON & RSS feeds with per-hop SSRF & 4 MiB body caps)
 
 ---
 
@@ -20,6 +20,7 @@
 | **Metadata** | IMDb Non-Commercial Datasets | https://developer.imdb.com/non-commercial-datasets/ | `marquee-integrations/src/metadata/imdb.rs` | Optional `HttpResilience`, ETag `304`, manual SSRF redirects | Pooled `get_or_build_no_redirects` + manual SSRF-safe redirects (**done in Step 4**) |
 | **Metadata / Lists** | MDBList | https://mdblist.docs.apiary.io/ | `marquee-integrations/src/metadata/mdblist.rs`, `marquee-integrations/src/lists/{mod,mdblist}.rs` | `HttpResilience` (1 RPS), pooled no-redirect client | Post-filter pagination offset, pluggable `ImportListProvider`, pooled no-redirect client & `unified=1` (**done in Steps 3–4**) |
 | **Lists / Watchlist** | Trakt API v2 | https://trakt.docs.apiary.io/ | `marquee-integrations/src/metadata/trakt.rs`, `marquee-integrations/src/lists/trakt.rs`, `marquee-core/src/watchlist/trakt_sync.rs`, `marquee-core/src/import_lists/trakt_oauth.rs` | `HttpResilience` (2 RPS), pooled no-redirect client, `/sync/last_activities` watermark | Device Code OAuth + 24h rotating token refresh, Charts/Custom/User import lists, personal watchlist sync + local/TMDB poster resolution |
+| **Import Lists** | TMDB Lists & Charts / Plex Watchlist RSS / Letterboxd RSS / Custom JSON & RSS | https://developer.themoviedb.org/ · https://support.plex.tv/ · https://letterboxd.com/ | `marquee-integrations/src/lists/{http_fetch.rs,rss_parser/{mod,extract}.rs,tmdb.rs,plex.rs,letterboxd.rs,custom_json.rs,custom_rss.rs}`, `marquee-core/src/import_lists/` | `HttpResilience` (2–3 RPS / TMDB 25 RPS), per-hop SSRF + `MetadataSafeDnsResolver`, 4 MiB body cap | Reuses `TmdbClient` (relay-compatible) & `PlexWatchlistClient`; zero HTML scraping; encrypted `rss.plex.tv` URLs & auth headers with monotonic HTTPS/auth latching & origin/header-name anti-exfiltration guards |
 | **Metadata (Anime)** | AniList GraphQL | https://anilist.gitbook.io/anilist-apiv2-docs/ | `marquee-integrations/src/metadata/anime/anilist.rs` | `HttpResilience` (3 RPS), 15m Moka TTL cache | Split out of `sources.rs` + instance-owned short-TTL Moka cache (**done in Step 4**) |
 | **Metadata (Anime)** | Fribb `anime-lists` | https://github.com/Fribb/anime-lists | `marquee-integrations/src/metadata/anime/fribb.rs` | `HttpResilience` (5 RPS), ETag `304`, in-memory `FribbIndex` | Split out of `sources.rs` + preserved `If-None-Match` across safe redirects (**done in Step 4**) |
 | **Metadata (Anime)** | TheXEM | https://thexem.info/home/api | `marquee-integrations/src/metadata/anime/xem.rs` | `HttpResilience` (5 RPS), 15m Moka TTL cache | Split out of `sources.rs` + instance-owned short-TTL Moka cache (**done in Step 4**) |
@@ -33,8 +34,9 @@
 | **Download Client** | Transmission RPC | https://github.com/transmission/transmission/blob/main/docs/rpc-spec.md | `marquee-integrations/src/downloads/transmission.rs` | `X-Transmission-Session-Id` cache (20m) + 1× 409 retry | Detects `X-Transmission-Rpc-Version` header (**done in Step 4**); full JSON-RPC 2.0 mode planned when Transmission 4.1+ drops legacy RPC |
 | **Download Client** | Deluge Web JSON-RPC | https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html | `marquee-integrations/src/downloads/deluge.rs` | `_session_id` cache (20m) + 1× auth/daemon reconnect retry | Auto-reconnects via `web.connected`/`web.connect` on restarted `deluged` (**done in Step 4**) |
 | **Download Client** | rTorrent XML-RPC | https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html | `marquee-integrations/src/downloads/rtorrent.rs` | None | `d.erase` does not delete local files; relocate/seed-limits unsupported |
-| **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook / Apprise / Custom Script | See §7 below | `marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth + Apprise stateless/stateful + hardened Custom Script local hook |
-| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**) & outbox handler moved out of `settings/` into `importer/cross_seed.rs`; configurable `allow_insecure_tls` optional future enhancement |
+| **Notifications** | Discord / Email / Telegram / Pushover / Gotify / ntfy / Webhook / Apprise / Custom Script | See §7 below | `marquee-integrations/src/notifications/{mod,discord,email,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth + Email channel + Apprise stateless/stateful + hardened Custom Script local hook |
+| **Email (SMTP)** | Outbound SMTP (`STARTTLS` / SMTPS / Plaintext) | RFC 5321 · RFC 5322 · https://docs.rs/lettre | `marquee-integrations/src/email/{mod,templates}.rs`, `marquee-core/src/{settings/email,notifications/email_outbox,invites/email}.rs` | Outbox retries (permanent 5xx vs transient 4xx) | 100% `rustls` (`aws-lc-rs`), cloud-metadata hostname + resolved-IP connect anti-SSRF (no DNS-rebinding TOCTOU), CRLF header sanitization, `Zeroize` drop + error redaction |
+| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Implemented `cross_seed_allow_insecure_tls` with origin/TLS-downgrade secret binding and Cross-Seed v6 mutually exclusive payloads (see §7.3) |
 
 ---
 
@@ -79,9 +81,10 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - `GET /api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1` — Server discovery & login access check (ranks local `https://` above local `http://`, then remote non-relay, then relay).
   - `GET /api/v2/user` — Authenticated user profile.
   - `GET /api/users` (XML) & `GET /api/v2/home/users` (JSON) — Shared friends + Plex Home / managed users with surfaced warning logs on non-2xx/parse errors.
-- **Plex Discover (`https://discover.provider.plex.tv`):**
-  - `GET /library/sections/watchlist/all?includeCollections=1&includeExternalMedia=1&X-Plex-Container-Start=...&X-Plex-Container-Size=50` (4 RPS via `HttpResilience`, capped at 40 pages / 2,000 items).
-  - `GET /library/metadata/{ratingKey}` — Fallback GUID lookup (up to 100 serial calls per user).
+- **Plex Discover (`https://discover.provider.plex.tv`) & Watchlist RSS (`https://rss.plex.tv`):**
+  - `GET /library/sections/watchlist/all?includeCollections=1&includeExternalMedia=1&X-Plex-Container-Start=...&X-Plex-Container-Size=50` (4 RPS via `HttpResilience`, capped at 40 pages / 2,000 items) — shared by both per-user `watchlist/plex_sync.rs` and system-wide `lists/plex.rs` (`token` mode).
+  - `GET /library/metadata/{ratingKey}` — Fallback GUID lookup (up to 100 serial calls per user watchlist; capped at 25 per system import list sync).
+  - `GET https://rss.plex.tv/{secret_token}` (`lists/plex.rs` `rss` mode) — Official Plex Watchlist RSS feed parsed via shared `quick-xml` `lists/rss_parser.rs` (2 RPS, strict `https://` + `rss.plex.tv` host allowlist, 4 MiB body cap). Because the URL embeds a secret path token, the full URL is stored **strictly encrypted** in `import_lists.secret_enc` (rejected inside plaintext `config_json`) and path segments on `rss.plex.tv` are scrubbed by `redact_url_secrets`.
 - **Remaining Gaps:**
   - Watchlist >2,000 items truncation guard before pruning (**completed** — `PlexWatchlistFetchResult.truncated` skips pruning cleanly in `watchlist/plex_sync.rs`).
 
@@ -98,7 +101,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Legacy `plex.tv/users/sign_in.json` (username/password auth)** — Deprecated and insecure; always use PIN OAuth (`/api/v2/pins?strong=true`).
 - **`force=1` on routine import scans** — Forces full metadata re-download for every item in the target scope; omit `force` (or use `0`) for normal library scans.
 - **Unconditional `PUT /library/sections/{id}/emptyTrash`** — If a NAS mount temporarily drops offline, automatic trash emptying will wipe the user's Plex library metadata/watch history. Must always be opt-in.
-- **Passing `X-Plex-Token` in query strings** — Always send via `X-Plex-Token` HTTP header to avoid proxy/access-log leakage.
+- **Passing `X-Plex-Token` in query strings or storing `https://rss.plex.tv/<token>` in plaintext `config_json`** — Always send `X-Plex-Token` via HTTP header and store Plex Watchlist RSS URLs strictly in encrypted `secret_enc` (never log unredacted).
 - **`metadata.provider.plex.tv`** — Legacy watchlist domain superseded by `discover.provider.plex.tv`.
 
 ---
@@ -192,14 +195,14 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.1 TMDB (The Movie Database) API v3 / v4
 - **Official Docs:** https://developer.themoviedb.org/docs/getting-started
-- **Code Location:** `crates/marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover}.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover,v4,dto,tests}.rs`
 
 #### Current Usage
 - Base URL: `https://api.themoviedb.org/3` (or built-in Marquee Metadata Relay `{relay}/3` / self-hosted mirror); Image CDN: `https://image.tmdb.org/t/p/{w500,w1280,w185}`.
 - Auth: Auto-detects v4 Bearer JWT (`Authorization: Bearer`) vs v3 query param (`?api_key=`), or relay mode (`TmdbClient::new_relay`, which refuses `api.themoviedb.org`, sends zero credentials to the public relay, and optionally attaches `Authorization: Bearer` from `MARQUEE_METADATA_RELAY_TOKEN` exclusively for the built-in `MARQUEE_METADATA_RELAY_URL` when running a private self-hosted relay). All requests send `Accept: application/json` and `Accept-Encoding: gzip`, sort query parameters and `append_to_response` tokens alphabetically, normalize BCP-47 `language` / uppercase `region` / lowercased single-space `query`, clamp Discover `page` to `1..=100`, and omit default `page=1` and `include_adult=false` for Cloudflare Tier-0 edge caching.
 - Conditional Caching (`ETag` / `304`): `MetadataRefreshJobHandler` persists response `ETag`s per `(tmdb_id, language, region, base_url_hash)` in `http_metadata_cache` (30-day TTL) and sends `If-None-Match` on subsequent scheduled refreshes (`movie_details_conditional`), skipping JSON parsing and DB writes on `304 Not Modified`. Manual refreshes remain unconditional.
-- Endpoints: `/configuration` (validated JSON object rejecting `{"success": false}` in `test_connection`), `/find/{external_id}`, `/search/{movie,tv,multi,person}`, `/movie/{id}`, `/tv/{id}` (`episode_run_time` falling back to `last_episode_to_air.runtime` / `next_episode_to_air.runtime`), `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week` (`language`, `page` only), `/discover/movie` (`with_release_type=2|3` for theaters, `4` digital, `5` physical), `/movie/upcoming` (`language`, `region`, `page` only), `/{movie,tv}/{id}/recommendations`.
-- Resilience: `HttpResilience` at 25 RPS, 15s timeout, no redirects.
+- Endpoints: `/configuration` (validated JSON object rejecting `{"success": false}` in `test_connection`), `/find/{external_id}` (supports `imdb_id` and `tvdb_id`), `/search/{movie,tv,multi,person}`, `/movie/{id}` (includes `images` + `include_image_language` for raster PNG clearlogos in direct API-key mode only; relay mode preserves canonical query string), `/tv/{id}` (`episode_run_time` falling back to `last_episode_to_air.runtime` / `next_episode_to_air.runtime`; includes `images` clearlogos in direct mode only), `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week` (`language`, `page` only), `/list/{id}` (paginated public TMDB v3 lists for `tmdb` import lists; omits default `page=1`), `/movie/{popular,upcoming,top_rated,now_playing}` (`language`, `region`, `page>1`), `/tv/{popular,top_rated,on_the_air,airing_today}` (`language`, `page>1` only), `/discover/{movie,tv}` (`with_release_type=2|3` for theaters, `4` digital, `5` physical; `with_companies={id}` & `with_keywords={id}` sorted by `popularity.desc` for `tmdb` import lists), `/{movie,tv}/{id}/recommendations`.
+- Resilience: `HttpResilience` at 6 RPS on `tmdb_relay` / 25 RPS direct, 15s timeout, no redirects. Circuit breaker keys include `provider_label:origin` so TMDB `/3` and TVDB `/v4` sharing a relay origin fail independently. Non-2xx responses return `ClassifiedHttpError::from_status_and_headers`; blank search queries short-circuit without network calls; `tv_episode_groups` treats `404` as `None`.
 - **Role:** Primary metadata provider for Movies, Discover, Collections, and unified People/Credits (non-fatal TMDB credits/ratings backfill for TVDB-primary TV & Anime).
 
 #### Possible Future Usage
@@ -217,7 +220,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.2 TheTVDB API v4
 - **Official Docs:** https://github.com/thetvdb/v4-api · https://api4.thetvdb.com/v4
-- **Code Location:** `crates/marquee-integrations/src/metadata/tvdb/{mod,dto,lang}.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/tvdb/{mod,series,episodes,search,dto,lang,tests}.rs`
 
 #### Current Usage
 - **Role:** First-class primary metadata and episode authority for TV Series & Anime whenever configured via built-in Marquee Metadata Relay (`{relay}/v4`), custom mirror, or personal TVDB v4 API key.
@@ -225,11 +228,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - Direct mode: `POST /login` (`{ "apikey", "pin"? }`) → 24h `HttpClientFactory::long_session_cache` JWT Bearer token with shared instance-owned `HttpClientFactory::long_session_lock` + compare-and-invalidate 401 refresh.
   - Relay mode (`TvdbClient::new_relay`, refuses normalized `api4.thetvdb.com` host): sends zero credentials to the public relay, optionally attaches `Authorization: Bearer` from `MARQUEE_METADATA_RELAY_TOKEN` exclusively for the built-in `MARQUEE_METADATA_RELAY_URL` on private self-hosted deployments, never calls `POST /login`, and verifies connectivity via `GET /languages` (`mode: "relay"`).
 - Conditional Caching (`ETag` / `304`): `MetadataRefreshJobHandler` persists weak/strong `ETag`s per `(tvdb_id, prefs, base_url_hash)` for `/series/{id}/extended?meta=translations` and single-page `/series/{id}/episodes/{season_type}[/{lang}]?page=0` in `http_metadata_cache` (30-day TTL), skipping full TVDB/TMDB/TVMaze/DB sync when both return `304 Not Modified`. Manual refreshes remain unconditional.
-- `GET /series/{id}/extended?meta=translations` — Localized series title/overview (`bcp47_to_tvdb_lang`, including TVDB's dedicated `"pt"` for `pt-BR` and `"zhtw"` for Traditional Chinese, respecting `prefer_english_titles`), normalized lowercase status (`continuing`/`ended`/`announced`), artwork selection (poster, backdrop, season posters aligned to `defaultSeasonType`), genres, network, runtime, content rating (`iso2_to_tvdb_country`), air schedule, seasons, translation aliases, and cross-provider `remoteIds` (IMDb + slug-tolerant TMDB parsing). All requests send `Accept: application/json`.
-- `GET /series/{id}/episodes/{season_type}[/{lang}]?page={0..49}` — Episode listings supporting `"default"` (`tvdb_aired`) and `"absolute"` (`EpisodeOrdering::Absolute`), honoring `prefer_english_titles` on episode routes, falling back to unlocalized `/episodes/{season_type}` on `404`/empty responses, and backfilling missing `title`/`overview` fields from `/episodes/{season_type}` when localized responses are only partially translated.
+- `GET /series/{id}/extended?meta=translations` — Localized series title/overview (`bcp47_to_tvdb_lang`, including TVDB's dedicated `"pt"` for `pt-BR` and `"zhtw"` for Traditional Chinese, respecting `prefer_english_titles`), normalized lowercase status (`continuing`/`ended`/`announced`), artwork selection (poster type `2`, backdrop type `3`, banner type `1`, clearlogo type `23`, season posters type `7` aligned to `defaultSeasonType`), genres, network, runtime, content rating (`iso2_to_tvdb_country`), air schedule, seasons, translation aliases, and cross-provider `remoteIds` (IMDb + slug-tolerant TMDB parsing). All requests send `Accept: application/json`.
+- `GET /series/{id}/episodes/{season_type}[/{lang}]?page={0..49}` — Episode listings supporting `"default"` (`tvdb_aired`) and `"absolute"` (`EpisodeOrdering::Absolute`) via `series_episodes_in_language_conditional_with_meta` (returning `TvdbEpisodesFetch { episodes, truncated }`), honoring `prefer_english_titles` on episode routes, falling back to unlocalized `/episodes/{season_type}` on `404`/empty responses, falling back to `season=1` when `absolute` episodes omit `seasonNumber`, and backfilling missing `title`/`overview` fields only for aired episodes so future TBA rows do not disable ETag caching. Truncated fetches clear the cached ETag and disable destructive pruning.
 - `GET /search?query=...&type=series` & `GET /search/remoteid/{id}` — Primary TV/Anime search (including alias expansion in scanner scoring) and IMDb/TMDB cross-ID lookup. Because TVDB's `/search/remoteid/{numeric}` matches across multiple numeric providers (TMDB, TVMaze, Zap2it, etc.), `find_all_series_by_remote_id` returns all deduplicated `series` candidates and numeric TMDB cross-lookups verify up to 5 candidates against `series_extended(hit.tvdb_id).tmdb_id == Some(tmdb_id)` before acceptance.
-- `GET /updates?page={0..}&since={unix_ts}&type={series|episodes}` — Incremental change detection cursor in `MetadataRefreshJobHandler` (`http_cache` key `tvdb:last_updates_sync_unix`, quantized down to 15-minute UTC boundaries for relay CDN cache sharing, polling both `type=series` and `type=episodes` (`seriesId` boost), and advanced only after an uncancelled, untruncated sweep completes). All TVDB requests send `Accept: application/json` + `Accept-Encoding: gzip`, sort query params alphabetically, and lowercase/collapse search queries.
-- Resilience: `HttpResilience` at 15 RPS, 15s timeout, no redirects.
+- `GET /updates?page={0..}&since={unix_ts}&type={series|episodes}` — Incremental change detection cursor in `MetadataRefreshJobHandler` (`http_cache` key `tvdb:last_updates_sync_unix`, quantized down to 15-minute UTC boundaries for relay CDN cache sharing), using `updates_by_type_page` / `series_updates_page` / `episode_updates_page` (`record_id: i64`, `truncated: bool`). The cursor advances only when both `series` and `episodes` sweeps succeed uncancelled, untruncated, and with no boosted-item failures. All TVDB requests send `Accept: application/json` + `Accept-Encoding: gzip`, sort query params alphabetically, and lowercase/collapse search queries.
+- Resilience: `HttpResilience` at 6 RPS on `tvdb_relay` / 15 RPS direct, 15s timeout, no redirects; circuit breaker isolated by `provider_label:origin` (`tvdb_relay` vs `tmdb_relay`). Relay `test_connection` verifies `status != "failure"`.
 
 #### Possible Future Usage
 - `GET /series/{id}/episodes/dvd[/{lang}]` / `official` — Support DVD and Official episode ordering variants when user-configurable TVDB ordering modes expand beyond `tvdb_aired` and `absolute`.
@@ -248,9 +251,8 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/metadata/tvmaze.rs`
 
 #### Current Usage
-- `GET /shows/1` (connection test), `GET /lookup/shows?imdb=...` / `?thetvdb=...` (manual SSRF-safe redirect follow up to 3 hops), `GET /singlesearch/shows?q=...`, `GET /shows/{id}/episodes`.
-- Resilience: `HttpResilience` at 5 RPS, 12s timeout.
-- **Known Gaps:** `/shows/{id}/episodes` omits `?specials=1`; `test_connection` doesn't parse JSON.
+- `GET /shows/1` (connection test, deserializing `TvMazeShowResponse`), `GET /lookup/shows?imdb=...` / `?thetvdb=...` (manual redirect follow up to 3 hops guarded by `validate_redirect_target`, blocking `https→http` downgrades, embedded credentials, control chars, and private IP pivots), `GET /singlesearch/shows?q=...`, `GET /shows/{id}/episodes`.
+- Resilience: `HttpResilience` at 2 RPS, 12s timeout; non-2xx responses return `ClassifiedHttpError`.
 
 #### Possible Future Usage
 - `GET /shows/{id}/episodes?specials=1` — Include special episodes.
@@ -268,8 +270,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/metadata/imdb.rs`
 
 #### Current Usage
-- `GET https://datasets.imdbws.com/title.ratings.tsv.gz` — ETag `If-None-Match` (`304`), 64 MiB cap, 120s timeout, parsed on `spawn_blocking`.
-- **Known Gaps:** Uses `factory.build(false, None)` (follows redirects automatically without per-hop SSRF checks).
+- `GET https://datasets.imdbws.com/title.ratings.tsv.gz` — ETag `If-None-Match` (`304`), 64 MiB cap, 120s timeout, manual redirects validated by `validate_redirect_target` and `reject_url_credentials`, `.without_url()` fallback error sanitization, `ClassifiedHttpError` on non-2xx, and zero-alloc ASCII fast-path parsing (`parse_ratings_reader`) on `spawn_blocking` with uppercase target ID normalization.
 
 #### Possible Future Usage
 - `title.akas.tsv.gz` / `title.basics.tsv.gz` — Offline alternate-title / runtime / year lookups (very large; only if ever needed).
@@ -282,16 +283,13 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.5 MDBList
 - **Official Docs:** https://mdblist.docs.apiary.io/
-- **Code Locations:** `crates/marquee-integrations/src/metadata/mdblist.rs`, `crates/marquee-integrations/src/lists/mod.rs`
+- **Code Locations:** `crates/marquee-integrations/src/metadata/mdblist/{mod,dto,tests}.rs`, `crates/marquee-integrations/src/lists/mod.rs`
 
 #### Current Usage
-- Base URL: `https://api.mdblist.com`; auth via `?apikey=<key>`.
-- Endpoints: `GET /user`, `GET /lists/user`, `GET /lists/top`, `GET /lists/{id}/items`, `GET /lists/{username}/{slug}/items`, `GET /watchlist/items`, `GET /tmdb/{movie|show}/{tmdb_id}`.
-- Resilience: `HttpResilience` at 1 RPS, 20s timeout.
-- **Known Gaps / Bugs:**
-  - `mdblist.rs:366` calls `self.http.build(false, None)` per request (defeats connection pooling + allows unguarded redirects).
-  - `lists/mod.rs:142-145` advances pagination `offset` by the *post-filter* item count instead of the raw API page size, which can terminate pagination early or shift offsets.
-  - Inconsistent `unified=true` vs `unified=1`.
+- Base URL: `https://api.mdblist.com`; auth via `?apikey=<key>` or OAuth Bearer (`strip_bearer_prefix` in `new_oauth_bearer`).
+- **Scope:** Strictly used for **import lists and per-user account sync** (`/api/v1/account/mdblist/sync`). Global catalog MDBList ratings (`catalog/mdblist_ratings.rs`, `POST /api/v1/settings/metadata/mdblist-ratings/sync`, `MdbListMediaInfo`, `get_media_info`) have been retired; `MetadataSettings.{mdblist_ratings_sync_enabled, mdblist_ratings_ttl_days}` remain as deprecated no-op serde fields for backup/UI compatibility.
+- Endpoints: `GET /user`, `GET /lists/user`, `GET /lists/top`, `GET /lists/{id}/items`, `GET /lists/{username}/{slug}/items` (rejecting `.`, `..`, and control chars in `parse_mdblist_target`), `GET /watchlist/items`. Retains `tvdb_id`-only list items and deserializes null `movies`/`shows` arrays cleanly.
+- Resilience: `HttpResilience` at 1 RPS, 20s timeout; transport errors preserve `SsrfBlockedError`/`CircuitBreakerOpenError` chains and call `redact_secrets_in_text`.
 
 #### Possible Future Usage
 - `POST /tmdb/{movie|show}` (batch lookup, up to 200 IDs per request) — Drastically reduces daily quota burn for ratings enrichment.
@@ -338,13 +336,13 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - AniList GraphQL: https://anilist.gitbook.io/anilist-apiv2-docs/ (`https://graphql.anilist.co`)
   - Fribb `anime-lists`: https://github.com/Fribb/anime-lists
   - TheXEM: https://thexem.info/home/api (`https://thexem.info`)
-- **Code Location:** `crates/marquee-integrations/src/metadata/anime/{mod,sources,correlate,dto}.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/anime/{mod,anilist,correlate,fribb,xem}.rs`
 
 #### Current Usage
-- **AniList:** `POST /` GraphQL `Media(id, type: ANIME)` and `Page { media(search, type: ANIME, sort: POPULARITY_DESC) }` (3 RPS, 12s timeout).
-- **Fribb:** `GET .../anime-list-full.json` with `If-None-Match` ETag, 50 MiB streaming parse, SSRF-safe manual redirects, in-memory `FribbIndex` (5 RPS, 60s timeout).
-- **TheXEM:** `GET /map/all?id={id}&origin={tvdb|anidb}` (5 RPS, 10s timeout).
-- **Known Gaps:** Fribb drops `If-None-Match` on redirect hops (`sources.rs:647`); AniList and TheXEM have no TTL cache.
+- **AniList:** `POST /` GraphQL `Media(id, type: ANIME)`, batched `Page(page:1, perPage:50) { media(id_in: $ids, type: ANIME) { ... } }` (`fetch_anilist_by_ids`), and `Page { media(search, type: ANIME, sort: POPULARITY_DESC) }` (1 RPS, 12s timeout; rejects embedded URL credentials; `ClassifiedHttpError` on non-2xx).
+- **Fribb:** `GET .../anime-list-full.json` with `If-None-Match` ETag, 50 MiB streaming parse using `FribbStreamElem` (`#[serde(untagged)]` + `IgnoredAny` to avoid double `Value` allocation), `FribbTmdbId::as_id(is_movie)`, `validate_redirect_target` manual redirects, `reject_url_credentials`, and in-memory `FribbIndex` (5 RPS, 60s timeout).
+- **TheXEM:** `GET /map/all?id={id}&origin={tvdb|anidb}` (5 RPS, 10s timeout; caches empty results only on genuine-miss responses, never transient failures; `ClassifiedHttpError` on non-2xx).
+- **Correlation (`correlate.rs`):** Guards `xem_abs`/`xem_by_anidb_only` on `ep.season_number > 0`, prefers `ep.episode_number` under `Absolute` ordering, and tracks `season_offset_unknown` when a prior cour lacks `episode_count`.
 
 #### Possible Future Usage
 - **AniList:** Batch `Page { media(id_in: [...]) }` queries; `airingSchedule` for anime release calendar; `relations` for sequel/prequel/OVA linking.
@@ -353,6 +351,34 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 #### Never Use
 - **AniList >90 req/min (and watch `X-RateLimit-Remaining` / `Retry-After`)** — AniList temporarily lowers limits during high load (sometimes 30 req/min).
 - **Polling Fribb `anime-list-full.json` without ETag / `If-None-Match`** — File is multi-megabyte; always use conditional GET.
+
+---
+
+### 4.8 Letterboxd Official RSS & Custom JSON / RSS Import Lists
+- **Official Docs / Specs:**
+  - Letterboxd Public RSS Feeds: `https://letterboxd.com/{username}/rss/` (official RSS 2.0 XML with `letterboxd:` & `tmdb:` namespaces)
+  - Radarr / Sonarr / StevenLu Custom JSON List Formats & RSS 2.0 / RFC 4287 Atom Syndication
+- **Code Locations:**
+  - `crates/marquee-integrations/src/lists/http_fetch.rs` (shared bounded SSRF-safe HTTP fetcher, 4 MiB cap, max 3 redirect hops, monotonic HTTPS & cross-origin auth latching, custom header validation)
+  - `crates/marquee-integrations/src/lists/rss_parser/{mod,extract}.rs` (shared bounded streaming `quick-xml` RSS 2.0 & Atom parser with linear HTML poster/overview extraction)
+  - `crates/marquee-integrations/src/lists/{letterboxd,custom_json,custom_rss}.rs`
+  - `crates/marquee-core/src/import_lists/{service,validation,resolve,sync}.rs` (anti-exfiltration credential origin/downgrade/header-name guards, local DB ID/poster cache + bounded `tvdb_id`/`imdb_id` → `tmdb_id` TMDB resolution)
+
+#### Current Usage
+- **Letterboxd (`letterboxd.rs`):**
+  - `GET https://letterboxd.com/{username}/rss/` — Username strictly validated against `^[a-zA-Z0-9_-]{1,64}$` (or normalized from `https://letterboxd.com/{username}/` or `/rss/`; explicitly rejects `/list/` HTML URLs).
+  - Parses `<tmdb:movieId>`, `<tmdb:tvId>`, `<letterboxd:filmTitle>`, `<letterboxd:filmYear>`, `<letterboxd:memberRating>` (`* 20.0` → 0–100 score), `<pubDate>`, and safely extracts strict `https://` `<img src="...">` poster URLs from `<description>` without HTML execution; skips non-film activity/list announcements.
+  - Resilience: `HttpResilience` at 2 RPS, 15s timeout, `letterboxd.com` / `www.letterboxd.com` allowlist, 4 MiB max body.
+- **Custom JSON (`custom_json.rs`) & Custom RSS / Atom (`custom_rss.rs`):**
+  - Accepts user-supplied `http://` or `https://` feed URLs with optional `default_media_type` (`movie` | `series`) and optional custom auth header (`auth_header_name` validated against CRLF & forbidden headers like `Host`/`Cookie`/`Content-Length`, secret value encrypted in `import_lists.secret_enc`).
+  - `custom_json` accepts top-level arrays or `{items|results|movies|shows|series|data}` envelopes and flexible Radarr/Sonarr/StevenLu field aliases (`tmdbId`/`tmdb_id`/`id`, `imdbId`/`imdb_id`, `tvdbId`/`tvdb_id`, `title`/`name`, `year`/`release_year`/`release_date`, `mediaType`/`type`, `posterUrl`/`poster_path`, `overview`, `score`/`rating`/`vote_average`).
+  - `custom_rss` parses RSS 2.0 (`<item>`) and Atom (`<entry>`) feeds, extracting `<tmdb:movieId>`, `<tmdb:tvId>`, and `imdb://`, `tmdb://`, `tvdb://`, `imdb.com/title/tt...`, `themoviedb.org/(movie|tv)/...`, `thetvdb.com/...` IDs from `<guid>`/`<id>`/`<link>`/`<category>`/`<description>`.
+  - Security & Resilience: Pre-flight `reject_cloud_metadata_url` + dial-time `MetadataSafeDnsResolver` on initial URL and **every** redirect hop (max 3 hops, explicit `301`/`302`/`303`/`307`/`308` only), pooled `get_or_build_no_redirects`, monotonic HTTPS & cross-origin auth-header latching (`same_url_origin`, blocking HTTPS→HTTP downgrades and `A → B → A` replay), `HttpResilience` at 3 RPS + `Retry-After` backoff, strict **4 MiB** response body limit (`MAX_IMPORT_LIST_RESPONSE_BYTES`), secret scrubbing on every error path, and Core anti-exfiltration guards blocking saved-secret replay across URL origin changes, `https://` → `http://` downgrades, `auth_header_name` changes, provider switches, or Plex `token` ↔ `rss` mode switches.
+
+#### Never Use
+- **Scraping `letterboxd.com/{user}/list/...` or `imdb.com` HTML pages** — Explicitly prohibited (ToS violation, fragile DOM, anti-bot blocks). Use Letterboxd's official `/rss/` feed, IMDb TSV datasets, MDBList, Trakt, or structured JSON/RSS feeds.
+- **Automatic redirect following (`HttpClientFactory::build`) or unbounded response reads on user-supplied JSON/RSS URLs** — Always route through `lists/http_fetch.rs` (`get_or_build_no_redirects`, per-hop `reject_cloud_metadata_url` + `MetadataSafeDnsResolver`, 4 MiB ceiling, monotonic HTTPS & cross-origin auth-header latching).
+- **Allowing `Host`, `Cookie`, `Content-Length`, `Transfer-Encoding`, or `X-Forwarded-*` as custom auth headers, or storing feed secrets in plaintext `config_json`.**
 
 ---
 
@@ -381,12 +407,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 5.2 Prowlarr API v1
 - **Official Docs:** https://raw.githubusercontent.com/Prowlarr/Prowlarr/develop/src/Prowlarr.Api.V1/openapi.json
-- **Code Location:** `crates/marquee-integrations/src/indexers/prowlarr.rs`
+- **Code Location:** `crates/marquee-integrations/src/indexers/prowlarr/{mod,types,mapping,tests}.rs`
 
 #### Current Usage
 - Auth: `X-Api-Key: <api_key>` header.
-- Endpoints: `GET /api/v1/system/status`, `GET /api/v1/tag`, `GET /api/v1/indexer`, `GET /api/v1/downloadclient` (`HttpResilience`, 15s timeout).
-- **Known Gaps:** `fetch_snapshot` uses `try_join!` across `tag`, `indexer`, and `downloadclient` so a `/downloadclient` failure aborts the entire indexer sync.
+- Endpoints: `GET /api/v1/system/status`, `GET /api/v1/tag`, `GET /api/v1/indexer`, `GET /api/v1/downloadclient` (`HttpResilience`, 15s request / 30s snapshot deadline, `tokio::join!` so download-client fetch failures don't abort indexer sync).
 
 #### Possible Future Usage
 - `GET /api/v1/indexerstats` — Surface indexer health/failure/response-time telemetry in Marquee.
@@ -425,18 +450,15 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ## 6. Download Clients
 
-> **Cross-cutting gap:** None of the 6 download client adapters currently wrap calls in `HttpResilience` (retries/circuit-breaker/rate-limiter). Transient network blips fail immediately until the next poll cycle.
+> **Resilience & Security:** Read-only RPCs across all 6 HTTP download client adapters run through an instance-owned `HttpResilience` (bounded 1-retry backoff + circuit breaker `5 / 30s`), single-flight `HttpClientFactory::session_lock` cookie/session negotiation, `redact_secrets_in_text` error scrubbing, and strict `validate_torrent_hash` / `nzo_id` / `NZBID` checks. Mutations (`add`, `remove`, `relocate`, `set_category`, `set_seed_limits`) are never retried automatically.
 
 ### 6.1 qBittorrent WebUI API v2
 - **Official Docs:** https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-4.1)
-- **Code Location:** `crates/marquee-integrations/src/downloads/qbittorrent.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/qbittorrent/{mod,auth,queue,tests}.rs`
 
 #### Current Usage
-- Auth: `POST /api/v2/auth/login` → `SID` cookie cached 20m + 1× 401/403 re-login (also supports unauthenticated or proxy `Authorization: Bearer`).
-- Endpoints: `GET /api/v2/app/version`, `POST /api/v2/torrents/add` (sends both `paused` and `stopped` for v4/v5 compat), `GET /api/v2/torrents/info?limit=500&offset=...`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/files`, `GET /api/v2/torrents/trackers`, `POST /api/v2/torrents/setAutoManagement`, `POST /api/v2/torrents/setLocation`, `POST /api/v2/torrents/setShareLimits`.
-- **Known Gaps:**
-  - `setShareLimits` sends `-2` ("use global") for any unset axis (`ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`), clobbering existing per-torrent limits on the other axis.
-  - `torrents/info` pagination omits `sort=added_on` (or `hash`), so concurrent adds/deletes can skip items across page boundaries.
+- Auth: `POST /api/v2/auth/login` → `SID` cookie cached 20m under single-flight `session_lock` (rejects empty `SID=`) + 1× 401/403 re-login (also supports unauthenticated or proxy `Authorization: Bearer`). `setLocation` uses `send_authed_preserve_business_403` so permission 403s do not evict a valid SID.
+- Endpoints: `GET /api/v2/app/version`, `POST /api/v2/torrents/add` (zero-copy `Bytes` upload, explicit `paused` + `stopped`, strict `Ok.`/empty check rejecting HTTP 200 HTML login pages), `GET /api/v2/torrents/info?sort=added_on&limit=500&offset=...`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/files`, `GET /api/v2/torrents/trackers` (ignores errors while any real tracker is status `1|2|3`; requires `status == 4`), `POST /api/v2/torrents/setAutoManagement`, `POST /api/v2/torrents/setLocation`, `POST /api/v2/torrents/setShareLimits` (fetches existing limits first and aborts on failure so unset axes are never clobbered with `-2`).
 
 #### Possible Future Usage
 - `GET /api/v2/sync/maindata?rid={rid}` — Incremental delta sync instead of full `torrents/info` polling on huge (10k+) torrent libraries.
@@ -446,7 +468,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 #### Never Use
 - **v1 API paths (`/query/*`, `/command/*`, `/login`)** — Removed in qBittorrent 4.1+.
-- **`hashes=all` on `POST /api/v2/torrents/delete`** — Already explicitly blocked (`qbittorrent.rs:482-498`); keep enforced.
+- **`hashes=all` on `POST /api/v2/torrents/delete`** — Explicitly blocked by `validate_qbit_hash`.
 - **`POST /api/v2/torrents/pause` or `/resume` exclusively** — Removed/renamed to `/stop` and `/start` in qBittorrent 5.0 (WebUI API v2.11+).
 - **Full 64-char BitTorrent v2 infohash in `hashes=`** — qBittorrent expects 40-char truncated hex hash (already handled).
 
@@ -454,12 +476,12 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.2 SABnzbd API
 - **Official Docs:** https://sabnzbd.org/wiki/advanced/api
-- **Code Location:** `crates/marquee-integrations/src/downloads/sabnzbd.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/sabnzbd/{mod,tests}.rs`
 
 #### Current Usage
-- `GET /api?output=json&apikey=...&mode={version|queue|history}` (history supports `limit=150` and `nzo_ids=...` in chunks of 50).
-- `POST /api` — `mode=addfile` (multipart `name`), `mode=addurl`, `mode=queue&name=delete`, `mode=history&name=delete`.
-- **Known Gaps:** History delete only checks `status == true` (doesn't confirm `nzo_id` was in `nzo_ids`); `apikey` is in query string on GETs (required by SABnzbd — keep strict URL redaction).
+- `GET /api?output=json&apikey=...&mode={version|queue|history}` (history supports `limit=150` and `nzo_ids=...` in chunks of 50). Requires `queue.slots` / `history.slots` arrays to exist so malformed/auth-error JSON never looks like an empty queue.
+- `POST /api` — `mode=addfile` sends `mode`, `output`, `apikey`, `cat`, `nzbname`, `priority` as multipart `.text(...)` fields (not query string); `mode=addurl`, `mode=queue&name=delete`, `mode=history&name=delete`. Requires `status == true` on add and confirms `nzo_id` in `nzo_ids` when present on deletes.
+- **Known Note:** `apikey` is required in query string on GETs by SABnzbd; keep strict `redact_secrets_in_text` / `redact_url_secrets` scrubbing.
 
 #### Possible Future Usage
 - `mode=get_cats` — Validate configured category exists in SABnzbd.
@@ -475,10 +497,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.3 NZBGet JSON-RPC
 - **Official Docs:** https://nzbget.com/documentation/api-reference/
-- **Code Location:** `crates/marquee-integrations/src/downloads/nzbget.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/nzbget/{mod,tests}.rs`
 
 #### Current Usage
-- `POST /jsonrpc` (JSON-RPC 1.1, optional HTTP Basic Auth): `version`, `append` (10-arg v16+ signature), `status`, `listgroups`, `history([false])`, `editqueue` (3-arg v18+ signature: `GroupFinalDelete`/`GroupDelete`, `HistoryFinalDelete`/`HistoryDelete`).
+- `POST /jsonrpc` (JSON-RPC 1.1, optional HTTP Basic Auth): `version` (requires non-empty string), `append` (10-arg v16+ signature; maps `UsenetPriority::Paused` to `AddPaused=true` with priority `0`), concurrent `status` + `listgroups` + `history([false])` deserialized into typed structs, `editqueue` (3-arg v18+ signature: `GroupFinalDelete`/`GroupDelete`, `HistoryFinalDelete`/`HistoryDelete`; requires `i32 > 0`).
+- **Known Quirks:** `listgroups` and `history` must return JSON arrays (else bail). `DELETED/FETCH` and `DELETED/DUPE` map to `"failed"`; `DELETED/MANUAL` stays omitted.
 - **Known Gaps:** `history([false])` pulls the entire history list on every poll (no server-side pagination, only 16 MiB cap).
 
 #### Possible Future Usage
@@ -497,9 +520,9 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/downloads/transmission.rs`
 
 #### Current Usage
-- `POST /transmission/rpc` (optional Basic Auth + `X-Transmission-Session-Id` negotiated on `409`, cached 20m): `session-get`, `torrent-add`, `torrent-set` (with `<3.0` fallback without `labels`), `torrent-get`, `torrent-remove`, `torrent-set-location`.
+- `POST /transmission/rpc` (optional Basic Auth + `X-Transmission-Session-Id` negotiated on `409` under `session_lock`, cached 20m): `session-get`, `torrent-add`, `torrent-set` (with `<3.0` fallback without `labels`, skips label overwrite on `torrent-duplicate`), `torrent-get`, `torrent-remove`, `torrent-set-location`. Parses semver `X-Transmission-Rpc-Version` `(major, minor)`.
 - **Known Gaps:**
-  - Uses legacy RPC envelope (`kebab-case` / `camelCase`). **Transmission 4.1+** introduces JSON-RPC 2.0 (`"jsonrpc": "2.0"`, `snake_case` keys/methods, `X-Transmission-Rpc-Version` header on `409`). Legacy mode still works for now, but future versions will require JSON-RPC 2.0 support.
+  - Uses legacy RPC envelope (`kebab-case` / `camelCase`). **Transmission 4.1+** introduces JSON-RPC 2.0 (`"jsonrpc": "2.0"`, `snake_case` keys/methods, `X-Transmission-Rpc-Version` header on `409`).
   - `set_seed_limits` ignores seeding time (`seedIdleLimit`/`seedIdleMode` or time-based limits).
 
 #### Possible Future Usage
@@ -515,11 +538,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.5 Deluge Web JSON-RPC
 - **Official Docs:** https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html
-- **Code Location:** `crates/marquee-integrations/src/downloads/deluge.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/deluge/{mod,rpc,tests}.rs`
 
 #### Current Usage
-- `POST /json`: `auth.login` → `_session_id` cookie cached 20m + 1× auth-expired retry; `web.connected`, `web.get_hosts`, `web.connect`; `daemon.get_version` (fallback `daemon.info`); `core.add_torrent_{file,magnet,url}`; `label.{add,set_torrent}`; `core.set_torrent_options`; `core.get_torrents_status`; `core.get_torrent_status`; `core.remove_torrent`; `core.move_storage`.
-- **Known Gaps:** If `deluged` restarts while `_session_id` is still cached in Moka, `web.connected`/`web.connect` is not re-run and `core.*` calls fail until cookie expiry. `set_seed_limits` ignores time limit; `add.tags` ignored (Label plugin is single-label).
+- `POST /json`: `auth.login` → `_session_id` cookie cached 20m under `session_lock` (rejects empty `_session_id=`) + 1× auth-expired retry; `web.connected`, `web.get_hosts` (verifies `Online`/`Connected` host status), `web.connect`; `daemon.get_version` (fallback `daemon.info`); `core.add_torrent_{file,magnet,url}` (passes `stop_at_ratio`/`stop_ratio` inline; fails on `add_torrent_url` returning `null`; verifies local infohash via `core.get_torrent_status` on file/magnet duplicate `null`); `label.{add,set_torrent}` (skips `set_torrent` when `label.add` returns `UnknownMethod`); `core.set_torrent_options`; `core.get_torrents_status` (includes `total_remaining`); `core.get_torrent_status`; `core.remove_torrent`; `core.move_storage`.
+- **Known Gaps:** `set_seed_limits` ignores time limit; `add.tags` ignored (Label plugin is single-label).
 
 #### Possible Future Usage
 - `core.get_config_value(["download_location"])` — Path mapping hints.
@@ -533,11 +556,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.6 rTorrent XML-RPC
 - **Official Docs:** https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html
-- **Code Location:** `crates/marquee-integrations/src/downloads/rtorrent.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/rtorrent/{mod,xmlrpc,tests}.rs`
 
 #### Current Usage
-- `POST {base_url}` (`Content-Type: text/xml`, optional Basic Auth): `system.client_version`, `load.raw` / `load.raw_start`, `load.normal` / `load.start`, `d.multicall2`, `d.erase`, `f.multicall`.
-- **Known Gaps:** `d.erase` removes the torrent from rTorrent but does **not** delete local files even when `delete_files=true`; `relocate_download` and `set_seed_limits` unsupported.
+- `POST {base_url}` (`Content-Type: text/xml`, optional Basic Auth): `system.client_version`, `load.raw` / `load.raw_start`, `load.normal` / `load.start`, `d.multicall2` (includes `d.is_multi_file=` so stopped multi-file torrents resolve `d.directory` safely instead of duplicating `d.name`), `d.erase`, `f.multicall`. `xmlrpc.rs` handles `<ex:nil/>`, `<base64/>`, `<struct/>`, preserves `faultCode`, and redacts fault text.
+- **Known Gaps:** `d.erase` removes the torrent from rTorrent but does **not** delete local files even when `delete_files=true` (`supports_delete_files = false`); `relocate_download` and `set_seed_limits` unsupported.
 
 #### Possible Future Usage
 - `d.directory.set` + `d.close` / `d.start` (paired with filesystem move) if rTorrent relocation is ever needed.
@@ -551,12 +574,13 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ## 7. Notifications & Webhooks
 
-### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs`)
+### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,email,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs`)
 All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-After` handling, SSRF checks, `get_or_build_no_redirects`, declarative `NotificationChannelCapabilities`, and `build_notification_channel_with_data_dir(...)`.
 
 | Channel | Official Docs | Current Usage | Possible Future Usage | Never Use |
 | :--- | :--- | :--- | :--- | :--- |
 | **Discord** | https://discord.com/developers/docs/resources/webhook | `POST <webhook_url>` with `embeds[]` (enforcing Discord char limits) & optional `username` | `thread_id` query param for forum/thread channels; `avatar_url` | Posting >10 embeds or >6,000 total embed chars; ignoring `X-RateLimit-Reset-After` / `Retry-After` |
+| **Email** | See §7.2 (shared SMTP transport) | Dispatches responsive HTML + plain-text alert emails to up to 20 configured recipients via shared `SmtpClient` | Per-channel custom subject prefix | Storing separate SMTP credentials per channel instead of shared `settings.email`; sending unescaped HTML or raw CR/LF headers |
 | **Telegram** | https://core.telegram.org/bots/api | `POST {base}/bot{token}/sendMessage` (`parse_mode: "HTML"`, <=4096 chars); inspects `{"ok": false}` on HTTP 2xx | `message_thread_id` (Topics); `disable_notification` for quiet events | `parse_mode: "Markdown"` (legacy v1 breaks easily on underscores); logging full `/bot<token>/` URL |
 | **Pushover** | https://pushover.net/api | `POST https://api.pushover.net/1/messages.json` (`priority: -2..=1`) | `url` + `url_title` deep-link back to Marquee; `sound`; `device` targeting | `priority: 2` (emergency) without explicit `retry` (>=30s) and `expire` (<=10800s) — Pushover rejects it with `400` |
 | **Gotify** | https://gotify.net/docs/apidocs | `POST {url}/message` (`X-Gotify-Key` header, `priority: 0..=10`) | `extras.client::display.contentType: "text/markdown"` and `client::notification.click.url` | Passing `?token=` in query string instead of `X-Gotify-Key` header |
@@ -565,13 +589,42 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 | **Generic Webhook** | Internal contract | `POST {url}` JSON `NotificationPayload`, `X-Marquee-Event`, optional `X-Marquee-Signature-256` HMAC-SHA256 | Configurable custom headers (redacted) | Unsigned webhooks on untrusted networks; following redirects on webhook delivery |
 | **Custom Script** | Local executable contract | Direct `tokio::process::Command::new` with `env_clear()`, structured `MARQUEE_*` env vars, JSON payload on `stdin`, 1–120s timeout (`kill_on_drop`), 64 KiB output capture cap; interactive Admin session only | Optional working directory outside `data_dir` | Invoking via `sh -c`/`bash -c`/`cmd /C`; inheriting host env secrets (`MARQUEE_SECRET_KEY`, `DATABASE_URL`); executing symlinks or scripts inside `data_dir`; allowing API keys or non-Admin roles to create/edit/test scripts |
 
-### 7.2 Cross-Seed Webhook
+### 7.2 Outbound Email / SMTP Transport (`crates/marquee-integrations/src/email/{mod,templates}.rs`)
+- **Official Docs:** RFC 5321 (SMTP), RFC 5322 (Internet Message Format), https://docs.rs/lettre
+- **Code Locations:** `crates/marquee-integrations/src/email/{mod,templates}.rs`, `crates/marquee-core/src/settings/email.rs`, `crates/marquee-core/src/notifications/email_outbox.rs`, `crates/marquee-core/src/invites/email.rs`
+- **Current Usage:** Stateless `SmtpClient` built per delivery using `lettre` with `tokio1-rustls` + `aws-lc-rs` (**zero** OpenSSL / `native-tls`). Supports `StartTls` (587), `ImplicitTls` (465), and `None` (plaintext LAN relays, e.g. Mailpit), 15s timeout, multipart HTML + plain-text templates (`render_invite_email`, `render_notification_email`, `render_test_email`), and typed `SmtpError::{Permanent, Transient}` classification for outbox retries.
+- **Security Invariants:**
+  - `validate_smtp_host` and `resolve_and_check_ssrf` block cloud-metadata hostnames (`metadata.google.internal`, `instance-data`, etc.) and every resolved metadata/link-local IP, connecting directly to the validated `IpAddr` while keeping the configured hostname for TLS SNI and certificate validation (eliminating DNS-rebinding TOCTOU).
+  - `SmtpSecrets` derives `Zeroize` + `#[zeroize(drop)]`, redacts username/password from `Debug` and SMTP error text, and refuses silent credential reuse across host/port changes or TLS downgrades.
+  - All email headers strip CR/LF (`sanitize_header_value`), HTML interpolations escape `&<>"'`, and invite emails decrypt `code_enc` only at outbox dispatch time (zero plaintext invite codes in `outbox_events`).
+- **Never Use:**
+  - `lettre` `native-tls` or `openssl` features (violates 100% `rustls` invariant).
+  - Re-resolving hostnames inside `AsyncSmtpTransport::builder_dangerous(host)` after a separate SSRF check (DNS-rebinding TOCTOU).
+  - Storing plaintext invite codes or raw SMTP passwords in `outbox_events` payloads or `settings` JSON.
+
+### 7.3 Cross-Seed Webhook
 - **Official Docs:** https://www.cross-seed.org/docs/reference/api
 - **Code Locations:** `crates/marquee-integrations/src/cross_seed.rs`, `crates/marquee-core/src/importer/cross_seed.rs`
-- **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header), JSON `{"path": "...", "infoHash"?: "..."}` via `CrossSeedOutboxHandler` delegating to `send_cross_seed_webhook`.
-- **Known Gaps:** Hardcodes `allow_insecure_tls = false`.
-- **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed; configurable `allow_insecure_tls`.
-- **Never Use:** Passing `apikey` in query string when `X-Api-Key` header is supported (Cross-Seed v6+); calling synchronously inside the import DB transaction.
+- **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header, configurable `cross_seed_allow_insecure_tls` with origin/TLS-downgrade secret binding). Emits Cross-Seed v6 mutually exclusive JSON: `{"infoHash": "..."}` when a valid v1/v2 infoHash is available, otherwise `{"path": "..."}`.
+- **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed.
+- **Never Use:** Sending both `infoHash` and `path` in the same Cross-Seed v6 webhook payload (returns HTTP `400`); passing `apikey` in query string when `X-Api-Key` header is supported (Cross-Seed v6+); calling synchronously inside the import DB transaction.
+
+### 7.4 Unified Metadata Relay OAuth Broker & Import List OAuth Providers
+- **Code Locations:**
+  - `crates/marquee-integrations/src/lists/relay_oauth/{mod,types}.rs` (`RelayOAuthClient`)
+  - `crates/marquee-integrations/src/metadata/tmdb/v4.rs` (`TmdbV4UserClient`)
+  - `crates/marquee-integrations/src/lists/{simkl,anilist,myanimelist,tmdb}.rs`
+  - `crates/marquee-core/src/import_lists/oauth/{mod,grants}.rs` (unified session-only OAuth start/poll, actor-bound `oauth_grant_id`, single-flight refresh, 5m relay capability cache)
+  - `crates/marquee-core/src/import_lists/provider_factory.rs` (provider builder, Simkl `client_id` extraction, `POST /import-lists/providers/mdblist/browse` with OAuth/BYO secret resolution & 401 refresh retry)
+- **Current Usage:**
+  - **Relay Broker (`https://metadata.getmarquee.org/oauth/*`):** `GET /oauth/providers` (live capability discovery), stateless Device/PIN/request_token flows (`/oauth/trakt/*`, `/oauth/tmdb/{start,poll}`, `/oauth/simkl/pin/{start,poll}`, `/oauth/mdblist/*`), and short-TTL Callback + atomic one-time Poll flows (`/oauth/{anilist,mal}/{start,poll}`, `/oauth/mal/refresh`). All `POST` calls send `Content-Type: application/json`, wrap tokens in `SecretString`, and never auto-retry rotating refresh tokens.
+  - **TMDB v4 User Lists (`https://api.themoviedb.org/4`):** `GET /account/{account_id}/{movie,tv}/{watchlist,favorites,rated}` and `GET /list/{list_id}` authenticated directly with the user's encrypted v4 Bearer token.
+  - **Simkl (`https://api.simkl.com/sync/all-items/{type}/{status}`):** Authenticated with user's encrypted Bearer token + `simkl-api-key` header when `client_id` is supplied by the relay poll response; returns TMDB/IMDb/TVDB/AniList/MAL IDs.
+  - **AniList (`https://graphql.anilist.co`):** `Viewer` + `MediaListCollection` GraphQL queries authenticated with user's encrypted Bearer token; resolved locally via `anime_id_mappings`.
+  - **MyAnimeList (`https://api.myanimelist.net/v2/users/@me/animelist`):** Authenticated with user's encrypted Bearer token + automatic refresh via `/oauth/mal/refresh`; resolved locally via `anime_id_mappings`.
+- **Never Use:**
+  - Returning plaintext OAuth access/refresh tokens to browsers (always keep server-side behind actor-bound `oauth_grant_id` or encrypt directly into `import_lists.secret_enc`).
+  - Auto-retrying rotating refresh endpoints (`trakt_refresh`, `mal_refresh`, `mdblist_refresh`) or sending OAuth traffic through unauthenticated API-key routes.
 
 ---
 

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal for reassigning an existing media file to one or more episodes.
+ */
 import { ref, watch } from 'vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import {

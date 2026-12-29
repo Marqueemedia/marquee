@@ -450,6 +450,7 @@ async fn seerr_bazarr_maintainerr_library_scoped_multi_version_and_commands() {
                 air_date: Some("2022-02-18".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -856,6 +857,7 @@ async fn arr_v3_scope_isolation_and_custom_format_parity() {
                 air_date: Some("2022-02-18".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1295,6 +1297,7 @@ async fn arr_v3_part_5_hardening_and_parity() {
                     air_date: Some("2022-02-18".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1314,6 +1317,7 @@ async fn arr_v3_part_5_hardening_and_parity() {
                     air_date: Some("2025-01-17".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(10),
                         scene_season_number: None,
                         scene_episode_number: None,

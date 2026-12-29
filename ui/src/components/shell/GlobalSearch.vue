@@ -113,7 +113,7 @@ watch(
         aria-autocomplete="list"
         :aria-label="t('search.placeholder')"
         :placeholder="variant === 'mobile' ? t('search.mobilePlaceholder') : t('search.placeholder')"
-        class="w-full border border-border bg-obi text-fg placeholder:text-subtle rounded-ui transition-colors focus:border-border-strong focus:outline-none"
+        class="w-full border border-border bg-obi text-fg placeholder:text-subtle rounded-ui transition-colors focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
         :class="
           variant === 'mobile'
             ? 'h-10 pl-9.5 pr-10 text-base'

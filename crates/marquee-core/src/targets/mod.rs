@@ -6,6 +6,7 @@
 //! Invariants: `TargetLockRegistry` acquires multi-target locks in strictly ascending ID order to
 //! prevent deadlocks and drops idle weak entries without global state; Core never imports sidecars.
 
+mod batch_read;
 mod bulk;
 mod crud;
 mod delete;
@@ -14,13 +15,15 @@ mod files;
 mod monitoring;
 mod quick_add;
 mod relocation;
-mod relocation_disk;
 mod types;
 mod validation;
 
 pub use quick_add::{QuickAddMediaInput, QuickAddMediaResult};
 pub use relocation::TargetMoveJobHandler;
+pub(crate) use relocation::remap_folder_path_for_dest_root;
+pub(crate) use validation::{LexicalRootKind, split_lexical_path};
 pub use types::*;
+pub use validation::sanitize_default_folder_name;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -101,6 +104,7 @@ impl TargetLockRegistry {
     }
 }
 
+use crate::artwork::ArtworkService;
 use crate::hooks::TargetLifecycleHook;
 
 #[derive(Clone)]
@@ -111,6 +115,7 @@ pub struct TargetService {
     pub(super) events: EventBus,
     pub(super) routing: Option<RoutingService>,
     pub(super) jobs: Option<JobEngine>,
+    pub(super) artwork: Option<ArtworkService>,
     pub(super) target_locks: Arc<TargetLockRegistry>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
@@ -129,6 +134,7 @@ impl TargetService {
             events,
             routing: None,
             jobs: None,
+            artwork: None,
             target_locks: Arc::new(TargetLockRegistry::new()),
             target_hooks: Vec::new(),
         }
@@ -141,6 +147,11 @@ impl TargetService {
 
     pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    pub fn with_artwork(mut self, artwork: ArtworkService) -> Self {
+        self.artwork = Some(artwork);
         self
     }
 

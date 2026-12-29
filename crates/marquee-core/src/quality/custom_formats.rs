@@ -25,9 +25,35 @@ impl QualityService {
     pub async fn list_custom_formats(&self) -> Result<Vec<CustomFormatView>, CoreError> {
         let rows = custom_formats::Entity::find()
             .order_by_asc(custom_formats::Column::Name)
+            .order_by_asc(custom_formats::Column::Id)
             .all(self.db.read().conn())
             .await?;
-        Ok(rows.into_iter().map(model_to_custom_format_view).collect())
+        let ruleset = self.compiled_ruleset().await?;
+        let mut warn_by_id: std::collections::HashMap<CustomFormatId, Vec<marquee_domain::quality::compiled::CompileWarning>> =
+            std::collections::HashMap::new();
+        for ccf in &ruleset.custom_formats {
+            let mut ws = Vec::new();
+            for cond in &ccf.conditions {
+                if let Some(err) = cond.compiled_pattern.error() {
+                    ws.push(marquee_domain::quality::compiled::CompileWarning {
+                        source: format!("custom_format:{}", ccf.format.name),
+                        pattern: cond.condition.pattern.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            }
+            if !ws.is_empty() {
+                warn_by_id.insert(ccf.format.id, ws);
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|m| {
+                let id = CustomFormatId::new(m.id);
+                let warnings = warn_by_id.remove(&id).unwrap_or_default();
+                model_to_custom_format_view_with_warnings(m, warnings)
+            })
+            .collect())
     }
 
     pub async fn get_custom_format(
@@ -143,7 +169,9 @@ impl QualityService {
 
         self.invalidate_ruleset();
         for profile_id in affected_profiles {
-            let _ = self.enqueue_profile_cutoff_recompute(profile_id).await;
+            if let Err(err) = self.enqueue_profile_cutoff_recompute(profile_id).await {
+                tracing::warn!(profile_id = %profile_id, error = %err, "Failed enqueuing profile cutoff recompute after custom format change");
+            }
         }
         Ok(model_to_custom_format_view(saved))
     }
@@ -170,7 +198,9 @@ impl QualityService {
 
         self.invalidate_ruleset();
         for profile_id in affected_profiles {
-            let _ = self.enqueue_profile_cutoff_recompute(profile_id).await;
+            if let Err(err) = self.enqueue_profile_cutoff_recompute(profile_id).await {
+                tracing::warn!(profile_id = %profile_id, error = %err, "Failed enqueuing profile cutoff recompute after custom format change");
+            }
         }
         Ok(())
     }
@@ -196,6 +226,28 @@ pub(super) fn model_to_domain_custom_format(m: custom_formats::Model) -> CustomF
     }
 }
 
+
+pub(super) fn model_to_custom_format_view_with_warnings(
+    m: custom_formats::Model,
+    compile_warnings: Vec<marquee_domain::quality::compiled::CompileWarning>,
+) -> CustomFormatView {
+    let created_at = m.created_at.with_timezone(&Utc);
+    let updated_at = m.updated_at.with_timezone(&Utc);
+    let domain_cf = model_to_domain_custom_format(m);
+    CustomFormatView {
+        id: domain_cf.id,
+        name: domain_cf.name,
+        description: domain_cf.description,
+        category: domain_cf.category,
+        include_when_renaming: domain_cf.include_when_renaming,
+        conditions: domain_cf.conditions,
+        source: domain_cf.source,
+        external_id: domain_cf.external_id,
+        compile_warnings,
+        created_at,
+        updated_at,
+    }
+}
 
 pub(super) fn model_to_custom_format_view(m: custom_formats::Model) -> CustomFormatView {
     let created_at = m.created_at.with_timezone(&Utc);

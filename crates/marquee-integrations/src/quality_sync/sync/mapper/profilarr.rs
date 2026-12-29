@@ -52,15 +52,22 @@ fn map_profilarr_quality_modifier(raw: &str) -> (&'static str, String) {
 pub(in crate::quality_sync::sync) fn convert_profilarr_cf(
     cf: &ProfilarrCustomFormat,
     external_id: &str,
+    regex_patterns: &std::collections::HashMap<String, String>,
 ) -> std::result::Result<SyncedCustomFormat, String> {
     let mut conditions = Vec::with_capacity(cf.conditions.len());
     for c in &cf.conditions {
-        let fallback_pat = c
+        // Resolve Profilarr `regex_patterns/*.yml` logical references first when present,
+        // falling back to inline `regex` / `pattern`.
+        let raw_pat = c
             .pattern
             .as_deref()
-            .or(c.regex.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let resolved_ref = raw_pat.and_then(|name| regex_patterns.get(&name.to_ascii_lowercase()));
+        let fallback_pat = resolved_ref
+            .map(String::as_str)
+            .or_else(|| c.regex.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or(raw_pat);
 
         let type_lower = c.cond_type.trim().to_ascii_lowercase();
         let resolved: Option<(String, String, bool)> = match type_lower.as_str() {
@@ -71,12 +78,54 @@ pub(in crate::quality_sync::sync) fn convert_profilarr_cf(
                     let min_v = min.unwrap_or(0.0);
                     let pat = match max {
                         Some(max_v) if max_v > 0.0 && max_v >= min_v => format!("{min_v}..{max_v}"),
+                        Some(max_v) if max_v > 0.0 && max_v < min_v => {
+                            if c.required {
+                                return Err(format!(
+                                    "Skipped Profilarr CF '{}': required size condition '{}' has inverted bounds ({min_v}..{max_v})",
+                                    cf.name, c.name
+                                ));
+                            }
+                            continue;
+                        }
                         _ => format!("{min_v}.."),
                     };
                     Some(("size".to_string(), pat, c.negate))
                 } else {
                     fallback_pat.map(|p| ("size".to_string(), p.to_string(), c.negate))
                 }
+            }
+            "year" => {
+                let min = c.min.filter(|&v| v.is_finite()).map(|v| v as i64);
+                let max = c.max.filter(|&v| v.is_finite()).map(|v| v as i64);
+                if min.is_some() || max.is_some() {
+                    let pat = match (min, max) {
+                        (Some(a), Some(b)) if b >= a => format!("{a}..{b}"),
+                        (Some(a), Some(b)) => {
+                            if c.required {
+                                return Err(format!(
+                                    "Skipped Profilarr CF '{}': required year condition '{}' has inverted bounds ({a}..{b})",
+                                    cf.name, c.name
+                                ));
+                            }
+                            continue;
+                        }
+                        (Some(a), None) => format!("{a}.."),
+                        (None, Some(b)) => format!("..{b}"),
+                        (None, None) => unreachable!(),
+                    };
+                    Some(("year".to_string(), pat, c.negate))
+                } else {
+                    fallback_pat.map(|p| ("year".to_string(), p.to_string(), c.negate))
+                }
+            }
+            "release_type" => {
+                let rt = c
+                    .release_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(fallback_pat);
+                rt.map(|p| ("release_type".to_string(), p.to_string(), c.negate))
             }
             "source" => {
                 if let Some(src) = c.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -123,12 +172,15 @@ pub(in crate::quality_sync::sync) fn convert_profilarr_cf(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .or(fallback_pat);
+                // Mirror TRaSH semantics: `exceptLanguage: true` emits `language_except`
+                // without XORing `negate`.
                 lang.map(|p| {
-                    (
-                        "language".to_string(),
-                        p.to_string(),
-                        c.negate ^ c.except_language,
-                    )
+                    let ct = if c.except_language {
+                        "language_except"
+                    } else {
+                        "language"
+                    };
+                    (ct.to_string(), p.to_string(), c.negate)
                 })
             }
             "indexer_flag" => {
@@ -292,6 +344,7 @@ pub(in crate::quality_sync::sync) fn convert_profilarr_profile(
         external_slug,
         name: prof.name.clone(),
         media_type: media_type.to_string(),
+        language: prof.language.as_ref().and_then(|l| l.normalized()),
         upgrade_allowed: prof.upgrade_allowed,
         cutoff_quality: cutoff,
         min_format_score: prof.min_format_score,

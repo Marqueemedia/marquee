@@ -15,6 +15,7 @@ mod evaluate;
 mod jobs;
 mod rules;
 mod types;
+mod validation;
 
 pub const CONFIG_KEY_VERSIONS_SETTINGS: &str = "versions.settings";
 pub const JOB_ROUTING_RECONCILE_APPLY: &str = "routing_reconcile_apply";

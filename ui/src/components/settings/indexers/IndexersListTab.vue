@@ -21,6 +21,7 @@ import {
   type IndexerResponse,
 } from '@/api/acquisition';
 import { ApiClientError } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
 
 const props = defineProps<{
   indexers: IndexerResponse[];
@@ -37,10 +38,21 @@ const emit = defineEmits<{
   error: [message: string];
 }>();
 
-const testingId = ref<string | null>(null);
-const togglingId = ref<string | null>(null);
+const auth = useAuthStore();
+const canQueueOps = computed(() => auth.hasPermission('queue.manage'));
+const canTriggerOps = computed(() => canQueueOps.value && auth.canWrite);
+
+const testingIds = ref<Set<string>>(new Set());
+const togglingIds = ref<Set<string>>(new Set());
 const runningRss = ref(false);
 const runningSweep = ref(false);
+
+function setBusy(bucket: typeof testingIds, id: string, busy: boolean): void {
+  const next = new Set(bucket.value);
+  if (busy) next.add(id);
+  else next.delete(id);
+  bucket.value = next;
+}
 
 const enabledClientIds = computed(
   () => new Set((props.downloadClients ?? []).filter((c) => c.enabled).map((c) => String(c.id))),
@@ -72,8 +84,8 @@ function capabilitySummary(idx: IndexerResponse): string {
 
 async function handleToggleIndexerEnabled(idx: IndexerResponse): Promise<void> {
   const idStr = String(idx.id);
-  if (togglingId.value === idStr) return;
-  togglingId.value = idStr;
+  if (togglingIds.value.has(idStr)) return;
+  setBusy(togglingIds, idStr, true);
   emit('error', '');
   emit('feedback', '');
   const nextEnabled = !idx.enabled;
@@ -114,7 +126,7 @@ async function handleToggleIndexerEnabled(idx: IndexerResponse): Promise<void> {
         : `Failed to ${nextEnabled ? 'enable' : 'disable'} "${idx.name}".`,
     );
   } finally {
-    togglingId.value = null;
+    setBusy(togglingIds, idStr, false);
   }
 }
 
@@ -132,36 +144,40 @@ function indexerRowToneClass(idx: IndexerResponse): string {
 }
 
 async function handleResetHealth(i: IndexerResponse): Promise<void> {
-  testingId.value = String(i.id);
+  const idStr = String(i.id);
+  if (testingIds.value.has(idStr)) return;
+  setBusy(testingIds, idStr, true);
   emit('error', '');
   emit('feedback', '');
   try {
-    await resetIndexerHealth(String(i.id));
+    await resetIndexerHealth(idStr);
     emit('feedback', `Reset health counters for "${i.name}".`);
     emit('reload');
   } catch (err) {
     emit('error', err instanceof ApiClientError ? err.message : `Failed to reset health for "${i.name}".`);
   } finally {
-    testingId.value = null;
+    setBusy(testingIds, idStr, false);
   }
 }
 
 async function handleTestIndexer(i: IndexerResponse): Promise<void> {
-  testingId.value = String(i.id);
+  const idStr = String(i.id);
+  if (testingIds.value.has(idStr)) return;
+  setBusy(testingIds, idStr, true);
   emit('error', '');
   emit('feedback', '');
   try {
-    const caps = await testIndexer(String(i.id));
+    const caps = await testIndexer(idStr);
     emit('feedback', `Indexer "${i.name}" OK (${caps.categories.length} categories).`);
   } catch (err) {
     emit('error', err instanceof ApiClientError ? err.message : `Test failed for "${i.name}".`);
   } finally {
-    testingId.value = null;
+    setBusy(testingIds, idStr, false);
   }
 }
 
 async function triggerRss(): Promise<void> {
-  if (runningRss.value) return;
+  if (runningRss.value || !canTriggerOps.value) return;
   runningRss.value = true;
   emit('error', '');
   emit('feedback', '');
@@ -176,7 +192,7 @@ async function triggerRss(): Promise<void> {
 }
 
 async function triggerSweep(): Promise<void> {
-  if (runningSweep.value) return;
+  if (runningSweep.value || !canTriggerOps.value) return;
   runningSweep.value = true;
   emit('error', '');
   emit('feedback', '');
@@ -195,16 +211,30 @@ async function triggerSweep(): Promise<void> {
   <section class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
-        <button type="button" class="btn btn-sm" :disabled="runningRss" @click="triggerRss">
-          <Loader2 v-if="runningRss" class="h-3.5 w-3.5 animate-spin" />
-          <Play v-else class="h-3.5 w-3.5" />
-          <span>Run RSS Sync</span>
-        </button>
-        <button type="button" class="btn btn-sm" :disabled="runningSweep" @click="triggerSweep">
-          <Loader2 v-if="runningSweep" class="h-3.5 w-3.5 animate-spin" />
-          <Play v-else class="h-3.5 w-3.5" />
-          <span>Run Wanted Sweep</span>
-        </button>
+        <template v-if="canQueueOps">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="runningRss || !canTriggerOps"
+            :title="!auth.canWrite ? 'Disabled in Read-Only Safe Mode' : undefined"
+            @click="triggerRss"
+          >
+            <Loader2 v-if="runningRss" class="h-3.5 w-3.5 animate-spin" />
+            <Play v-else class="h-3.5 w-3.5" />
+            <span>Run RSS Sync</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="runningSweep || !canTriggerOps"
+            :title="!auth.canWrite ? 'Disabled in Read-Only Safe Mode' : undefined"
+            @click="triggerSweep"
+          >
+            <Loader2 v-if="runningSweep" class="h-3.5 w-3.5 animate-spin" />
+            <Play v-else class="h-3.5 w-3.5" />
+            <span>Run Wanted Sweep</span>
+          </button>
+        </template>
       </div>
       <button type="button" class="btn btn-primary" @click="emit('add')">
         <Plus class="h-3.5 w-3.5" />
@@ -293,13 +323,13 @@ async function triggerSweep(): Promise<void> {
             type="button"
             class="btn btn-sm"
             :class="idx.enabled ? 'text-muted hover:text-warn' : 'border-ok/40 text-ok'"
-            :disabled="togglingId === String(idx.id)"
+            :disabled="togglingIds.has(String(idx.id))"
             :aria-pressed="idx.enabled"
             :aria-label="`${idx.enabled ? 'Disable' : 'Enable'} indexer ${idx.name}`"
             :title="idx.enabled ? 'Disable indexer' : 'Enable indexer'"
             @click="handleToggleIndexerEnabled(idx)"
           >
-            <Loader2 v-if="togglingId === String(idx.id)" class="h-3.5 w-3.5 animate-spin" />
+            <Loader2 v-if="togglingIds.has(String(idx.id))" class="h-3.5 w-3.5 animate-spin" />
             <Power v-else class="h-3.5 w-3.5" />
             <span>{{ idx.enabled ? 'Disable' : 'Enable' }}</span>
           </button>
@@ -308,7 +338,7 @@ async function triggerSweep(): Promise<void> {
             type="button"
             class="btn btn-sm"
             title="Reset health & backoff"
-            :disabled="testingId === String(idx.id)"
+            :disabled="testingIds.has(String(idx.id))"
             @click="handleResetHealth(idx)"
           >
             <RotateCcw class="h-3.5 w-3.5" />
@@ -317,10 +347,10 @@ async function triggerSweep(): Promise<void> {
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="testingId === String(idx.id)"
+            :disabled="testingIds.has(String(idx.id))"
             @click="handleTestIndexer(idx)"
           >
-            <Loader2 v-if="testingId === String(idx.id)" class="h-3.5 w-3.5 animate-spin" />
+            <Loader2 v-if="testingIds.has(String(idx.id))" class="h-3.5 w-3.5 animate-spin" />
             <FlaskConical v-else class="h-3.5 w-3.5" />
             <span>Test</span>
           </button>

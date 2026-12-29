@@ -15,7 +15,7 @@ use marquee_domain::{
     CompiledRoutingRuleset, GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId,
     RootFolderId, RoutingEvalContext, RoutingMode, RoutingRuleId, RoutingRuleSpec, RoutingStage,
     SiblingTargetInfo, TagId, VersionTargetId, assess_target_collision, evaluate_routing_rules,
-    profile_strict_resolutions,
+    profile_strict_resolutions, resolve_proposed_label, sanitize_folder_segment,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -26,6 +26,11 @@ use super::types::{
 };
 use super::{ROUTING_BATCH_CHUNK_SIZE, RoutingService};
 use crate::error::CoreError;
+use crate::targets::{LexicalRootKind, remap_folder_path_for_dest_root, split_lexical_path};
+
+fn clamp_label_chars(raw: String) -> String {
+    raw.chars().take(64).collect::<String>().trim().to_string()
+}
 
 impl RoutingService {
     /// Pure read-only evaluation (`ReadDb`) used by Add modal, Version modal, Live Simulator,
@@ -41,7 +46,8 @@ impl RoutingService {
         let profile_strict_res = match input.quality_profile_id {
             Some(pid) => match self.quality.get_domain_profile(pid).await {
                 Ok(prof) => profile_strict_resolutions(&prof),
-                Err(_) => Vec::new(),
+                Err(CoreError::NotFound(_)) => Vec::new(),
+                Err(err) => return Err(err),
             },
             None => Vec::new(),
         };
@@ -57,15 +63,27 @@ impl RoutingService {
                 .one(conn)
                 .await?
             {
+                if item.media_type != input.media_type.as_str() {
+                    return Err(CoreError::validation(
+                        format!(
+                            "media_item_id {} has media_type '{}', which does not match requested '{}'",
+                            mid.as_i64(),
+                            item.media_type,
+                            input.media_type.as_str()
+                        ),
+                        Some("media_item_id"),
+                    ));
+                }
                 if content_rating.is_none() {
                     content_rating = item.content_rating.clone();
                 }
                 if original_language.is_none() {
                     original_language = item.original_language.clone();
                 }
+                let safe_title = sanitize_folder_segment(&item.title);
                 default_folder_from_item = Some(match item.year {
-                    Some(y) => format!("{} ({})", item.title, y),
-                    None => item.title.clone(),
+                    Some(y) => format!("{safe_title} ({y})"),
+                    None => safe_title,
                 });
             }
             if genre_ids.is_empty() {
@@ -100,13 +118,18 @@ impl RoutingService {
         let target_library_name = matched_rule.map(|r| r.target_library_name.clone());
         let target_root_folder_path = matched_rule.map(|r| r.target_root_folder_path.clone());
 
-        let resolved_label = evaluation.default_label.clone().or_else(|| {
-            if settings.default_label_from_library {
-                target_library_name.clone()
-            } else {
-                None
-            }
-        });
+        let resolved_label = evaluation
+            .default_label
+            .clone()
+            .or_else(|| {
+                if settings.default_label_from_library {
+                    target_library_name.clone()
+                } else {
+                    None
+                }
+            })
+            .map(clamp_label_chars)
+            .filter(|s| !s.is_empty());
 
         let (existing_siblings, collision) =
             if let (Some(mid), Some(dest_lib_id), Some(dest_rf_id)) = (
@@ -114,23 +137,56 @@ impl RoutingService {
                 evaluation.target_library_id,
                 evaluation.target_root_folder_id,
             ) {
-                let siblings = load_library_siblings(conn, mid, dest_lib_id).await?;
-                let folder_path = input
+                let siblings: Vec<SiblingTargetInfo> = load_library_siblings(conn, mid, dest_lib_id)
+                    .await?
+                    .into_iter()
+                    .filter(|s| input.moving_target_id.is_none_or(|id| s.version_target_id != id))
+                    .collect();
+                let raw_folder_path = input
                     .proposed_folder_path
                     .as_deref()
                     .or(default_folder_from_item.as_deref())
                     .unwrap_or("");
-                let label = input
-                    .proposed_label
-                    .as_deref()
-                    .or(resolved_label.as_deref())
-                    .unwrap_or("Default");
+                let dest_root_str = target_root_folder_path.as_deref().unwrap_or("");
+                let is_lexical_abs = split_lexical_path(raw_folder_path)
+                    .is_ok_and(|(kind, _)| kind != LexicalRootKind::Relative);
+                let folder_path = if !dest_root_str.is_empty() && is_lexical_abs {
+                    let loaded_src_root = if let Some(tid) = input.moving_target_id {
+                        match version_targets::Entity::find_by_id(tid.as_i64())
+                            .one(conn)
+                            .await?
+                        {
+                            Some(t) => root_folders::Entity::find_by_id(t.root_folder_id)
+                                .one(conn)
+                                .await?
+                                .map(|rf| rf.path),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let fallback_parent = std::path::Path::new(raw_folder_path)
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or(dest_root_str);
+                    let src_root = loaded_src_root.as_deref().unwrap_or(fallback_parent);
+                    remap_folder_path_for_dest_root(raw_folder_path, src_root, dest_root_str)
+                } else {
+                    raw_folder_path.to_string()
+                };
+                let label = resolve_proposed_label(
+                    evaluation.default_label.as_deref(),
+                    target_library_name.as_deref().filter(|_| settings.default_label_from_library),
+                    input.proposed_label.as_deref(),
+                    true,
+                );
                 let assessment = assess_target_collision(
                     &siblings,
                     input.moving_target_id,
                     dest_rf_id,
-                    folder_path,
-                    label,
+                    target_root_folder_path.as_deref(),
+                    &folder_path,
+                    &label,
                     input.edition.as_deref(),
                     settings.folder_layout,
                 );
@@ -156,6 +212,15 @@ impl RoutingService {
         &self,
         filter: ReconcilePreviewFilter,
     ) -> Result<Vec<ReconcileItemPreview>, CoreError> {
+        let conn = self.db.read().conn();
+        if let Some(lid) = filter.library_id
+            && libraries::Entity::find_by_id(lid.as_i64())
+                .one(conn)
+                .await?
+                .is_none()
+        {
+            return Err(CoreError::NotFound(format!("Library {} not found", lid.as_i64())));
+        }
         let settings = self.get_settings().await?;
         let rules = self.list_rules().await?;
         if rules.iter().all(|r| !r.enabled) {
@@ -166,7 +231,6 @@ impl RoutingService {
         let rules_by_id: HashMap<RoutingRuleId, &RoutingRuleView> =
             rules.iter().map(|r| (r.id, r)).collect();
 
-        let conn = self.db.read().conn();
         let mut cond = Condition::all();
         if !filter.include_pinned {
             cond = cond.add(version_targets::Column::RoutingMode.eq("auto"));
@@ -275,12 +339,16 @@ impl RoutingService {
             .filter_map(|t| t.quality_profile_id)
             .collect::<BTreeSet<_>>()
         {
-            if let Ok(prof) = self
+            match self
                 .quality
                 .get_domain_profile(QualityProfileId::new(pid))
                 .await
             {
-                prof_res_cache.insert(pid, profile_strict_resolutions(&prof));
+                Ok(prof) => {
+                    prof_res_cache.insert(pid, profile_strict_resolutions(&prof));
+                }
+                Err(CoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -347,30 +415,39 @@ impl RoutingService {
                 continue;
             };
 
-            let existing_siblings = all_siblings_by_item_lib
+            let existing_siblings: Vec<SiblingTargetInfo> = all_siblings_by_item_lib
                 .get(&(target.media_item_id, dest_lib_id.as_i64()))
+                .into_iter()
+                .flatten()
+                .filter(|s| s.version_target_id.as_i64() != target.id)
                 .cloned()
-                .unwrap_or_default();
+                .collect();
 
-            let proposed_label = eval
-                .default_label
-                .clone()
-                .or_else(|| {
-                    if settings.default_label_from_library
-                        && target.label.eq_ignore_ascii_case("default")
-                    {
-                        Some(rule_view.target_library_name.clone())
-                    } else {
-                        Some(target.label.clone())
-                    }
-                })
-                .unwrap_or_else(|| target.label.clone());
+            let proposed_label = resolve_proposed_label(
+                eval.default_label.as_deref(),
+                settings
+                    .default_label_from_library
+                    .then_some(rule_view.target_library_name.as_str()),
+                Some(target.label.as_str()),
+                true,
+            );
+
+            let current_root_path = rfs_map
+                .get(&target.root_folder_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let remapped_folder_path = remap_folder_path_for_dest_root(
+                &target.folder_path,
+                current_root_path,
+                &rule_view.target_root_folder_path,
+            );
 
             let collision = assess_target_collision(
                 &existing_siblings,
                 Some(VersionTargetId::new(target.id)),
                 dest_rf_id,
-                &target.folder_path,
+                Some(rule_view.target_root_folder_path.as_str()),
+                &remapped_folder_path,
                 &proposed_label,
                 target.edition.as_deref(),
                 settings.folder_layout,
@@ -378,12 +455,39 @@ impl RoutingService {
 
             let suggested_label = collision.suggested_label.clone().or_else(|| {
                 if proposed_label != target.label {
-                    Some(proposed_label)
+                    Some(proposed_label.clone())
                 } else {
                     None
                 }
             });
-            let suggested_folder_path = collision.suggested_folder_path.clone();
+            let suggested_folder_path = collision.suggested_folder_path.clone().or_else(|| {
+                if remapped_folder_path != target.folder_path {
+                    Some(remapped_folder_path.clone())
+                } else {
+                    None
+                }
+            });
+
+            // Project this planned move into the batch sibling map (removing the old entry and
+            // replacing any existing entry for `target.id` instead of duplicating it).
+            if let Some(old_list) =
+                all_siblings_by_item_lib.get_mut(&(target.media_item_id, target.library_id))
+            {
+                old_list.retain(|s| s.version_target_id.as_i64() != target.id);
+            }
+            let dest_list = all_siblings_by_item_lib
+                .entry((target.media_item_id, dest_lib_id.as_i64()))
+                .or_default();
+            dest_list.retain(|s| s.version_target_id.as_i64() != target.id);
+            dest_list.push(SiblingTargetInfo {
+                version_target_id: VersionTargetId::new(target.id),
+                root_folder_id: dest_rf_id,
+                folder_path: suggested_folder_path
+                    .clone()
+                    .unwrap_or(remapped_folder_path),
+                label: suggested_label.clone().unwrap_or(proposed_label),
+                edition: target.edition.clone(),
+            });
 
             let routing_mode = target
                 .routing_mode

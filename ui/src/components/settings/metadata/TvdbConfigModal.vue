@@ -143,7 +143,7 @@ function handleSubmit(): void {
             :type="showKey ? 'text' : 'password'"
             class="field font-mono text-base sm:text-sm pr-10"
             :placeholder="hasTvdbKey ? '•••••••• (saved — leave blank to keep)' : 'Enter TheTVDB v4 API key'"
-            autocomplete="off"
+            autocomplete="new-password"
           />
           <button
             type="button"
@@ -194,7 +194,7 @@ function handleSubmit(): void {
             :type="showPin ? 'text' : 'password'"
             class="field font-mono text-base sm:text-sm pr-10"
             :placeholder="hasTvdbPin ? '•••••••• (saved — leave blank to keep)' : 'Only needed for user-supported TVDB keys'"
-            autocomplete="off"
+            autocomplete="new-password"
           />
           <button
             type="button"

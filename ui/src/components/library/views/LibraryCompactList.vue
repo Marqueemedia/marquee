@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Compact single-line library browse list layout with keyboard/selection support.
+ */
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { formatBytes } from '@/lib/format';
 import { cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
@@ -31,16 +34,18 @@ const emit = defineEmits<{
       @keydown.space.prevent="selectMode ? emit('toggleSelect', String(card.version_target_id)) : emit('openCard', card)"
     >
       <div class="flex min-w-0 flex-1 items-center gap-2">
-        <input
+        <span
           v-if="selectMode"
-          type="checkbox"
-          tabindex="-1"
-          :checked="selectedIds.has(String(card.version_target_id))"
-          :aria-label="`Select ${card.title}`"
-          class="h-4 w-4 shrink-0 accent-accent cursor-pointer"
-          @click.stop
-          @change="emit('toggleSelect', String(card.version_target_id))"
-        />
+          aria-hidden="true"
+          class="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] border text-[10px] font-bold leading-none"
+          :class="
+            selectedIds.has(String(card.version_target_id))
+              ? 'border-accent bg-accent text-accent-fg'
+              : 'border-border-strong bg-bg text-transparent'
+          "
+        >
+          ✓
+        </span>
         <span
           class="inline-block h-2 w-2 shrink-0 rounded-full"
           :class="{

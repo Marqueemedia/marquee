@@ -5,6 +5,8 @@
 //! or key rotation (`backups/key_rotation.rs`).
 
 use crate::auth::CONFIG_KEY_CALENDAR_FEED_TOKEN;
+use crate::bootstrap::KEY_PERSONAL_LISTS_PERM_BACKFILLED;
+use crate::import_lists::CONFIG_KEY_IMPORT_LISTS_SETTINGS;
 use crate::media_fs::{CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT};
 use crate::quality::CONFIG_KEY_QUALITY_GITHUB_TOKEN;
 use crate::requests::CONFIG_KEY_REQUESTS_SETTINGS;
@@ -20,6 +22,9 @@ pub(super) const KEY_PROWLARR_CONFIG: &str = "prowlarr.config";
 pub(super) const KEY_PROWLARR_API_KEY: &str = "prowlarr.api_key";
 pub(super) const KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
 pub(super) const KEY_PLEX_CLIENT_ID: &str = "auth.plex_client_id";
+pub(super) const KEY_PLEX_DISCOVERY_TOKEN_ENC: &str = "auth.plex.discovery_token_enc";
+pub(super) const KEY_PLEX_DISCOVERY_MACHINE_ID: &str = "auth.plex.discovery_machine_id";
+pub(super) const KEY_PLEX_DISCOVERY_CLIENT_ID: &str = "auth.plex.discovery_client_id";
 pub(super) const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 pub(super) const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
 pub(super) const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
@@ -86,7 +91,7 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         key: CONFIG_KEY_METADATA,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
-        triggers_schedule_resync: true,
+        triggers_schedule_resync: false,
     },
     SettingDescriptor {
         key: CONFIG_KEY_METADATA_SECRETS,
@@ -137,6 +142,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         triggers_schedule_resync: true,
     },
     SettingDescriptor {
+        key: CONFIG_KEY_IMPORT_LISTS_SETTINGS,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
         key: CONFIG_KEY_QUALITY_GITHUB_TOKEN,
         encrypted: true,
         backup_policy: BackupPolicy::Include,
@@ -167,6 +178,24 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         triggers_schedule_resync: false,
     },
     SettingDescriptor {
+        key: KEY_PLEX_DISCOVERY_TOKEN_ENC,
+        encrypted: true,
+        backup_policy: BackupPolicy::ExcludeEphemeral,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_PLEX_DISCOVERY_MACHINE_ID,
+        encrypted: false,
+        backup_policy: BackupPolicy::ExcludeEphemeral,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_PLEX_DISCOVERY_CLIENT_ID,
+        encrypted: false,
+        backup_policy: BackupPolicy::ExcludeEphemeral,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
         key: KEY_BUILTIN_QUALITY_SEEDED,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
@@ -190,6 +219,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         backup_policy: BackupPolicy::Include,
         triggers_schedule_resync: false,
     },
+    SettingDescriptor {
+        key: KEY_PERSONAL_LISTS_PERM_BACKFILLED,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
 ];
 
 /// Returns all registered persistent [`SettingDescriptor`]s.
@@ -208,5 +243,5 @@ pub(super) fn is_secret_setting_key(key: &str) -> bool {
 }
 
 pub(super) fn is_allowed_setting_key(key: &str) -> bool {
-    find_setting_descriptor(key).is_some()
+    find_setting_descriptor(key).is_some_and(|d| d.backup_policy == BackupPolicy::Include)
 }

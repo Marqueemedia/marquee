@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   AlertTriangle,
@@ -190,11 +190,23 @@ function resetDraftsFromProps(): void {
   }
 }
 
+function clearSensitiveDrafts(): void {
+  oidcSecretDraft.value = '';
+  showOidcSecret.value = false;
+  clearOidcSecret.value = false;
+}
+
+onBeforeUnmount(() => {
+  clearSensitiveDrafts();
+});
+
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
       resetDraftsFromProps();
+    } else {
+      clearSensitiveDrafts();
     }
   },
   { immediate: true },
@@ -267,6 +279,7 @@ async function runOidcTest(): Promise<void> {
 }
 
 function handleSubmit(): void {
+  if (props.saving) return;
   modalError.value = '';
   if (selectedKind.value === 'oidc') {
     if (!oidcDraft.issuer_url.trim()) {
@@ -484,7 +497,7 @@ function handleSubmit(): void {
           </label>
           <label class="block space-y-1">
             <span class="micro-label">Client ID</span>
-            <input v-model="oidcDraft.client_id" type="text" class="field font-mono text-base sm:text-sm" />
+            <input v-model="oidcDraft.client_id" type="text" autocomplete="off" class="field font-mono text-base sm:text-sm" />
           </label>
           <div class="space-y-1">
             <div class="flex items-center justify-between gap-2">
@@ -514,12 +527,12 @@ function handleSubmit(): void {
             </div>
             <div class="relative flex items-center">
               <input
-                v-model="oidcSecretDraft"
+                v-model="oidcSecretDraft" aria-label="OIDC client secret"
                 :type="showOidcSecret ? 'text' : 'password'"
                 :disabled="clearOidcSecret"
                 class="field font-mono text-base sm:text-sm pr-9"
                 :placeholder="hasOidcSecret && !clearOidcSecret ? '•••••••• (leave blank to keep)' : activeOidcPreset.secretPlaceholder"
-                autocomplete="off"
+                autocomplete="new-password"
               />
               <button
                 type="button"

@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -18,8 +18,8 @@ use marquee_core::{AutomationSettings, AutomationSettingsView, UpdateAutomationS
 
 use super::default_true_dto;
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 fn default_max_stalled_mins_dto() -> i32 {
@@ -86,12 +86,16 @@ pub struct AutomationSettingsDto {
     pub default_seed_time_limit_mins: Option<i32>,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
+    #[serde(default)]
+    pub propers_repacks_policy: marquee_domain::PropersRepacksPolicy,
     #[serde(default = "default_true_dto")]
     pub broadcast_pre_air_guard_enabled: bool,
     #[serde(default = "default_true_dto")]
     pub warn_on_copy_fallback: bool,
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
+    #[serde(default)]
+    pub cross_seed_allow_insecure_tls: bool,
     #[serde(default)]
     pub has_cross_seed_api_key: bool,
 }
@@ -132,6 +136,8 @@ pub struct UpdateAutomationSettingsBody {
     pub default_seed_time_limit_mins: Option<i32>,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
+    #[serde(default)]
+    pub propers_repacks_policy: marquee_domain::PropersRepacksPolicy,
     #[serde(default = "default_true_dto")]
     pub broadcast_pre_air_guard_enabled: bool,
     #[serde(default = "default_true_dto")]
@@ -139,7 +145,7 @@ pub struct UpdateAutomationSettingsBody {
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
     #[serde(default)]
-    pub has_cross_seed_api_key: bool,
+    pub cross_seed_allow_insecure_tls: bool,
     /// Optional secret update on PUT (`None` preserves existing, `Some("")` clears).
     #[serde(default)]
     #[schema(value_type = Option<String>)]
@@ -152,7 +158,6 @@ impl fmt::Debug for UpdateAutomationSettingsBody {
             .field("rss_sync_interval_minutes", &self.rss_sync_interval_minutes)
             .field("max_concurrent_downloads", &self.max_concurrent_downloads)
             .field("cross_seed_webhook_url", &self.cross_seed_webhook_url)
-            .field("has_cross_seed_api_key", &self.has_cross_seed_api_key)
             .field(
                 "cross_seed_api_key",
                 &self.cross_seed_api_key.as_ref().map(|_| "[REDACTED]"),
@@ -187,9 +192,11 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             default_seed_ratio_limit: s.default_seed_ratio_limit,
             default_seed_time_limit_mins: s.default_seed_time_limit_mins,
             protocol_preference: s.protocol_preference,
+            propers_repacks_policy: s.propers_repacks_policy,
             broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
             warn_on_copy_fallback: s.warn_on_copy_fallback,
             cross_seed_webhook_url: s.cross_seed_webhook_url,
+            cross_seed_allow_insecure_tls: s.cross_seed_allow_insecure_tls,
             has_cross_seed_api_key: v.has_cross_seed_api_key,
         }
     }
@@ -221,13 +228,13 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
                 default_seed_ratio_limit: s.default_seed_ratio_limit,
                 default_seed_time_limit_mins: s.default_seed_time_limit_mins,
                 protocol_preference: s.protocol_preference,
+                propers_repacks_policy: s.propers_repacks_policy,
                 broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
                 warn_on_copy_fallback: s.warn_on_copy_fallback,
                 cross_seed_webhook_url: s.cross_seed_webhook_url,
+                cross_seed_allow_insecure_tls: s.cross_seed_allow_insecure_tls,
             },
-            cross_seed_api_key: s
-                .cross_seed_api_key
-                .map(|v| v.expose_secret().to_string()),
+            cross_seed_api_key: s.cross_seed_api_key,
         }
     }
 }
@@ -241,9 +248,8 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
 )]
 async fn get_automation(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_automation_view().await?;
     Ok(Json(cfg.into()))
 }
@@ -260,9 +266,8 @@ async fn update_automation(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<UpdateAutomationSettingsBody>,
+    JsonObject(body): JsonObject<UpdateAutomationSettingsBody>,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cross_seed_key_updated = body.cross_seed_api_key.is_some();
     let updated = state
         .runtime
@@ -277,6 +282,7 @@ async fn update_automation(
             &ctx,
             json!({
                 "cross_seed_webhook_url": updated.settings.cross_seed_webhook_url,
+                "cross_seed_allow_insecure_tls": updated.settings.cross_seed_allow_insecure_tls,
                 "cross_seed_api_key_updated": cross_seed_key_updated,
                 "auto_search_on_add": updated.settings.auto_search_on_add,
                 "auto_blocklist_on_failure": updated.settings.auto_blocklist_on_failure,

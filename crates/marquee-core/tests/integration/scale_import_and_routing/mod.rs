@@ -1,13 +1,14 @@
 //! Multi-library routing, scale import, conflict policy, and series reconciliation tests.
 //!
 //! Shared library/profile/catalog fixture helpers live here; tests are split into:
-//! - `scale_matrix`: parameterized multi-library movie+series import & routing matrix
-//!   (fast 150-movie CI run + `#[ignore]` 3,000-movie soak run via `-P soak`).
+//! - `scale_matrix`: 150-movie + 10-show end-to-end multi-library import & routing matrix.
+//! - `reconcile_chunking`: fast DB-only >1,000-row `preview_reconcile` SQL chunking guard.
 //! - `conflict_and_rules`: `ImportConflictPolicy`, `VersionFolderLayout`, and routing
 //!   rule condition/upgrade permutations.
 //! - `series_reconcile`: TV show multi-versioning, retag, and reconcile permutations.
 
 mod conflict_and_rules;
+mod reconcile_chunking;
 mod scale_matrix;
 mod series_reconcile;
 
@@ -43,6 +44,7 @@ pub(super) async fn test_runtime(db_name: &str, use_hardlinks: bool) -> (TempDir
 
 pub(super) fn tier(name: &str) -> QualityTierConfig {
     QualityTierConfig {
+        preferred_mb_per_min: None,
         name: name.to_string(),
         allowed: true,
         min_mb_per_min: None,
@@ -102,6 +104,7 @@ pub(super) async fn create_profiles(
     let movie_all = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Movie 4K+1080p".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -125,6 +128,7 @@ pub(super) async fn create_profiles(
     let movie_1080 = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Movie 1080p Only".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -143,6 +147,7 @@ pub(super) async fn create_profiles(
     let tv_1080 = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV 1080p".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -161,6 +166,7 @@ pub(super) async fn create_profiles(
     let tv_4k = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV 4K".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,

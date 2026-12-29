@@ -10,12 +10,15 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use marquee_db::entities::{user_watchlist_items, user_watchlist_links};
+use marquee_db::{
+    acquire_tx_advisory_locks,
+    entities::{user_watchlist_items, user_watchlist_links},
+};
 use marquee_domain::{MediaType, RequestSource, UserId, WatchlistSource};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::{TraktApiError, TraktItem};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -250,7 +253,12 @@ impl WatchlistService {
                         .downcast_ref::<TraktApiError>()
                         .is_some_and(TraktApiError::is_unauthorized)
                     {
-                        self.mark_trakt_token_stale(link.id, true).await;
+                        self.mark_trakt_token_stale_if_unchanged(
+                            link.id,
+                            user_id,
+                            &active_token.refresh_token,
+                        )
+                        .await;
                         return Ok(TraktWatchlistSyncUserResult {
                             user_id: user_id.to_string(),
                             token_stale: true,
@@ -379,19 +387,34 @@ impl WatchlistService {
             .collect();
 
         let link_id = link.id;
+        let watermark_to_save = (!truncated).then_some(latest_watermark).flatten();
+        let watermark_meta_json = watermark_to_save.and_then(|wm| {
+            serde_json::to_string(&TraktLinkMetadata {
+                watchlist_watermark: Some(wm),
+            })
+            .ok()
+        });
         let commit_res = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    // Re-verify link still exists so an unlink racing with HTTP sync cannot leave
-                    // ghost Trakt watchlist rows behind.
-                    if user_watchlist_links::Entity::find_by_id(link_id)
-                        .one(tx)
+                    let lock_key = format!("marquee:watchlist:sync:{user_id}:trakt");
+                    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+                    if IamService::load_active_principal_conn(tx, user_id)
                         .await?
                         .is_none()
                     {
                         return Ok::<Option<usize>, CoreError>(None);
                     }
+                    // Re-verify link still exists so an unlink racing with HTTP sync cannot leave
+                    // ghost Trakt watchlist rows behind.
+                    let Some(link_row) = user_watchlist_links::Entity::find_by_id(link_id)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Ok::<Option<usize>, CoreError>(None);
+                    };
                     let mut rm_count = 0usize;
                     if !truncated {
                         let existing = user_watchlist_items::Entity::find()
@@ -402,14 +425,21 @@ impl WatchlistService {
                             )
                             .all(tx)
                             .await?;
-                        for row in existing {
-                            if !current_keys_clone.contains(&(row.media_type.clone(), row.tmdb_id))
-                            {
-                                user_watchlist_items::Entity::delete_by_id(row.id)
+                        let stale_ids: Vec<i64> = existing
+                            .into_iter()
+                            .filter(|row| {
+                                !current_keys_clone.contains(&(row.media_type.clone(), row.tmdb_id))
+                            })
+                            .map(|row| row.id)
+                            .collect();
+                        for chunk in stale_ids.chunks(500) {
+                            rm_count = rm_count.saturating_add(
+                                user_watchlist_items::Entity::delete_many()
+                                    .filter(user_watchlist_items::Column::Id.is_in(chunk.to_vec()))
                                     .exec(tx)
-                                    .await?;
-                                rm_count += 1;
-                            }
+                                    .await?
+                                    .rows_affected as usize,
+                            );
                         }
                     }
                     for am in models {
@@ -435,6 +465,14 @@ impl WatchlistService {
                             .exec(tx)
                             .await?;
                     }
+                    let mut link_am: user_watchlist_links::ActiveModel = link_row.into();
+                    link_am.token_stale = Set(false);
+                    link_am.last_synced_at = Set(Some(now));
+                    if let Some(mj) = watermark_meta_json {
+                        link_am.metadata_json = Set(Some(mj));
+                    }
+                    link_am.updated_at = Set(now);
+                    link_am.update(tx).await?;
                     Ok::<Option<usize>, CoreError>(Some(rm_count))
                 })
             })
@@ -447,10 +485,6 @@ impl WatchlistService {
                 ..Default::default()
             });
         };
-
-        // Never advance watermark on a truncated sync so unfetched pages aren't skipped forever.
-        let watermark_to_save = (!truncated).then_some(latest_watermark).flatten();
-        self.mark_trakt_synced(link.id, watermark_to_save).await;
 
         let auto_request_enabled = link.auto_request_enabled;
         let candidates: Vec<AutoRequestCandidate> = resolved

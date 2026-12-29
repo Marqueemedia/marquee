@@ -2,7 +2,8 @@
 //!
 //! Delegates paginated history/blocklist queries, blocklist mutations, and mark-failed actions to
 //! `marquee-core::acquisition` (and enqueues fallback searches via `marquee-core::jobs`).
-//! Invariants: read endpoints require `queue.view`; mutations require `queue.manage`.
+//! Invariants: read endpoints enforce `RequireQueueView` pre-Query; mutations enforce
+//! `RequireQueueManage` pre-Path/pre-body; pagination and `download_id` bounds are validated.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::target_search_dedup_key;
+use marquee_core::jobs::target_search_scoped_dedup_key;
 use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
     EnqueueJobRequest, JOB_TARGET_SEARCH,
@@ -29,16 +30,18 @@ use marquee_domain::{
 };
 
 use super::queue::MarkFailedResponse;
-
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireQueueManage};
+use super::{MAX_DOWNLOAD_ID_LEN, MAX_EPISODE_IDS, validate_page_bounds, validate_vec_bound};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireQueueManage, RequireQueueView, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BlocklistEntryResponse {
     pub id: BlocklistId,
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -52,6 +55,7 @@ impl From<BlocklistEntryView> for BlocklistEntryResponse {
         Self {
             id: v.id,
             media_item_id: v.media_item_id,
+            episode_ids: v.episode_ids,
             indexer_name: v.indexer_name,
             protocol: v.protocol,
             release_title: v.release_title,
@@ -65,6 +69,8 @@ impl From<BlocklistEntryView> for BlocklistEntryResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AddBlocklistBody {
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default)]
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -99,6 +105,8 @@ pub struct ActivityHistoryResponse {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub episode_id: Option<EpisodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_ids: Vec<EpisodeId>,
     pub tracked_download_id: Option<TrackedDownloadId>,
     pub source_title: String,
     pub quality: Option<String>,
@@ -118,6 +126,7 @@ impl From<ActivityHistoryView> for ActivityHistoryResponse {
             media_item_id: v.media_item_id,
             version_target_id: v.version_target_id,
             episode_id: v.episode_id,
+            episode_ids: v.episode_ids,
             tracked_download_id: v.tracked_download_id,
             source_title: v.source_title,
             quality: v.quality,
@@ -142,14 +151,33 @@ pub struct DeletedCountResponse {
     tag = "Downloads",
     params(HistoryQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Paginated download & import activity history", body = Paginated<ActivityHistoryResponse>))
+    responses(
+        (status = 200, description = "Paginated download & import activity history", body = Paginated<ActivityHistoryResponse>),
+        (status = 400, description = "Invalid query parameter", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn list_history(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireQueueView(principal): RequireQueueView,
     Query(q): Query<HistoryQueryParams>,
 ) -> Result<Json<Paginated<ActivityHistoryResponse>>, ApiError> {
-    principal.require_permission("queue.view")?;
+    state
+        .check_interactive_rate_limit("downloads.history.list", principal.user_id)
+        .await?;
+    validate_page_bounds(q.page, q.page_size)?;
+    if let Some(ref dl_id) = q.download_id
+        && (dl_id.chars().count() > MAX_DOWNLOAD_ID_LEN || dl_id.chars().any(char::is_control))
+    {
+        return Err(ApiError::validation(
+            "download_id",
+            format!(
+                "download_id must be at most {MAX_DOWNLOAD_ID_LEN} characters and contain no control characters"
+            ),
+        ));
+    }
     let page = PageRequest {
         page: q.page,
         page_size: q.page_size,
@@ -189,24 +217,21 @@ async fn list_history(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Paginated blocklist entries", body = Paginated<BlocklistEntryResponse>),
-        (status = 400, description = "Invalid pagination parameter", body = crate::error::ErrorEnvelope)
+        (status = 400, description = "Invalid pagination parameter", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
     )
 )]
 async fn list_blocklist(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireQueueView(principal): RequireQueueView,
     Query(q): Query<BlocklistQueryParams>,
 ) -> Result<Json<Paginated<BlocklistEntryResponse>>, ApiError> {
-    principal.require_permission("queue.view")?;
-    if q.page.is_some_and(|v| v > i64::MAX as u64) {
-        return Err(ApiError::validation("page", "page exceeds maximum allowed int64 value"));
-    }
-    if q.page_size.is_some_and(|v| v > i64::MAX as u64) {
-        return Err(ApiError::validation(
-            "page_size",
-            "page_size exceeds maximum allowed int64 value",
-        ));
-    }
+    state
+        .check_interactive_rate_limit("downloads.blocklist.list", principal.user_id)
+        .await?;
+    validate_page_bounds(q.page, q.page_size)?;
     let page = PageRequest {
         page: q.page,
         page_size: q.page_size,
@@ -234,21 +259,29 @@ async fn list_blocklist(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Blocklist entry added", body = BlocklistEntryResponse),
-        (status = 400, description = "Invalid blocklist entry", body = crate::error::ErrorEnvelope),
-        (status = 404, description = "Referenced media item not found", body = crate::error::ErrorEnvelope)
+        (status = 400, description = "Invalid blocklist entry", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Referenced media item not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
     )
 )]
 async fn add_blocklist(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireQueueManage(principal): RequireQueueManage,
-    Json(body): Json<AddBlocklistBody>,
+    JsonObject(body): JsonObject<AddBlocklistBody>,
 ) -> Result<(StatusCode, Json<BlocklistEntryResponse>), ApiError> {
-    principal.require_permission("queue.manage")?;
+    state
+        .check_interactive_rate_limit("downloads.blocklist.add", principal.user_id)
+        .await?;
+    validate_vec_bound("episode_ids", body.episode_ids.len(), MAX_EPISODE_IDS)?;
     let saved = state
         .runtime
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: body.media_item_id,
+            episode_ids: body.episode_ids,
             indexer_name: body.indexer_name,
             protocol: body.protocol,
             release_title: body.release_title,
@@ -256,6 +289,19 @@ async fn add_blocklist(
             reason: body.reason,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.blocklist_added",
+            None,
+            &ctx,
+            json!({
+                "id": saved.id.as_i64(),
+                "media_item_id": saved.media_item_id.map(|m| m.as_i64()),
+                "protocol": saved.protocol,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -265,19 +311,37 @@ async fn add_blocklist(
     tag = "Downloads",
     params(("id" = BlocklistId, Path, description = "Blocklist entry ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Blocklist entry deleted"))
+    responses(
+        (status = 204, description = "Blocklist entry deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_blocklist_entry(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireQueueManage(principal): RequireQueueManage,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("queue.manage")?;
+    state
+        .check_interactive_rate_limit("downloads.blocklist.delete", principal.user_id)
+        .await?;
     state
         .runtime
         .acquisition
         .delete_blocklist_entry(BlocklistId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.blocklist_deleted",
+            None,
+            &ctx,
+            json!({ "id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -286,14 +350,21 @@ async fn delete_blocklist_entry(
     path = "/downloads/blocklist",
     tag = "Downloads",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Blocklist cleared", body = DeletedCountResponse))
+    responses(
+        (status = 200, description = "Blocklist cleared", body = DeletedCountResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn clear_blocklist(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
-    ) -> Result<Json<DeletedCountResponse>, ApiError> {
-    principal.require_permission("queue.manage")?;
+    RequireQueueManage(principal): RequireQueueManage,
+) -> Result<Json<DeletedCountResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("downloads.blocklist.clear", principal.user_id)
+        .await?;
     let deleted = state.runtime.acquisition.clear_blocklist().await?;
     state
         .record_audit(
@@ -322,16 +393,26 @@ pub struct MarkHistoryFailedQuery {
         MarkHistoryFailedQuery
     ),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "History grab marked failed and blocklisted", body = MarkFailedResponse))
+    responses(
+        (status = 200, description = "History grab marked failed and blocklisted", body = MarkFailedResponse),
+        (status = 400, description = "Invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn mark_history_failed(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireQueueManage(principal): RequireQueueManage,
     Path(id): Path<i64>,
     Query(q): Query<MarkHistoryFailedQuery>,
 ) -> Result<Json<MarkFailedResponse>, ApiError> {
-    principal.require_permission("queue.manage")?;
+    state
+        .check_interactive_rate_limit("downloads.history.mark_failed", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .acquisition
@@ -340,21 +421,44 @@ async fn mark_history_failed(
     let mut search_job_id = None;
     if q.trigger_search
         && let Some(tid) = res.version_target_id
-        && let Ok(enqueued) = state
+    {
+        let mut payload = json!({ "version_target_id": tid.as_i64() });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(s) = res.season_number {
+                obj.insert("season".to_string(), json!(s));
+            }
+            if let Some(e) = res.episode_number {
+                obj.insert("episode".to_string(), json!(e));
+            }
+        }
+        match state
             .runtime
             .jobs
             .enqueue(EnqueueJobRequest {
                 kind: JOB_TARGET_SEARCH.to_string(),
                 queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                dedup_key: Some(target_search_scoped_dedup_key(
+                    tid.as_i64(),
+                    res.season_number,
+                    res.episode_number,
+                )),
                 priority: 10,
-                payload: json!({ "version_target_id": tid.as_i64() }),
+                payload,
                 max_attempts: 1,
                 created_by_user_id: Some(principal.user_id),
             })
             .await
-    {
-        search_job_id = Some(enqueued.job_id);
+        {
+            Ok(enqueued) => search_job_id = Some(enqueued.job_id),
+            Err(err) => {
+                tracing::warn!(
+                    history_id = id,
+                    version_target_id = tid.as_i64(),
+                    error = %err,
+                    "failed to enqueue follow-up search job after marking history failed"
+                );
+            }
+        }
     }
     state
         .record_audit(

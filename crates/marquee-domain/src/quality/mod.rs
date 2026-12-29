@@ -19,13 +19,17 @@ pub mod upgrade;
 
 pub use categories::{categorize_custom_format, quality_display_label};
 pub use compiled::CompiledRuleset;
-pub use release_profiles::ReleaseProfileRule;
+pub use release_profiles::{
+    ReleaseProfileRule, evaluate_release_profiles, evaluate_release_profiles_for_media_type,
+};
 pub use resolution::{normalize_external_quality, resolve_quality_name};
+pub use upgrade::is_upgrade_with_policy;
 pub use scorer::{
     MatchedFormat, ProfileMatchFile, ReleaseEvaluation, ScoreContext, UpgradeDecision, is_upgrade,
-    matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,
-    score_release, score_release_with_bad_groups, score_release_with_context,
-    select_best_matching_simple_profile,
+    matches_custom_format, matches_custom_format_with_context, merge_probed_audio_languages,
+    normalize_language_code_or_name, release_matches_profile_language,
+    score_parsed_release_with_context, score_release, score_release_with_bad_groups,
+    score_release_with_context, select_best_matching_simple_profile,
 };
 pub use simple::{
     AnimeSimplePreset, BadGroupsFeed, FALLBACK_BAD_GROUPS, SimpleProfileConfig,
@@ -42,6 +46,7 @@ pub use types::{
     QualityTierConfig, SeaDexMatch, TierSizeLimit, default_all_tiers,
     effective_cutoff_quality_name, effective_cutoff_rank, effective_quality_rank,
     effective_tier_rank, highest_allowed_quality_name, is_cutoff_allowed, preset_size_limits,
+    preset_size_limits_for_media_type,
 };
 
 #[cfg(test)]
@@ -64,6 +69,7 @@ mod tests {
             id: QualityProfileId::new(100),
             name: "1080p / 4K Movie".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "Bluray-2160p".to_string(),
             min_format_score: 0,
@@ -96,6 +102,7 @@ mod tests {
             id: QualityProfileId::new(101),
             name: "TRaSH Seeded Simple".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,
@@ -131,7 +138,7 @@ mod tests {
             simple_config: Some(dual_cfg.clone()),
             ..base.clone()
         };
-        assert_eq!(anime_prof.effective_cutoff_format_score(), 3000);
+        assert_eq!(anime_prof.effective_cutoff_format_score(), 5000);
 
         let dual_no_seadex = QualityProfile {
             cutoff_quality: "Bluray-1080p".to_string(),
@@ -251,6 +258,7 @@ mod tests {
             id: QualityProfileId::new(99),
             name: "Watch ASAP".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,

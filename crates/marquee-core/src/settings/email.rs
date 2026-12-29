@@ -8,17 +8,19 @@
 
 use std::time::Instant;
 
+use marquee_db::acquire_tx_advisory_locks;
 use marquee_integrations::{
     EmailMessage, SmtpClient, SmtpConfig, SmtpEncryption, SmtpSecrets, render_test_email,
     sanitize_header_value, validate_email_address, validate_smtp_host,
 };
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::CoreError;
 
 use super::{
     CONFIG_KEY_EMAIL, CONFIG_KEY_EMAIL_SECRETS, EmailSecrets, EmailSettings, EmailSettingsView,
     EmailTestOutcome, SCHEMA_VERSION, SettingsService, UpdateEmailSettingsInput,
+    validate_optional_secret,
 };
 
 /// Validates and normalizes `EmailSettings` in place.
@@ -84,6 +86,59 @@ fn is_smtp_tls_weakened(prev: &EmailSettings, next: &EmailSettings) -> bool {
         || (prev.encryption != SmtpEncryption::None && next.encryption == SmtpEncryption::None)
 }
 
+/// Checks whether changing SMTP `host`, `port`, or weakening TLS without supplying a new password
+/// would expose stored credentials. Returns `true` when clearing `host` clears stored credentials.
+pub(crate) fn check_email_secret_origin_binding(
+    prev: &EmailSettings,
+    next: &EmailSettings,
+    secrets: &EmailSecrets,
+    incoming_password_present: bool,
+    incoming_username_present: bool,
+) -> Result<(bool, bool), CoreError> {
+    let has_stored_password = secrets
+        .password
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let host_changed = !prev.host.trim().eq_ignore_ascii_case(next.host.trim())
+        || prev.port != next.port;
+    let tls_weakened = is_smtp_tls_weakened(prev, next);
+    if !incoming_password_present && has_stored_password && (host_changed || tls_weakened) {
+        if next.host.is_empty() {
+            return Ok((true, true));
+        }
+        return Err(CoreError::validation(
+            "Changing SMTP host, port, or weakening TLS requires providing a new password or clearing it explicitly",
+            Some("password"),
+        ));
+    }
+    let clear_username = !incoming_username_present
+        && (host_changed || tls_weakened)
+        && secrets.username.is_some();
+    Ok((false, clear_username))
+}
+
+/// Validates an optional SMTP password without trimming intentional leading/trailing spaces
+/// (`""` signals explicit clearing).
+fn validate_optional_smtp_password(raw: &SecretString) -> Result<Option<String>, CoreError> {
+    let val = raw.expose_secret();
+    if val.is_empty() {
+        return Ok(None);
+    }
+    if val.len() > 1024 {
+        return Err(CoreError::validation(
+            "password must be at most 1024 characters",
+            Some("password"),
+        ));
+    }
+    if val.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "password must not contain control characters",
+            Some("password"),
+        ));
+    }
+    Ok(Some(val.to_string()))
+}
+
 fn resolve_test_email_config(
     saved_settings: EmailSettings,
     saved_secrets: EmailSecrets,
@@ -102,18 +157,12 @@ fn resolve_test_email_config(
             let tls_weakened = is_smtp_tls_weakened(&saved_settings, &ov.settings);
             let can_reuse_saved_secrets = same_endpoint && !tls_weakened;
             let username = match ov.username {
-                Some(u) => {
-                    let t = u.expose_secret().trim().to_string();
-                    (!t.is_empty()).then_some(t)
-                }
+                Some(ref u) => validate_optional_secret(u, "username", 1024)?,
                 None if can_reuse_saved_secrets => saved_secrets.username.clone(),
                 None => None,
             };
             let password = match ov.password {
-                Some(p) => {
-                    let raw = p.expose_secret();
-                    (!raw.is_empty()).then(|| raw.to_string())
-                }
+                Some(ref p) => validate_optional_smtp_password(p)?,
                 None if can_reuse_saved_secrets => saved_secrets.password.clone(),
                 None => None,
             };
@@ -213,70 +262,109 @@ impl SettingsService {
         )))
     }
 
-    /// Validates and persists updated email settings and optional secret changes.
+    /// Validates and persists updated email settings and optional secret changes atomically.
     pub async fn update_email(
         &self,
         mut input: UpdateEmailSettingsInput,
     ) -> Result<EmailSettingsView, CoreError> {
         validate_and_normalize_email_settings(&mut input.settings)?;
-        let prev = self.get_email_raw().await?;
-        let mut secrets = self.get_email_secrets().await?;
-
-        let has_stored_password = secrets
+        let incoming_user = input
+            .username
+            .as_ref()
+            .map(|u| validate_optional_secret(u, "username", 1024))
+            .transpose()?;
+        let incoming_pass = input
             .password
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        let host_changed = !prev.host.trim().eq_ignore_ascii_case(input.settings.host.trim())
-            || prev.port != input.settings.port;
-        let tls_weakened = is_smtp_tls_weakened(&prev, &input.settings);
+            .as_ref()
+            .map(validate_optional_smtp_password)
+            .transpose()?;
 
-        let mut secret_changed = false;
-        if input.password.is_none() && has_stored_password && (host_changed || tls_weakened) {
-            if input.settings.host.is_empty() {
-                // Clearing host automatically clears stored credentials so a future host cannot inherit them.
-                secrets.username = None;
-                secrets.password = None;
-                secret_changed = true;
-            } else {
-                return Err(CoreError::validation(
-                    "Changing SMTP host, port, or weakening TLS requires providing a new password or clearing it explicitly",
-                    Some("password"),
-                ));
-            }
-        }
+        let config = self.config.clone();
+        let next = input.settings.clone();
+        let (secret_changed, final_secrets) = self
+            .config
+            .db()
+            .write_tx_retry(|tx| {
+                let config = config.clone();
+                let next = next.clone();
+                let incoming_user = incoming_user.clone();
+                let incoming_pass = incoming_pass.clone();
+                Box::pin(async move {
+                    let lock_a = format!("setting:{CONFIG_KEY_EMAIL}");
+                    let lock_b = format!("setting:{CONFIG_KEY_EMAIL_SECRETS}");
+                    acquire_tx_advisory_locks(tx, &[&lock_a, &lock_b]).await?;
+                    let prev: EmailSettings = config
+                        .get_json_tx(tx, CONFIG_KEY_EMAIL)
+                        .await?
+                        .unwrap_or_default();
+                    let mut secrets: EmailSecrets = config
+                        .get_secret_json_tx(tx, CONFIG_KEY_EMAIL_SECRETS)
+                        .await?
+                        .unwrap_or_default();
 
-        if let Some(raw_user) = input.username {
-            let trimmed = raw_user.expose_secret().trim().to_string();
-            secrets.username = (!trimmed.is_empty()).then_some(trimmed);
-            secret_changed = true;
-        }
-        if let Some(raw_pass) = input.password {
-            let pw = raw_pass.expose_secret();
-            secrets.password = (!pw.is_empty()).then(|| pw.to_string());
-            secret_changed = true;
-        }
+                    let (clear_all, clear_username) = check_email_secret_origin_binding(
+                        &prev,
+                        &next,
+                        &secrets,
+                        incoming_pass.is_some(),
+                        incoming_user.is_some(),
+                    )?;
+                    let mut secret_changed = false;
+                    if clear_all {
+                        secrets.username = None;
+                        secrets.password = None;
+                        secret_changed = true;
+                    } else if clear_username {
+                        secrets.username = None;
+                        secret_changed = true;
+                    }
+
+                    if let Some(u) = incoming_user {
+                        let clearing_user = u.is_none();
+                        secrets.username = u;
+                        // Clearing SMTP username without supplying a new password clears any
+                        // orphaned password (consistent with TVDB key/pin clearing).
+                        if clearing_user && incoming_pass.is_none() {
+                            secrets.password = None;
+                        }
+                        secret_changed = true;
+                    }
+                    if let Some(p) = incoming_pass {
+                        secrets.password = p;
+                        secret_changed = true;
+                    }
+
+                    config
+                        .upsert_json_tx(tx, CONFIG_KEY_EMAIL, &next, SCHEMA_VERSION)
+                        .await?;
+                    if secret_changed {
+                        config
+                            .upsert_secret_json_tx(
+                                tx,
+                                CONFIG_KEY_EMAIL_SECRETS,
+                                &secrets,
+                                SCHEMA_VERSION,
+                            )
+                            .await?;
+                    }
+                    Ok::<(bool, EmailSecrets), CoreError>((secret_changed, secrets))
+                })
+            })
+            .await?;
 
         if secret_changed {
             self.config
-                .set_json_and_secret_json(
-                    CONFIG_KEY_EMAIL,
-                    &input.settings,
-                    CONFIG_KEY_EMAIL_SECRETS,
-                    &secrets,
-                    SCHEMA_VERSION,
-                )
-                .await?;
+                .invalidate_keys(&[CONFIG_KEY_EMAIL, CONFIG_KEY_EMAIL_SECRETS])
+                .await;
         } else {
-            self.config
-                .set_json(CONFIG_KEY_EMAIL, &input.settings, SCHEMA_VERSION)
-                .await?;
+            self.config.invalidate_key(CONFIG_KEY_EMAIL).await;
         }
 
         let general = self.get_general().await?;
         let public_url_configured = !general.public_url.trim().is_empty();
         Ok(Self::build_email_view(
             input.settings,
-            &secrets,
+            &final_secrets,
             public_url_configured,
         ))
     }
@@ -334,7 +422,7 @@ impl SettingsService {
             Err(err) => Ok(EmailTestOutcome {
                 ok: false,
                 latency_ms,
-                message: err.to_string(),
+                message: marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
             }),
         }
     }
@@ -523,5 +611,27 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.settings.encryption, SmtpEncryption::None);
         assert!(!cleared.has_password);
+        assert!(!cleared.has_username);
+
+        // Clearing username without supplying a new password also clears any orphaned password.
+        let re_saved = svc
+            .update_email(UpdateEmailSettingsInput {
+                settings: base.clone(),
+                username: Some(SecretString::from("user2".to_string())),
+                password: Some(SecretString::from("pass2".to_string())),
+            })
+            .await
+            .unwrap();
+        assert!(re_saved.has_username && re_saved.has_password);
+        let cleared_user = svc
+            .update_email(UpdateEmailSettingsInput {
+                settings: base,
+                username: Some(SecretString::from(String::new())),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert!(!cleared_user.has_username);
+        assert!(!cleared_user.has_password);
     }
 }

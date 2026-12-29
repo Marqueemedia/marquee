@@ -12,6 +12,44 @@ async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
     boot_test_env("api_v1_openapi.sqlite").await
 }
 
+#[test]
+fn committed_openapi_json_matches_live_spec() {
+    let openapi_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/openapi.json");
+    let committed = std::fs::read_to_string(&openapi_path).unwrap_or_else(|e| {
+        panic!("Failed to read {}: {e}", openapi_path.display());
+    });
+    let live = serde_json::to_string_pretty(&marquee_server::openapi_document())
+        .expect("Failed to serialize live OpenAPI document");
+    if committed != live {
+        let mut first_diff = None;
+        for (idx, (c_line, l_line)) in committed.lines().zip(live.lines()).enumerate() {
+            if c_line != l_line {
+                first_diff = Some(format!(
+                    "first diff at line {}: committed={c_line:?}, live={l_line:?}",
+                    idx + 1
+                ));
+                break;
+            }
+        }
+        let detail = first_diff.unwrap_or_else(|| {
+            let c_lines = committed.lines().count();
+            let l_lines = live.lines().count();
+            if c_lines != l_lines {
+                format!("line count mismatch: committed={c_lines}, live={l_lines}")
+            } else {
+                format!(
+                    "trailing newline mismatch: committed_ends_with_nl={}, live_ends_with_nl={}",
+                    committed.ends_with('\n'),
+                    live.ends_with('\n')
+                )
+            }
+        });
+        panic!(
+            "ui/openapi.json is out of sync with marquee_server::openapi_document() ({detail}). Run: cargo run -p marquee-server -- openapi -o ui/openapi.json && (cd ui && npm run api:gen)"
+        );
+    }
+}
+
 #[tokio::test]
 async fn openapi_spec_covers_all_v1_route_groups() {
     let (_dir, _rt, app) = test_env().await;
@@ -1335,10 +1373,10 @@ async fn schemathesis_regression_guards() {
         "backup download response schema should not declare string: {dl_schema}"
     );
 
-    // 6. Unknown Plex discovery PIN returns 404 Not Found (not 503)
+    // 6. Unknown Plex discovery PIN returns 404 Not Found (not 503) via POST
     let (st, _, _, body) = send(
         &app,
-        Method::GET,
+        Method::POST,
         "/api/v1/media-servers/plex/pin/99999999",
         &hdrs,
         None,
@@ -1514,4 +1552,449 @@ async fn schemathesis_regression_guards() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri} body={body}");
         assert_eq!(body["code"], "validation_error");
     }
+
+    // 11. Settings routes reject non-object JSON arrays (`[]`) via JsonObject without resetting defaults,
+    //     and enforce RBAC before body parsing on test endpoints.
+    {
+        let (st, _, _, _) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/settings/email",
+            &hdrs,
+            Some(json!({
+                "enabled": false,
+                "host": "smtp.example.org",
+                "port": 587,
+                "encryption": "start_tls",
+                "from_address": "noreply@example.org",
+                "from_name": "Marquee"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _, body) =
+            send(&app, Method::PUT, "/api/v1/settings/email", &hdrs, Some(json!([]))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        let (st, _, _, email_after) =
+            send(&app, Method::GET, "/api/v1/settings/email", &hdrs, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(email_after["host"], "smtp.example.org");
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/settings/auth/oidc/test",
+            &hdrs,
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/settings/auth/oidc/test",
+            &viewer_hdrs,
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "Viewer must get 403 before JSON parsing: {body}");
+    }
+}
+
+#[tokio::test]
+async fn creating_anime_library_enqueues_anime_mapping_sync() {
+    let (_dir, _rt, app) = test_env().await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cookie = admin_cookie.expect("session cookie");
+    let hdrs = [("Cookie", cookie.as_str()), ("X-Requested-With", "Marquee")];
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &hdrs,
+        Some(json!({
+            "name": "Anime",
+            "media_type": "anime",
+            "root_folders": ["/tmp/anime-lib"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body={body}");
+
+    let (st, _, _, jobs) = send(&app, Method::GET, "/api/v1/jobs", &hdrs, None).await;
+    assert_eq!(st, StatusCode::OK, "body={jobs}");
+    let items = jobs["items"].as_array().cloned().unwrap_or_default();
+    assert!(
+        items.iter().any(|j| j["kind"] == "anime_mapping_sync"),
+        "expected anime_mapping_sync job to be enqueued after Anime library creation, got: {items:?}"
+    );
+}
+
+#[tokio::test]
+async fn blocklist_add_validates_episode_ids_and_media_ownership() {
+    use marquee_core::{UpsertEpisodeInput, UpsertSeasonInput, UpsertSeriesInput};
+    use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaType, SeriesType};
+
+    let (_dir, rt, app) = test_env().await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cookie = admin_cookie.expect("session cookie");
+    let hdrs = [("Cookie", cookie.as_str()), ("X-Requested-With", "Marquee")];
+
+    let show_a = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Show A".into(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "90101".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let show_b = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Show B".into(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "90102".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show_b.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("S1".into()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    tvdb_id: None,
+                    absolute_number: None,
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("B Ep 1".into()),
+                    overview: None,
+                    air_date: None,
+                    air_timestamp: None,
+                    runtime_mins: None,
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let ep_b_id = rt.catalog.get_item(show_b.id).await.unwrap().seasons[0].episodes[0].id;
+
+    // <= 0 episode_id -> 400
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "torrent",
+            "release_title": "Bad.Ep.ID",
+            "reason": "test",
+            "episode_ids": ["0"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+
+    // nonexistent episode_id -> 404
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "torrent",
+            "release_title": "Missing.Ep",
+            "reason": "test",
+            "episode_ids": ["99999999"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+
+    // episode belonging to show_b paired with media_item_id = show_a -> 400
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "media_item_id": show_a.id.as_i64().to_string(),
+            "protocol": "torrent",
+            "release_title": "Wrong.Show.Ep",
+            "reason": "test",
+            "episode_ids": [ep_b_id.as_i64().to_string()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+}
+
+#[tokio::test]
+async fn wave9d_media_management_validation_dedup_and_rbac_order() {
+    let (dir, rt, app) = test_env().await;
+
+    // Setup Admin
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin9d",
+            "email": "admin9d@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 1. organize_apply with nonexistent target -> 404
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/apply/999999999",
+        &hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+
+    // 2. Distinct apply-bulk runs with different `search` on same library enqueue distinct job_ids
+    // (run before negative validation bursts exhaust the 5-burst ops rate limiter).
+    let lib_root = dir.path().join("movies9d");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let lib = rt
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "Movies9D".to_string(),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![lib_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let (st1, _, _, b1) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/apply-bulk",
+        &hdrs,
+        Some(json!({ "library_id": lib.id.as_i64().to_string(), "search": "batman" })),
+    )
+    .await;
+    let (st2, _, _, b2) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/apply-bulk",
+        &hdrs,
+        Some(json!({ "library_id": lib.id.as_i64().to_string(), "search": "dune" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::ACCEPTED, "b1={b1}");
+    assert_eq!(st2, StatusCode::ACCEPTED, "b2={b2}");
+    assert_ne!(b1["job_id"], b2["job_id"], "different search scopes must not coalesce");
+
+    // 3. preview-bulk & apply-bulk validation (empty, non-positive, nonexistent, control chars)
+    for (idx, path) in [
+        "/api/v1/media-management/organize/preview-bulk",
+        "/api/v1/media-management/organize/apply-bulk",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Stay within the 5-burst `ops_rate_limit` bucket (2 apply-bulk calls already ran above).
+        let cases: &[(&str, serde_json::Value, StatusCode)] = if idx == 0 {
+            &[
+                ("empty", json!({ "target_ids": [] }), StatusCode::BAD_REQUEST),
+                ("zero", json!({ "target_ids": ["0"] }), StatusCode::BAD_REQUEST),
+                ("missing target", json!({ "target_ids": ["999999999"] }), StatusCode::NOT_FOUND),
+                ("missing lib", json!({ "library_id": "999999999" }), StatusCode::NOT_FOUND),
+                ("ctrl search", json!({ "search": "bad\u{0007}term" }), StatusCode::BAD_REQUEST),
+            ]
+        } else {
+            &[
+                ("empty", json!({ "target_ids": [] }), StatusCode::BAD_REQUEST),
+                ("missing target", json!({ "target_ids": ["999999999"] }), StatusCode::NOT_FOUND),
+                ("ctrl search", json!({ "search": "bad\u{0007}term" }), StatusCode::BAD_REQUEST),
+            ]
+        };
+        for (label, payload, expected) in cases {
+            let (st, _, _, b) = send(&app, Method::POST, path, &hdrs, Some(payload.clone())).await;
+            assert_eq!(st, *expected, "{path} {label}: {b}");
+        }
+    }
+
+    // 4. import_file without queue.manage when tracked_download_id is set -> 403 before path validation
+    let (st, _, _, role_body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        &hdrs,
+        Some(json!({
+            "name": "LibMgrNoQueue",
+            "permissions": ["library.view", "library.manage", "library.delete"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "role={role_body}");
+    let role_id = role_body["id"].as_str().unwrap().to_string();
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &hdrs,
+        Some(json!({
+            "username": "libmgr9d",
+            "password": "UserPassword123!",
+            "role_ids": [role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, user_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "libmgr9d", "password": "UserPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let user_cookie = user_cookie.unwrap();
+    let user_hdrs = [
+        ("Cookie", user_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+    let (st, _, _, b) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/import",
+        &user_hdrs,
+        Some(json!({
+            "source_path": "relative/invalid/../path.mkv",
+            "version_target_id": "1",
+            "tracked_download_id": "42",
+            "mode": "copy",
+            "replace_existing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 before path validation, got {b}");
+
+    // 5. Exclusion validation (control chars in title & out-of-range year)
+    let (st, _, _, b) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/exclusions",
+        &hdrs,
+        Some(json!({ "media_type": "movie", "tmdb_id": 123, "title": "Bad\nTitle" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "ctrl title: {b}");
+    let (st, _, _, b) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/exclusions",
+        &hdrs,
+        Some(json!({ "media_type": "movie", "tmdb_id": 123, "title": "Good", "year": 3000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "bad year: {b}");
+
+    // 6. Media management config validation (availability_delay_days > 365 & recycle_bin_path > 4096)
+    let (st, _, _, mut cfg) =
+        send(&app, Method::GET, "/api/v1/media-management/config", &hdrs, None).await;
+    assert_eq!(st, StatusCode::OK);
+    cfg["availability_delay_days"] = json!(400);
+    let (st, _, _, b) = send(&app, Method::PUT, "/api/v1/media-management/config", &hdrs, Some(cfg.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "delay 400: {b}");
+    cfg["availability_delay_days"] = json!(0);
+    cfg["recycle_bin_path"] = json!(format!("/{}", "a".repeat(4100)));
+    let (st, _, _, b) = send(&app, Method::PUT, "/api/v1/media-management/config", &hdrs, Some(cfg)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "long recycle bin: {b}");
 }

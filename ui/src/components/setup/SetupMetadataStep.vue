@@ -109,7 +109,7 @@ const relayActive = computed(
               :type="showMetadataKeys ? 'text' : 'password'"
               class="field pr-10 font-mono text-base sm:text-sm"
               :placeholder="metadata.hasTvdbKey.value ? '•••••••• (saved)' : 'Enter TheTVDB v4 API key'"
-              autocomplete="off"
+              autocomplete="new-password"
             />
             <button
               type="button"
@@ -135,7 +135,7 @@ const relayActive = computed(
             :type="showMetadataKeys ? 'text' : 'password'"
             class="field font-mono text-base sm:text-sm"
             :placeholder="metadata.hasTvdbPin.value ? '•••••••• (saved)' : 'Only needed for user-supported TVDB keys'"
-            autocomplete="off"
+            autocomplete="new-password"
           />
         </div>
 
@@ -150,7 +150,7 @@ const relayActive = computed(
             :type="showMetadataKeys ? 'text' : 'password'"
             class="field font-mono text-base sm:text-sm"
             :placeholder="metadata.hasTmdbKey.value ? '•••••••• (saved)' : 'Enter TMDB v3 key or v4 token'"
-            autocomplete="off"
+            autocomplete="new-password"
           />
         </div>
       </div>
@@ -169,7 +169,7 @@ const relayActive = computed(
             :type="showMetadataKeys ? 'text' : 'password'"
             class="field pr-10 font-mono text-base sm:text-sm"
             :placeholder="metadata.hasTvdbKey.value ? '•••••••• (saved)' : 'Enter TheTVDB v4 API key'"
-            autocomplete="off"
+            autocomplete="new-password"
           />
           <button
             type="button"
@@ -195,7 +195,7 @@ const relayActive = computed(
           :type="showMetadataKeys ? 'text' : 'password'"
           class="field font-mono text-base sm:text-sm"
           :placeholder="metadata.hasTvdbPin.value ? '•••••••• (saved)' : 'Only needed for user-supported TVDB keys'"
-          autocomplete="off"
+          autocomplete="new-password"
         />
       </div>
 
@@ -210,7 +210,7 @@ const relayActive = computed(
           :type="showMetadataKeys ? 'text' : 'password'"
           class="field font-mono text-base sm:text-sm"
           :placeholder="metadata.hasTmdbKey.value ? '•••••••• (saved)' : 'Enter TMDB v3 key or v4 token'"
-          autocomplete="off"
+          autocomplete="new-password"
         />
       </div>
     </div>
@@ -219,7 +219,7 @@ const relayActive = computed(
       <button
         type="button"
         class="btn btn-sm"
-        :disabled="Boolean(metadata.testing.value)"
+        :disabled="Boolean(metadata.testing.value) || metadata.loading.value || metadata.saving.value"
         @click="metadata.runTest('tvdb')"
       >
         <Loader2 v-if="metadata.testing.value === 'tvdb'" class="h-3.5 w-3.5 animate-spin" />
@@ -229,7 +229,7 @@ const relayActive = computed(
       <button
         type="button"
         class="btn btn-sm"
-        :disabled="Boolean(metadata.testing.value)"
+        :disabled="Boolean(metadata.testing.value) || metadata.loading.value || metadata.saving.value"
         @click="metadata.runTest('tmdb')"
       >
         <Loader2 v-if="metadata.testing.value === 'tmdb'" class="h-3.5 w-3.5 animate-spin" />

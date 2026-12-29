@@ -21,27 +21,49 @@ use crate::quality::{DelayProfileView, PreferredProtocol};
 use super::super::SQL_IN_CHUNK_SIZE;
 
 /// Arr-style download client tag routing (candidates pre-sorted by priority, id):
+/// 1. Eligible clients whose tags overlap with `target_tags` (in priority/id order).
+/// 2. Followed by untagged fallback clients (in priority/id order).
+///
+/// Clients with tags that do not overlap `target_tags` are never included.
+pub(crate) fn rank_download_clients_by_tags(
+    candidates: Vec<download_clients::Model>,
+    client_tags: &HashMap<i64, Vec<TagId>>,
+    target_tags: &[TagId],
+) -> Vec<download_clients::Model> {
+    let mut tagged_matches = Vec::new();
+    let mut untagged = Vec::new();
+    for c in candidates {
+        match client_tags.get(&c.id) {
+            Some(tags) if !tags.is_empty() => {
+                if !target_tags.is_empty() && tags.iter().any(|t| target_tags.contains(t)) {
+                    tagged_matches.push(c);
+                }
+            }
+            _ => untagged.push(c),
+        }
+    }
+    if !tagged_matches.is_empty() {
+        tagged_matches.extend(untagged);
+        tagged_matches
+    } else {
+        untagged
+    }
+}
+
+/// Arr-style download client tag routing (candidates pre-sorted by priority, id):
 /// 1. Prefer the highest-priority enabled client whose tags overlap with `target_tags`.
 /// 2. Otherwise fall back to the highest-priority untagged client.
 ///
 /// Clients with tags that do not overlap `target_tags` are never selected.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn select_download_client_by_tags(
     candidates: Vec<download_clients::Model>,
     client_tags: &HashMap<i64, Vec<TagId>>,
     target_tags: &[TagId],
 ) -> Option<download_clients::Model> {
-    if !target_tags.is_empty()
-        && let Some(pos) = candidates.iter().position(|c| {
-            client_tags
-                .get(&c.id)
-                .is_some_and(|tags| !tags.is_empty() && tags.iter().any(|t| target_tags.contains(t)))
-        })
-    {
-        return Some(candidates.into_iter().nth(pos).unwrap());
-    }
-    candidates
+    rank_download_clients_by_tags(candidates, client_tags, target_tags)
         .into_iter()
-        .find(|c| client_tags.get(&c.id).is_none_or(|tags| tags.is_empty()))
+        .next()
 }
 
 pub(crate) fn build_claim_keys(target_id: i64, media_type: &str, ep_ids: &[i64]) -> Vec<String> {
@@ -121,26 +143,61 @@ pub(crate) async fn load_and_validate_target_and_episodes(
 
 /// Selects the highest-priority enabled Delay Profile for a target (input is pre-sorted
 /// by `priority ASC, id ASC`):
-/// 1. First enabled tagged profile whose tags overlap `target_tags`.
-/// 2. Otherwise, first enabled untagged profile (respecting `priority ASC, id ASC` across
-///    both user-added untagged profiles and `Default`).
+/// 1. Filters to enabled profiles matching `media_type` (preferring exact `media_type` match over
+///    `RuleMediaScope::Any` within the same tag/default tier).
+/// 2. First matching tagged profile whose tags overlap `target_tags`.
+/// 3. Otherwise, first matching untagged / default profile.
+#[cfg(test)]
 pub(crate) fn select_delay_profile<'a>(
     profiles: &'a [DelayProfileView],
     target_tags: &[TagId],
 ) -> Option<&'a DelayProfileView> {
-    if !target_tags.is_empty()
-        && let Some(tagged) = profiles.iter().find(|p| {
+    select_delay_profile_for_media_type(profiles, target_tags, None)
+}
+
+pub(crate) fn select_delay_profile_for_media_type<'a>(
+    profiles: &'a [DelayProfileView],
+    target_tags: &[TagId],
+    media_type: Option<marquee_domain::MediaType>,
+) -> Option<&'a DelayProfileView> {
+    let matches_mt = |p: &DelayProfileView| match media_type {
+        Some(mt) => p.media_type.matches_media_type(mt),
+        None => true,
+    };
+    let is_exact_mt = |p: &DelayProfileView| match media_type {
+        Some(mt) => p.media_type == marquee_domain::RuleMediaScope::from_media_type(mt),
+        None => false,
+    };
+    if !target_tags.is_empty() {
+        if let Some(tagged_exact) = profiles.iter().find(|p| {
             p.enabled
+                && matches_mt(p)
+                && is_exact_mt(p)
                 && !p.is_default
                 && !p.tag_ids.is_empty()
                 && p.tag_ids.iter().any(|t| target_tags.contains(t))
-        })
+        }) {
+            return Some(tagged_exact);
+        }
+        if let Some(tagged_any) = profiles.iter().find(|p| {
+            p.enabled
+                && matches_mt(p)
+                && !p.is_default
+                && !p.tag_ids.is_empty()
+                && p.tag_ids.iter().any(|t| target_tags.contains(t))
+        }) {
+            return Some(tagged_any);
+        }
+    }
+    if let Some(untagged_exact) = profiles
+        .iter()
+        .find(|p| p.enabled && matches_mt(p) && is_exact_mt(p) && (p.is_default || p.tag_ids.is_empty()))
     {
-        return Some(tagged);
+        return Some(untagged_exact);
     }
     profiles
         .iter()
-        .find(|p| p.enabled && (p.is_default || p.tag_ids.is_empty()))
+        .find(|p| p.enabled && matches_mt(p) && (p.is_default || p.tag_ids.is_empty()))
 }
 
 pub(crate) fn effective_preferred_protocol(
@@ -186,6 +243,7 @@ pub(crate) struct DelayedHoldCandidate {
     pub protocol: Option<DownloadProtocol>,
     pub quality_rank: usize,
     pub cf_score: i32,
+    pub episode_count: usize,
 }
 
 /// Returns `true` when an existing pending delayed hold should be kept instead of
@@ -196,6 +254,12 @@ pub(crate) fn should_keep_existing_delayed_hold(
     global_override: Option<DownloadProtocol>,
     effective_pref: PreferredProtocol,
 ) -> bool {
+    if existing.episode_count > 0
+        && incoming.episode_count > 0
+        && existing.episode_count > incoming.episode_count
+    {
+        return true;
+    }
     if let Some(pref) = global_override {
         let prev_is_pref = existing.protocol == Some(pref);
         let cand_is_pref = incoming.protocol == Some(pref);
@@ -220,6 +284,15 @@ pub(crate) fn should_keep_existing_delayed_hold(
         if cand_is_pref && !prev_is_pref {
             return false;
         }
+        if prev_is_pref && !cand_is_pref {
+            return true;
+        }
+    }
+    if existing.episode_count > 0
+        && incoming.episode_count > 0
+        && incoming.episode_count > existing.episode_count
+    {
+        return false;
     }
     true
 }
@@ -231,6 +304,8 @@ pub(crate) fn episodes_overlap(a: &[i64], b: &[i64]) -> bool {
     a.iter().any(|ep| b.contains(ep))
 }
 
+const MAX_DOWNLOAD_URL_LEN: usize = 8192;
+
 pub(crate) fn validate_grab_download_url(
     protocol: DownloadProtocol,
     download_url: &str,
@@ -239,6 +314,12 @@ pub(crate) fn validate_grab_download_url(
     if trimmed.is_empty() {
         return Err(CoreError::validation(
             "download_url cannot be empty",
+            Some("download_url"),
+        ));
+    }
+    if trimmed.len() > MAX_DOWNLOAD_URL_LEN {
+        return Err(CoreError::validation(
+            format!("download_url must not exceed {MAX_DOWNLOAD_URL_LEN} bytes"),
             Some("download_url"),
         ));
     }
@@ -411,6 +492,9 @@ mod tests {
             priority,
             enabled,
             is_default,
+            media_type: marquee_domain::RuleMediaScope::Any,
+            enable_usenet: true,
+            enable_torrent: true,
             preferred_protocol,
             usenet_delay_mins: 30,
             torrent_delay_mins: 60,
@@ -483,7 +567,17 @@ mod tests {
                 protocol: Some(protocol),
                 quality_rank,
                 cf_score,
+                episode_count: 0,
             }
+        };
+        let tv_cand = |protocol: DownloadProtocol,
+                       quality_rank: usize,
+                       cf_score: i32,
+                       episode_count: usize| DelayedHoldCandidate {
+            protocol: Some(protocol),
+            quality_rank,
+            cf_score,
+            episode_count,
         };
         // Under Global Override Usenet, Usenet supersedes Torrent even with lower quality/CF
         assert!(!should_keep_existing_delayed_hold(
@@ -504,6 +598,28 @@ mod tests {
         assert!(!should_keep_existing_delayed_hold(
             cand(DownloadProtocol::Torrent, 2, 100),
             cand(DownloadProtocol::Usenet, 2, 100),
+            None,
+            PreferredProtocol::Usenet,
+        ));
+        // Single episode cannot supersede an existing multi-episode season-pack hold
+        assert!(should_keep_existing_delayed_hold(
+            tv_cand(DownloadProtocol::Torrent, 3, 0, 10),
+            tv_cand(DownloadProtocol::Torrent, 1, 500, 1),
+            None,
+            PreferredProtocol::Torrent,
+        ));
+        // Equal-quality season pack supersedes a single-episode hold
+        assert!(!should_keep_existing_delayed_hold(
+            tv_cand(DownloadProtocol::Torrent, 2, 100, 1),
+            tv_cand(DownloadProtocol::Torrent, 2, 100, 10),
+            None,
+            PreferredProtocol::Torrent,
+        ));
+        // Higher-quality single episode still loses to existing season pack, while equal-tier
+        // non-preferred season pack cannot displace an existing preferred single-episode hold
+        assert!(should_keep_existing_delayed_hold(
+            tv_cand(DownloadProtocol::Usenet, 2, 100, 1),
+            tv_cand(DownloadProtocol::Torrent, 2, 100, 10),
             None,
             PreferredProtocol::Usenet,
         ));

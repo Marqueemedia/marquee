@@ -19,6 +19,7 @@ import { lookupMedia, type MediaLookupResult } from '@/api/media';
 import { searchPeople, type PersonSearchResultResponse } from '@/api/people';
 import { browseCardTone } from '@/api/search';
 import { errorMessage } from '@/lib/api';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { useAuthStore } from '@/stores/auth';
 
 type SearchTab = 'all' | 'library' | 'movies' | 'tv' | 'people';
@@ -160,11 +161,16 @@ async function executeSearch(term: string): Promise<void> {
   }
   loading.value = true;
   try {
+    const canViewLibrary = auth.hasPermission('library.view');
     const [browseRes, movieRes, seriesRes, peopleRes] = await Promise.allSettled([
-      browseLibrary({ search: clean, page: 1, page_size: 48 }),
+      canViewLibrary
+        ? browseLibrary({ search: clean, page: 1, page_size: 48 })
+        : Promise.resolve({ items: [] as BrowseTargetCardResponse[], total: 0, page: 1, page_size: 48, has_more: false }),
       lookupMedia({ term: clean, media_type: 'movie' }),
       lookupMedia({ term: clean, media_type: 'series' }),
-      searchPeople({ q: clean, limit: 12 }),
+      canViewLibrary
+        ? searchPeople({ q: clean, limit: 12 })
+        : Promise.resolve([] as PersonSearchResultResponse[]),
     ]);
     if (seq !== searchSeq) return;
 
@@ -181,8 +187,15 @@ async function executeSearch(term: string): Promise<void> {
       movieRes.status === 'fulfilled' ? movieRes.value : [],
       seriesRes.status === 'fulfilled' ? seriesRes.value : [],
     );
-    if (movieRes.status === 'rejected' && seriesRes.status === 'rejected') {
-      discoverError.value = errorMessage(movieRes.reason, 'Failed to query TMDB discovery.');
+    const discoverErrs: string[] = [];
+    if (movieRes.status === 'rejected') {
+      discoverErrs.push(`Movies: ${errorMessage(movieRes.reason, 'Failed to query TMDB movies.')}`);
+    }
+    if (seriesRes.status === 'rejected') {
+      discoverErrs.push(`TV: ${errorMessage(seriesRes.reason, 'Failed to query TMDB TV.')}`);
+    }
+    if (discoverErrs.length > 0) {
+      discoverError.value = discoverErrs.join(' · ');
     }
     for (const item of rawDiscover) {
       if (item.local_media_item_id) continue;
@@ -287,7 +300,7 @@ watch(
           type="search"
           aria-label="Search your libraries, TMDB, and cast"
           placeholder="Search movies, TV shows, anime, or cast & crew..."
-          class="h-10 sm:h-9 w-full border border-border bg-card pl-9 pr-9 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+          class="h-10 sm:h-9 w-full border border-border bg-card pl-9 pr-9 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
         />
         <button
           v-if="queryInput.length > 0"
@@ -350,7 +363,7 @@ watch(
             :key="String(card.version_target_id)"
             :title="card.title"
             :year="card.year"
-            :poster-url="card.poster_url"
+            :poster-url="mediaPosterUrl(card, 250)"
             :media-type="card.media_type"
             :status="cardTone(card)"
             :versions="cardChips(card)"

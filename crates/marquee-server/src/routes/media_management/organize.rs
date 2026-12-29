@@ -1,7 +1,14 @@
 //! Single-target and bulk organize preview/apply HTTP handlers and DTOs.
+//!
+//! Owns DTO mapping, `JsonObject` validation, safe-mode guards, rate limiting, audit logging,
+//! and async job enqueueing for `JOB_ORGANIZE_APPLY` / `JOB_ORGANIZE_APPLY_BULK`.
+//! Does *not* execute file renames inline (delegates to `ImporterService` and `JobEngine`).
+//! Invariants: bulk apply with explicit `target_ids` uses a deterministic sorted-ID SHA-256
+//! `dedup_key` so duplicate requests coalesce cleanly.
 
 use super::*;
-use crate::middleware::{RequireLibraryManage};
+use crate::extractors::JsonObject;
+use crate::middleware::RequireLibraryManage;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OrganizePreviewItemResponse {
@@ -119,14 +126,23 @@ pub struct BulkOrganizeApplyBody {
     tag = "MediaManagement",
     params(("target_id" = VersionTargetId, Path, description = "Version target ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Proposed file renames for target", body = [OrganizePreviewItemResponse]))
+    responses(
+        (status = 200, description = "Proposed file renames for target", body = [OrganizePreviewItemResponse]),
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn organize_preview(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(target_id): Path<i64>,
 ) -> Result<Json<Vec<OrganizePreviewItemResponse>>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media_management.organize_preview", principal.user_id)
+        .await?;
     let items = state
         .runtime
         .importer
@@ -141,21 +157,35 @@ pub(super) async fn organize_preview(
     tag = "MediaManagement",
     params(("target_id" = VersionTargetId, Path, description = "Version target ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "Organize apply job queued", body = AsyncJobAcceptedResponse))
+    responses(
+        (status = 202, description = "Organize apply job queued", body = AsyncJobAcceptedResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Target not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn organize_apply(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(target_id): Path<i64>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media_management.organize_apply", principal.user_id)
+        .await?;
     if target_id <= 0 {
         return Err(ApiError::validation(
             "target_id",
             "target_id must be a positive integer",
         ));
     }
+    let _ = state
+        .runtime
+        .targets
+        .get_target(VersionTargetId::new(target_id))
+        .await?;
     let cfg = state
         .runtime
         .importer
@@ -198,14 +228,23 @@ pub(super) async fn organize_apply(
     tag = "MediaManagement",
     request_body = BulkOrganizePreviewBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Paginated server-side bulk organize preview across a library or target list", body = BulkOrganizePreviewPageResponse))
+    responses(
+        (status = 200, description = "Paginated server-side bulk organize preview across a library or target list", body = BulkOrganizePreviewPageResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Library or target not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn organize_preview_bulk(
     State(state): State<Arc<ServerState>>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<BulkOrganizePreviewBody>,
+    JsonObject(body): JsonObject<BulkOrganizePreviewBody>,
 ) -> Result<Json<BulkOrganizePreviewPageResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media_management.organize_preview_bulk", principal.user_id)
+        .await?;
     if let Some(ref ids) = body.target_ids
         && ids.len() > 10_000
     {
@@ -234,15 +273,24 @@ pub(super) async fn organize_preview_bulk(
     tag = "MediaManagement",
     request_body = BulkOrganizeApplyBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "Single cancellable bulk organize job queued", body = AsyncJobAcceptedResponse))
+    responses(
+        (status = 202, description = "Single cancellable bulk organize job queued", body = AsyncJobAcceptedResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Library or target not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn organize_apply_bulk(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<BulkOrganizeApplyBody>,
+    JsonObject(body): JsonObject<BulkOrganizeApplyBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media_management.organize_apply_bulk", principal.user_id)
+        .await?;
     let cfg = state
         .runtime
         .importer
@@ -271,16 +319,30 @@ pub(super) async fn organize_apply_bulk(
             "exclude_target_ids cannot exceed 10,000 entries".to_string(),
         ));
     }
+    state
+        .runtime
+        .importer
+        .validate_bulk_organize_scope(
+            body.library_id,
+            body.target_ids.as_deref(),
+            &body.exclude_target_ids,
+            body.search.as_deref(),
+        )
+        .await?;
 
     let target_count = body.target_ids.as_ref().map(Vec::len);
+    let exclude_count = body.exclude_target_ids.len();
+    let search_present = body
+        .search
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let library_id_for_audit = body.library_id.map(|l| l.as_i64());
-    let dedup_key = if body.target_ids.is_some() {
-        None
-    } else if let Some(lid) = body.library_id {
-        Some(format!("organize_apply_bulk:lib:{}", lid.as_i64()))
-    } else {
-        Some("organize_apply_bulk:all".to_string())
-    };
+    let dedup_key = Some(marquee_core::jobs::organize_apply_bulk_scope_dedup_key(
+        body.library_id,
+        body.target_ids.as_deref(),
+        &body.exclude_target_ids,
+        body.search.as_deref(),
+    ));
 
     let req = BulkOrganizeApplyRequest {
         library_id: body.library_id,
@@ -316,6 +378,8 @@ pub(super) async fn organize_apply_bulk(
             json!({
                 "library_id": library_id_for_audit,
                 "target_count": target_count,
+                "exclude_count": exclude_count,
+                "search_present": search_present,
                 "job_id": enqueued.job_id.as_i64(),
             }),
         )

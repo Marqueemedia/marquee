@@ -632,6 +632,7 @@ function openRequestModal(seasonNumber: number | null = null): void {
         :media-type="media.media_type"
         :episodes="allItemEpisodes"
         :can-manage="canManage"
+        :can-delete="canDelete"
         :read-only-mode="effectiveReadOnly"
         @close="manualImportOpen = false"
         @imported="handleManualImported"

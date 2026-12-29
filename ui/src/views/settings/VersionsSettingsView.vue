@@ -27,6 +27,7 @@ import {
   type VersionFolderLayout,
 } from '@/api/routing';
 import { listTags, type TagResponse } from '@/api/tags';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
@@ -36,7 +37,11 @@ const canEditSettings = computed(() => auth.hasPermission('system.settings'));
 const canManage = computed(() => auth.hasPermission('library.manage'));
 const canDelete = computed(() => auth.hasPermission('library.delete'));
 
-const activeTab = ref<'rules' | 'simulator' | 'reconcile'>('rules');
+const VERSION_TAB_IDS = ['rules', 'simulator', 'reconcile'] as const;
+const activeTab = useSettingsTab<'rules' | 'simulator' | 'reconcile'>(
+  () => VERSION_TAB_IDS,
+  'rules',
+);
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');

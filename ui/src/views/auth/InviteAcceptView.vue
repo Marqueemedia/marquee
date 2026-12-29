@@ -6,7 +6,7 @@
  * adopting the resulting session via `useAuthStore` and initializing `useShellStore`.
  * Public route (`meta.public`, no AppShell chrome).
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {
   AlertCircle,
@@ -53,11 +53,17 @@ const plexPolling = ref(false);
 const plexAuthUrl = ref<string | null>(null);
 let plexTimer: ReturnType<typeof setInterval> | null = null;
 let plexPollInFlight = false;
+let plexPollSeq = 0;
+let loadSeq = 0;
+let isDisposed = false;
 
 const invalidReason = computed(() => {
   if (loadError.value) return loadError.value;
   if (!invite.value) return 'This invite link could not be found.';
   if (invite.value.valid) return '';
+  if (invite.value.status === 'active' && invite.value.is_plex_targeted && !invite.value.allow_plex) {
+    return 'Plex authentication is currently disabled — ask your server admin to enable Plex sign-in to redeem this invite.';
+  }
   switch (invite.value.status) {
     case 'revoked':
       return 'This invite link has been revoked by an administrator.';
@@ -71,6 +77,7 @@ const invalidReason = computed(() => {
 });
 
 function stopPlexPolling(): void {
+  plexPollSeq += 1;
   if (plexTimer) {
     clearInterval(plexTimer);
     plexTimer = null;
@@ -80,7 +87,10 @@ function stopPlexPolling(): void {
   plexAuthUrl.value = null;
 }
 
-onBeforeUnmount(stopPlexPolling);
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPlexPolling();
+});
 
 async function finishOnboarding(principal: PrincipalResponse): Promise<void> {
   auth.adoptPrincipal(principal);
@@ -88,11 +98,20 @@ async function finishOnboarding(principal: PrincipalResponse): Promise<void> {
   await router.replace('/');
 }
 
-async function loadInvite(): Promise<void> {
+async function loadInvite(code: string): Promise<void> {
+  const seq = ++loadSeq;
+  stopPlexPolling();
   loading.value = true;
   loadError.value = '';
+  actionError.value = '';
+  invite.value = null;
+  username.value = '';
+  email.value = '';
+  password.value = '';
+  confirmPassword.value = '';
   try {
-    const res = await previewInvite(props.code);
+    const res = await previewInvite(code);
+    if (isDisposed || seq !== loadSeq) return;
     invite.value = res;
     if (res.target_plex_username && !username.value) {
       username.value = res.target_plex_username;
@@ -101,6 +120,7 @@ async function loadInvite(): Promise<void> {
       email.value = res.target_plex_email;
     }
   } catch (err) {
+    if (isDisposed || seq !== loadSeq) return;
     loadError.value =
       err instanceof ApiClientError && err.status === 404
         ? 'This invite link is invalid or no longer exists.'
@@ -108,16 +128,20 @@ async function loadInvite(): Promise<void> {
           ? err.message
           : 'Unable to verify invite link.';
   } finally {
-    loading.value = false;
+    if (!isDisposed && seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
 async function beginPlexAccept(): Promise<void> {
   stopPlexPolling();
+  const seq = plexPollSeq;
   actionError.value = '';
   plexPolling.value = true;
   try {
     const pin = await startPlexInvite(props.code);
+    if (isDisposed || seq !== plexPollSeq) return;
     if (!isSafeHttpUrl(pin.auth_url)) {
       throw new Error('Server returned an invalid Plex sign-in URL.');
     }
@@ -127,6 +151,10 @@ async function beginPlexAccept(): Promise<void> {
     const startedAt = Date.now();
     let skipTicks = 0;
     plexTimer = setInterval(async () => {
+      if (isDisposed || seq !== plexPollSeq) {
+        stopPlexPolling();
+        return;
+      }
       if (plexPollInFlight) return;
       if (skipTicks > 0) {
         skipTicks -= 1;
@@ -140,11 +168,13 @@ async function beginPlexAccept(): Promise<void> {
       plexPollInFlight = true;
       try {
         const res = await pollPlexInvite(props.code, pin.pin_id);
+        if (isDisposed || seq !== plexPollSeq) return;
         if (res.authorized && res.principal) {
           stopPlexPolling();
           await finishOnboarding(res.principal);
         }
       } catch (err) {
+        if (isDisposed || seq !== plexPollSeq) return;
         if (err instanceof ApiClientError && err.status === 429) {
           skipTicks = 2;
           return;
@@ -153,10 +183,11 @@ async function beginPlexAccept(): Promise<void> {
         actionError.value =
           err instanceof ApiClientError ? err.message : 'Plex sign-up failed.';
       } finally {
-        plexPollInFlight = false;
+        if (seq === plexPollSeq) plexPollInFlight = false;
       }
     }, 3500);
   } catch (err) {
+    if (isDisposed || seq !== plexPollSeq) return;
     stopPlexPolling();
     actionError.value =
       err instanceof ApiClientError ? err.message : 'Unable to start Plex sign-up.';
@@ -164,6 +195,7 @@ async function beginPlexAccept(): Promise<void> {
 }
 
 async function submitLocal(): Promise<void> {
+  if (submittingLocal.value || plexPolling.value) return;
   actionError.value = '';
   if (password.value !== confirmPassword.value) {
     actionError.value = 'Passwords do not match.';
@@ -185,7 +217,13 @@ async function submitLocal(): Promise<void> {
   }
 }
 
-onMounted(() => void loadInvite());
+watch(
+  () => props.code,
+  (code) => {
+    void loadInvite(code);
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
@@ -239,9 +277,9 @@ onMounted(() => void loadInvite());
               <strong class="font-semibold">{{ invite.target_plex_username || 'your Plex account' }}</strong>.
             </template>
             <template v-else>
-              Personal invite for
+              Personal invite reserved for Plex user
               <strong class="font-semibold">{{ invite.target_plex_username || 'your Plex account' }}</strong>.
-              Create a local password below — your Plex account will be linked automatically for future Plex sign-in.
+              Plex authentication is currently disabled — ask your server admin to enable Plex sign-in to redeem this invite.
             </template>
           </div>
 

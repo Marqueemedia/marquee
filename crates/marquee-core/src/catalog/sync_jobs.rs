@@ -3,7 +3,7 @@
 //! Owns [`AnimeMappingSyncJobHandler`] (`JOB_ANIME_MAPPING_SYNC`) and
 //! [`ImdbRatingsSyncJobHandler`] (`JOB_IMDB_RATINGS_SYNC`), coordinating conditional-GET ETag
 //! persistence via [`crate::http_cache`] and bulk catalog updates via [`crate::catalog::CatalogService`].
-//! Does *not* own settings persistence (`crate::settings`) or MDBList ratings sync (`mdblist_ratings.rs`).
+//! Does *not* own settings persistence (`crate::settings`) or catalog refreshes (`catalog::refresh`).
 
 use async_trait::async_trait;
 use chrono::Duration;
@@ -37,7 +37,12 @@ impl JobHandler for AnimeMappingSyncJobHandler {
             .get("schedule_task_key")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
-        if is_scheduled {
+        let is_library_trigger = ctx
+            .payload
+            .get("trigger")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "anime_library_created");
+        if is_scheduled || is_library_trigger {
             let meta = ctx.runtime.settings.get_metadata().await?;
             if !meta.settings.anime_mapping_sync_enabled {
                 return Ok(Some(json!({
@@ -116,7 +121,7 @@ impl JobHandler for AnimeMappingSyncJobHandler {
     }
 }
 
-/// Scheduled/on-demand job handler for syncing IMDb title ratings into `media_ratings`.
+/// Scheduled/on-demand job handler for syncing IMDb title ratings into `media_items.{imdb_rating, imdb_votes}`.
 pub struct ImdbRatingsSyncJobHandler;
 
 #[async_trait]

@@ -1,8 +1,9 @@
-//! HTTP handlers for `/api/v1/media` listing, detail, upsert, refresh, rematch, and deletion.
+//! HTTP handlers for `/api/v1/media` listing, detail, upsert, refresh, rescan, episode sync, and deletion.
 //!
-//! Owns Axum extraction, input validation (`validate_upsert_media_common`), RBAC checks, and
-//! delegation to `CatalogService`, `TargetService`, and `JobEngine`. Does *not* own the
-//! combined add-and-route flow (`request_media`).
+//! Owns Axum extraction, input validation (`validate_upsert_media_common`), RBAC checks, rate
+//! limiting, audit logging, and delegation to `CatalogService`, `TargetService`, and `JobEngine`.
+//! Does *not* own the combined add-and-route flow (`request_media`) or rematch (`unmatched`).
+//! Invariants: typed RBAC extractors run before `Path`/`Query`/`JsonObject`.
 
 use std::sync::Arc;
 
@@ -33,8 +34,10 @@ use super::dto::{
     UpdateMediaItemBody, UpsertMovieBody, UpsertSeriesBody,
 };
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireLibraryManage};
+use crate::extractors::JsonObject;
+use crate::middleware::{
+    RequireLibraryDelete, RequireLibraryManage, RequireLibraryView, ServerState,
+};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -72,15 +75,17 @@ fn validate_upsert_media_common(
     params(ListMediaQuery),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Paginated catalog media items", body = Paginated<MediaItemSummaryResponse>)
+        (status = 200, description = "Paginated catalog media items", body = Paginated<MediaItemSummaryResponse>),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn list_media(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Query(q): Query<ListMediaQuery>,
 ) -> Result<Json<Paginated<MediaItemSummaryResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     validate_query_text_opt("search", q.search.as_deref(), MAX_QUERY_TEXT_CHARS)?;
     validate_query_text_opt(
         "content_rating",
@@ -134,15 +139,22 @@ pub(super) async fn list_media(
     request_body = UpsertMovieBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 201, description = "Movie upserted", body = MediaItemDetailResponse)
+        (status = 201, description = "Movie upserted", body = MediaItemDetailResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn upsert_movie(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<UpsertMovieBody>,
+    JsonObject(body): JsonObject<UpsertMovieBody>,
 ) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media.upsert", principal.user_id)
+        .await?;
     validate_upsert_media_common(
         body.aliases.len(),
         body.genres.len(),
@@ -187,6 +199,15 @@ pub(super) async fn upsert_movie(
             synced_now: body.synced_now,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.movie_upserted",
+            None,
+            &ctx,
+            json!({ "media_item_id": item.id.as_i64(), "title": item.title }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(item.into())))
 }
 
@@ -197,15 +218,22 @@ pub(super) async fn upsert_movie(
     request_body = UpsertSeriesBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 201, description = "Series/Anime upserted", body = MediaItemDetailResponse)
+        (status = 201, description = "Series/Anime upserted", body = MediaItemDetailResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn upsert_series(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<UpsertSeriesBody>,
+    JsonObject(body): JsonObject<UpsertSeriesBody>,
 ) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media.upsert", principal.user_id)
+        .await?;
     validate_upsert_media_common(
         body.aliases.len(),
         body.genres.len(),
@@ -256,6 +284,15 @@ pub(super) async fn upsert_series(
             synced_now: body.synced_now,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.series_upserted",
+            None,
+            &ctx,
+            json!({ "media_item_id": item.id.as_i64(), "title": item.title }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(item.into())))
 }
 
@@ -265,14 +302,15 @@ pub(super) async fn upsert_series(
     tag = "Media",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "List catalog genres", body = [GenreResponse])
+        (status = 200, description = "List catalog genres", body = [GenreResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn list_genres(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<Vec<GenreResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let genres = state.runtime.catalog.list_genres().await?;
     Ok(Json(genres.into_iter().map(Into::into).collect()))
 }
@@ -285,15 +323,17 @@ pub(super) async fn list_genres(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Media item details", body = MediaItemDetailResponse),
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_media_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let item = state
         .runtime
         .catalog
@@ -311,16 +351,23 @@ pub(super) async fn get_media_item(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Media item updated", body = MediaItemDetailResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn update_media_item(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<UpdateMediaItemBody>,
+    JsonObject(body): JsonObject<UpdateMediaItemBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media.update", principal.user_id)
+        .await?;
     if let Some(ref aliases) = body.aliases
         && aliases.len() > 100
     {
@@ -387,6 +434,15 @@ pub(super) async fn update_media_item(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.item_updated",
+            None,
+            &ctx,
+            json!({ "media_item_id": id }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -401,17 +457,24 @@ pub(super) async fn update_media_item(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Media item and all its version targets deleted"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Invalid ID or query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn delete_media_item(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryDelete(principal): RequireLibraryDelete,
     Path(id): Path<i64>,
     Query(q): Query<DeleteTargetQuery>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.delete")?;
+    state
+        .check_interactive_rate_limit("media.delete", principal.user_id)
+        .await?;
     state
         .runtime
         .targets
@@ -445,16 +508,24 @@ pub(super) async fn delete_media_item(
     request_body = SyncEpisodesBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Seasons and episodes synchronized", body = EpisodeSyncResponse)
+        (status = 200, description = "Seasons and episodes synchronized", body = EpisodeSyncResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn sync_media_episodes(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<SyncEpisodesBody>,
+    JsonObject(body): JsonObject<SyncEpisodesBody>,
 ) -> Result<Json<EpisodeSyncResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media.episodes_sync", principal.user_id)
+        .await?;
     if body.seasons.len() > 200 {
         return Err(ApiError::BadRequest(
             "seasons cannot exceed 200 entries".to_string(),
@@ -505,6 +576,7 @@ pub(super) async fn sync_media_episodes(
                 .into_iter()
                 .map(|e| UpsertEpisodeInput {
                     episode_number: e.episode_number,
+                    tvdb_id: e.tvdb_id,
                     absolute_number: e.absolute_number,
                     scene_season_number: e.scene_season_number,
                     scene_episode_number: e.scene_episode_number,
@@ -523,6 +595,19 @@ pub(super) async fn sync_media_episodes(
         .catalog
         .sync_seasons_and_episodes(MediaItemId::new(id), seasons, Some(&state.runtime.quality))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.episodes_synced",
+            None,
+            &ctx,
+            json!({
+                "media_item_id": id,
+                "seasons_upserted": res.seasons_upserted,
+                "episodes_upserted": res.episodes_upserted,
+            }),
+        )
+        .await;
     Ok(Json(res.into()))
 }
 
@@ -534,15 +619,22 @@ pub(super) async fn sync_media_episodes(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Rescan job queued", body = AsyncJobAcceptedResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn rescan_media_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media.rescan", principal.user_id)
+        .await?;
     let mid = MediaItemId::new(id);
     let _ = state.runtime.catalog.get_item(mid).await?;
     let enqueued = state
@@ -558,6 +650,15 @@ pub(super) async fn rescan_media_item(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.rescan_queued",
+            None,
+            &ctx,
+            json!({ "media_item_id": id, "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
@@ -568,15 +669,17 @@ pub(super) async fn rescan_media_item(
     params(ListEpisodesQuery),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Paginated episodes", body = Paginated<EpisodeDetailResponse>)
+        (status = 200, description = "Paginated episodes", body = Paginated<EpisodeDetailResponse>),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn list_episodes(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Query(q): Query<ListEpisodesQuery>,
 ) -> Result<Json<Paginated<EpisodeDetailResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let page = PageRequest {
         page: q.page,
         page_size: q.page_size,
@@ -618,16 +721,18 @@ pub(super) async fn list_episodes(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Episode detail", body = EpisodeDetailResponse),
+        (status = 400, description = "Invalid ID or query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_episode(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
     Query(q): Query<GetEpisodeQuery>,
 ) -> Result<Json<EpisodeDetailResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let ep = state
         .runtime
         .catalog

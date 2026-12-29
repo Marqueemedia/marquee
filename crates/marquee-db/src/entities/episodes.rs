@@ -14,6 +14,7 @@ pub struct Model {
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,
     pub scene_absolute_number: Option<i32>,
+    pub tvdb_id: Option<i64>,
     pub title: Option<String>,
     pub overview: Option<String>,
     pub air_date: Option<String>,

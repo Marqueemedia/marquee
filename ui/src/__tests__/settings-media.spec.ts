@@ -19,7 +19,6 @@ import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import LibrariesSettingsView from '@/views/settings/LibrariesSettingsView.vue';
 import MediaManagementSettingsView from '@/views/settings/MediaManagementSettingsView.vue';
 import QualitySettingsView from '@/views/settings/QualitySettingsView.vue';
-import TagsSettingsView from '@/views/settings/TagsSettingsView.vue';
 
 
 vi.mock('@/api/settings', () => ({
@@ -138,6 +137,15 @@ vi.mock('@/api/mediaManagement', () => ({
     set_permissions: false,
     chmod_file: '644',
     chmod_folder: '755',
+    metadata_nfo_enabled: false,
+    metadata_nfo_movies: true,
+    metadata_nfo_series: true,
+    metadata_nfo_episodes: true,
+    metadata_artwork_enabled: false,
+    metadata_artwork_movies: true,
+    metadata_artwork_series: true,
+    metadata_artwork_seasons: true,
+    metadata_artwork_overwrite: false,
   }),
   putMediaManagementConfig: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getHygienePolicy: vi.fn().mockResolvedValue({
@@ -278,6 +286,7 @@ vi.mock('@/api/system', () => ({
   listJobs: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 50, has_more: false }),
   getJob: vi.fn().mockResolvedValue({ id: '900', kind: 'organize_apply_bulk', state: 'completed', result: null }),
   cancelJob: vi.fn().mockResolvedValue(undefined),
+  triggerArtworkSync: vi.fn().mockResolvedValue({ job_id: 'job-art-1' }),
 }));
 
 vi.mock('@/api/quality', () => ({
@@ -407,7 +416,9 @@ describe('Settings — Media, Quality & Tags', () => {
   });
 
   it('renders GeneralSettingsView with derived OIDC & Plex/Forward-Auth endpoints', async () => {
-    const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(GeneralSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Proxy & Auth Diagnostics'));
     expect(diagTab).toBeTruthy();
@@ -419,16 +430,45 @@ describe('Settings — Media, Quality & Tags', () => {
     expect(wrapper.text()).not.toContain('Automation & Scoring');
   });
 
-  it('renders LibrariesSettingsView with libraries and root folders', async () => {
+  it('renders LibrariesSettingsView with libraries, root folders, and Tags tab', async () => {
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: 'u1',
+        username: 'admin',
+        email: null,
+        roles: ['Admin'],
+        permissions: ['system.settings', 'library.manage', 'library.delete'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(LibrariesSettingsView, {
       global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
     });
     await flushPromises();
     expect(wrapper.text()).toContain('Movies 4K');
     expect(wrapper.text()).toContain('/media/movies');
+
+    const tagsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Tags'));
+    expect(tagsTab).toBeTruthy();
+    await tagsTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('uhd');
+    expect(wrapper.text()).toContain('Add Tag');
   });
 
   it('renders MediaManagementSettingsView naming templates, presets, and expandable all-tokens reference', async () => {
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('NAMING TEMPLATES');
@@ -498,6 +538,17 @@ describe('Settings — Media, Quality & Tags', () => {
     const mmApi = await import('@/api/mediaManagement');
     vi.mocked(mmApi.putMediaManagementConfig).mockClear();
 
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
 
@@ -545,6 +596,82 @@ describe('Settings — Media, Quality & Tags', () => {
     );
   });
 
+  it('Local Artwork Sidecars toggles sub-options, saves config, and triggers Artwork Sync', async () => {
+    const mmApi = await import('@/api/mediaManagement');
+    const sysApi = await import('@/api/system');
+    vi.mocked(mmApi.putMediaManagementConfig).mockClear();
+    vi.mocked(sysApi.triggerArtworkSync).mockClear();
+
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
+    const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+
+    const importingTab = wrapper.findAll('button').find((b) => b.text().includes('Importing & Safety'));
+    expect(importingTab).toBeDefined();
+    await importingTab!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).not.toContain('Overwrite existing artwork files');
+
+    const masterCheckbox = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Write Local Artwork Sidecars'))!
+      .find('input[type="checkbox"]');
+    await masterCheckbox.setValue(true);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Movies (poster, fanart, banner, clearlogo)');
+    expect(wrapper.text()).toContain('TV Series (poster, fanart, banner, clearlogo)');
+    expect(wrapper.text()).toContain('Season Posters (seasonXX-poster.jpg)');
+    expect(wrapper.text()).toContain('Overwrite existing artwork files');
+
+    const overwriteCheckbox = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Overwrite existing artwork files'))!
+      .find('input[type="checkbox"]');
+    await overwriteCheckbox.setValue(true);
+
+    // Sync button stays disabled while unsaved changes exist.
+    const syncBtnBefore = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Sync Existing Library Artwork'));
+    expect(syncBtnBefore).toBeDefined();
+    expect(syncBtnBefore!.attributes('disabled')).toBeDefined();
+
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(mmApi.putMediaManagementConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata_artwork_enabled: true,
+        metadata_artwork_movies: true,
+        metadata_artwork_series: true,
+        metadata_artwork_seasons: true,
+        metadata_artwork_overwrite: true,
+      }),
+    );
+
+    const syncBtnAfter = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Sync Existing Library Artwork'));
+    expect(syncBtnAfter!.attributes('disabled')).toBeUndefined();
+    await syncBtnAfter!.trigger('click');
+    await flushPromises();
+
+    expect(sysApi.triggerArtworkSync).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('Artwork sidecar sync queued.');
+  });
+
   it('Bulk Organize tab uses server-side paginated preview, tracks exclusions, and queues a single cancellable bulk job', async () => {
     const mmApi = await import('@/api/mediaManagement');
     const sysApi = await import('@/api/system');
@@ -552,6 +679,17 @@ describe('Settings — Media, Quality & Tags', () => {
     vi.mocked(mmApi.applyOrganizeBulk).mockClear();
     vi.mocked(sysApi.cancelJob).mockClear();
 
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
 
@@ -615,12 +753,27 @@ describe('Settings — Media, Quality & Tags', () => {
     wrapper.unmount();
   });
 
-  it('renders QualitySettingsView with outcome banner, stances, and live simulator', async () => {
+  it('renders QualitySettingsView unified Profiles list, opens inline editor, and shows Release & Delay tab', async () => {
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('UHD Bluray + WEB');
+    expect(wrapper.text()).toContain('New Simple');
+    expect(wrapper.text()).toContain('New Advanced');
+
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit'));
+    expect(editBtn).toBeTruthy();
+    await editBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Back to Profiles');
     expect(wrapper.text()).toContain('Grabs 4K Blu-ray and upgrades automatically.');
     expect(wrapper.text()).toContain('LIVE RELEASE SIMULATOR');
+
+    const rulesTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Release & Delay'));
+    expect(rulesTab).toBeTruthy();
+    await rulesTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Release Profiles');
+    expect(wrapper.text()).toContain('Delay Profiles');
   });
 
   it('renders Simple Mode with Step 1 Global Size Strategy, Step 2 lifecycle with approximate file size ranges, and Steps 3-4', async () => {
@@ -630,6 +783,7 @@ describe('Settings — Media, Quality & Tags', () => {
         id: '2',
         name: '1080p Movies',
         media_type: 'movie',
+        language: 'any',
         mode: 'simple',
         cutoff_quality: 'Bluray-1080p',
         upgrade_allowed: true,
@@ -663,6 +817,7 @@ describe('Settings — Media, Quality & Tags', () => {
     vi.mocked(qualityApi.applyQualitySizePreset).mockResolvedValueOnce([
       {
         id: '1',
+        media_type: 'movie',
         quality_name: 'Bluray-1080p',
         title: '1080p Blu-ray',
         min_mb_per_min: 15,
@@ -672,6 +827,10 @@ describe('Settings — Media, Quality & Tags', () => {
     ]);
 
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit'));
+    expect(editBtn).toBeDefined();
+    await editBtn!.trigger('click');
     await flushPromises();
 
     expect(wrapper.text()).toContain('STEP 1');
@@ -699,23 +858,5 @@ describe('Settings — Media, Quality & Tags', () => {
     // 15 MB/min * 120m = 1.8 GB, 85 MB/min * 120m = 10.0 GB
     expect(wrapper.text()).toContain('≈ 1.8 GB – 10.0 GB');
     wrapper.unmount();
-  });
-
-  it('renders dedicated TagsSettingsView with existing tags', async () => {
-    const auth = useAuthStore();
-    auth.$patch({
-      principal: {
-        user_id: 'u1',
-        username: 'admin',
-        email: null,
-        roles: ['Admin'],
-        permissions: ['system.settings', 'library.manage', 'library.delete'],
-        read_only_mode: false,
-      },
-    });
-    const wrapper = mount(TagsSettingsView, { global: { plugins: [i18n] } });
-    await flushPromises();
-    expect(wrapper.text()).toContain('uhd');
-    expect(wrapper.text()).toContain('Add Tag');
   });
 });

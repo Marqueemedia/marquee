@@ -13,7 +13,7 @@ use crate::metadata::ConditionalFetch;
 use super::dto::{
     TmdbCollectionDetailRaw, TmdbCollectionDetails, TmdbCollectionPart, TmdbCreditPerson,
     TmdbMovieCreditsRaw, TmdbMovieDetailRaw, TmdbMovieDetails, TmdbPagedMovies, TmdbReleaseCountry,
-    TmdbSearchResult, collect_tmdb_alternative_titles,
+    TmdbSearchResult, collect_tmdb_alternative_titles, select_best_tmdb_logo,
 };
 use super::{
     MAX_STORED_CAST, TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient,
@@ -29,6 +29,9 @@ impl TmdbClient {
         year: Option<i32>,
     ) -> Result<Vec<TmdbSearchResult>> {
         let clean_query = normalize_search_query(query);
+        if clean_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let year_str = year.map(|y| y.to_string());
         let mut params = vec![
             ("language", self.preferences.language.as_str()),
@@ -104,13 +107,26 @@ impl TmdbClient {
             bail!("Invalid TMDB movie ID {tmdb_id}");
         }
         let path = format!("/movie/{tmdb_id}");
-        let params = [
-            (
-                "append_to_response",
-                "alternative_titles,credits,external_ids,release_dates",
-            ),
-            ("language", self.preferences.language.as_str()),
-        ];
+        let img_lang = self.include_image_language_param();
+        let params: Vec<(&str, &str)> = if self.is_relay() {
+            // Keep relay query string canonical so edge allowlists & Tier-0 caching stay untouched.
+            vec![
+                (
+                    "append_to_response",
+                    "alternative_titles,credits,external_ids,release_dates",
+                ),
+                ("language", self.preferences.language.as_str()),
+            ]
+        } else {
+            vec![
+                (
+                    "append_to_response",
+                    "alternative_titles,credits,external_ids,images,release_dates,videos",
+                ),
+                ("include_image_language", img_lang.as_str()),
+                ("language", self.preferences.language.as_str()),
+            ]
+        };
         let raw_fetch: ConditionalFetch<TmdbMovieDetailRaw> = self
             .get_json_conditional(&path, &params, if_none_match, "TMDB movie details failed")
             .await?;
@@ -201,6 +217,46 @@ impl TmdbClient {
             &raw.title,
         );
 
+        let studio = raw
+            .production_companies
+            .iter()
+            .map(|c| c.name.trim())
+            .find(|s| !s.is_empty())
+            .map(str::to_string);
+        let popularity = raw.popularity.filter(|&p| p.is_finite() && p >= 0.0);
+        let youtube_trailer_id = raw.videos.as_ref().and_then(|w| {
+            let mut best: Option<(bool, &str)> = None;
+            for v in &w.results {
+                let is_yt = v
+                    .site
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("YouTube"));
+                let is_trailer = v
+                    .video_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Trailer"));
+                if !is_yt || !is_trailer {
+                    continue;
+                }
+                let Some(key) = v.key.as_deref().map(str::trim) else {
+                    continue;
+                };
+                if key.is_empty()
+                    || key.len() > 32
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    continue;
+                }
+                if best.is_none_or(|(prev_off, _)| v.official && !prev_off) {
+                    best = Some((v.official, key));
+                }
+            }
+            best.map(|(_, k)| k.to_string())
+        });
+
+        let clearlogo_url = select_best_tmdb_logo(raw.images.as_ref(), &self.preferences.language);
         Ok(ConditionalFetch::Modified {
             value: TmdbMovieDetails {
                 tmdb_id: raw.id,
@@ -212,6 +268,7 @@ impl TmdbClient {
                 status: normalize_status(raw.status.as_deref()),
                 poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
+                clearlogo_url,
                 runtime_mins: raw.runtime.filter(|&r| r > 0),
                 genres: raw.genres.into_iter().map(|g| g.name).collect(),
                 content_rating,
@@ -224,6 +281,9 @@ impl TmdbClient {
                 in_cinemas_date,
                 digital_release_date,
                 physical_release_date,
+                studio,
+                popularity,
+                youtube_trailer_id,
                 collection_tmdb_id: raw.belongs_to_collection.as_ref().map(|c| c.id),
                 collection_name: raw.belongs_to_collection.map(|c| c.name),
                 alternative_titles,

@@ -83,13 +83,16 @@ export async function deleteIndexer(id: string): Promise<void> {
 }
 
 /** Tests a saved indexer and returns its discovered capabilities. */
-export function testIndexer(id: string): Promise<IndexerCapabilities> {
-  return api.post('/api/v1/indexers/{id}/test', { path: { id } });
+export function testIndexer(id: string, signal?: AbortSignal): Promise<IndexerCapabilities> {
+  return api.post('/api/v1/indexers/{id}/test', { path: { id }, signal, timeoutMs: 30_000 });
 }
 
 /** Tests an unsaved (or currently-being-edited) indexer and returns discovered capabilities. */
-export function testIndexerConfig(body: TestIndexerConfigBody): Promise<IndexerCapabilities> {
-  return api.post('/api/v1/indexers/test', { body });
+export function testIndexerConfig(
+  body: TestIndexerConfigBody,
+  signal?: AbortSignal,
+): Promise<IndexerCapabilities> {
+  return api.post('/api/v1/indexers/test', { body, signal, timeoutMs: 30_000 });
 }
 
 /** Resets consecutive failure counters and backoff timer on an indexer. */
@@ -107,8 +110,11 @@ export function saveProwlarrConfig(body: SaveProwlarrConfigBody): Promise<Prowla
   return api.put('/api/v1/indexers/prowlarr', { body });
 }
 
-export function testProwlarr(body: ProwlarrActionBody = {}): Promise<ProwlarrTestResponse> {
-  return api.post('/api/v1/indexers/prowlarr/test', { body });
+export function testProwlarr(
+  body: ProwlarrActionBody = {},
+  signal?: AbortSignal,
+): Promise<ProwlarrTestResponse> {
+  return api.post('/api/v1/indexers/prowlarr/test', { body, signal, timeoutMs: 45_000 });
 }
 
 export function syncProwlarr(body: ProwlarrActionBody = {}): Promise<AsyncJobAcceptedResponse> {
@@ -157,7 +163,7 @@ export function runSearchSweep(): Promise<AsyncJobAcceptedResponse> {
 
 /** Sends a chosen release to a download client. */
 export function grabRelease(body: GrabReleaseBody): Promise<GrabOutcomeResponse> {
-  return api.post('/api/v1/downloads/grab', { body });
+  return api.post('/api/v1/downloads/grab', { body, timeoutMs: 60_000 });
 }
 
 // ── Download clients ─────────────────────────────────────────────────────

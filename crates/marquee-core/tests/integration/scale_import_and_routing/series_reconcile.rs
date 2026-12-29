@@ -183,6 +183,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -195,6 +196,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -225,6 +227,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             quality_profile_id: Some(tv_1080_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -232,6 +235,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -247,6 +251,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             quality_profile_id: Some(tv_4k_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -254,6 +259,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -269,6 +275,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             quality_profile_id: Some(tv_1080_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -276,6 +283,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -458,6 +466,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             quality_profile_id: Some(tv_1080_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -465,6 +474,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

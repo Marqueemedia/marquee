@@ -59,6 +59,7 @@ const emit = defineEmits<{
 
 const modalError = ref('');
 const modalFeedback = ref('');
+const submitting = ref(false);
 
 // Plex PIN OAuth discovery state
 const plexPolling = ref(false);
@@ -97,11 +98,14 @@ function stopPlexPolling(): void {
     plexTimer = null;
   }
   plexPolling.value = false;
+  plexAuthUrl.value = null;
 }
 
 onBeforeUnmount(() => {
   isDisposed = true;
   stopPlexPolling();
+  plexDiscoveryToken.value = null;
+  plexAuthUrl.value = null;
 });
 
 const modalTitle = computed(() => {
@@ -178,7 +182,12 @@ watch(
   () => [props.open, props.mode, props.targetMachineId] as const,
   ([isOpen, mode, targetMid]) => {
     stopPlexPolling();
-    if (!isOpen) return;
+    if (!isOpen) {
+      plexAuthUrl.value = null;
+      plexDiscoveryToken.value = null;
+      submitting.value = false;
+      return;
+    }
     modalError.value = '';
     modalFeedback.value = '';
     plexAuthUrl.value = null;
@@ -229,12 +238,17 @@ async function beginPlexSignIn(): Promise<void> {
 
     const startedAt = Date.now();
     let pollInFlight = false;
+    let skipTicks = 0;
     plexTimer = setInterval(async () => {
       if (isDisposed || !props.open || seq !== plexSessionSeq) {
         stopPlexPolling();
         return;
       }
       if (pollInFlight) return;
+      if (skipTicks > 0) {
+        skipTicks -= 1;
+        return;
+      }
       if (Date.now() - startedAt > 180_000) {
         stopPlexPolling();
         modalError.value = 'Plex sign-in timed out. Please try again.';
@@ -268,13 +282,17 @@ async function beginPlexSignIn(): Promise<void> {
         }
       } catch (err) {
         if (isDisposed || !props.open || seq !== plexSessionSeq) return;
+        if (err instanceof ApiClientError && err.status === 429) {
+          skipTicks = 2;
+          return;
+        }
         stopPlexPolling();
         modalError.value =
           err instanceof ApiClientError ? err.message : 'Plex authentication failed.';
       } finally {
         pollInFlight = false;
       }
-    }, 2000);
+    }, 3500);
   } catch (err) {
     if (isDisposed || !props.open || seq !== plexSessionSeq) return;
     stopPlexPolling();
@@ -284,27 +302,33 @@ async function beginPlexSignIn(): Promise<void> {
 }
 
 async function handleSubmit(): Promise<void> {
-  if (props.mode === 'users') return;
+  if (props.mode === 'users' || props.saving || submitting.value) return;
   modalError.value = '';
   const trimmedMid = draft.machineId.trim();
   if (props.mode === 'add' && !trimmedMid) {
     modalError.value = 'Sign in with Plex to pick a server, or enter a Server Machine ID.';
     return;
   }
-  // Ensure any active discovery token is persisted to the backend before closing
-  if (plexDiscoveryToken.value) {
-    await loadUsers(true);
+  submitting.value = true;
+  try {
+    // Ensure any active discovery token is persisted to the backend before closing
+    if (plexDiscoveryToken.value) {
+      await loadUsers(true);
+    }
+    if (isDisposed || !props.open) return;
+    emit('save', {
+      mode: props.mode,
+      previousMachineId: props.targetMachineId,
+      machineId: trimmedMid || null,
+      serverName: draft.serverName.trim() || null,
+      enabled: draft.enabled,
+      default_role: draft.default_role,
+      require_server_access: draft.require_server_access,
+      auto_provision: draft.auto_provision,
+    });
+  } finally {
+    submitting.value = false;
   }
-  emit('save', {
-    mode: props.mode,
-    previousMachineId: props.targetMachineId,
-    machineId: trimmedMid || null,
-    serverName: draft.serverName.trim() || null,
-    enabled: draft.enabled,
-    default_role: draft.default_role,
-    require_server_access: draft.require_server_access,
-    auto_provision: draft.auto_provision,
-  });
 }
 
 async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
@@ -343,6 +367,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
     :title="modalTitle"
     :subtitle="modalSubtitle"
     size="lg"
+    :busy="saving || submitting"
     @close="emit('close')"
   >
     <div class="space-y-4">
@@ -441,7 +466,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
             </div>
             <input
               v-if="showManualMachineId"
-              v-model="draft.machineId"
+              v-model="draft.machineId" aria-label="Plex server machine ID"
               type="text"
               class="field font-mono text-base sm:text-sm"
               placeholder="e.g. 9f8e7d6c5b4a3210..."

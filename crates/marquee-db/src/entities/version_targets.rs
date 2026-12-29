@@ -14,6 +14,7 @@ pub struct Model {
     pub quality_profile_id: Option<i64>,
     pub monitored: bool,
     pub monitor_preset: String,
+    pub monitor_new_items: String,
     pub edition: Option<String>,
     pub preferred_language: Option<String>,
     pub minimum_availability: String,

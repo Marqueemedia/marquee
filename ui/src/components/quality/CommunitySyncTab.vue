@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Community quality profile sync tab orchestrating TRaSH, Profilarr, paste, and SeaDex cards.
+ */
 import { ref } from 'vue';
 import type { SyncSourceWithPolicy } from '@/api/quality';
 import BadGroupsFeedCard from '@/components/quality/BadGroupsFeedCard.vue';

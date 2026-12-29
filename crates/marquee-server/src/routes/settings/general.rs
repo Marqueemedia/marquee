@@ -17,8 +17,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::GeneralSettings;
 
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::{
     RequestContext, parse_public_url_strict, parse_trusted_proxies_strict,
     validate_frame_ancestors,
@@ -102,12 +102,24 @@ pub struct ProxyDiagnosticsResponse {
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
+    let joined = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if joined.is_empty() {
+        return None;
+    }
+    let sanitized: String = joined
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    let trimmed = sanitized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -141,9 +153,7 @@ fn merge_effective_proxy_defaults(
             .map(ToString::to_string)
             .collect();
     }
-    if (cfg.frame_ancestors.trim().is_empty() || cfg.frame_ancestors.trim() == "'self'")
-        && proxy.frame_ancestors != "'self'"
-    {
+    if cfg.frame_ancestors.trim().is_empty() {
         cfg.frame_ancestors = proxy.frame_ancestors.clone();
     }
     cfg
@@ -158,9 +168,8 @@ fn merge_effective_proxy_defaults(
 )]
 async fn get_general(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
     let proxy_snap = state.proxy.snapshot();
     let saved = state
         .runtime
@@ -184,10 +193,8 @@ async fn update_general(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<UpdateGeneralSettingsBody>,
+    JsonObject(body): JsonObject<UpdateGeneralSettingsBody>,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
-
     // Serialize DB write + ProxyConfigHandle/log-level reload so concurrent PUTs cannot
     // leave runtime state diverged from the database.
     let _reload_guard = state.general_settings_lock.lock().await;
@@ -199,6 +206,25 @@ async fn update_general(
         .get_general_saved()
         .await?
         .unwrap_or_default();
+
+    // Enforce Admin interactive session before strict parsing when any supplied security field
+    // differs from the persisted value so unauthorized callers receive 403 rather than 400.
+    let raw_security_changed = body
+        .public_url
+        .as_deref()
+        .is_some_and(|raw| raw.trim() != existing_saved.public_url.trim())
+        || body
+            .trusted_proxies
+            .as_ref()
+            .is_some_and(|list| list != &existing_saved.trusted_proxies)
+        || body
+            .frame_ancestors
+            .as_deref()
+            .is_some_and(|raw| raw.trim() != existing_saved.frame_ancestors.trim());
+    if raw_security_changed {
+        principal.require_permission("system.users")?;
+        principal.require_admin_session()?;
+    }
 
     let public_url = match body.public_url {
         Some(raw) => raw,
@@ -219,8 +245,11 @@ async fn update_general(
     let parsed_proxies =
         parse_trusted_proxies_strict(&raw_trusted_proxies).map_err(ApiError::BadRequest)?;
     let trusted_proxies: Vec<String> = parsed_proxies.iter().map(ToString::to_string).collect();
-    let frame_ancestors =
-        validate_frame_ancestors(&raw_frame_ancestors).map_err(ApiError::BadRequest)?;
+    let frame_ancestors = if raw_frame_ancestors.trim().is_empty() {
+        String::new()
+    } else {
+        validate_frame_ancestors(&raw_frame_ancestors).map_err(ApiError::BadRequest)?
+    };
 
     let next_settings = GeneralSettings {
         instance_name: body.instance_name,
@@ -235,9 +264,15 @@ async fn update_general(
     };
 
     // Security-sensitive network/framing fields (`trusted_proxies`, `public_url`,
-    // `frame_ancestors`) require an interactive Admin session (F-10).
+    // `frame_ancestors`) require an interactive Admin session (F-10) — compare both persisted DB
+    // values and effective runtime proxy state so env-var fallbacks cannot mask DB wipes.
     let preview_proxy = proxy_snap.apply_general(&next_settings);
-    let security_fields_changed = preview_proxy.trusted_proxies != proxy_snap.trusted_proxies
+    let saved_security_changed = next_settings.public_url.trim()
+        != existing_saved.public_url.trim()
+        || next_settings.trusted_proxies != existing_saved.trusted_proxies
+        || next_settings.frame_ancestors.trim() != existing_saved.frame_ancestors.trim();
+    let security_fields_changed = saved_security_changed
+        || preview_proxy.trusted_proxies != proxy_snap.trusted_proxies
         || preview_proxy.public_origin != proxy_snap.public_origin
         || preview_proxy.base_path != proxy_snap.base_path
         || preview_proxy.frame_ancestors != proxy_snap.frame_ancestors;
@@ -246,7 +281,18 @@ async fn update_general(
         principal.require_admin_session()?;
     }
 
-    let updated = state.runtime.settings.update_general(next_settings).await?;
+    let updated = state
+        .runtime
+        .settings
+        .update_general_preserving_branch_for_actor_context_with_proxy(
+            next_settings,
+            Some(principal.user_id),
+            Some(&principal.permissions),
+            matches!(principal.auth_method, marquee_core::AuthMethod::Session),
+            principal.api_key_id.is_some(),
+            proxy_snap.has_env_trusted_proxies(),
+        )
+        .await?;
     let reloaded_proxy = state.proxy.reload_from_general(&updated);
     if reloaded_proxy.trusted_proxies != proxy_snap.trusted_proxies {
         // Close live Forward-Auth SSE streams when proxy trust boundaries change (`FED-04`).
@@ -300,12 +346,11 @@ async fn update_general(
 async fn get_proxy_diagnostics(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     headers: HeaderMap,
-    AuthUser(principal): AuthUser,
 ) -> Result<Json<ProxyDiagnosticsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let general = state.runtime.settings.get_general().await?;
-    let auth = state.runtime.settings.get_auth().await?;
+    let auth_settings = state.runtime.settings.get_auth_public().await?;
 
     let observed_headers = ObservedProxyHeadersDto {
         host: header_str(&headers, "host"),
@@ -315,7 +360,7 @@ async fn get_proxy_diagnostics(
         cf_connecting_ip: header_str(&headers, "cf-connecting-ip"),
     };
 
-    let (fa_user, fa_email, fa_groups, _) = auth.settings.forward_auth.effective_headers();
+    let (fa_user, fa_email, fa_groups, _) = auth_settings.forward_auth.effective_headers();
     let mut detected_forward_auth_headers = BTreeMap::new();
     for hname in [
         fa_user,
@@ -364,7 +409,7 @@ async fn get_proxy_diagnostics(
                 .to_string(),
         );
     }
-    if auth.settings.forward_auth.enabled && !ctx.is_trusted_proxy {
+    if auth_settings.forward_auth.enabled && !ctx.is_trusted_proxy {
         suggestions.push(
             "Forward-Auth is enabled, but this request did not come from a trusted proxy. Forward-Auth headers are ignored for untrusted peers."
                 .to_string(),

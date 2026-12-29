@@ -10,23 +10,51 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    custom_formats, profile_sync_sources, quality_profile_format_scores, quality_profiles,
+    custom_formats, libraries, profile_sync_sources, quality_profile_format_scores,
+    quality_profiles,
 };
 use marquee_domain::{
     CustomFormatId, ProfileMode, ProfileSyncSourceId, QualityProfileId, VirtualMediaType,
 };
+use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::quality_sync::{SyncedCustomFormat, SyncedQualityProfile};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
 
 use crate::error::CoreError;
-use crate::quality::profiles::replace_profile_children;
+use crate::quality::profiles::{find_incompatible_profile_ref_tx, replace_profile_children};
 use crate::quality::types::ProfileSyncSourceView;
-use crate::quality::validation::sanitize_tiers;
+use crate::quality::validation::{sanitize_tiers, validate_contiguous_groups};
 
 const SQL_IN_CHUNK_SIZE: usize = 500;
+const MAX_LAST_ERROR_CHARS: usize = 1000;
+
+/// Reload the live `external_id -> custom_format_id` mapping inside `write_tx` (ordered by `id`).
+pub(super) async fn refresh_ext_id_to_cf_id_in_tx(
+    tx: &DatabaseTransaction,
+) -> Result<HashMap<String, i64>, CoreError> {
+    let rows: Vec<(i64, String, Option<String>)> = custom_formats::Entity::find()
+        .select_only()
+        .column(custom_formats::Column::Id)
+        .column(custom_formats::Column::Source)
+        .column(custom_formats::Column::ExternalId)
+        .order_by_asc(custom_formats::Column::Id)
+        .into_tuple()
+        .all(tx)
+        .await?;
+    let mut map = HashMap::new();
+    for (id, source, ext_opt) in rows {
+        if let Some(ext) = ext_opt {
+            map.insert(format!("{source}:{ext}"), id);
+            map.entry(ext).or_insert(id);
+        }
+    }
+    Ok(map)
+}
 
 pub(super) fn serialize_selected_profiles(selected: &[String]) -> Result<Option<String>, CoreError> {
     if selected.is_empty() {
@@ -67,7 +95,10 @@ pub(super) async fn upsert_synced_custom_formats_in_tx(
     warnings: &mut Vec<String>,
     now: DateTime<FixedOffset>,
 ) -> Result<(usize, Vec<i64>), CoreError> {
-    let existing_cfs = custom_formats::Entity::find().all(tx).await?;
+    let existing_cfs = custom_formats::Entity::find()
+        .order_by_asc(custom_formats::Column::Id)
+        .all(tx)
+        .await?;
     let mut cf_by_source_ext: HashMap<(String, String), custom_formats::Model> = HashMap::new();
     let mut cf_by_source_name: HashMap<(String, String), custom_formats::Model> = HashMap::new();
     let mut cf_names_in_use: HashSet<String> = HashSet::new();
@@ -89,6 +120,21 @@ pub(super) async fn upsert_synced_custom_formats_in_tx(
             continue;
         }
         let name = truncate_chars(raw_name, 128);
+        if cf.conditions.is_empty() || cf.conditions.len() > 64 {
+            warnings.push(format!(
+                "Skipped custom format '{name}': must define between 1 and 64 conditions"
+            ));
+            continue;
+        }
+        if cf.conditions.iter().any(|c| {
+            c.pattern.len() > marquee_domain::quality::compiled::MAX_REGEX_PATTERN_BYTES
+                || c.name.chars().count() > 128
+        }) {
+            warnings.push(format!(
+                "Skipped custom format '{name}': condition name or pattern exceeded maximum length"
+            ));
+            continue;
+        }
         let source = normalize_sync_source_col(&cf.source);
         let cond_json =
             serde_json::to_string(&cf.conditions).map_err(|e| CoreError::Internal(e.into()))?;
@@ -106,9 +152,11 @@ pub(super) async fn upsert_synced_custom_formats_in_tx(
             if effective_name != existing.name && cf_names_in_use.contains(&effective_name) {
                 effective_name = existing.name.clone();
             }
-            if effective_name != existing.name {
-                cf_names_in_use.remove(&existing.name);
+            let old_name = existing.name.clone();
+            if effective_name != old_name {
+                cf_names_in_use.remove(&old_name);
                 cf_names_in_use.insert(effective_name.clone());
+                cf_by_source_name.remove(&(existing.source.clone(), old_name));
             }
             let mut active: custom_formats::ActiveModel = existing.into();
             active.name = Set(effective_name);
@@ -177,7 +225,24 @@ pub(super) async fn upsert_synced_profiles_in_tx(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<QualityProfileId>, CoreError> {
     let preserve_local_scores = sync_policy.eq_ignore_ascii_case("preserve_local_scores");
-    let existing_profiles = quality_profiles::Entity::find().all(tx).await?;
+    // Canonical PG lock order: lock referencing `libraries` FOR SHARE before locking
+    // `quality_profiles` FOR UPDATE so `find_incompatible_profile_ref_tx` cannot deadlock
+    // against `delete_profile` / `update_profile` / `create_rule` or race on `media_type`.
+    let _ = libraries::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(libraries::Column::DefaultQualityProfileId.is_not_null())
+                .add(libraries::Column::ScanQualityProfileId.is_not_null()),
+        )
+        .order_by_asc(libraries::Column::Id)
+        .lock_shared_pg(tx)
+        .all(tx)
+        .await?;
+    let existing_profiles = quality_profiles::Entity::find()
+        .order_by_asc(quality_profiles::Column::Id)
+        .lock_exclusive_pg(tx)
+        .all(tx)
+        .await?;
     let mut prof_by_source_ext: HashMap<(String, String), quality_profiles::Model> = HashMap::new();
     let mut prof_by_source_name: HashMap<(String, String), quality_profiles::Model> =
         HashMap::new();
@@ -234,26 +299,76 @@ pub(super) async fn upsert_synced_profiles_in_tx(
             }
         }
 
-        let clean_qualities = sanitize_tiers(prof.qualities);
-        let cutoff_quality = if prof.cutoff_quality.trim().is_empty() {
-            "Bluray-1080p".to_string()
+        let mut clean_qualities = sanitize_tiers(prof.qualities);
+        if !clean_qualities.iter().any(|t| t.allowed) {
+            warnings.push(format!(
+                "Skipped synced profile '{name}': no allowed quality tiers"
+            ));
+            continue;
+        }
+        if validate_contiguous_groups(&clean_qualities).is_err() {
+            warnings.push(format!(
+                "Cleared non-contiguous quality groups on synced profile '{name}'"
+            ));
+            for tier in &mut clean_qualities {
+                tier.group = None;
+            }
+        }
+        let requested_cutoff = if prof.cutoff_quality.trim().is_empty() {
+            "Bluray-1080p"
         } else {
-            truncate_chars(prof.cutoff_quality.trim(), 64)
+            prof.cutoff_quality.trim()
         };
+        let cutoff_quality = marquee_domain::quality::effective_cutoff_quality_name(
+            &clean_qualities,
+            requested_cutoff,
+        )
+        .map(|s| truncate_chars(s, 64))
+        .unwrap_or_else(|| truncate_chars(requested_cutoff, 64));
+        let language = prof
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 64))
+            .unwrap_or_else(|| "any".to_string());
 
         let (profile_id, saved_prof, scores_to_write) = if let Some(existing) = matched {
             let mut effective_name = name.clone();
             if effective_name != existing.name && prof_names_in_use.contains(&effective_name) {
                 effective_name = existing.name.clone();
             }
-            if effective_name != existing.name {
-                prof_names_in_use.remove(&existing.name);
+            let old_name = existing.name.clone();
+            if effective_name != old_name {
+                prof_names_in_use.remove(&old_name);
                 prof_names_in_use.insert(effective_name.clone());
+                prof_by_source_name.remove(&(existing.source.clone(), old_name));
             }
             let existing_id = existing.id;
+            let effective_media = if norm_media != VirtualMediaType::Any
+                && norm_media.as_str() != existing.media_type
+            {
+                if let Some(reason) =
+                    find_incompatible_profile_ref_tx(tx, existing_id, norm_media).await?
+                {
+                    tracing::warn!(
+                        profile_id = existing_id,
+                        existing_media_type = %existing.media_type,
+                        requested_media_type = %norm_media.as_str(),
+                        reason = %reason,
+                        "Preserving quality profile media_type during sync due to incompatible references"
+                    );
+                    existing.media_type.clone()
+                } else {
+                    norm_media.as_str().to_string()
+                }
+            } else {
+                norm_media.as_str().to_string()
+            };
             let mut active: quality_profiles::ActiveModel = existing.into();
             active.name = Set(effective_name);
-            active.media_type = Set(norm_media.as_str().to_string());
+            active.media_type = Set(effective_media);
+            active.language = Set(language);
             active.mode = Set(ProfileMode::Advanced.as_str().to_string());
             active.upgrade_allowed = Set(prof.upgrade_allowed);
             active.cutoff_quality = Set(cutoff_quality);
@@ -291,6 +406,7 @@ pub(super) async fn upsert_synced_profiles_in_tx(
             let saved = quality_profiles::ActiveModel {
                 name: Set(effective_name),
                 media_type: Set(norm_media.as_str().to_string()),
+                language: Set(language),
                 mode: Set(ProfileMode::Advanced.as_str().to_string()),
                 upgrade_allowed: Set(prof.upgrade_allowed),
                 cutoff_quality: Set(cutoff_quality),
@@ -366,7 +482,8 @@ pub(super) async fn record_sync_source_outcome_in_tx(
         active.last_error = Set(if warnings.is_empty() {
             None
         } else {
-            Some(warnings.join("; "))
+            let joined = redact_urls_in_text(&warnings.join("; "));
+            Some(truncate_chars(&joined, MAX_LAST_ERROR_CHARS))
         });
         if let Some(clean_etag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
             active.last_etag = Set(Some(truncate_chars(clean_etag, 128)));

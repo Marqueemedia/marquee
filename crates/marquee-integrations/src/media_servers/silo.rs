@@ -1,20 +1,12 @@
 //! Silo Media Server native `/api/v2/` adapter.
 //!
-//! Owns `SiloMediaServerClient` implementing [`MediaServerClient`] against Silo's primary web
-//! server port (default `:8090`, never the Jellyfin-compatibility port `:8096`).
+//! Owns [`SiloMediaServerClient`] implementing [`MediaServerClient`] against Silo's primary web
+//! server port (default `:8090`, never Jellyfin-compat `:8096`).
 //! Does *not* own Silo external auth or DB persistence (`marquee-core::media_servers`).
-//!
-//! # Protocol Quirks & Invariants
-//! - Authenticates with an admin API key (`sa_` prefix) via `X-API-Key` header.
-//! - `test()` probes `GET /api/v1/health` (the only supported `/api/v1/` infrastructure route),
-//!   validates admin auth via `GET /api/v2/libraries/capabilities`, and paginates
-//!   `GET /api/v2/libraries/roots?limit=200` via `page.next_cursor` / `page.has_more`.
-//! - Routine refreshes send `POST /api/v2/libraries/{id}/refresh-metadata` with `{"mode": "quick"}`
-//!   (never `"mode": "full"`) and treat `202 Accepted` (with `Location` & `Retry-After`) as success.
-//! - Uses `HttpClientFactory::get_or_build_no_redirects` + `reject_cloud_metadata_url` and strips
-//!   URLs/tokens from all errors.
+//! Invariants: authenticates via `X-API-Key`, validates capabilities JSON object on `test()`,
+//! sends `{"mode": "quick"}` (never `"full"`), guards cursor cycles, and redacts `Location`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -24,9 +16,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_secrets_in_text, redact_url_secrets,
+    validate_base_url,
 };
 use crate::resilience::ClassifiedHttpError;
+
+use super::plex::headers::is_valid_header_token;
 
 use super::{
     MediaServerClient, MediaServerConfig, MediaServerContext, MediaServerEvent,
@@ -121,8 +116,13 @@ impl SiloMediaServerClient {
             )
             .into());
         }
-        let base = self.config.base_url.trim().trim_end_matches('/').to_string();
-        reject_cloud_metadata_url(&base)
+        if !is_valid_header_token(token) {
+            return Err(ClassifiedHttpError::permanent(
+                "Silo API key contains invalid HTTP header characters",
+            )
+            .into());
+        }
+        let base = validate_base_url(self.config.base_url.trim(), "")
             .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
         Ok((base, token))
     }
@@ -135,6 +135,7 @@ impl SiloMediaServerClient {
     ) -> Result<Vec<RemoteLibraryInfo>> {
         let mut grouped: BTreeMap<String, RemoteLibraryInfo> = BTreeMap::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
 
         for _ in 0..SILO_MAX_ROOT_PAGES {
             let mut req = client
@@ -214,7 +215,7 @@ impl SiloMediaServerClient {
                 }
             });
             match next_cursor {
-                Some(c) if cursor.as_deref() != Some(c.as_str()) => cursor = Some(c),
+                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
                 _ => break,
             }
         }
@@ -272,7 +273,14 @@ impl SiloMediaServerClient {
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(|raw| {
+                    let clean: String = raw
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>();
+                    let scrubbed = redact_secrets_in_text(&clean).replace(token, "[REDACTED]");
+                    scrubbed.chars().take(256).collect::<String>()
+                });
             return Ok(job_location);
         }
 
@@ -300,23 +308,39 @@ impl SiloMediaServerClient {
             return Ok("No Silo libraries discovered to refresh".to_string());
         }
 
+        let mut acquired_fallback = false;
         let targets: Vec<&RemoteLibraryInfo> =
             if let Some(raw_path) = mapped_path.map(str::trim).filter(|s| !s.is_empty()) {
                 let norm_path = raw_path.replace('\\', "/").to_ascii_lowercase();
-                let matched: Vec<&RemoteLibraryInfo> = libraries
-                    .iter()
-                    .filter(|lib| {
-                        lib.locations.iter().any(|loc| {
-                            let loc_trim = loc
-                                .replace('\\', "/")
-                                .trim_end_matches('/')
-                                .to_ascii_lowercase();
-                            !loc_trim.is_empty()
-                                && (norm_path == loc_trim
-                                    || norm_path.starts_with(&format!("{loc_trim}/")))
+                let mut best_len = 0usize;
+                let mut matched: Vec<&RemoteLibraryInfo> = Vec::new();
+                for lib in &libraries {
+                    let lib_best = lib
+                        .locations
+                        .iter()
+                        .filter_map(|loc| {
+                            let norm_loc = loc.replace('\\', "/").to_ascii_lowercase();
+                            if norm_loc == "/" {
+                                norm_path.starts_with('/').then_some(1usize)
+                            } else {
+                                let loc_trim = norm_loc.trim_end_matches('/');
+                                (!loc_trim.is_empty()
+                                    && (norm_path == loc_trim
+                                        || norm_path.starts_with(&format!("{loc_trim}/"))))
+                                .then_some(loc_trim.len())
+                            }
                         })
-                    })
-                    .collect();
+                        .max();
+                    if let Some(len) = lib_best {
+                        if len > best_len {
+                            best_len = len;
+                            matched.clear();
+                            matched.push(lib);
+                        } else if len == best_len {
+                            matched.push(lib);
+                        }
+                    }
+                }
 
                 if !matched.is_empty() {
                     matched
@@ -326,13 +350,14 @@ impl SiloMediaServerClient {
                         library_count = libraries.len(),
                         "Silo path did not match any configured library root; falling back to rate-limited quick refresh of all libraries"
                     );
-                    if let Some(ref cache) = self.ctx.section_cache
-                        && !cache.try_acquire_full_scan_fallback(&base).await
-                    {
-                        return Ok(
-                            "Skipped redundant Silo full-library quick refresh fallback (rate-limited within 5m window); verify path mappings"
-                                .to_string(),
-                        );
+                    if let Some(ref cache) = self.ctx.section_cache {
+                        if !cache.try_acquire_full_scan_fallback(&base).await {
+                            return Ok(
+                                "Skipped redundant Silo full-library quick refresh fallback (rate-limited within 5m window); verify path mappings"
+                                    .to_string(),
+                            );
+                        }
+                        acquired_fallback = true;
                     }
                     libraries.iter().collect()
                 }
@@ -343,7 +368,18 @@ impl SiloMediaServerClient {
         let mut refreshed_names = Vec::with_capacity(targets.len());
         let mut job_locations = Vec::new();
         for lib in targets {
-            let loc = self.trigger_quick_refresh(&client, &base, token, lib).await?;
+            let loc = match self.trigger_quick_refresh(&client, &base, token, lib).await {
+                Ok(l) => l,
+                Err(err) => {
+                    if acquired_fallback
+                        && refreshed_names.is_empty()
+                        && let Some(ref cache) = self.ctx.section_cache
+                    {
+                        cache.clear_full_scan_fallback(&base).await;
+                    }
+                    return Err(err);
+                }
+            };
             refreshed_names.push(lib.name.as_str());
             if let Some(j) = loc {
                 job_locations.push(j);
@@ -440,6 +476,19 @@ impl MediaServerClient for SiloMediaServerClient {
                     "Silo /api/v2/libraries/capabilities returned HTTP {}",
                     cap_res.status()
                 ),
+            )
+            .into());
+        }
+        let cap_json: Value = read_limited_json(cap_res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                ClassifiedHttpError::permanent(format!(
+                    "Invalid JSON from Silo /api/v2/libraries/capabilities: {e}"
+                ))
+            })?;
+        if !cap_json.is_object() {
+            return Err(ClassifiedHttpError::permanent(
+                "Silo /api/v2/libraries/capabilities did not return a JSON object",
             )
             .into());
         }
@@ -645,5 +694,21 @@ mod tests {
             .expect("must classify 429");
         assert!(!rl_classified.permanent);
         assert_eq!(rl_classified.retry_after, Some(Duration::from_secs(12)));
+
+        // Non-object JSON on `/api/v2/libraries/capabilities` must fail `test()`.
+        let bad_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "ok" })))
+            .mount(&bad_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/libraries/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(["not-an-object"])))
+            .mount(&bad_srv)
+            .await;
+        let bad_client = build_silo_client(bad_srv.uri(), "sa_key", vec![]);
+        let bad_err = bad_client.test().await.unwrap_err();
+        assert!(bad_err.downcast_ref::<ClassifiedHttpError>().unwrap().permanent);
     }
 }

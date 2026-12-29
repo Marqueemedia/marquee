@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Operator dashboard widgets for active queue, upcoming releases, and health notices.
+ */
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { AlertTriangle, ArrowRight, CheckCircle2, Loader2, Play } from 'lucide-vue-next';

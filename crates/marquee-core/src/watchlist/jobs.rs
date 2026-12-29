@@ -25,7 +25,7 @@ impl JobHandler for PlexWatchlistSyncJobHandler {
             let summary = ctx
                 .runtime
                 .watchlist
-                .sync_plex_watchlist_for_user(user_id)
+                .sync_plex_watchlist_for_user_with_cancel(user_id, &ctx.cancel)
                 .await?;
             return Ok(Some(serde_json::to_value(summary)?));
         }

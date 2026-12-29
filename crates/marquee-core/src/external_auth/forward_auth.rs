@@ -14,6 +14,7 @@ use marquee_domain::UserId;
 
 use crate::auth::{AuditContext, AuthPrincipal};
 use crate::error::CoreError;
+use crate::settings::ForwardAuthConfig;
 
 use super::identity::{IdentityResolutionInput, resolve_mapped_roles};
 use super::{ExternalAuthService, non_empty_trimmed};
@@ -28,13 +29,35 @@ impl ExternalAuthService {
         user_id: UserId,
         remote_groups: &[String],
     ) -> Result<bool, CoreError> {
-        let cfg = self.settings.get_auth().await?.settings.forward_auth;
+        let cfg = self.settings.get_auth_public().await?.forward_auth;
+        self.verify_forward_auth_live_groups_with_config(user_id, remote_groups, &cfg)
+            .await
+    }
+
+    /// Same as [`Self::verify_forward_auth_live_groups`] using a caller-supplied
+    /// [`ForwardAuthConfig`] snapshot to avoid redundant `settings.auth` lookups on hot paths.
+    pub async fn verify_forward_auth_live_groups_with_config(
+        &self,
+        user_id: UserId,
+        remote_groups: &[String],
+        cfg: &ForwardAuthConfig,
+    ) -> Result<bool, CoreError> {
+        let conn = self.db.read().conn();
+        let current_role_ids: BTreeSet<i64> = user_roles::Entity::find()
+            .filter(user_roles::Column::UserId.eq(user_id.to_string()))
+            .filter(user_roles::Column::Source.eq("forward_auth"))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|ur| ur.role_id)
+            .collect();
         if cfg.group_role_map.is_empty() {
-            return Ok(true);
+            // If `group_role_map` was cleared, any remaining `source = "forward_auth"` role rows
+            // are stale and must force re-authentication via `POST /auth/forward` to reconcile.
+            return Ok(current_role_ids.is_empty());
         }
         let expected_names: Vec<String> =
             resolve_mapped_roles(remote_groups, &cfg.group_role_map, &cfg.default_role).role_names;
-        let conn = self.db.read().conn();
         let expected_role_ids: BTreeSet<i64> = if expected_names.is_empty() {
             BTreeSet::new()
         } else {
@@ -46,14 +69,6 @@ impl ExternalAuthService {
                 .map(|r| r.id)
                 .collect()
         };
-        let current_role_ids: BTreeSet<i64> = user_roles::Entity::find()
-            .filter(user_roles::Column::UserId.eq(user_id.to_string()))
-            .filter(user_roles::Column::Source.eq("forward_auth"))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|ur| ur.role_id)
-            .collect();
         Ok(current_role_ids == expected_role_ids)
     }
 
@@ -85,7 +100,7 @@ impl ExternalAuthService {
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
-        let cfg = self.settings.get_auth().await?.settings;
+        let cfg = self.settings.get_auth_public().await?;
         if !cfg.forward_auth.enabled {
             return Err(CoreError::Forbidden("Forward-Auth is disabled".into()));
         }

@@ -22,11 +22,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::crypto::SecretKey;
 use crate::outbox::{OUTBOX_TOPIC_INVITE_EMAIL, OutboxDispatchError, OutboxHandler};
+use crate::requests::{CONFIG_KEY_REQUESTS_SETTINGS, RequestSettings};
 use crate::settings::SettingsService;
 
-use super::service::compute_invite_status;
+use super::preview::compute_invite_status;
 use super::types::InviteStatus;
-use super::user_invite_code_aad;
+use super::{user_invite_code_aad, verify_inviter_authority_conn};
 
 /// Outbox consumer for `OUTBOX_TOPIC_INVITE_EMAIL`.
 pub struct InviteEmailOutboxHandler {
@@ -85,8 +86,17 @@ impl OutboxHandler for InviteEmailOutboxHandler {
             // Invite was deleted before dispatch — nothing to send.
             return Ok(());
         };
-        if compute_invite_status(&row, Utc::now()) != InviteStatus::Active {
-            // Invite was revoked, expired, or redeemed before dispatch — skip cleanly.
+        let req_settings: RequestSettings = self
+            .settings
+            .config_store()
+            .get_json::<RequestSettings>(CONFIG_KEY_REQUESTS_SETTINGS)
+            .await?
+            .map(|(_, cfg)| cfg)
+            .unwrap_or_default();
+        if compute_invite_status(&row, Utc::now()) != InviteStatus::Active
+            || !verify_inviter_authority_conn(self.db.read().conn(), &req_settings, &row).await?
+        {
+            // Invite was revoked, expired, redeemed, or inviter lost authority before dispatch.
             return Ok(());
         }
         let Some(ref code_enc) = row.code_enc else {
@@ -150,11 +160,12 @@ impl OutboxHandler for InviteEmailOutboxHandler {
         match send_res {
             Ok(()) => Ok(()),
             Err(err) => {
-                // Scrub the plaintext invite code/URL from any SMTP error message before persisting.
-                let safe_msg = err
+                // Scrub the plaintext invite code/URL and any embedded credentials from SMTP errors.
+                let scrubbed = err
                     .to_string()
                     .replace(&invite_url, "[REDACTED_INVITE_URL]")
                     .replace(raw_code.expose_secret(), "[REDACTED_INVITE_CODE]");
+                let safe_msg = marquee_integrations::http::redact_secrets_in_text(&scrubbed);
                 if err.is_permanent() {
                     Err(OutboxDispatchError::permanent(safe_msg).into())
                 } else {
@@ -193,7 +204,7 @@ mod tests {
                 SetupRequest {
                     username: "admin".to_string(),
                     email: Some("admin@example.com".to_string()),
-                    password: "CorrectHorseBatteryStaple123!".to_string(),
+                    password: secrecy::SecretString::from("CorrectHorseBatteryStaple123!".to_string()),
                 },
                 None,
                 None,

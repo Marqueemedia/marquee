@@ -118,10 +118,26 @@ fn parses_season_packs_separately_from_single_episodes() {
 #[test]
 fn handles_years_in_titles_crc32_bitrates_and_yearless_titles() {
     assert!(is_video_file(Path::new("Free Samples (2012).mkv")));
+    assert!(is_video_file(Path::new("Sample People (2000).mkv")));
+    assert!(is_video_file(Path::new("Show - S01E05 - The Sample.mkv")));
+    assert!(is_video_file(Path::new("The.Trailer.Park.Boys.S01E01.1080p.mkv")));
+    assert!(is_video_file(Path::new("Show.S01E03.Trailer.Trash.1080p.mkv")));
+    assert!(is_video_file(Path::new("Movie.Trailerpark.2024.mkv")));
+    assert!(is_video_file(Path::new("Show - S01E05 - The Trailer.mkv")));
+    assert!(is_video_file(Path::new("Movie.2024.1080p.WEB-DL-TRAILER.mkv")));
     assert!(!is_video_file(Path::new("Inception.2010-sample.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024.1080p.SAMPLE-GROUP.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024.Sample.1080p-GRP.mkv")));
+    assert!(!is_video_file(Path::new("sample 01.mkv")));
     assert!(!is_video_file(Path::new("sample.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024.trailer.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024-trailer.mkv")));
     assert!(!is_video_file(Path::new("Show - DVDMenu.mkv")));
     assert!(!is_video_file(Path::new("Show - Textless OP.mkv")));
+    assert!(!is_anime_extra_filename("[Coalgirls] 5 cm per Second (1080p).mkv"));
+    assert!(!is_anime_extra_filename("The Menu 2 (2025).mkv"));
+    assert!(is_anime_extra_filename("BD Menu 1.mkv"));
+    assert!(is_anime_extra_filename("[Sub] Show Menu 01.mkv"));
 
     let res_year = parse_release_name("Movie (2020) [1920x1080].mkv");
     assert_eq!(res_year.year, Some(2020));
@@ -475,4 +491,181 @@ fn parses_pre_1920_years_and_rejects_impossible_air_dates() {
             .as_deref(),
         Some("2024-02-29")
     );
+}
+
+#[test]
+fn audit_phase1_slash_titles_ts_and_compound_groups() {
+    let dv = parse_release_name("Dune.2021.2160p.WEB-DL.DV/HDR10.HEVC-GRP");
+    assert_eq!(dv.title, "Dune");
+    assert_eq!(dv.hdr_format.as_deref(), Some("DV HDR10"));
+    assert_eq!(dv.release_group.as_deref(), Some("GRP"));
+
+    let fate = parse_release_name("[SubsPlease] Fate/Zero - 01 (1080p) [ABCDEF01].mkv");
+    assert_eq!(fate.title, "Fate/Zero");
+    assert_eq!(fate.absolute_episode, Some(1));
+
+    let face_off = parse_release_name("Face/Off (1997) 1080p BluRay x264-GRP");
+    assert_eq!(face_off.title, "Face/Off");
+    assert_eq!(face_off.year, Some(1997));
+
+    let ts = parse_release_name("Movie.2024.1080p.TS.x264-GRP");
+    assert_eq!(ts.quality_source.as_deref(), Some("Telesync"));
+    assert_eq!(ts.release_group.as_deref(), Some("GRP"));
+
+    let no_group = parse_release_name("Movie.2024.1080p.WEB-DL");
+    assert_eq!(no_group.release_group, None);
+    assert_eq!(no_group.quality_source.as_deref(), Some("WEB-DL"));
+
+    let obf = parse_release_name("Movie.2024.1080p.WEB-DL.H.264-FLUX-Obfuscated");
+    assert_eq!(obf.release_group.as_deref(), Some("FLUX"));
+
+    let remaster_4k = parse_release_name("Movie.2024.4K.Remastered.1080p.BluRay.x264-GRP");
+    assert_eq!(remaster_4k.resolution.as_deref(), Some("1080p"));
+    assert!(remaster_4k.edition.as_deref().is_some_and(|e| e.contains("Remaster")));
+}
+
+#[test]
+fn audit_phase1_tech_languages_revisions_and_episodes() {
+    let hdr10p = parse_release_name("Movie.2024.2160p.WEB-DL.HDR10P.FLAC2.0.HEVC-HONE-HDR");
+    assert_eq!(hdr10p.hdr_format.as_deref(), Some("HDR10+"));
+    assert_eq!(hdr10p.audio_codec.as_deref(), Some("FLAC"));
+    assert_eq!(hdr10p.audio_channels.as_deref(), Some("2.0"));
+
+    let mob = parse_release_name("Mob Psycho 100 - 01 (1080p).mkv");
+    assert_eq!(mob.title, "Mob Psycho 100");
+    assert_eq!(mob.absolute_episode, Some(1));
+
+    let m1917 = parse_release_name("1917.2019.1080p.BluRay.x264-GRP");
+    assert_eq!(m1917.title, "1917");
+    assert_eq!(m1917.year, Some(2019));
+
+    let pack = parse_release_name("Show.S01-S05.1080p.BluRay.x264-GRP");
+    assert_eq!(pack.season, Some(1));
+    assert!(pack.is_batch);
+
+    let dot_ep = parse_release_name("Show.S01.E05.1080p.WEB-DL.x264-GRP");
+    assert_eq!(dot_ep.season, Some(1));
+    assert_eq!(dot_ep.episodes, vec![5]);
+
+    let word_ep = parse_release_name("Show Season 1 Episode 05 1080p WEB-DL x264-GRP");
+    assert_eq!(word_ep.season, Some(1));
+    assert_eq!(word_ep.episodes, vec![5]);
+
+    let friends_fr = parse_release_name("Friends.S01E01.French.1080p.WEB-DL.x264-GRP");
+    assert_eq!(friends_fr.title, "Friends");
+    assert!(friends_fr.languages.iter().any(|l| l == "French"));
+
+    let dual = parse_release_name("Anime.01.1080p.DUAL_AUDIO.x265-GRP.mkv");
+    assert!(dual.dual_audio);
+    let indiv = parse_release_name("Show.S01E01.Individual.Audio.1080p.WEB-DL.x264-GRP");
+    assert!(!indiv.dual_audio);
+
+    let v2 = parse_release_name("Show - 01 v2 (1080p).mkv");
+    assert_eq!(v2.absolute_episode, Some(1));
+    assert_eq!(v2.revision.version, 2);
+
+    let dd51 = parse_release_name("Show.S01E01-5.1.1080p.WEB-DL.x264-GRP");
+    assert_eq!(dd51.episodes, vec![1]);
+
+    let terms = build_target_search_terms(Some("Portuguese (Brazil)"), None);
+    assert_eq!(terms.as_deref(), Some("Dublado"));
+    let es_terms = build_target_search_terms(Some("Spanish (Latino)"), None);
+    assert_eq!(es_terms.as_deref(), Some("Latino"));
+
+    // Pathological unclosed delimiter input completes without O(N^2) slowdown.
+    let pathological = format!("{} (1080p)", "[a".repeat(2000));
+    let _ = parse_release_name(&pathological);
+
+    // Form 2 (`SEASON 1`) rejects partial packs and extracts season ranges.
+    let part_pack = parse_release_name("Show.Season.1.Part.1.1080p.WEB-DL-GRP");
+    assert!(
+        !part_pack.is_batch,
+        "partial pack 'Season 1 Part 1' must not be treated as a full season pack"
+    );
+    let vol_pack = parse_release_name("Show.Season.2.Vol.1.1080p.BluRay-GRP");
+    assert!(!vol_pack.is_batch);
+    let range_pack = parse_release_name("Show.Season.1-5.1080p.BluRay-GRP");
+    assert_eq!(range_pack.season, Some(1));
+    assert!(range_pack.is_batch);
+    assert_eq!(range_pack.season_end, Some(5));
+}
+
+#[test]
+fn bracketed_mediainfo_codecs_and_chained_brackets_never_become_release_group() {
+    let gmd = parse_release_name("The Great Mouse Detective (1986) [480p][MP3 2.0][MPEG4].avi");
+    assert_eq!(gmd.title, "The Great Mouse Detective");
+    assert_eq!(gmd.year, Some(1986));
+    assert_eq!(gmd.resolution.as_deref(), Some("480p"));
+    assert_eq!(gmd.audio_codec.as_deref(), Some("MP3"));
+    assert_eq!(gmd.audio_channels.as_deref(), Some("2.0"));
+    assert_eq!(gmd.video_codec.as_deref(), Some("MPEG4"));
+    assert_eq!(gmd.release_group, None);
+
+    for no_grp in [
+        "Movie (2024) [1080p][Opus].mkv",
+        "Movie (2024) [1080p][PCM].mkv",
+        "Movie (2024) [480p][MP3].avi",
+        "Movie (2024) [720p][VP8].webm",
+        "Movie (2024) [480p][WMV3].wmv",
+        "Movie (2024) [480p][MPEG1VIDEO].mpg",
+        "Movie (2024) [480p][MSMPEG4V3].avi",
+        "Movie.2024.480p.MPEG-4.avi",
+    ] {
+        assert_eq!(
+            parse_release_name(no_grp).release_group,
+            None,
+            "unexpected release_group for {no_grp}"
+        );
+    }
+
+    let remux =
+        parse_release_name("Movie (2024) [Remux-2160p][IMAX][DV HDR10][TrueHD Atmos 7.1][HEVC].mkv");
+    assert_eq!(remux.release_group, None);
+    assert_eq!(remux.edition.as_deref(), Some("IMAX"));
+    assert_eq!(remux.video_codec.as_deref(), Some("HEVC"));
+
+    let tmdb = parse_release_name("Movie (2024) [tmdbid-12345] [1080p][AAC 2.0][HEVC].mkv");
+    assert_eq!(tmdb.release_group, None);
+    assert_eq!(tmdb.resolution.as_deref(), Some("1080p"));
+    assert_eq!(tmdb.video_codec.as_deref(), Some("HEVC"));
+
+    let custom_cf = parse_release_name("Movie (2024) [1080p][MyCustomCF][AAC 2.0][HEVC].mkv");
+    assert_eq!(custom_cf.release_group, None);
+    assert_eq!(custom_cf.video_codec.as_deref(), Some("HEVC"));
+
+    let ch51 = parse_release_name("Movie (2024) [1080p][5.1].mkv");
+    assert_eq!(ch51.release_group, None);
+    assert_eq!(ch51.audio_channels.as_deref(), Some("5.1"));
+
+    let ch20 = parse_release_name("Movie (2024) [480p][2.0].avi");
+    assert_eq!(ch20.release_group, None);
+    assert_eq!(ch20.audio_channels.as_deref(), Some("2.0"));
+
+    // Positive regressions for legitimate bracketed and hyphenated release groups
+    for (input, expected) in [
+        ("Movie.2024.1080p.BluRay.x265 [QxR].mkv", Some("QxR")),
+        ("Movie.2024.1080p.BluRay.x265 [QxR][A1B2C3D4].mkv", Some("QxR")),
+        ("Movie.2024.1080p.BluRay.x265 [QxR][rartv].mkv", Some("QxR")),
+        ("Movie (2024) [1080p][x265][QxR].mkv", Some("QxR")),
+        ("Movie (2024) [2160p][HEVC][HONE-HDR].mkv", Some("HONE-HDR")),
+        ("Movie.2024.2160p.BluRay.x265-HONE-HDR.mkv", Some("HONE-HDR")),
+        ("Opus.2025.1080p.WEB-DL.x264-GRP.mkv", Some("GRP")),
+        ("Movie.2024.1080p.WEB-DL.x264-DV.mkv", Some("DV")),
+    ] {
+        assert_eq!(
+            parse_release_name(input).release_group.as_deref(),
+            expected,
+            "release_group mismatch for {input}"
+        );
+    }
+
+    assert!(is_suspect_release_group("MPEG4", None, None, None));
+    assert!(is_suspect_release_group("MP3", None, None, None));
+    assert!(is_suspect_release_group("Opus", None, None, None));
+    assert!(is_suspect_release_group("SVQ3", Some("SVQ3"), None, None));
+    assert!(is_suspect_release_group("COOK", None, Some("COOK"), None));
+    assert!(is_suspect_release_group("1080p", None, None, Some("1080p")));
+    assert!(!is_suspect_release_group("FraMeSToR", Some("HEVC"), Some("TrueHD Atmos"), Some("2160p")));
+    assert!(!is_suspect_release_group("HONE-HDR", Some("HEVC"), Some("DDP"), Some("2160p")));
+    assert!(!is_suspect_release_group("DV", Some("H.264"), None, Some("1080p")));
 }

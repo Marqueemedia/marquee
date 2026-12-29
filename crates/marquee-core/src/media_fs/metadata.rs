@@ -6,9 +6,10 @@
 
 use std::collections::HashSet;
 
-use marquee_domain::parser::{ParsedRelease, parse_release_name};
+use marquee_domain::parser::{ParsedRelease, is_suspect_release_group, parse_release_name};
 use marquee_domain::quality::{
-    CompiledRuleset, QualityProfile, ScoreContext, resolve_quality_name, score_release_with_context,
+    CompiledRuleset, QualityProfile, ScoreContext, resolve_quality_name,
+    score_parsed_release_with_context,
 };
 use marquee_integrations::mediainfo::ProbedMediaInfo;
 
@@ -31,6 +32,7 @@ pub struct ExtractedFileMetadata {
     pub custom_format_score: Option<i32>,
     pub rename_custom_formats: Vec<String>,
     pub edition: Option<String>,
+    pub revision: Option<String>,
     pub media_info_json: Option<String>,
 }
 
@@ -41,6 +43,33 @@ pub fn extract_file_metadata(
     size_bytes: i64,
     runtime_mins: Option<i32>,
     original_language: Option<&str>,
+    probed: Option<&ProbedMediaInfo>,
+    profile: Option<&QualityProfile>,
+    ruleset: Option<&CompiledRuleset>,
+) -> ExtractedFileMetadata {
+    extract_file_metadata_with_context(
+        relative_or_name,
+        original_filename,
+        size_bytes,
+        runtime_mins,
+        original_language,
+        &[],
+        None,
+        probed,
+        profile,
+        ruleset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_file_metadata_with_context(
+    relative_or_name: &str,
+    original_filename: Option<&str>,
+    size_bytes: i64,
+    runtime_mins: Option<i32>,
+    original_language: Option<&str>,
+    indexer_flags: &[String],
+    release_year: Option<i32>,
     probed: Option<&ProbedMediaInfo>,
     profile: Option<&QualityProfile>,
     ruleset: Option<&CompiledRuleset>,
@@ -65,23 +94,59 @@ pub fn extract_file_metadata(
         }
         if info.video_bit_depth.is_some() {
             video_bit_depth = info.video_bit_depth;
+            parsed.bit_depth = info.video_bit_depth;
         }
-        if info.hdr_format.is_some() {
-            parsed.hdr_format = info.hdr_format.clone();
+        if let Some(ref probed_hdr) = info.hdr_format {
+            // Never downgrade filename-detected dynamic HDR (`HDR10+` / `DV HDR10+`) when
+            // ffprobe only saw the static base layer.
+            let keep_filename_hdr = matches!(
+                (parsed.hdr_format.as_deref(), probed_hdr.as_str()),
+                (Some("HDR10+"), "HDR10") | (Some("DV HDR10+"), "DV HDR10" | "HDR10" | "DV")
+            );
+            if !keep_filename_hdr {
+                parsed.hdr_format = Some(probed_hdr.clone());
+            }
         }
-        if info.audio_codec.is_some() {
-            parsed.audio_codec = info.audio_codec.clone();
+        if let Some(ref probed_audio) = info.audio_codec {
+            // Never downgrade filename-detected Atmos/DTS-X when ffprobe only reported the base codec.
+            let keep_filename_audio = matches!(
+                (parsed.audio_codec.as_deref(), probed_audio.as_str()),
+                (Some("TrueHD Atmos"), "TrueHD")
+                    | (Some("DDP Atmos"), "DDP")
+                    | (Some("DTS-X" | "DTS:X"), "DTS-HD MA" | "DTS")
+            );
+            if !keep_filename_audio {
+                parsed.audio_codec = Some(probed_audio.clone());
+            }
         }
         if info.audio_channels.is_some() {
             parsed.audio_channels = info.audio_channels.clone();
         }
         if !info.audio_languages.is_empty() {
             audio_languages = info.audio_languages.clone();
+            // Normalize raw ISO 639-2/BCP-47 container tags (e.g. `eng`, `jpn`) into canonical
+            // names (`English`, `Japanese`) expected by Simple Profile and CF language rules,
+            // while preserving filename-parsed `Multi` / `Dual Audio` markers.
+            parsed.languages = marquee_domain::quality::merge_probed_audio_languages(
+                &parsed.languages,
+                &info.audio_languages,
+            );
         }
         if !info.subtitle_languages.is_empty() {
             subtitle_languages = info.subtitle_languages.clone();
         }
         media_info_json = serde_json::to_string(info).ok();
+    }
+
+    if parsed.release_group.as_deref().is_some_and(|rg| {
+        is_suspect_release_group(
+            rg,
+            parsed.video_codec.as_deref(),
+            parsed.audio_codec.as_deref(),
+            parsed.resolution.as_deref(),
+        )
+    }) {
+        parsed.release_group = None;
     }
 
     let quality_tier = Some(resolve_quality_name(&parsed));
@@ -92,9 +157,11 @@ pub fn extract_file_metadata(
                 size_bytes: u64::try_from(size_bytes).ok().filter(|&s| s > 0),
                 runtime_mins,
                 original_language,
+                indexer_flags,
+                release_year,
                 ..Default::default()
             };
-            let eval = score_release_with_context(parse_input, prof, rs, &ctx);
+            let eval = score_parsed_release_with_context(parse_input, &parsed, prof, rs, &ctx);
             let rename_ids: HashSet<String> = rs
                 .custom_formats
                 .iter()
@@ -114,6 +181,7 @@ pub fn extract_file_metadata(
 
     let audio_languages_csv = join_csv(&audio_languages);
     let subtitle_languages_csv = join_csv(&subtitle_languages);
+    let revision = parsed.revision.label().map(str::to_string);
 
     ExtractedFileMetadata {
         resolution: parsed.resolution.clone(),
@@ -132,6 +200,7 @@ pub fn extract_file_metadata(
         custom_format_score,
         rename_custom_formats,
         edition: parsed.edition.clone(),
+        revision,
         parsed,
         media_info_json,
     }
@@ -146,4 +215,212 @@ fn join_csv(items: &[String]) -> Option<String> {
         }
     }
     (!cleaned.is_empty()).then(|| cleaned.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_merge_preserves_filename_hdr10_plus_and_atmos_without_downgrading() {
+        let probed = ProbedMediaInfo {
+            resolution: Some("2160p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            video_bit_depth: Some(10),
+            hdr_format: Some("HDR10".to_string()),
+            audio_codec: Some("TrueHD".to_string()),
+            audio_channels: Some("7.1".to_string()),
+            ..Default::default()
+        };
+        let meta = extract_file_metadata(
+            "Movie.2024.2160p.UHD.BluRay.REMUX.HDR10+.TrueHD.Atmos.7.1-GRP.mkv",
+            None,
+            10_000,
+            Some(120),
+            Some("en"),
+            Some(&probed),
+            None,
+            None,
+        );
+        assert_eq!(meta.hdr_format.as_deref(), Some("HDR10+"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("TrueHD Atmos"));
+        assert_eq!(meta.video_bit_depth, Some(10));
+    }
+
+    #[test]
+    fn probed_metadata_feeds_custom_format_scoring_on_minimal_filename() {
+        use std::collections::BTreeMap;
+        use marquee_domain::{CustomFormatId, QualityProfileId};
+        use marquee_domain::quality::{CustomFormat, FormatCondition, default_all_tiers};
+
+        let cf_id = CustomFormatId::new(1);
+        let cf = CustomFormat {
+            id: cf_id,
+            name: "HDR10".to_string(),
+            description: None,
+            category: "hdr".to_string(),
+            include_when_renaming: true,
+            source: "manual".to_string(),
+            external_id: None,
+            conditions: vec![FormatCondition {
+                condition_type: "hdr".to_string(),
+                name: "HDR10".to_string(),
+                pattern: "HDR10".to_string(),
+                negate: false,
+                required: true,
+            }],
+        };
+        let rs = CompiledRuleset::compile(&[cf], &[]);
+        let mut format_scores = BTreeMap::new();
+        format_scores.insert(cf_id, 500);
+        let profile = QualityProfile {
+            id: QualityProfileId::new(1),
+            name: "Test".to_string(),
+            media_type: "movie".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores,
+            source: "manual".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let probed = ProbedMediaInfo {
+            resolution: Some("2160p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            hdr_format: Some("HDR10".to_string()),
+            ..Default::default()
+        };
+        let meta = extract_file_metadata(
+            "abc123.mkv",
+            None,
+            10_000,
+            Some(120),
+            Some("en"),
+            Some(&probed),
+            Some(&profile),
+            Some(&rs),
+        );
+        assert_eq!(meta.custom_format_score, Some(500));
+        assert_eq!(meta.rename_custom_formats, vec!["HDR10"]);
+    }
+
+    #[test]
+    fn probed_iso_languages_normalize_for_simple_profile_and_preserve_dts_x() {
+        use std::collections::BTreeMap;
+        use marquee_domain::QualityProfileId;
+        use marquee_domain::quality::{SimpleProfileConfig, default_all_tiers};
+
+        let make_simple_profile = |lang: &str| QualityProfile {
+            id: QualityProfileId::new(2),
+            name: "Simple".to_string(),
+            media_type: "movie".to_string(),
+            language: lang.to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig {
+                enabled: true,
+                language: lang.to_string(),
+                ..Default::default()
+            }),
+        };
+
+        let probed_eng = ProbedMediaInfo {
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            audio_codec: Some("DTS-HD MA".to_string()),
+            audio_languages: vec!["eng".to_string()],
+            ..Default::default()
+        };
+        let eng_profile = make_simple_profile("english_only");
+        let rs = CompiledRuleset::default();
+        let meta_eng = extract_file_metadata(
+            "Movie.2024.1080p.BluRay.DTS-X-GRP.mkv",
+            None,
+            5_000_000_000,
+            Some(120),
+            Some("en"),
+            Some(&probed_eng),
+            Some(&eng_profile),
+            Some(&rs),
+        );
+        // Must normalize `eng` -> `English` (no rejection under english_only) and keep DTS:X.
+        assert_eq!(meta_eng.audio_codec.as_deref(), Some("DTS:X"));
+        assert!(meta_eng.parsed.languages.iter().any(|l| l == "English"));
+        assert!(meta_eng.custom_format_score.unwrap_or(-1) >= 0);
+
+        let probed_jpn = ProbedMediaInfo {
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            audio_languages: vec!["jpn".to_string()],
+            ..Default::default()
+        };
+        let orig_profile = make_simple_profile("original");
+        let meta_jpn = extract_file_metadata(
+            "Anime.Movie.2024.1080p.BluRay-GRP.mkv",
+            None,
+            5_000_000_000,
+            Some(120),
+            Some("ja"),
+            Some(&probed_jpn),
+            Some(&orig_profile),
+            Some(&rs),
+        );
+        assert!(meta_jpn.parsed.languages.iter().any(|l| l == "Japanese"));
+        assert!(meta_jpn.custom_format_score.unwrap_or(-1) >= 0);
+
+        // Two distinct probed audio languages also add `Multi` for downstream language checks.
+        let probed_multi = ProbedMediaInfo {
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            audio_languages: vec!["eng".to_string(), "jpn".to_string()],
+            ..Default::default()
+        };
+        let meta_multi = extract_file_metadata(
+            "Dual.2024.1080p.BluRay-GRP.mkv",
+            None,
+            5_000_000_000,
+            Some(120),
+            Some("ja"),
+            Some(&probed_multi),
+            Some(&eng_profile),
+            Some(&rs),
+        );
+        assert!(meta_multi.parsed.languages.iter().any(|l| l == "Multi"));
+    }
+
+    #[test]
+    fn clears_release_group_matching_unknown_probed_codecs() {
+        let probed = ProbedMediaInfo {
+            resolution: Some("480p".to_string()),
+            video_codec: Some("SVQ3".to_string()),
+            audio_codec: Some("COOK".to_string()),
+            audio_channels: Some("2.0".to_string()),
+            ..Default::default()
+        };
+        let meta = extract_file_metadata(
+            "Old Movie (1995) [480p][COOK 2.0][SVQ3].avi",
+            None,
+            10_000,
+            Some(95),
+            Some("en"),
+            Some(&probed),
+            None,
+            None,
+        );
+        assert_eq!(meta.video_codec.as_deref(), Some("SVQ3"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("COOK"));
+        assert_eq!(meta.release_group, None);
+    }
 }

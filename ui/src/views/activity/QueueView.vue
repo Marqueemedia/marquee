@@ -108,16 +108,64 @@ const blocklistTotalPages = computed(() =>
   Math.max(1, Math.ceil((blocklistTotal.value ?? 0) / pageSize)),
 );
 
-async function loadTab(): Promise<void> {
+async function loadTab(includeCounts = true): Promise<void> {
   const seq = ++loadSeq;
   const tab = activeTab.value;
   loading.value = true;
   error.value = '';
   try {
+    if (tab === 'history') {
+      const hRes = await listHistory({ page: historyPage.value, page_size: pageSize });
+      if (seq !== loadSeq) return;
+      historyItems.value = hRes.items;
+      historyTotal.value = hRes.total;
+      if (includeCounts) {
+        void Promise.allSettled([
+          getQueue(),
+          listDelayedGrabs({ state: 'pending', page: delayedPage.value, page_size: pageSize }),
+        ]).then(([qSettled, dSettled]) => {
+          if (seq !== loadSeq) return;
+          if (qSettled.status === 'fulfilled') queueEntries.value = qSettled.value;
+          if (dSettled.status === 'fulfilled') {
+            delayedItems.value = dSettled.value.items;
+            delayedTotal.value = dSettled.value.total;
+          }
+        });
+      }
+      return;
+    }
+
+    if (tab === 'blocklist') {
+      const bRes = await listBlocklist({ page: blocklistPage.value, page_size: pageSize });
+      if (seq !== loadSeq) return;
+      blocklistItems.value = bRes.items;
+      blocklistTotal.value = bRes.total;
+      if (bRes.items.length === 0 && blocklistPage.value > 1) {
+        blocklistPage.value = Math.max(1, Math.ceil(bRes.total / pageSize));
+        return;
+      }
+      if (includeCounts) {
+        void Promise.allSettled([
+          getQueue(),
+          listDelayedGrabs({ state: 'pending', page: delayedPage.value, page_size: pageSize }),
+        ]).then(([qSettled, dSettled]) => {
+          if (seq !== loadSeq) return;
+          if (qSettled.status === 'fulfilled') queueEntries.value = qSettled.value;
+          if (dSettled.status === 'fulfilled') {
+            delayedItems.value = dSettled.value.items;
+            delayedTotal.value = dSettled.value.total;
+          }
+        });
+      }
+      return;
+    }
+
     const [qRes, dRes, dcRes] = await Promise.all([
       getQueue(),
       listDelayedGrabs({ state: 'pending', page: delayedPage.value, page_size: pageSize }),
-      listDownloadClients().catch(() => []),
+      auth.hasPermission('system.settings')
+        ? listDownloadClients().catch(() => [])
+        : Promise.resolve([] as DownloadClientResponse[]),
     ]);
     if (seq !== loadSeq) return;
     queueEntries.value = qRes;
@@ -129,22 +177,6 @@ async function loadTab(): Promise<void> {
       delayedPage.value = Math.max(1, Math.ceil(dRes.total / pageSize));
       return;
     }
-
-    if (tab === 'history') {
-      const hRes = await listHistory({ page: historyPage.value, page_size: pageSize });
-      if (seq !== loadSeq) return;
-      historyItems.value = hRes.items;
-      historyTotal.value = hRes.total;
-    } else if (tab === 'blocklist') {
-      const bRes = await listBlocklist({ page: blocklistPage.value, page_size: pageSize });
-      if (seq !== loadSeq) return;
-      blocklistItems.value = bRes.items;
-      blocklistTotal.value = bRes.total;
-      if (bRes.items.length === 0 && blocklistPage.value > 1) {
-        blocklistPage.value = Math.max(1, Math.ceil(bRes.total / pageSize));
-        return;
-      }
-    }
   } catch (err) {
     if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load queue data.';
@@ -155,18 +187,29 @@ async function loadTab(): Promise<void> {
   }
 }
 
-watch(activeTab, () => void loadTab());
-watch([delayedPage, historyPage, blocklistPage], () => void loadTab());
+watch(activeTab, () => void loadTab(true));
+watch(delayedPage, () => void loadTab(true));
+watch([historyPage, blocklistPage], () => void loadTab(false));
 
+let queuePollInFlight = false;
 const visibility = useDocumentVisibility();
 useIntervalFn(() => {
-  if (autoRefresh.value && visibility.value === 'visible' && activeTab.value === 'active') {
+  if (
+    autoRefresh.value &&
+    visibility.value === 'visible' &&
+    activeTab.value === 'active' &&
+    !queuePollInFlight
+  ) {
+    queuePollInFlight = true;
     const seq = loadSeq;
     void getQueue()
       .then((q) => {
         if (seq === loadSeq) queueEntries.value = q;
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        queuePollInFlight = false;
+      });
   }
 }, 5000);
 
@@ -354,7 +397,7 @@ async function handleClearBlocklist(): Promise<void> {
           <span>Check Completed</span>
         </button>
 
-        <button type="button" class="btn" :disabled="loading" @click="loadTab">
+        <button type="button" class="btn" :disabled="loading" @click="loadTab()">
           <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
           <RefreshCw v-else class="h-3.5 w-3.5" />
           <span>Refresh</span>

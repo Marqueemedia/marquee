@@ -6,7 +6,7 @@
  * and interactive release searches across missing and upgrade-eligible targets.
  * Route requires `library.view`; search and grab actions require `library.manage` / `queue.manage`.
  */
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search, Zap } from 'lucide-vue-next';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
@@ -18,6 +18,7 @@ import {
   getWantedMissing,
   type WantedItemResponse,
 } from '@/api/dashboard';
+import { getMedia, type EpisodeResponse } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
 import { episodeCode, formatDate } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
@@ -51,6 +52,8 @@ const selectedKeys = ref<Set<string>>(new Set());
 const batchProgress = ref<{ current: number; total: number } | null>(null);
 const rowSearchingKey = ref<string | null>(null);
 const interactiveTarget = ref<WantedItemResponse | null>(null);
+const interactiveEpisodes = ref<EpisodeResponse[]>([]);
+let interactiveEpisodesSeq = 0;
 const feedback = ref('');
 
 const interactiveScopeLabel = computed(() => {
@@ -62,6 +65,23 @@ const interactiveScopeLabel = computed(() => {
 function openInteractiveSearch(item: WantedItemResponse): void {
   if (!canInteractiveSearch.value) return;
   interactiveTarget.value = item;
+  interactiveEpisodes.value = [];
+  const seq = ++interactiveEpisodesSeq;
+  if (item.media_type !== 'movie') {
+    void getMedia(String(item.media_item_id))
+      .then((detail) => {
+        if (!isUnmounted && seq === interactiveEpisodesSeq) {
+          interactiveEpisodes.value = detail.seasons.flatMap((s) => s.episodes);
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function closeInteractiveSearch(): void {
+  interactiveEpisodesSeq += 1;
+  interactiveTarget.value = null;
+  interactiveEpisodes.value = [];
 }
 
 function handleInteractiveGrabbed(): void {
@@ -143,11 +163,21 @@ watch([activeTab, libraryFilter, mediaTypeFilter, includeUnreleased], () => {
 
 watch(page, () => void loadPage());
 
+let isUnmounted = false;
+onBeforeUnmount(() => {
+  isUnmounted = true;
+});
+
 onMounted(() => {
   void loadPage();
-  // Seed the inactive tab's count in background
+  // Seed the inactive tab's count in background without overwriting a newer filtered total.
+  const seededAt = loadSeq;
   void getWantedCutoff({ page: 1, page_size: 1 })
-    .then((r) => (cutoffTotal.value = r.total))
+    .then((r) => {
+      if (!isUnmounted && seededAt === loadSeq && cutoffTotal.value === null) {
+        cutoffTotal.value = r.total;
+      }
+    })
     .catch(() => {});
 });
 
@@ -211,6 +241,7 @@ async function searchSelected(): Promise<void> {
   let totalDelayed = 0;
   let totalGrabErrors = 0;
   for (const item of chosen) {
+    if (isUnmounted) break;
     batchProgress.value = { current: batchProgress.value.current + 1, total: chosen.length };
     try {
       const res = await automaticSearch({
@@ -227,6 +258,7 @@ async function searchSelected(): Promise<void> {
     }
   }
   batchProgress.value = null;
+  if (isUnmounted) return;
   if (failed > 0) {
     error.value = `${failed} of ${chosen.length} search request(s) failed.`;
   }
@@ -420,7 +452,7 @@ async function searchSelected(): Promise<void> {
         <button
           type="button"
           class="btn btn-sm"
-          :disabled="page <= 1"
+          :disabled="page <= 1 || loading || Boolean(batchProgress)"
           @click="page -= 1"
         >
           <ChevronLeft class="h-3.5 w-3.5" />
@@ -432,7 +464,7 @@ async function searchSelected(): Promise<void> {
         <button
           type="button"
           class="btn btn-sm"
-          :disabled="page >= totalPages"
+          :disabled="page >= totalPages || loading || Boolean(batchProgress)"
           @click="page += 1"
         >
           <span>Next</span>
@@ -450,8 +482,9 @@ async function searchSelected(): Promise<void> {
       :season="interactiveTarget?.season_number ?? null"
       :episode="interactiveTarget?.episode_number ?? null"
       :scope-episode-ids="interactiveTarget?.episode_id ? [String(interactiveTarget.episode_id)] : []"
+      :available-episodes="interactiveEpisodes"
       :can-grab="canSearchQueue"
-      @close="interactiveTarget = null"
+      @close="closeInteractiveSearch"
       @grabbed="handleInteractiveGrabbed"
     />
   </div>

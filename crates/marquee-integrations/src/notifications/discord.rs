@@ -71,8 +71,11 @@ impl NotificationChannel for DiscordChannel {
         let mut fields_json = Vec::new();
         let mut field_chars = 0usize;
         for (name, value) in detail_fields {
-            let name_trunc: String = name.chars().take(256).collect();
-            let val_trunc: String = value.chars().take(1024).collect();
+            let name_trunc: String = name.trim().chars().take(256).collect();
+            let val_trunc: String = value.trim().chars().take(1024).collect();
+            if name_trunc.is_empty() || val_trunc.is_empty() {
+                continue;
+            }
             let entry_chars = name_trunc.chars().count() + val_trunc.chars().count();
             if base_chars + field_chars + entry_chars > 5800 {
                 break;
@@ -121,13 +124,7 @@ impl NotificationChannel for DiscordChannel {
             .context("Failed to deliver Discord webhook")?;
 
         if !res.status().is_success() {
-            let token_seg = Url::parse(url)
-                .ok()
-                .and_then(|u| {
-                    u.path_segments()
-                        .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(str::to_string))
-                })
-                .unwrap_or_default();
+            let token_seg = extract_discord_webhook_token(url).unwrap_or_default();
             let err = if token_seg.is_empty() {
                 classified_http_error("Discord", res, &[url]).await
             } else {
@@ -137,4 +134,18 @@ impl NotificationChannel for DiscordChannel {
         }
         Ok(())
     }
+}
+
+fn extract_discord_webhook_token(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let segs: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(pos) = segs.iter().position(|s| s.eq_ignore_ascii_case("webhooks"))
+        && let Some(token) = segs.get(pos + 2)
+    {
+        return Some((*token).to_string());
+    }
+    segs.last().map(|s| (*s).to_string())
 }

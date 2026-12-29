@@ -1,6 +1,6 @@
 //! Typed application settings route composition (`/settings/*`).
 //!
-//! Merges `general`, `auth`, `external_users`, `automation`, and `metadata` OpenAPI routers.
+//! Merges `general`, `auth`, `external_users`, `automation`, `email`, and `metadata` OpenAPI routers.
 //! Delegates persistent setting reads/writes to `marquee-core::settings` (`ConfigStore`).
 
 use std::sync::Arc;

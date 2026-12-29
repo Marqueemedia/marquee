@@ -4,7 +4,6 @@
  * profiles, and quick actions to edit overrides or bulk-import Plex users.
  */
 import { computed, ref } from 'vue';
-import { RouterLink } from 'vue-router';
 import {
   AlertTriangle,
   BookmarkCheck,
@@ -346,15 +345,9 @@ function profilesFor(u: UserRequestPolicyResponse): EffectiveProfilesSummary {
 
     <p
       v-if="hiddenStaffCount > 0"
-      class="text-[11px] text-muted flex flex-wrap items-center gap-1"
+      class="text-[11px] text-muted"
     >
-      <span>
-        {{ hiddenStaffCount }} admin / staff {{ hiddenStaffCount === 1 ? 'account is' : 'accounts are' }} managed separately in
-      </span>
-      <RouterLink to="/settings/iam" class="text-accent hover:underline">
-        Settings → IAM
-      </RouterLink>
-      <span>.</span>
+      {{ hiddenStaffCount }} admin / staff {{ hiddenStaffCount === 1 ? 'account is' : 'accounts are' }} managed by instance administrators.
     </p>
   </section>
 </template>

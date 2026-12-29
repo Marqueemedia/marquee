@@ -7,17 +7,19 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 
 use marquee_core::{ChangelogEntry, UpdateCheckView, embedded_changelog};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, RequireSystemSettings, ServerState};
+use crate::proxy::RequestContext;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct UpdateCheckQuery {
@@ -137,9 +139,14 @@ pub(super) async fn system_changelog(
 )]
 pub(super) async fn system_update_check(
     State(state): State<Arc<ServerState>>,
-    RequireSystemSettings(_principal): RequireSystemSettings,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Query(query): Query<UpdateCheckQuery>,
 ) -> Result<Json<UpdateCheckResponse>, ApiError> {
+    if query.refresh {
+        state
+            .check_ops_rate_limit("system.update_check_refresh", principal.user_id)
+            .await?;
+    }
     let view = state
         .runtime
         .system
@@ -163,13 +170,25 @@ pub(super) async fn system_update_check(
 )]
 pub(super) async fn save_update_branch(
     State(state): State<Arc<ServerState>>,
-    RequireSystemSettings(_principal): RequireSystemSettings,
+    Extension(ctx): Extension<RequestContext>,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateBranchRequest>,
 ) -> Result<Json<UpdateBranchResponse>, ApiError> {
+    let _reload_guard = state.general_settings_lock.lock().await;
     let branch = state
         .runtime
         .settings
         .update_update_branch(&body.branch)
         .await?;
+    drop(_reload_guard);
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.update_branch_updated",
+            None,
+            &ctx,
+            json!({ "branch": branch }),
+        )
+        .await;
     Ok(Json(UpdateBranchResponse { branch }))
 }

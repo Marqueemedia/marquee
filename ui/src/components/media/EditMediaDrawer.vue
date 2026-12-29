@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Slide-over drawer for editing local media item metadata overrides and locks.
+ */
 import { reactive, ref, watch } from 'vue';
 import { Loader2, Plus, X } from 'lucide-vue-next';
 import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';

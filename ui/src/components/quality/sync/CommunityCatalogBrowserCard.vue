@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Repository browser card for importing TRaSH Guides or Profilarr profiles.
+ */
 import { Download, Loader2, RefreshCw } from 'lucide-vue-next';
 import { ref } from 'vue';
 import {
@@ -24,6 +27,7 @@ const importing = ref(false);
 const entries = ref<CatalogProfileEntryResponse[]>([]);
 const selectedUrls = ref<string[]>([]);
 const importWarnings = ref<string[]>([]);
+let catalogSeq = 0;
 
 function selectEcosystem(next: 'profilarr' | 'trash'): void {
   kind.value = next;
@@ -39,6 +43,7 @@ function selectEcosystem(next: 'profilarr' | 'trash'): void {
 }
 
 async function loadCatalog(): Promise<void> {
+  const seq = ++catalogSeq;
   loading.value = true;
   try {
     const list = await listQualityCatalog({
@@ -47,15 +52,19 @@ async function loadCatalog(): Promise<void> {
       branch: branch.value.trim() || (kind.value === 'trash' ? 'master' : 'stable'),
       media_type: mediaType.value,
     });
+    if (seq !== catalogSeq) return;
     entries.value = list;
     selectedUrls.value = [];
     if (!list.length) {
       emit('notify', 'No profiles found in that repository path.');
     }
   } catch (err) {
+    if (seq !== catalogSeq) return;
     emit('error', err instanceof ApiClientError ? err.message : 'Failed to load community catalog.');
   } finally {
-    loading.value = false;
+    if (seq === catalogSeq) {
+      loading.value = false;
+    }
   }
 }
 

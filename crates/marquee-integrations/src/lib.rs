@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artwork;
 pub mod auth_providers;
 pub mod cross_seed;
 pub mod downloads;
@@ -22,6 +23,14 @@ pub mod quality_sync;
 pub mod resilience;
 pub mod update_check;
 
+pub use artwork::{
+    ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, ArtworkFetchPolicy, BANNER_MAX_H, BANNER_MAX_W,
+    CLEARLOGO_MAX_H, CLEARLOGO_MAX_W, FANART_MAX_H, FANART_MAX_W, FetchedArtwork, JPEG_QUALITY,
+    MAX_ARTWORK_DOWNLOAD_BYTES, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
+    POSTER_MAX_H, POSTER_MAX_W, ProcessedArtworkVariant, ProxyImageResult,
+    fetch_and_process_artwork, fetch_and_process_artwork_with_policy,
+    fetch_and_process_proxy_image, process_artwork_bytes,
+};
 pub use auth_providers::{
     OidcDiscoveryDoc, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
     OidcTokenResponse,
@@ -42,8 +51,8 @@ pub use email::{
 };
 pub use http::{
     HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,
-    redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url, same_url_origin,
-    validate_base_url,
+    redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url, resolve_and_check_ssrf,
+    same_url_origin, validate_base_url,
 };
 pub use indexers::{
     HttpIndexerClient, IndexerCapabilities, IndexerCategory, IndexerClient, IndexerConfig,
@@ -55,10 +64,23 @@ pub use indexers::{
     search_indexer,
 };
 pub use lists::{
-    ExternalListItem, ExternalListSummary, ImportListCapabilities, ImportListProvider,
-    ImportListProviderClient, MdbListImportConfig, MdbListImportListProvider, TraktImportConfig,
-    TraktImportListKind, TraktImportListProvider, TraktMediaScope, build_import_list_provider,
-    import_list_capabilities, validate_provider_config,
+    AniListImportConfig, AniListImportListProvider, AniListWatchStatus, CustomJsonImportConfig,
+    CustomJsonImportListProvider, CustomRssImportConfig, CustomRssImportListProvider,
+    DEFAULT_ANILIST_GRAPHQL_URL, DEFAULT_MAL_BASE_URL, DEFAULT_SIMKL_BASE_URL, ExternalListItem,
+    ExternalListSummary, ImportListCapabilities, ImportListProvider, ImportListProviderClient,
+    LetterboxdImportConfig, LetterboxdImportListProvider, MalApiUnauthorizedError, MalWatchStatus,
+    MdbListImportConfig,
+    MdbListImportListProvider, MyAnimeListImportConfig, MyAnimeListImportListProvider,
+    PlexImportConfig, PlexImportListProvider, PlexImportMode, RelayCallbackStart,
+    RelayMdbListDeviceStart, RelayOAuthClient, RelayOAuthPollResult, RelayOAuthProviders,
+    RelayOAuthToken, RelaySimklPinStart, RelaySimklPollResult, RelayTmdbPollResult, RelayTmdbStart,
+    RssParseOptions, SimklImportConfig, SimklImportListProvider, SimklListKind, SimklMediaScope,
+    TmdbImportConfig, TmdbImportListKind, TmdbImportListProvider, TmdbMediaScope, TmdbPersonRole,
+    TraktImportConfig, TraktImportListKind, TraktImportListProvider, TraktMediaScope,
+    build_import_list_provider, import_list_capabilities, parse_feed_xml,
+    parse_letterboxd_username, parse_tmdb_numeric_target, validate_custom_auth_header_name,
+    validate_custom_auth_header_value, validate_feed_url, validate_plex_rss_url,
+    validate_provider_config,
 };
 pub use media_servers::{
     DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, JellyfinAuthClient, JellyfinAuthError,
@@ -71,20 +93,22 @@ pub use media_servers::{
     SiloMediaServerClient, apply_path_mappings, build_media_server_client,
     media_server_capabilities, mediabrowser_auth_header, parse_plex_guid_strings,
 };
-pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
+pub use mediainfo::{
+    MediaInfoProber, ProbeError, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json,
+};
 pub use metadata::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
     ConditionalFetch, CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex,
     FribbSyncResult,
     MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListItemsPage,
-    MdbListMediaInfo,
-    MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
-    ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
+    MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
+    ShowEpisodeKey, TMDB_PROFILE_BASE, DEFAULT_TMDB_V4_BASE_URL, TmdbClient,
     TmdbCollectionDetails,
-    TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbEpisodeGroupDetails,
-    TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
+    TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbDiscoverPage,
+    TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
     TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,
     TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails,
+    TmdbV4ListSummary, TmdbV4UserClient,
     DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,
     TraktChartType, TraktClient, TraktDeviceCode, TraktDevicePollResult, TraktItem, TraktItemsPage,
     TraktLastActivities, TraktListSummary, TraktMediaKind, TraktOAuthToken, TraktPeriod,
@@ -111,7 +135,7 @@ pub use quality_sync::{
     fetch_bad_groups_feed_with_resilience, map_arr_numeric_field, map_trash_implementation,
     match_release_to_seadex, slug_from_url, slugify,
 };
-pub use resilience::{HttpResilience, TransientError, is_transient_status};
+pub use resilience::{HttpResilience, is_transient_status};
 pub use update_check::{
     BranchUpdateFetchResult, BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE,
     DEFAULT_UPDATE_REPO_NAME, DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry,

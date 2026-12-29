@@ -543,4 +543,83 @@ describe('AddMediaModal multi-version builder', () => {
       wrapper.unmount();
     }
   });
+
+  it('submits series_type, episode_ordering, and monitor_new_items when adding a series', async () => {
+    listLibrariesMock.mockResolvedValueOnce([
+      {
+        id: '30',
+        name: 'TV Shows',
+        media_type: 'series',
+        enabled: true,
+        is_default: true,
+        default_quality_profile_id: '3',
+        root_folders: [{ id: '300', library_id: '30', path: '/mnt/tv', is_default: true }],
+        default_monitor_preset: 'first_season',
+        default_minimum_availability: 'released',
+        default_use_season_folders: true,
+        default_tags: [],
+      },
+    ]);
+    upsertSeriesMock.mockResolvedValueOnce({ id: '777' });
+    refreshMediaMetadataMock.mockResolvedValueOnce({});
+    createTargetMock.mockResolvedValueOnce({ summary: { id: '888' } });
+
+    const wrapper = mount(AddMediaModal, {
+      attachTo: document.body,
+      props: {
+        open: false,
+        mediaType: 'series',
+        initialSelection: {
+          media_type: 'series',
+          title: 'Daily Show',
+          year: 2024,
+          tmdb_id: 99999,
+          tvdb_id: 88888,
+          imdb_id: null,
+          poster_url: null,
+          overview: 'Nightly news satire.',
+          local_media_item_id: null,
+        },
+      },
+      global: { plugins: [i18n] },
+    });
+
+    try {
+      await wrapper.setProps({ open: true });
+      await flushPromises();
+
+      const dialog = document.body.querySelector('[role="dialog"]')!;
+      const seriesTypeSel = dialog.querySelector('[data-testid="add-media-series-type"]') as HTMLSelectElement;
+      const orderingSel = dialog.querySelector('[data-testid="add-media-episode-ordering"]') as HTMLSelectElement;
+      const monNewSel = dialog.querySelector('[data-testid="version-monitor-new-items-select"]') as HTMLSelectElement;
+
+      seriesTypeSel.value = 'daily';
+      seriesTypeSel.dispatchEvent(new Event('change'));
+      orderingSel.value = 'tvdb_aired';
+      orderingSel.dispatchEvent(new Event('change'));
+      monNewSel.value = 'none';
+      monNewSel.dispatchEvent(new Event('change'));
+      await flushPromises();
+
+      const submitBtn = dialog.querySelector('[data-testid="add-media-submit-btn"]') as HTMLButtonElement;
+      submitBtn.click();
+      await flushPromises();
+
+      expect(upsertSeriesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          series_type: 'daily',
+          episode_ordering: 'tvdb_aired',
+        }),
+      );
+      expect(createTargetMock).toHaveBeenCalledWith(
+        '777',
+        expect.objectContaining({
+          monitor_preset: 'first_season',
+          monitor_new_items: 'none',
+        }),
+      );
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

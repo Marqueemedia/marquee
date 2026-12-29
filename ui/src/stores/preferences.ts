@@ -162,6 +162,14 @@ export const usePreferencesStore = defineStore('preferences', () => {
     return flushInFlight;
   }
 
+  /** Reverts one top-level section in local state without triggering a server PUT. */
+  function restoreSection(key: string, value: unknown): void {
+    const next = { ...doc.value };
+    if (value === undefined) delete next[key];
+    else next[key] = JSON.parse(JSON.stringify(value));
+    doc.value = next;
+  }
+
   /** Replace one top-level section and schedule a debounced PUT of the whole document. */
   function setSection(key: string, value: unknown, immediate = false): Promise<boolean> {
     // Plain JSON copy: never hand Vue reactive proxies to serializers/structuredClone.
@@ -207,5 +215,16 @@ export const usePreferencesStore = defineStore('preferences', () => {
     syncState.value = 'idle';
   }
 
-  return { doc, loaded, syncState, load, onLoaded, getSection, setSection, flush, reset };
+  return {
+    doc,
+    loaded,
+    syncState,
+    load,
+    onLoaded,
+    getSection,
+    setSection,
+    restoreSection,
+    flush,
+    reset,
+  };
 });

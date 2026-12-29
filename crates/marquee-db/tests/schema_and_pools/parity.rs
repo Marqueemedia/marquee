@@ -1,6 +1,6 @@
 //! Dual-DB (SQLite + PostgreSQL) schema introspection, constraint, and concurrency parity tests.
 //!
-//! Verifies all 82 tables, CHECK constraints, unique indexes, and foreign-key policies match
+//! Verifies all 89 tables, CHECK constraints, unique indexes, and foreign-key policies match
 //! between SQLite and PostgreSQL (enforced strictly when `REQUIRE_POSTGRES_PARITY=true`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,12 +10,15 @@ use marquee_db::entities::{
     jobs, libraries, library_routing_rules, media_items, roles, root_folders, tags, version_targets,
 };
 use marquee_db::pools::DbPools;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, PaginatorTrait, Set, Statement};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    Statement,
+};
 
 use crate::common::{EXPECTED_TABLES, assert_rejected_sql, open_sqlite_temp};
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 82);
+    assert_eq!(EXPECTED_TABLES.len(), 89);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.
@@ -424,6 +427,8 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
 
     assert_wave4_check_constraints_parity(pools).await;
     assert_requests_and_watchlist_constraints_parity(pools).await;
+    assert_media_artwork_constraints_parity(pools).await;
+    assert_m0032_pipeline_and_metadata_parity(pools).await;
 
     // Clean up test rows so repeated runs against a persistent PostgreSQL database remain idempotent.
     pools
@@ -478,6 +483,131 @@ async fn postgres_parity_when_configured() {
     let sqlite_schema = introspect_schema(&sqlite_pools).await;
     let pg_schema = introspect_schema(&pools).await;
     assert_schemas_equal(&sqlite_schema, &pg_schema);
+
+    // Prevent new unbounded-content columns from using bounded VARCHAR(N) on PostgreSQL
+    // (which raises SQLSTATE 22001 while SQLite silently ignores length limits).
+    assert_postgres_varchar_bounds_guard(&pools).await;
+}
+
+/// Legacy bounded `character varying(N)` columns whose names suggest potentially unbounded
+/// content (paths, URLs, filenames, etc.). New columns with these names must use `TEXT`.
+/// When an existing column is widened to `TEXT` via migration, remove it from this ratchet.
+const LEGACY_BOUNDED_VARCHAR_RATCHET: &[(&str, &str, i32)] = &[
+    ("download_clients", "base_url", 512),
+    ("download_clients", "seed_relocate_path", 512),
+    ("indexers", "api_path", 128),
+    ("media_files", "original_filename", 512),
+    ("media_files", "relative_path", 512),
+    ("media_servers", "base_url", 512),
+    ("profile_sync_sources", "repo_url", 512),
+    ("remote_path_mappings", "local_path", 512),
+    ("remote_path_mappings", "remote_path", 512),
+    ("root_folders", "path", 512),
+    ("version_targets", "folder_path", 512),
+];
+
+fn is_unbounded_content_column(col_name: &str) -> bool {
+    let lower = col_name.to_ascii_lowercase();
+    if lower.ends_with("_hash") || lower.ends_with("_prefix") {
+        return false;
+    }
+    const RISKY_SUBSTRINGS: &[&str] = &[
+        "path", "url", "uri", "dir", "folder", "filename", "error", "msg", "message", "reason",
+        "detail", "json", "payload", "guid", "note", "desc", "template", "overview", "bio",
+        "secret", "token",
+    ];
+    RISKY_SUBSTRINGS.iter().any(|sub| lower.contains(sub))
+}
+
+async fn assert_postgres_varchar_bounds_guard(pools: &DbPools) {
+    let backend = pools.read().conn().get_database_backend();
+    let rows = pools
+        .read()
+        .conn()
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT table_name, column_name, character_maximum_length \
+             FROM information_schema.columns \
+             WHERE table_schema = current_schema() \
+               AND data_type = 'character varying' \
+               AND character_maximum_length IS NOT NULL \
+             ORDER BY table_name, column_name",
+        ))
+        .await
+        .expect("query PostgreSQL varchar column bounds");
+
+    let ratchet: BTreeMap<(&str, &str), i32> = LEGACY_BOUNDED_VARCHAR_RATCHET
+        .iter()
+        .map(|&(t, c, max_len)| ((t, c), max_len))
+        .collect();
+    let mut live_risky: BTreeMap<(String, String), i32> = BTreeMap::new();
+    let mut violations = Vec::new();
+
+    for row in rows {
+        let table: String = row.try_get_by_index(0).expect("table_name");
+        let column: String = row.try_get_by_index(1).expect("column_name");
+        let max_len: i32 = row.try_get_by_index(2).expect("character_maximum_length");
+        if max_len < 16 {
+            violations.push(format!(
+                "{table}.{column}: character varying({max_len}) is narrower than minimum 16"
+            ));
+        }
+        if is_unbounded_content_column(&column) {
+            live_risky.insert((table, column), max_len);
+        }
+    }
+
+    for (&(table, column), &expected_len) in &ratchet {
+        match live_risky.get(&(table.to_string(), column.to_string())) {
+            None => violations.push(format!(
+                "{table}.{column}: stale LEGACY_BOUNDED_VARCHAR_RATCHET entry (column is now TEXT or dropped — remove from ratchet)"
+            )),
+            Some(&actual_len) if actual_len < expected_len => violations.push(format!(
+                "{table}.{column}: character varying narrowed from {expected_len} to {actual_len}"
+            )),
+            Some(&actual_len) if actual_len > expected_len => violations.push(format!(
+                "{table}.{column}: character varying widened from {expected_len} to {actual_len} — update ratchet or migrate to TEXT"
+            )),
+            Some(_) => {}
+        }
+    }
+
+    for ((table, column), max_len) in &live_risky {
+        if !ratchet.contains_key(&(table.as_str(), column.as_str())) {
+            violations.push(format!(
+                "{table}.{column}: bounded character varying({max_len}) on unbounded-content column — use `.text()` instead of `.string_len(...)` to avoid PostgreSQL SQLSTATE 22001 truncation failures"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "PostgreSQL VARCHAR(N) column-length parity guard violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn unbounded_content_column_classifier_matches_expected_names() {
+    for risky in [
+        "relative_path",
+        "base_url",
+        "last_error",
+        "payload_json",
+        "download_url",
+        "original_filename",
+    ] {
+        assert!(
+            is_unbounded_content_column(risky),
+            "expected '{risky}' to be classified as unbounded-content"
+        );
+    }
+    for safe in ["token_hash", "key_prefix", "media_type", "status", "name"] {
+        assert!(
+            !is_unbounded_content_column(safe),
+            "expected '{safe}' to not be classified as unbounded-content"
+        );
+    }
 }
 
 
@@ -804,6 +934,23 @@ async fn sqlite_schema_introspection_verifies_critical_rebuilt_indexes_and_fks()
         }),
         "user_identities must preserve issuer-scoped unique index"
     );
+    let il = &schema["import_lists"];
+    for (from_col, ref_table) in [
+        ("target_library_id", "libraries"),
+        ("quality_profile_id", "quality_profiles"),
+        ("root_folder_id", "root_folders"),
+        ("request_user_id", "users"),
+    ] {
+        assert!(
+            il.foreign_keys.contains(&ForeignKeySpec {
+                from_columns: vec![from_col.to_string()],
+                ref_table: ref_table.to_string(),
+                to_columns: vec!["id".to_string()],
+                on_delete: "SET NULL".to_string(),
+            }),
+            "import_lists must preserve FK {from_col} -> {ref_table}(id) ON DELETE SET NULL after m0024 rebuild"
+        );
+    }
 }
 
 
@@ -1181,6 +1328,13 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
                  VALUES ('{test_uid}', 0, '{now_str}')"
             ),
         ),
+        (
+            "invalid import_lists.provider",
+            format!(
+                "INSERT INTO import_lists (name, provider, config_json, created_at, updated_at) \
+                 VALUES ('Bad Scraper List', 'imdb_scraper', '{{}}', '{now_str}', '{now_str}')"
+            ),
+        ),
     ] {
         let res = pools
             .write_tx(|tx| {
@@ -1334,11 +1488,61 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
         "CHECK constraint must reject negative season_number"
     );
 
+    // 2b. Verify all 5 expanded import_lists providers (m0024) are accepted identically on SQLite & PostgreSQL.
+    let expanded_list_ids: Vec<i64> = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                use marquee_db::entities::import_lists;
+                let mut ids = Vec::new();
+                for provider in [
+                    "tmdb",
+                    "plex",
+                    "letterboxd",
+                    "custom_json",
+                    "custom_rss",
+                    "simkl",
+                    "anilist",
+                    "myanimelist",
+                ] {
+                    let row = import_lists::ActiveModel {
+                        name: Set(format!("Parity {provider}")),
+                        provider: Set(provider.to_string()),
+                        enabled: Set(true),
+                        action: Set("browse_only".to_string()),
+                        media_filter: Set("all".to_string()),
+                        config_json: Set("{}".to_string()),
+                        show_on_discover: Set(false),
+                        discover_sort_order: Set(100),
+                        monitored: Set(true),
+                        search_on_add: Set(false),
+                        max_items_per_sync: Set(50),
+                        sync_interval_minutes: Set(720),
+                        last_item_count: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    ids.push(row.id);
+                }
+                Ok::<_, sea_orm::DbErr>(ids)
+            })
+        })
+        .await
+        .expect("insert all 5 expanded import_lists providers on both DB engines");
+
     // Clean up parity fixtures (deleting user cascades requests, seasons, overrides, quotas, watchlist, identities).
     pools
         .write_tx(|tx| {
             let uid = test_uid.clone();
+            let expanded_list_ids = expanded_list_ids.clone();
             Box::pin(async move {
+                use marquee_db::entities::import_lists;
+                import_lists::Entity::delete_many()
+                    .filter(import_lists::Column::Id.is_in(expanded_list_ids))
+                    .exec(tx)
+                    .await?;
                 role_request_profile_grants::Entity::delete_many()
                     .filter(role_request_profile_grants::Column::QualityProfileId.eq(profile_id))
                     .exec(tx)
@@ -1352,5 +1556,505 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
         })
         .await
         .expect("cleanup requests parity fixtures");
+}
+
+async fn assert_media_artwork_constraints_parity(pools: &DbPools) {
+    use marquee_db::entities::{collections, media_artwork, seasons};
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let now = Utc::now().fixed_offset();
+    let now_str = now.to_rfc3339();
+
+    let (item_id, season_id, col_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Artwork Parity Show".to_string()),
+                    sort_title: Set("artwork parity show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    name: Set(Some("Season 1".to_string())),
+                    overview: Set(None),
+                    poster_url: Set(Some("https://image.tmdb.org/t/p/w500/s1.jpg".to_string())),
+                    air_date: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let col = collections::ActiveModel {
+                    tmdb_id: Set(987_654_321),
+                    title: Set("Artwork Parity Collection".to_string()),
+                    overview: Set(None),
+                    poster_url: Set(Some("https://image.tmdb.org/t/p/w500/col.jpg".to_string())),
+                    backdrop_url: Set(None),
+                    monitored: Set(false),
+                    library_id: Set(None),
+                    root_folder_id: Set(None),
+                    quality_profile_id: Set(None),
+                    minimum_availability: Set("released".to_string()),
+                    search_on_add: Set(false),
+                    last_synced_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((item.id, season.id, col.id))
+            })
+        })
+        .await
+        .expect("insert artwork parity owners");
+
+    // 0 owners and 2 owners must be rejected.
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ('poster', 'https://example.com/a.jpg', 'abc', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork with zero owners",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, collection_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, {col_id}, 'poster', 'https://example.com/a.jpg', 'abc', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork with two owners",
+    )
+    .await;
+    // Invalid kind, state, and format must be rejected.
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'thumbnail', 'https://example.com/a.jpg', 'abc', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork invalid kind",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'poster', 'https://example.com/a.jpg', 'abc', 0, 0, 'bogus', 0, '{now_str}')"
+        ),
+        "media_artwork invalid state",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, format, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'poster', 'https://example.com/a.jpg', 'abc', 'svg', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork invalid format",
+    )
+    .await;
+
+    // Insert one row for each owner type (including 'evicted' state added in m0031) and verify
+    // partial unique index blocks duplicate.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_artwork::ActiveModel {
+                    media_item_id: Set(Some(item_id)),
+                    season_id: Set(None),
+                    collection_id: Set(None),
+                    kind: Set("fanart".to_string()),
+                    source_url: Set("https://example.com/evicted.jpg".to_string()),
+                    source_url_hash: Set("ev1".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("evicted".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .expect("media_artwork state='evicted' must be accepted after m0031");
+                media_artwork::ActiveModel {
+                    media_item_id: Set(Some(item_id)),
+                    season_id: Set(None),
+                    collection_id: Set(None),
+                    kind: Set("poster".to_string()),
+                    source_url: Set("https://image.tmdb.org/t/p/w500/m.jpg".to_string()),
+                    source_url_hash: Set("h1".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("pending".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_artwork::ActiveModel {
+                    media_item_id: Set(None),
+                    season_id: Set(Some(season_id)),
+                    collection_id: Set(None),
+                    kind: Set("poster".to_string()),
+                    source_url: Set("https://image.tmdb.org/t/p/w500/s1.jpg".to_string()),
+                    source_url_hash: Set("h2".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("pending".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_artwork::ActiveModel {
+                    media_item_id: Set(None),
+                    season_id: Set(None),
+                    collection_id: Set(Some(col_id)),
+                    kind: Set("poster".to_string()),
+                    source_url: Set("https://image.tmdb.org/t/p/w500/col.jpg".to_string()),
+                    source_url_hash: Set("h3".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("pending".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert artwork rows for all 3 owners");
+
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'poster', 'https://example.com/dup.jpg', 'dup', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "duplicate media_artwork (media_item_id, kind)",
+    )
+    .await;
+
+    // ON DELETE CASCADE for season, media_item, and collection.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                seasons::Entity::delete_by_id(season_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete season");
+    assert_eq!(
+        media_artwork::Entity::find()
+            .filter(media_artwork::Column::SeasonId.eq(season_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_items::Entity::delete_by_id(item_id).exec(tx).await?;
+                collections::Entity::delete_by_id(col_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete media_item and collection");
+    assert_eq!(
+        media_artwork::Entity::find()
+            .filter(media_artwork::Column::MediaItemId.eq(item_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        media_artwork::Entity::find()
+            .filter(media_artwork::Column::CollectionId.eq(col_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+async fn assert_m0032_pipeline_and_metadata_parity(pools: &DbPools) {
+    use marquee_db::entities::{
+        activity_history, activity_history_episodes, download_blocklist,
+        download_blocklist_episodes, download_clients, episodes, libraries, media_items,
+        pending_delayed_grabs, root_folders, seasons, tracked_downloads, version_targets,
+    };
+    let now = Utc::now().fixed_offset();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+
+    let (lib_id, item_id, dc_id, pdg_id, hist_id, bl_id, td_seeding_id, td_active_id) = pools
+        .write_tx(|tx| {
+            let suffix = suffix.clone();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set(format!("m0032-parity-{suffix}")),
+                    media_type: Set("series".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(format!("/m0032-parity-{suffix}")),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set(format!("M0032 Parity {suffix}")),
+                    original_title: Set(Some("Original M0032".to_string())),
+                    sort_title: Set(format!("m0032 parity {suffix}")),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep = episodes::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    tvdb_id: Set(Some(99887766)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set(format!("m0032-parity-{suffix}")),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let dc = download_clients::ActiveModel {
+                    name: Set(format!("m0032-dc-{suffix}")),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://localhost:8080".to_string()),
+                    priority: Set(1),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pdg = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(item.id),
+                    version_target_id: Set(vt.id),
+                    download_client_id: Set(Some(dc.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set(format!("m0032-pdg-{suffix}")),
+                    download_url_enc: Set("enc:url".to_string()),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(now),
+                    grab_after_at: Set(now),
+                    state: Set("pending".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                // imported_seeding + active sibling sharing (client_id, external_id) must succeed.
+                let ext = format!("ext-m0032-{suffix}");
+                let td_seeding = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some(ext.clone())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("m0032-seeding".to_string()),
+                    state: Set("imported_seeding".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td_active = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some(ext)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("m0032-active".to_string()),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let hist = activity_history::ActiveModel {
+                    event_type: Set("grabbed".to_string()),
+                    media_item_id: Set(Some(item.id)),
+                    version_target_id: Set(Some(vt.id)),
+                    source_title: Set(format!("m0032-hist-{suffix}")),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history_episodes::ActiveModel {
+                    activity_history_id: Set(hist.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                let bl = download_blocklist::ActiveModel {
+                    media_item_id: Set(Some(item.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set(format!("m0032-bl-{suffix}")),
+                    reason: Set("manual".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                download_blocklist_episodes::ActiveModel {
+                    blocklist_id: Set(bl.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((
+                    lib.id,
+                    item.id,
+                    dc.id,
+                    pdg.id,
+                    hist.id,
+                    bl.id,
+                    td_seeding.id,
+                    td_active.id,
+                ))
+            })
+        })
+        .await
+        .expect("insert m0032 parity fixtures");
+
+    // Duplicate active row with same (client_id, external_id) must be rejected.
+    let now_str = now.to_rfc3339();
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO tracked_downloads (client_id, external_id, protocol, release_title, state, retry_count, fallback_triggered, files_checked, grabbed_at, updated_at) \
+             VALUES ({dc_id}, 'ext-m0032-{suffix}', 'torrent', 'dup', 'downloading', 0, false, false, '{now_str}', '{now_str}')"
+        ),
+        "duplicate active tracked_downloads (client_id, external_id)",
+    )
+    .await;
+
+    // Deleting download_client sets pending_delayed_grabs.download_client_id = NULL.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                download_clients::Entity::delete_by_id(dc_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete download client");
+    let pdg_after = pending_delayed_grabs::Entity::find_by_id(pdg_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("pending_delayed_grabs row must survive client delete");
+    assert_eq!(pdg_after.download_client_id, None);
+
+    // Deleting history/blocklist cascades to episode join tables; clean up fixtures.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                activity_history::Entity::delete_by_id(hist_id).exec(tx).await?;
+                download_blocklist::Entity::delete_by_id(bl_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete history and blocklist");
+    assert_eq!(
+        activity_history_episodes::Entity::find()
+            .filter(activity_history_episodes::Column::ActivityHistoryId.eq(hist_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        download_blocklist_episodes::Entity::find()
+            .filter(download_blocklist_episodes::Column::BlocklistId.eq(bl_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::Entity::delete_many()
+                    .filter(tracked_downloads::Column::Id.is_in([td_seeding_id, td_active_id]))
+                    .exec(tx)
+                    .await?;
+                media_items::Entity::delete_by_id(item_id).exec(tx).await?;
+                libraries::Entity::delete_by_id(lib_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("cleanup m0032 parity fixtures");
 }
 

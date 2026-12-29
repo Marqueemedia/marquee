@@ -1,12 +1,15 @@
 <script setup lang="ts">
 /**
- * Modal for creating, copying, revoking, and deleting shareable Marquee invite links
+ * Modal for creating, copying, emailing, and revoking shareable Marquee invite links
  * (local and/or Plex signup) with role/profile/quota snapshots.
+ * Requires interactive session with `users.invite` (or `system.users`); probes `/api/v1/invites/email-status`
+ * to gate optional SMTP invite email dispatch.
  */
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   Copy,
   Link2,
   Loader2,
@@ -31,7 +34,7 @@ import {
 } from '@/api/requests';
 import { errorMessage, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
-import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
+import { useAuthStore } from '@/stores/auth';
 
 const props = withDefaults(
   defineProps<{
@@ -54,16 +57,26 @@ const emit = defineEmits<{
   changed: [activeCount: number];
 }>();
 
+const auth = useAuthStore();
+const isActorAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
+const canWriteInvites = computed(() => auth.canWrite);
+
 const loading = ref(false);
 const creating = ref(false);
 const revokingId = ref<string | null>(null);
 const modalError = ref('');
+const modalFeedback = ref('');
 const copiedId = ref<string | null>(null);
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
+let emailStatusSeq = 0;
+let authProvidersSeq = 0;
+let invitesLoadSeq = 0;
 const invites = ref<UserInviteResponse[]>([]);
 const plexAuthEnabled = ref(true);
 const localAuthEnabled = ref(true);
 const smtpConfigured = ref(false);
 const publicUrlConfigured = ref(false);
+const configuredPublicUrl = ref('');
 const emailStatusChecked = ref(false);
 
 const canSendInviteEmail = computed(
@@ -72,10 +85,10 @@ const canSendInviteEmail = computed(
 const inviteEmailDisabledReason = computed(() => {
   if (!emailStatusChecked.value) return 'Checking outbound email availability…';
   if (!smtpConfigured.value) {
-    return 'Enable and configure Outbound Email (SMTP) in Settings → Notifications to send invite emails.';
+    return 'Enable and configure Outbound Email (SMTP) in Settings → Notifications & Email to send invite emails.';
   }
   if (!publicUrlConfigured.value) {
-    return 'Configure Public URL in Settings → General to send invite emails.';
+    return 'Configure Public URL in Settings → General & Network to send invite emails.';
   }
   return undefined;
 });
@@ -107,15 +120,57 @@ const selectedRole = computed(() =>
   props.rolePolicies.find((r) => String(r.role_id) === draft.roleId) ?? null,
 );
 
+function enforcePlexTargetMethodRules(): void {
+  if (selectedTargetPlexUser.value) {
+    draft.allow_plex = true;
+    draft.allow_local = false;
+    draft.max_uses = '1';
+  }
+}
+
+function resetDraft(initialTarget: ExternalServerUserResponse | null): void {
+  draft.label = initialTarget ? initialTarget.username : '';
+  draft.targetPlexId = initialTarget ? initialTarget.external_id : '';
+  draft.allow_plex = plexAuthEnabled.value;
+  draft.allow_local = initialTarget ? false : localAuthEnabled.value;
+  draft.max_uses = '1';
+  draft.expires_in_hours = '168';
+  draft.profileOverrides = [];
+  draft.movie_limit = '';
+  draft.movie_window_days = '';
+  draft.tv_limit = '';
+  draft.tv_window_days = '';
+  draft.plex_auto_request_movies = false;
+  draft.plex_auto_request_tv = false;
+  draft.send_email = false;
+  draft.email = initialTarget?.email ?? '';
+  const hasCurrentRole = props.rolePolicies.some((r) => String(r.role_id) === draft.roleId);
+  if (!hasCurrentRole) {
+    const reqRole =
+      props.rolePolicies.find((r) => r.role_name === 'Requester') ?? props.rolePolicies[0];
+    draft.roleId = reqRole ? String(reqRole.role_id) : '';
+  }
+  enforcePlexTargetMethodRules();
+}
+
 function onTargetPlexChange(): void {
   const target = selectedTargetPlexUser.value;
   if (target) {
-    draft.max_uses = '1';
+    enforcePlexTargetMethodRules();
     if (!draft.label.trim()) {
       draft.label = target.username;
     }
     if (target.email && !draft.email.trim()) {
       draft.email = target.email;
+    }
+  } else {
+    draft.allow_plex = plexAuthEnabled.value;
+    draft.allow_local = localAuthEnabled.value;
+    if (
+      modalError.value ===
+      'Enable Plex Authentication before creating a Plex-targeted invite, or clear the Target Plex User.'
+    ) {
+      modalError.value = '';
     }
   }
 }
@@ -127,10 +182,8 @@ function parseOptionalInt(raw: string | number | null | undefined): number | nul
   return Number.isFinite(n) ? Math.trunc(n) : null;
 }
 
-const { publicOrigin, loadPublicUrl } = useConnectionOrigin({ defaultMode: 'public' });
-
 function inviteUrl(code: string): string {
-  const origin = publicOrigin.value.replace(/\/+$/, '');
+  const origin = (configuredPublicUrl.value || window.location.origin).replace(/\/+$/, '');
   const base = resolveBasePath().replace(/\/+$/, '');
   // If PUBLIC_URL already embeds the subpath, avoid duplicating it.
   if (base && origin.endsWith(base)) {
@@ -145,51 +198,77 @@ async function copyInvite(inv: UserInviteResponse): Promise<void> {
   const ok = await copyToClipboard(url);
   if (ok) {
     copiedId.value = String(inv.id);
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
       if (copiedId.value === String(inv.id)) copiedId.value = null;
+      copyTimer = null;
     }, 2000);
   } else {
     modalError.value = `Copy failed — share this link manually: ${url}`;
   }
 }
 
+onUnmounted(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer);
+    copyTimer = null;
+  }
+});
+
 async function loadInvites(): Promise<void> {
+  const seq = ++invitesLoadSeq;
   loading.value = true;
   modalError.value = '';
   try {
-    invites.value = await listInvites();
+    const res = await listInvites();
+    if (seq !== invitesLoadSeq || !props.open) return;
+    invites.value = res;
     emit(
       'changed',
       invites.value.filter((i) => i.status === 'active').length,
     );
   } catch (err) {
+    if (seq !== invitesLoadSeq || !props.open) return;
     modalError.value = errorMessage(err, 'Failed to load invites.');
   } finally {
-    loading.value = false;
+    if (seq === invitesLoadSeq) {
+      loading.value = false;
+    }
   }
 }
 
 async function handleCreate(): Promise<void> {
-  if (creating.value) return;
-  if (!draft.allow_local && !draft.allow_plex) {
+  if (!canWriteInvites.value || creating.value) return;
+  const target = selectedTargetPlexUser.value;
+  if (target && !plexAuthEnabled.value) {
+    modalError.value = 'Enable Plex Authentication before creating a Plex-targeted invite.';
+    return;
+  }
+  const effectiveAllowPlex = target ? true : draft.allow_plex;
+  const effectiveAllowLocal = target ? false : draft.allow_local;
+  if (!effectiveAllowLocal && !effectiveAllowPlex) {
     modalError.value = 'Enable at least one sign-up method (Plex or Local).';
     return;
   }
   creating.value = true;
   modalError.value = '';
+  modalFeedback.value = '';
+  const requestedEmailSend = draft.send_email;
+  const targetEmail = requestedEmailSend ? draft.email.trim() || target?.email || '' : '';
+  const movieLimit = parseOptionalInt(draft.movie_limit);
+  const tvLimit = parseOptionalInt(draft.tv_limit);
   try {
-    const target = selectedTargetPlexUser.value;
     const created = await createInvite({
       label: draft.label.trim() || (target ? target.username : null),
       role_id: draft.roleId || null,
-      allow_local: draft.allow_local,
-      allow_plex: draft.allow_plex,
+      allow_local: effectiveAllowLocal,
+      allow_plex: effectiveAllowPlex,
       profile_overrides: draft.profileOverrides,
       quota_override: {
-        movie_limit: parseOptionalInt(draft.movie_limit),
-        movie_window_days: parseOptionalInt(draft.movie_window_days),
-        tv_limit: parseOptionalInt(draft.tv_limit),
-        tv_window_days: parseOptionalInt(draft.tv_window_days),
+        movie_limit: movieLimit,
+        movie_window_days: movieLimit === null ? null : parseOptionalInt(draft.movie_window_days),
+        tv_limit: tvLimit,
+        tv_window_days: tvLimit === null ? null : parseOptionalInt(draft.tv_window_days),
       },
       plex_auto_request_movies: draft.plex_auto_request_movies,
       plex_auto_request_tv: draft.plex_auto_request_tv,
@@ -198,19 +277,14 @@ async function handleCreate(): Promise<void> {
       target_plex_id: target?.external_id ?? null,
       target_plex_username: target?.username ?? null,
       target_plex_email: target?.email ?? null,
-      email: draft.send_email ? draft.email.trim() || target?.email || null : null,
-      send_email: draft.send_email,
+      email: requestedEmailSend ? targetEmail || null : null,
+      send_email: requestedEmailSend,
     });
-    draft.label = '';
-    draft.targetPlexId = '';
-    draft.profileOverrides = [];
-    draft.movie_limit = '';
-    draft.movie_window_days = '';
-    draft.tv_limit = '';
-    draft.tv_window_days = '';
-    draft.send_email = false;
-    draft.email = '';
+    resetDraft(null);
     await loadInvites();
+    if (requestedEmailSend && targetEmail) {
+      modalFeedback.value = `Invite created and email queued for ${targetEmail}.`;
+    }
     if (created.code) {
       await copyInvite(created);
     }
@@ -222,6 +296,7 @@ async function handleCreate(): Promise<void> {
 }
 
 async function handleRevoke(id: string): Promise<void> {
+  if (!canWriteInvites.value || revokingId.value) return;
   revokingId.value = id;
   modalError.value = '';
   try {
@@ -251,46 +326,51 @@ watch(
   () => [props.open, props.initialTargetPlexUser] as const,
   ([isOpen, initialTarget]) => {
     if (isOpen) {
-      if (initialTarget) {
-        draft.targetPlexId = initialTarget.external_id;
-        draft.label = initialTarget.username;
-        draft.max_uses = '1';
-        if (initialTarget.email) {
-          draft.email = initialTarget.email;
-        }
-      } else {
-        draft.targetPlexId = '';
-        draft.email = '';
-      }
-      draft.send_email = false;
-      if (!draft.roleId) {
-        const reqRole =
-          props.rolePolicies.find((r) => r.role_name === 'Requester') ?? props.rolePolicies[0];
-        if (reqRole) draft.roleId = String(reqRole.role_id);
-      }
+      modalError.value = '';
+      modalFeedback.value = '';
+      resetDraft(initialTarget ?? null);
+      authProvidersSeq += 1;
+      const authSeq = authProvidersSeq;
       void getAuthProviders()
         .then((p) => {
+          if (authSeq !== authProvidersSeq || !props.open) return;
           plexAuthEnabled.value = p.plex_enabled;
           localAuthEnabled.value = p.local_enabled;
-          if (!p.plex_enabled) draft.allow_plex = false;
-          if (!p.local_enabled) draft.allow_local = false;
-          if (!p.plex_enabled && p.local_enabled) draft.allow_local = true;
+          if (selectedTargetPlexUser.value) {
+            if (!p.plex_enabled) {
+              draft.allow_plex = false;
+              draft.allow_local = false;
+              modalError.value =
+                'Enable Plex Authentication before creating a Plex-targeted invite, or clear the Target Plex User.';
+            } else {
+              enforcePlexTargetMethodRules();
+            }
+          } else {
+            if (!p.plex_enabled) draft.allow_plex = false;
+            if (!p.local_enabled) draft.allow_local = false;
+            if (!p.plex_enabled && p.local_enabled) draft.allow_local = true;
+          }
         })
         .catch(() => {
           // non-fatal
         });
+      emailStatusSeq += 1;
+      const reqSeq = emailStatusSeq;
       void getInviteEmailStatus()
         .then((cfg) => {
+          if (reqSeq !== emailStatusSeq || !props.open) return;
           smtpConfigured.value = cfg.smtp_configured;
           publicUrlConfigured.value = cfg.public_url_configured;
+          configuredPublicUrl.value = (cfg.public_url ?? '').trim();
           emailStatusChecked.value = true;
         })
         .catch(() => {
+          if (reqSeq !== emailStatusSeq || !props.open) return;
           smtpConfigured.value = false;
           publicUrlConfigured.value = false;
+          configuredPublicUrl.value = '';
           emailStatusChecked.value = true;
         });
-      void loadPublicUrl();
       void loadInvites();
     }
   },
@@ -307,27 +387,36 @@ watch(
   >
     <div class="space-y-5">
       <div
+        v-if="modalFeedback"
+        role="status"
+        class="flex items-start gap-2 rounded-ui border border-ok/40 bg-ok-soft px-3 py-2 text-xs font-mono text-ok"
+      >
+        <CheckCircle2 class="h-4 w-4 shrink-0 mt-0.5" />
+        <span class="min-w-0 break-words">{{ modalFeedback }}</span>
+      </div>
+      <div
         v-if="modalError"
         role="alert"
         class="flex items-start gap-2 rounded-ui border border-err/40 bg-err-soft px-3 py-2 text-xs text-err"
       >
         <AlertCircle class="h-4 w-4 shrink-0 mt-0.5" />
-        <span>{{ modalError }}</span>
+        <span class="min-w-0 break-all">{{ modalError }}</span>
       </div>
 
       <!-- Create Invite Form -->
       <form
+        v-if="canWriteInvites"
         class="rounded-ui border border-border bg-bg p-3.5 space-y-3"
         @submit.prevent="handleCreate"
       >
         <div class="micro-label">CREATE INVITE LINK</div>
 
-        <div v-if="plexUsers.length > 0" class="space-y-1">
+        <div v-if="(plexUsers.length > 0 && plexAuthEnabled) || Boolean(draft.targetPlexId)" class="space-y-1">
           <label class="text-xs font-medium text-fg">
             Target Plex User <span class="text-muted font-normal">(optional)</span>
           </label>
           <select
-            v-model="draft.targetPlexId"
+            v-model="draft.targetPlexId" aria-label="Target Plex user"
             class="field w-full text-base sm:text-sm"
             @change="onTargetPlexChange"
           >
@@ -337,12 +426,7 @@ watch(
             </option>
           </select>
           <p v-if="selectedTargetPlexUser" class="text-[11px] text-muted">
-            <template v-if="plexAuthEnabled">
-              Personal single-use link reserved for Plex user <strong class="text-fg">{{ selectedTargetPlexUser.username }}</strong>.
-            </template>
-            <template v-else>
-              Plex Auth is disabled — <strong class="text-fg">{{ selectedTargetPlexUser.username }}</strong> will create a local password and their account will be pre-linked to their Plex ID for future Plex sign-in.
-            </template>
+            Personal single-use link reserved for Plex user <strong class="text-fg">{{ selectedTargetPlexUser.username }}</strong>. Plex sign-up is required.
           </p>
         </div>
 
@@ -350,7 +434,7 @@ watch(
           <div class="space-y-1">
             <label class="text-xs font-medium text-fg">Label <span class="text-muted font-normal">(optional)</span></label>
             <input
-              v-model="draft.label"
+              v-model="draft.label" aria-label="Invite label"
               type="text"
               maxlength="120"
               placeholder="e.g. Family 4K, Weekend Friends"
@@ -362,7 +446,7 @@ watch(
             <label class="text-xs font-medium text-fg">Requester Role</label>
             <select
               v-if="rolePolicies.length > 1"
-              v-model="draft.roleId"
+              v-model="draft.roleId" aria-label="Invite role"
               class="field w-full text-base sm:text-sm"
             >
               <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
@@ -379,7 +463,7 @@ watch(
           <div class="space-y-1">
             <label class="text-[11px] text-muted">Max Uses</label>
             <select
-              v-model="draft.max_uses"
+              v-model="draft.max_uses" aria-label="Maximum invite uses"
               class="field w-full text-base sm:text-xs"
               :disabled="Boolean(selectedTargetPlexUser)"
             >
@@ -391,7 +475,7 @@ watch(
           </div>
           <div class="space-y-1">
             <label class="text-[11px] text-muted">Expires In</label>
-            <select v-model="draft.expires_in_hours" class="field w-full text-base sm:text-xs">
+            <select v-model="draft.expires_in_hours" aria-label="Invite expiration" class="field w-full text-base sm:text-xs">
               <option value="24">24 hours</option>
               <option value="168">7 days</option>
               <option value="720">30 days</option>
@@ -401,27 +485,27 @@ watch(
           <div class="col-span-2 flex flex-wrap items-end gap-4 pb-1.5">
             <label
               class="flex items-center gap-2 text-xs"
-              :class="plexAuthEnabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
-              :title="plexAuthEnabled ? undefined : 'Enable Plex Auth in Settings → Auth to allow Plex sign-up'"
+              :class="plexAuthEnabled && !selectedTargetPlexUser ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
+              :title="selectedTargetPlexUser ? 'Plex-targeted invites require Plex sign-up' : plexAuthEnabled ? undefined : 'Enable Plex Auth in Settings → Authentication to allow Plex sign-up'"
             >
               <input
                 v-model="draft.allow_plex"
                 type="checkbox"
                 class="h-4 w-4 accent-accent"
-                :disabled="!plexAuthEnabled"
+                :disabled="!plexAuthEnabled || Boolean(selectedTargetPlexUser)"
               />
               <span>Allow Plex{{ plexAuthEnabled ? '' : ' (Auth disabled)' }}</span>
             </label>
             <label
               class="flex items-center gap-2 text-xs"
-              :class="localAuthEnabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
-              :title="localAuthEnabled ? undefined : 'Local password auth is disabled in Settings → Auth'"
+              :class="localAuthEnabled && !selectedTargetPlexUser ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
+              :title="selectedTargetPlexUser ? 'Plex-targeted invites cannot allow local password sign-up' : localAuthEnabled ? undefined : 'Local password auth is disabled in Settings → Authentication'"
             >
               <input
                 v-model="draft.allow_local"
                 type="checkbox"
                 class="h-4 w-4 accent-accent"
-                :disabled="!localAuthEnabled"
+                :disabled="!localAuthEnabled || Boolean(selectedTargetPlexUser)"
               />
               <span>Allow Local Password{{ localAuthEnabled ? '' : ' (Auth disabled)' }}</span>
             </label>
@@ -574,7 +658,7 @@ watch(
                 <span>{{ copiedId === String(inv.id) ? 'Copied' : 'Copy Link' }}</span>
               </button>
               <button
-                v-if="inv.status === 'active'"
+                v-if="inv.status === 'active' && canWriteInvites && (Boolean(inv.code) || isActorAdmin)"
                 type="button"
                 class="btn btn-sm text-err hover:border-err/60"
                 :disabled="revokingId === String(inv.id)"

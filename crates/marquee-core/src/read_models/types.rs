@@ -175,6 +175,7 @@ pub struct BrowseTargetCard {
     pub imdb_votes: Option<i32>,
     pub status: String,
     pub poster_url: Option<String>,
+    pub poster_rev: Option<String>,
     pub label: String,
     pub monitored: bool,
     pub quality_profile_id: Option<QualityProfileId>,
@@ -251,6 +252,7 @@ pub struct WantedItemView {
     pub title: String,
     pub year: Option<i32>,
     pub poster_url: Option<String>,
+    pub poster_rev: Option<String>,
     pub episode_id: Option<EpisodeId>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
@@ -279,6 +281,7 @@ pub struct CalendarEntryView {
     pub media_type: MediaType,
     pub title: String,
     pub poster_url: Option<String>,
+    pub poster_rev: Option<String>,
     pub episode_id: Option<EpisodeId>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
@@ -294,6 +297,7 @@ pub struct DiscoverShelfCatalogEntry {
     pub builtin: bool,
     pub provider: Option<String>,
     pub import_list_id: Option<ImportListId>,
+    pub owner_scope: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub item_count: Option<i32>,
 }
@@ -379,6 +383,76 @@ pub struct LookupResultView {
     pub tvdb_id: Option<i32>,
     pub imdb_id: Option<String>,
     pub local_media_item_id: Option<MediaItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mins: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_rating: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_trailer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popularity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_rating: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_votes: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdb_rating: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdb_votes: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_cinemas_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digital_release_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_release_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_time: Option<String>,
+}
+
+impl Default for LookupResultView {
+    fn default() -> Self {
+        Self {
+            media_type: MediaType::Movie,
+            title: String::new(),
+            year: None,
+            overview: None,
+            poster_url: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            imdb_id: None,
+            local_media_item_id: None,
+            original_title: None,
+            backdrop_url: None,
+            status: None,
+            original_language: None,
+            runtime_mins: None,
+            genres: Vec::new(),
+            content_rating: None,
+            studio: None,
+            youtube_trailer_id: None,
+            popularity: None,
+            tmdb_rating: None,
+            tmdb_votes: None,
+            imdb_rating: None,
+            imdb_votes: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            air_time: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,4 +531,11 @@ pub struct TvLookupEnrichment {
     pub runtime_mins: Option<i32>,
     pub genres: Vec<String>,
     pub season_numbers: Vec<i32>,
+    pub original_title: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    pub air_time: Option<String>,
+    pub tmdb_rating: Option<f64>,
+    pub tmdb_votes: Option<i32>,
 }

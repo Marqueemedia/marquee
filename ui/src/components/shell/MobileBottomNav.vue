@@ -155,11 +155,12 @@ useOverlayStack(librarySheetOpen, {
   >
     <div
       class="absolute inset-0 bg-black/55 backdrop-blur-[1px]"
+      aria-hidden="true"
       @click="librarySheetOpen = false"
     />
     <div
       ref="librarySheetPanelRef"
-      class="absolute inset-x-0 bottom-14 max-h-[65dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]"
+      class="absolute inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] max-h-[65dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl"
     >
       <div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-bg/95 px-4 py-3 backdrop-blur-xs">
         <span class="font-mono text-xs font-semibold uppercase tracking-wider text-muted">

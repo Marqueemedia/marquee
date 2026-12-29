@@ -1364,4 +1364,1346 @@ async fn m0022_notification_apprise_and_script_check_and_rollback_roundtrip() {
         .expect("m0022::up re-apply must succeed cleanly");
 }
 
+#[tokio::test]
+async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::{import_list_items, import_list_tags, import_lists, tags};
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0024_import_lists.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    // 1. Inserting all 7 supported providers (2 existing + 5 expanded) plus child items/tags succeeds.
+    let (mdblist_id, tmdb_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let tag = tags::ActiveModel {
+                    name: Set("m0024-tag".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let mut mdb_id = 0i64;
+                let mut first_tmdb_id = 0i64;
+                for (name, provider, cfg) in [
+                    ("Existing MDBList", "mdblist", r#"{"list_id":10}"#),
+                    ("Existing Trakt", "trakt", r#"{"list_kind":"chart","chart":"trending"}"#),
+                    ("TMDB Popular", "tmdb", r#"{"list_kind":"popular"}"#),
+                    ("Plex Watchlist", "plex", r#"{"mode":"token"}"#),
+                    ("Letterboxd Feed", "letterboxd", r#"{"username":"cinephile"}"#),
+                    ("Custom JSON", "custom_json", r#"{"url":"https://lists.example/movies.json"}"#),
+                    ("Custom RSS", "custom_rss", r#"{"url":"https://lists.example/feed.xml"}"#),
+                ] {
+                    let row = import_lists::ActiveModel {
+                        name: Set(name.to_string()),
+                        provider: Set(provider.to_string()),
+                        enabled: Set(true),
+                        action: Set("browse_only".to_string()),
+                        media_filter: Set("all".to_string()),
+                        config_json: Set(cfg.to_string()),
+                        show_on_discover: Set(true),
+                        discover_sort_order: Set(100),
+                        monitored: Set(true),
+                        search_on_add: Set(false),
+                        max_items_per_sync: Set(50),
+                        sync_interval_minutes: Set(720),
+                        last_item_count: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    if provider == "mdblist" {
+                        mdb_id = row.id;
+                    }
+                    if provider == "tmdb" {
+                        first_tmdb_id = row.id;
+                        import_list_items::ActiveModel {
+                            import_list_id: Set(row.id),
+                            rank: Set(1),
+                            media_type: Set("movie".to_string()),
+                            tmdb_id: Set(603),
+                            title: Set("The Matrix".to_string()),
+                            synced_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                        import_list_tags::ActiveModel {
+                            import_list_id: Set(row.id),
+                            tag_id: Set(tag.id),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                }
+                Ok::<_, sea_orm::DbErr>((mdb_id, first_tmdb_id))
+            })
+        })
+        .await
+        .expect("insert all 7 import list providers");
+    assert!(mdblist_id > 0 && tmdb_id > 0);
+
+    // 2. Unknown provider is rejected by CHECK constraint.
+    let bad = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                import_lists::ActiveModel {
+                    name: Set("Disallowed Scraper".to_string()),
+                    provider: Set("imdb_scraper".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(false),
+                    discover_sort_order: Set(100),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad.is_err(), "CHECK constraint must reject unknown import_lists.provider");
+
+    pools.close_gracefully().await;
+
+    // 3. Rollback m0024::down removes the 5 new providers (and child rows) while preserving mdblist/trakt; re-up restores support.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_0024 = (Migrator::migrations().len() - 23) as u32;
+    Migrator::down(&conn, Some(steps_to_0024))
+        .await
+        .expect("latest..=m0024::down must succeed cleanly");
+
+    let surviving_count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM import_lists".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(surviving_count, 2, "only mdblist and trakt rows should remain after m0024::down");
+
+    let post_down_tmdb = conn
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO import_lists (name, provider, enabled, action, media_filter, config_json, show_on_discover, discover_sort_order, monitored, search_on_add, max_items_per_sync, sync_interval_minutes, last_item_count, created_at, updated_at) VALUES ('Should Fail After Down', 'tmdb', 1, 'browse_only', 'all', '{{}}', 0, 100, 1, 0, 50, 720, 0, '{now}', '{now}')"
+            ),
+        ))
+        .await;
+    assert!(
+        post_down_tmdb.is_err(),
+        "m0024::down must narrow CHECK constraint back to ('mdblist', 'trakt')"
+    );
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0024::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "expected zero FK violations after m0024 roundtrip");
+
+    // Inserting a new provider after re-up succeeds again.
+    import_lists::ActiveModel {
+        name: Set("Post Re-Up Letterboxd".to_string()),
+        provider: Set("letterboxd".to_string()),
+        enabled: Set(true),
+        action: Set("browse_only".to_string()),
+        media_filter: Set("all".to_string()),
+        config_json: Set(r#"{"username":"dave"}"#.to_string()),
+        show_on_discover: Set(false),
+        discover_sort_order: Set(100),
+        shared_with_users: Set(false),
+        monitored: Set(true),
+        search_on_add: Set(false),
+        max_items_per_sync: Set(50),
+        sync_interval_minutes: Set(720),
+        last_item_count: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await
+    .expect("m0024 re-up restores expanded provider CHECK constraint");
+}
+
+#[tokio::test]
+async fn m0025_import_lists_oauth_providers_check_and_rollback_roundtrip() {
+    use marquee_db::entities::import_lists;
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector, Statement,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_000025_oauth_providers.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                for provider in ["tmdb", "simkl", "anilist", "myanimelist"] {
+                    import_lists::ActiveModel {
+                        name: Set(format!("List {provider}")),
+                        provider: Set(provider.to_string()),
+                        enabled: Set(true),
+                        action: Set("browse_only".to_string()),
+                        media_filter: Set("all".to_string()),
+                        config_json: Set("{}".to_string()),
+                        show_on_discover: Set(false),
+                        discover_sort_order: Set(100),
+                        monitored: Set(true),
+                        search_on_add: Set(false),
+                        max_items_per_sync: Set(50),
+                        sync_interval_minutes: Set(720),
+                        last_item_count: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert tmdb + simkl + anilist + myanimelist rows");
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_0025 = (Migrator::migrations().len() - 24) as u32;
+    Migrator::down(&conn, Some(steps_to_0025))
+        .await
+        .expect("latest..=m0025::down must succeed cleanly");
+
+    let surviving: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM import_lists".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(surviving, 1, "only tmdb row should survive m0025::down");
+
+    let post_down_simkl = import_lists::ActiveModel {
+        name: Set("Should Fail After m0025 Down".to_string()),
+        provider: Set("simkl".to_string()),
+        enabled: Set(true),
+        action: Set("browse_only".to_string()),
+        media_filter: Set("all".to_string()),
+        config_json: Set("{}".to_string()),
+        show_on_discover: Set(false),
+        discover_sort_order: Set(100),
+        monitored: Set(true),
+        search_on_add: Set(false),
+        max_items_per_sync: Set(50),
+        sync_interval_minutes: Set(720),
+        last_item_count: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await;
+    assert!(post_down_simkl.is_err());
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0025::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0025 roundtrip");
+}
+
+#[tokio::test]
+async fn migration_000026_multi_user_import_lists_roundtrip_and_cascade() {
+    use marquee_db::entities::{import_lists, user_import_list_preferences, users};
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector, Statement,
+        sea_query::OnConflict,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0026_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    let (user_id, list_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let uid = "00000000-0000-0000-0000-000000000099".to_string();
+                users::ActiveModel {
+                    id: Set(uid.clone()),
+                    username: Set("listowner".to_string()),
+                    email: Set(Some("owner@example.test".to_string())),
+                    password_hash: Set(None),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                let personal = import_lists::ActiveModel {
+                    name: Set("Personal List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(true),
+                    discover_sort_order: Set(100),
+                    owner_user_id: Set(Some(uid.clone())),
+                    shared_with_users: Set(false),
+                    monitored: Set(false),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let global = import_lists::ActiveModel {
+                    name: Set("Global List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(true),
+                    discover_sort_order: Set(50),
+                    owner_user_id: Set(None),
+                    shared_with_users: Set(true),
+                    monitored: Set(false),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                // Upsert user preference twice to verify dual-DB OnConflict semantics.
+                user_import_list_preferences::Entity::insert(
+                    user_import_list_preferences::ActiveModel {
+                        user_id: Set(uid.clone()),
+                        import_list_id: Set(global.id),
+                        hidden: Set(true),
+                        updated_at: Set(now),
+                    },
+                )
+                .on_conflict(
+                    OnConflict::columns([
+                        user_import_list_preferences::Column::UserId,
+                        user_import_list_preferences::Column::ImportListId,
+                    ])
+                    .update_columns([
+                        user_import_list_preferences::Column::Hidden,
+                        user_import_list_preferences::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+                )
+                .exec(tx)
+                .await?;
+                assert!(personal.id > 0);
+                Ok::<_, sea_orm::DbErr>((uid, global.id))
+            })
+        })
+        .await
+        .expect("seed personal/global lists and pref");
+
+    // Verify ON DELETE CASCADE removes both personal list and user preference when user is deleted.
+    pools
+        .write_tx(|tx| {
+            let uid = user_id.clone();
+            Box::pin(async move {
+                users::Entity::delete_by_id(uid).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete user cascades");
+    let remaining_lists = import_lists::Entity::find()
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(remaining_lists.len(), 1);
+    assert_eq!(remaining_lists[0].id, list_id);
+    assert!(
+        user_import_list_preferences::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_0026 = (Migrator::migrations().len() - 25) as u32;
+    Migrator::down(&conn, Some(steps_to_0026))
+        .await
+        .expect("latest..=m0026::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0026::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0026 roundtrip");
+}
+
+#[tokio::test]
+async fn migration_000027_sonarr_radarr_parity_phase0_roundtrip_and_constraints() {
+    use marquee_db::entities::{
+        delay_profiles, import_exclusions, media_server_tags, media_servers,
+        notification_channel_tags, notification_channels, release_profiles, tags,
+    };
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector, Statement,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0027_phase0.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // 1. TVDB-only import exclusion succeeds, while (NULL, NULL) is rejected by CHECK.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                import_exclusions::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    tmdb_id: Set(None),
+                    tvdb_id: Set(Some(81189)),
+                    title: Set("Breaking Bad".to_string()),
+                    year: Set(Some(2008)),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("tvdb-only exclusion inserts cleanly");
+
+    crate::common::assert_rejected_sql(
+        &pools,
+        "INSERT INTO import_exclusions (media_type, tmdb_id, tvdb_id, title, created_at) VALUES ('series', NULL, NULL, 'Invalid', '2026-01-01T00:00:00Z')",
+        "import_exclusions with both tmdb_id and tvdb_id NULL",
+    )
+    .await;
+    crate::common::assert_rejected_sql(
+        &pools,
+        "INSERT INTO import_exclusions (media_type, tmdb_id, tvdb_id, title, created_at) VALUES ('series', NULL, 81189, 'Duplicate TVDB', '2026-01-01T00:00:00Z')",
+        "duplicate (media_type, tvdb_id) partial unique index",
+    )
+    .await;
+
+    // 2. Per-media_type default delay profiles allowed, duplicate same media_type default rejected.
+    let (tag_id, chan_id, srv_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                delay_profiles::ActiveModel {
+                    name: Set("Default Any".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    enable_usenet: Set(true),
+                    enable_torrent: Set(true),
+                    media_type: Set("any".to_string()),
+                    preferred_protocol: Set("usenet".to_string()),
+                    usenet_delay_mins: Set(0),
+                    torrent_delay_mins: Set(0),
+                    fallback_protocol_delay_mins: Set(0),
+                    min_usenet_age_mins: Set(0),
+                    bypass_if_highest_quality: Set(true),
+                    bypass_if_above_cf_score: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                delay_profiles::ActiveModel {
+                    name: Set("Default TV Usenet Only".to_string()),
+                    priority: Set(5),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    enable_usenet: Set(true),
+                    enable_torrent: Set(false),
+                    media_type: Set("series".to_string()),
+                    preferred_protocol: Set("usenet".to_string()),
+                    usenet_delay_mins: Set(180),
+                    torrent_delay_mins: Set(0),
+                    fallback_protocol_delay_mins: Set(0),
+                    min_usenet_age_mins: Set(0),
+                    bypass_if_highest_quality: Set(true),
+                    bypass_if_above_cf_score: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                release_profiles::ActiveModel {
+                    name: Set("TV Only RP".to_string()),
+                    enabled: Set(true),
+                    media_type: Set("series".to_string()),
+                    required_json: Set("[]".to_string()),
+                    ignored_json: Set("[]".to_string()),
+                    indexer_id: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let tag = tags::ActiveModel {
+                    name: Set("4k".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let chan = notification_channels::ActiveModel {
+                    name: Set("Discord 4K".to_string()),
+                    channel_type: Set("discord".to_string()),
+                    config_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let srv = media_servers::ActiveModel {
+                    name: Set("Plex Main".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://localhost:32400".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                notification_channel_tags::ActiveModel {
+                    channel_id: Set(chan.id),
+                    tag_id: Set(tag.id),
+                }
+                .insert(tx)
+                .await?;
+                media_server_tags::ActiveModel {
+                    media_server_id: Set(srv.id),
+                    tag_id: Set(tag.id),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((tag.id, chan.id, srv.id))
+            })
+        })
+        .await
+        .expect("insert phase 0 entities");
+    assert!(chan_id > 0 && srv_id > 0);
+
+    // Deleting tag cascades cleanly to both new tag join tables.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tags::Entity::delete_by_id(tag_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete tag cascades");
+    assert!(
+        notification_channel_tags::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        media_server_tags::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_m0027 = (Migrator::migrations().len() - 26) as u32;
+    Migrator::down(&conn, Some(steps_to_m0027))
+        .await
+        .expect("m0027::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0027::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0027 roundtrip");
+}
+
+#[tokio::test]
+async fn migration_000028_sonarr_radarr_parity_track_a_roundtrip_and_constraints() {
+    use marquee_db::entities::{import_list_managed_targets, import_lists, quality_definitions};
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{DatabaseBackend, QueryFilter, ColumnTrait, sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
+    use sea_orm::SqlxSqliteConnector;
+    use std::str::FromStr;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0028_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // 1. quality_definitions allows same quality_name across 'movie' and 'series',
+    //    rejects duplicate (media_type, quality_name), invalid media_type, and max < min.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                quality_definitions::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    quality_name: Set("WEBDL-1080p".to_string()),
+                    title: Set("Movie 1080p".to_string()),
+                    min_mb_per_min: Set(10.0),
+                    max_mb_per_min: Set(Some(100.0)),
+                    preferred_mb_per_min: Set(Some(50.0)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                quality_definitions::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    quality_name: Set("WEBDL-1080p".to_string()),
+                    title: Set("Series 1080p".to_string()),
+                    min_mb_per_min: Set(5.0),
+                    max_mb_per_min: Set(Some(80.0)),
+                    preferred_mb_per_min: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("same quality_name for movie and series must succeed");
+
+    let dup_err = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                quality_definitions::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    quality_name: Set("WEBDL-1080p".to_string()),
+                    title: Set("Dup".to_string()),
+                    min_mb_per_min: Set(1.0),
+                    max_mb_per_min: Set(None),
+                    preferred_mb_per_min: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_err.is_err(), "duplicate (media_type, quality_name) must fail");
+
+    let bad_mt = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tx.execute_unprepared(
+                    "INSERT INTO quality_definitions (media_type, quality_name, title, min_mb_per_min) \
+                     VALUES ('podcast', 'Audio', 'Audio', 1.0);",
+                )
+                .await
+            })
+        })
+        .await;
+    assert!(bad_mt.is_err(), "invalid quality_definitions.media_type must fail CHECK");
+
+    let bad_bounds = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tx.execute_unprepared(
+                    "INSERT INTO quality_definitions (media_type, quality_name, title, min_mb_per_min, max_mb_per_min) \
+                     VALUES ('movie', 'BadBounds', 'Bad', 50.0, 10.0);",
+                )
+                .await
+            })
+        })
+        .await;
+    assert!(bad_bounds.is_err(), "max_mb_per_min < min_mb_per_min must fail CHECK");
+
+    // 2. import_lists.sync_level CHECK + import_list_managed_targets PK & ON DELETE CASCADE.
+    let bad_sync = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tx.execute_unprepared(&format!(
+                    "INSERT INTO import_lists (name, provider, enabled, action, media_filter, config_json, \
+                     show_on_discover, discover_sort_order, monitored, search_on_add, max_items_per_sync, \
+                     sync_interval_minutes, sync_level, created_at, updated_at) \
+                     VALUES ('BadSync', 'tmdb', 1, 'browse_only', 'movie', '{{}}', 0, 10, 0, 0, 20, 60, \
+                     'delete_everything', '{now}', '{now}');"
+                ))
+                .await
+            })
+        })
+        .await;
+    assert!(bad_sync.is_err(), "invalid import_lists.sync_level must fail CHECK");
+
+    let (list_id, _target_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("library_default".to_string()),
+                    scan_label_mode: Set("auto".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/movies".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Test Movie".to_string()),
+                    sort_title: Set("test movie".to_string()),
+                    status: Set("Released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Test Movie".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    file_count: Set(0),
+                    total_size_bytes: Set(0),
+                    monitored_episode_count: Set(0),
+                    available_episode_count: Set(0),
+                    missing_monitored_count: Set(0),
+                    cutoff_met: Set(false),
+                    routing_mode: Set("auto".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let list = import_lists::ActiveModel {
+                    name: Set("Track A List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("add_to_library".to_string()),
+                    media_filter: Set("movie".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(false),
+                    discover_sort_order: Set(10),
+                    shared_with_users: Set(false),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(20),
+                    sync_interval_minutes: Set(60),
+                    sync_level: Set("remove_and_keep_files".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                import_list_managed_targets::ActiveModel {
+                    import_list_id: Set(list.id),
+                    version_target_id: Set(vt.id),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(550),
+                    added_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((list.id, vt.id))
+            })
+        })
+        .await
+        .expect("insert import list provenance row");
+
+    // Deleting the owning import list cascades to import_list_managed_targets.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                import_lists::Entity::delete_by_id(list_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let remaining = import_list_managed_targets::Entity::find()
+        .filter(import_list_managed_targets::Column::ImportListId.eq(list_id))
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert!(remaining.is_empty(), "deleting import_list must cascade provenance");
+
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_m0028 = (Migrator::migrations().len() - 27) as u32;
+    Migrator::down(&conn, Some(steps_to_m0028))
+        .await
+        .expect("m0028::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0028::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0028 roundtrip");
+}
+
+#[tokio::test]
+async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() {
+    use marquee_db::entities::{
+        activity_history, activity_history_episodes, download_blocklist,
+        download_blocklist_episodes, download_clients, episodes, pending_delayed_grabs, seasons,
+        tracked_downloads,
+    };
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0032_parity.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    let (dc_id, hist_id, bl_id, item_id, vt_id, ep_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("M0032 Lib".to_string()),
+                    media_type: Set("series".to_string()),
+                    scan_quality_profile_mode: Set("best_match".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/m0032".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("M0032 Show".to_string()),
+                    original_title: Set(Some("M0032 Original".to_string())),
+                    sort_title: Set("m0032 show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("M0032 Show".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep = episodes::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    tvdb_id: Set(Some(991122)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let dc = download_clients::ActiveModel {
+                    name: Set("M0032 qBit".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pdg = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(item.id),
+                    version_target_id: Set(vt.id),
+                    download_client_id: Set(Some(dc.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.mkv".to_string()),
+                    download_url_enc: Set("enc:url".to_string()),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(now),
+                    grab_after_at: Set(now),
+                    state: Set("pending".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                marquee_db::entities::pending_delayed_grab_episodes::ActiveModel {
+                    pending_grab_id: Set(pdg.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                // Seed an imported_seeding row and confirm a new active row with same (client_id, external_id) succeeds.
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("hash-m0032".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.mkv".to_string()),
+                    state: Set("imported_seeding".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("hash-m0032".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.regrab.mkv".to_string()),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let hist = activity_history::ActiveModel {
+                    event_type: Set("grabbed".to_string()),
+                    media_item_id: Set(Some(item.id)),
+                    version_target_id: Set(Some(vt.id)),
+                    source_title: Set("M0032.S01E01.mkv".to_string()),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history_episodes::ActiveModel {
+                    activity_history_id: Set(hist.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                let bl = download_blocklist::ActiveModel {
+                    media_item_id: Set(Some(item.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.bad.mkv".to_string()),
+                    reason: Set("manual".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                download_blocklist_episodes::ActiveModel {
+                    blocklist_id: Set(bl.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((dc.id, hist.id, bl.id, item.id, vt.id, ep.id))
+            })
+        })
+        .await
+        .expect("m0032 inserts including imported_seeding + active sibling must succeed");
+
+    // A second downloading row with the same (client_id, external_id) must still be rejected.
+    let dup_active = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some("hash-m0032".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.dup.mkv".to_string()),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(
+        dup_active.is_err(),
+        "uq_td_active_client_ext must reject two active downloading rows"
+    );
+
+    // Deleting history/blocklist rows cascades to episode join tables.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                activity_history::Entity::delete_by_id(hist_id).exec(tx).await?;
+                download_blocklist::Entity::delete_by_id(bl_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        activity_history_episodes::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        download_blocklist_episodes::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-populate both new episode join tables AND keep pending_delayed_grab_episodes populated
+    // before running m0032::down(1) -> up(None) so down() is exercised with populated FK children.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let hist = activity_history::ActiveModel {
+                    event_type: Set("grabbed".to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(vt_id)),
+                    source_title: Set("M0032.S01E01.populated.mkv".to_string()),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history_episodes::ActiveModel {
+                    activity_history_id: Set(hist.id),
+                    episode_id: Set(ep_id),
+                }
+                .insert(tx)
+                .await?;
+                let bl = download_blocklist::ActiveModel {
+                    media_item_id: Set(Some(item_id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.populated.bad.mkv".to_string()),
+                    reason: Set("manual".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                download_blocklist_episodes::ActiveModel {
+                    blocklist_id: Set(bl.id),
+                    episode_id: Set(ep_id),
+                }
+                .insert(tx)
+                .await?;
+                // Keep the colliding 'imported_seeding' + 'downloading' pair intact so m0032::down()
+                // proves it normalizes colliding rows before recreating uq_td_active_client_ext.
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("re-seed populated FK children before m0032::down");
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("pending_delayed_grab_episodes", 1),
+            ("activity_history", 1),
+            ("download_blocklist", 1),
+            ("tracked_downloads", 2),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wave8b_migration_downs_handle_populated_m0030_m0018_and_m0016_rows() {
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, SqlxSqliteConnector, Statement};
+    use sea_orm_migration::MigratorTrait;
+    use std::str::FromStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wave8b_downs.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let long_url = format!("enc:v3:{}", "a".repeat(600));
+    pools
+        .write_tx(|tx| {
+            let long_url = long_url.clone();
+            Box::pin(async move {
+                // Seed a >512-char indexer (m0030::down)
+                tx.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO indexers (name, protocol, base_url, enabled, created_at, updated_at) \
+                     VALUES ('LongUrlIdx', 'torrent_rss', ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    vec![long_url.into()],
+                ))
+                .await?;
+                // Seed multi-issuer user_identities sharing (provider, provider_subject) (m0018::down)
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO users (id, username, disabled, preferences_json, created_at, updated_at) \
+                     VALUES ('u-w8b-1', 'w8b_u1', 0, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), \
+                            ('u-w8b-2', 'w8b_u2', 0, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                ))
+                .await?;
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO user_identities (user_id, provider, provider_issuer, provider_subject, created_at, updated_at) \
+                     VALUES ('u-w8b-1', 'oidc', 'https://idp-a.example', 'sub-42', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), \
+                            ('u-w8b-2', 'oidc', 'https://idp-b.example', 'sub-42', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                ))
+                .await?;
+                // Seed m0016-only watchlist source ('mdblist') (m0016::down)
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO user_watchlist_items (user_id, media_type, tmdb_id, title, source, added_at) \
+                     VALUES ('u-w8b-1', 'movie', 603, 'Matrix', 'mdblist', '2026-01-01T00:00:00Z');",
+                ))
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("seed wave8b rollback rows");
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    // Roll back through m0030, m0018, and m0016 (to m0015), then re-apply all migrations.
+    let steps_to_m0015 = (Migrator::migrations().len() - 15) as u32;
+    Migrator::down(&conn, Some(steps_to_m0015))
+        .await
+        .expect("down through m0030, m0018, m0016 must succeed with populated rows");
+    Migrator::up(&conn, None)
+        .await
+        .expect("up after wave8b rollback must succeed");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after wave8b down/up");
+}
+
+
 

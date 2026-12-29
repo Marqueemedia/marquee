@@ -5,6 +5,8 @@
 //!   injected from `PUBLIC_URL`, so subpath reverse-proxy installs resolve relative assets
 //!   and the router base correctly.
 //! - `/api/*`, `/arr/*`, `/radarr/api*`, and `/sonarr/api*` never fall back to the SPA.
+//!
+//! Does *not* own API routing (`router/`), proxy configuration (`proxy/`), or auth middleware.
 
 use std::borrow::Cow;
 
@@ -37,6 +39,25 @@ fn is_api_path(path: &str) -> bool {
         || p.starts_with("arr/")
         || p.starts_with("radarr/api")
         || p.starts_with("sonarr/api")
+        || p == "mediacover"
+        || p.starts_with("mediacover/")
+        || p == "mediacoverproxy"
+        || p.starts_with("mediacoverproxy/")
+        || p.starts_with("radarr/mediacover")
+        || p.starts_with("sonarr/mediacover")
+        || p == "ping"
+        || p == "radarr/ping"
+        || p == "sonarr/ping"
+        || p == "signalr"
+        || p.starts_with("signalr/")
+        || p.starts_with("radarr/signalr/")
+        || p.starts_with("sonarr/signalr/")
+        || p.starts_with("feed/calendar/")
+        || p.starts_with("radarr/feed/")
+        || p.starts_with("sonarr/feed/")
+        || p == "initialize.json"
+        || p == "radarr/initialize.json"
+        || p == "sonarr/initialize.json"
         || p == "healthz"
 }
 
@@ -58,7 +79,13 @@ fn html_attr_escape(raw: &str) -> String {
 /// Injects `<base href="{base_path}/">` right after `<head>` so relative Vite asset URLs
 /// (`./assets/*`) and the client router resolve under the configured `PUBLIC_URL` subpath.
 pub fn inject_base_path(index_html: &str, base_path: &str) -> String {
-    let href = format!("{}/", base_path.trim_end_matches('/'));
+    let trimmed = base_path.trim().trim_matches('/');
+    // Guard against protocol-relative `<base href="//...">` even if called with raw input.
+    let href = if trimmed.is_empty() || trimmed.contains("//") {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}/")
+    };
     let tag = format!("<base href=\"{}\" />", html_attr_escape(&href));
     if let Some(pos) = index_html.find("<head>") {
         let insert_at = pos + "<head>".len();
@@ -197,6 +224,10 @@ mod tests {
         assert!(is_api_path("/arr/library/1/api/v3/movie"));
         assert!(is_api_path("/radarr/api/v3/x"));
         assert!(is_api_path("/sonarr/api"));
+        assert!(is_api_path("/MediaCover/bad"));
+        assert!(is_api_path("/MediaCoverProxy/bad"));
+        assert!(is_api_path("/radarr/MediaCover/bad"));
+        assert!(is_api_path("/sonarr/mediacover/bad"));
         assert!(!is_api_path("/library/3"));
         assert!(!is_api_path("/apiary"));
         assert!(!is_api_path("/settings/general"));

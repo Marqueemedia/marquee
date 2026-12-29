@@ -736,6 +736,7 @@ impl MigrationTrait for Migration {
                     ALTER TABLE tracked_downloads DROP CONSTRAINT IF EXISTS chk_td_retry_non_neg;
                     ALTER TABLE tracked_downloads DROP CONSTRAINT IF EXISTS chk_td_size_non_neg;
                     ALTER TABLE tracked_downloads DROP CONSTRAINT IF EXISTS fk_td_client;
+                    DELETE FROM tracked_downloads WHERE client_id IS NULL;
                     ALTER TABLE tracked_downloads
                         ADD CONSTRAINT fk_td_client
                         FOREIGN KEY (client_id) REFERENCES download_clients(id) ON DELETE RESTRICT;
@@ -754,6 +755,18 @@ impl MigrationTrait for Migration {
                             db.execute_unprepared(&format!("DROP INDEX IF EXISTS {idx_name};"))
                                 .await?;
                         }
+                        // Clean up nullable client_id rows (and FK children while FK enforcement is OFF)
+                        // before restoring `tracked_downloads.client_id NOT NULL`.
+                        db.execute_unprepared(
+                            "UPDATE activity_history SET tracked_download_id = NULL \
+                             WHERE tracked_download_id IN (SELECT id FROM tracked_downloads WHERE client_id IS NULL);
+                             DELETE FROM tracked_download_episodes \
+                             WHERE tracked_download_id IN (SELECT id FROM tracked_downloads WHERE client_id IS NULL);
+                             DELETE FROM active_download_claims \
+                             WHERE tracked_download_id IN (SELECT id FROM tracked_downloads WHERE client_id IS NULL);
+                             DELETE FROM tracked_downloads WHERE client_id IS NULL;",
+                        )
+                        .await?;
                         rebuild_sqlite_version_targets(manager, ForeignKeyAction::Cascade, false)
                             .await?;
                         rebuild_sqlite_tracked_downloads(manager, false, false).await?;

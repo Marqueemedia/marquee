@@ -108,6 +108,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             quality_profile_id: Some(movie_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -115,6 +116,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -158,6 +160,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -170,6 +173,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -182,6 +186,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
                     },
                     UpsertEpisodeInput {
                         episode_number: 3,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -217,6 +222,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             quality_profile_id: Some(tv_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -224,6 +230,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -384,6 +391,7 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
             quality_profile_id: Some(movie_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -391,6 +399,7 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -543,6 +552,7 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             quality_profile_id: Some(movie_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -550,6 +560,7 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -565,13 +576,15 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             quality_profile_id: Some(movie_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
-            edition: None,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: Some("HDR".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
             use_season_folders: false,
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -777,6 +790,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let prof_1080_web = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Simple 1080p WEB".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Simple,
@@ -798,6 +812,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let prof_4k_remux = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Simple 4K Remux".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Simple,
@@ -825,6 +840,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let _prof_advanced = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Advanced 4K Remux".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -995,6 +1011,7 @@ async fn rescan_media_item_job_only_scans_that_items_targets_without_duplicating
             quality_profile_id: Some(movie_prof),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1002,6 +1019,7 @@ async fn rescan_media_item_job_only_scans_that_items_targets_without_duplicating
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1097,8 +1115,31 @@ async fn scan_library_does_not_duplicate_targets_owned_by_another_library_with_n
             monitor_on_scan: false,
             enabled: true,
             is_default: false,
-            root_folders: vec![parent_root.to_string_lossy().to_string()],
+            // Seed legacy nested root directly below so scanner defense-in-depth stays covered
+            // even though LibraryService blocks creating overlapping root folders.
+            root_folders: vec![],
             default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let lib_b_id = lib_b.id.as_i64();
+    let parent_root_str = parent_root.to_string_lossy().to_string();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                use marquee_db::entities::root_folders;
+                use sea_orm::{ActiveModelTrait, Set};
+                let model = root_folders::ActiveModel {
+                    library_id: Set(lib_b_id),
+                    path: Set(parent_root_str),
+                    is_default: Set(true),
+                    created_at: Set(chrono::Utc::now().fixed_offset()),
+                    ..Default::default()
+                };
+                model.insert(tx).await?;
+                Ok::<_, marquee_core::CoreError>(())
+            })
         })
         .await
         .unwrap();
@@ -1214,6 +1255,7 @@ async fn scanner_protects_library_from_unmounted_nas_sentinels_io_errors_and_mas
                 quality_profile_id: None,
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -1221,6 +1263,7 @@ async fn scanner_protects_library_from_unmounted_nas_sentinels_io_errors_and_mas
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -1400,6 +1443,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1419,6 +1463,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1447,6 +1492,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1454,6 +1500,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1745,4 +1792,299 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
     };
     assert_eq!(custom_label_for("Matrix"), "Old Movies");
     assert_eq!(custom_label_for("Aliens"), "Old Movies (Director's Cut)");
+}
+
+#[tokio::test]
+async fn scan_library_attaches_default_tags_filters_extras_handles_multipart_and_sequels() {
+    use marquee_db::entities::{media_files, version_target_tags, version_targets};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("movies");
+    // 1. Movie with inline Plex/Jellyfin extras + sample file (must yield 1 target, 1 file)
+    let extras_dir = root.join("Inception (2010)");
+    std::fs::create_dir_all(&extras_dir).unwrap();
+    std::fs::write(extras_dir.join("Inception (2010).mkv"), b"main-movie").unwrap();
+    std::fs::write(extras_dir.join("Inception (2010)-trailer.mkv"), b"trailer").unwrap();
+    std::fs::write(extras_dir.join("Inception (2010) - featurette.mkv"), b"feat").unwrap();
+    std::fs::write(extras_dir.join("inception-sample.mkv"), b"sample").unwrap();
+
+    // 2. Genuine CD1/CD2 multi-part movie (must yield 1 target, 2 files with part_number 1 & 2)
+    let lotr_dir = root.join("Lord of the Rings (2001)");
+    std::fs::create_dir_all(&lotr_dir).unwrap();
+    std::fs::write(lotr_dir.join("Lord of the Rings (2001) - CD1.mkv"), b"cd1").unwrap();
+    std::fs::write(lotr_dir.join("Lord of the Rings (2001) - CD2.mkv"), b"cd2").unwrap();
+
+    // 3. Distinct sequels in a shared collection folder (must yield 2 separate targets, part_number = None)
+    let dune_dir = root.join("Dune Collection");
+    std::fs::create_dir_all(&dune_dir).unwrap();
+    std::fs::write(dune_dir.join("Dune Part 1 (2021).mkv"), b"dune1").unwrap();
+    std::fs::write(dune_dir.join("Dune Part 2 (2024).mkv"), b"dune2").unwrap();
+
+    let (_dir, rt) = test_runtime().await;
+    let tag = rt.tags.create("scanned-default").await.expect("create tag");
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Audit Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Default,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_tag_ids: vec![tag.id],
+        })
+        .await
+        .expect("create library");
+
+    let report = rt
+        .scanner
+        .scan_library(
+            lib.id,
+            ScanOptions {
+                force_reprobe: false,
+                prune_missing: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("scan library");
+
+    assert_eq!(report.items_discovered, 4, "expected Inception, LOTR, Dune 1, Dune 2");
+    assert_eq!(report.files_added, 5, "expected 1+2+1+1 files (extras/samples ignored)");
+
+    let all_targets = version_targets::Entity::find()
+        .filter(version_targets::Column::LibraryId.eq(lib.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(all_targets.len(), 4);
+
+    // Every discovered target must inherit the library's default tag.
+    for t in &all_targets {
+        let attached: Vec<version_target_tags::Model> = version_target_tags::Entity::find()
+            .filter(version_target_tags::Column::VersionTargetId.eq(t.id))
+            .all(rt.db.read().conn())
+            .await
+            .unwrap();
+        assert!(
+            attached.iter().any(|tg| tg.tag_id == tag.id.as_i64()),
+            "target '{}' missing library default tag",
+            t.folder_path
+        );
+    }
+
+    // LOTR multi-part target must record part_number 1 & 2.
+    let lotr_target = all_targets
+        .iter()
+        .find(|t| t.folder_path == "Lord of the Rings (2001)")
+        .unwrap();
+    let lotr_files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(lotr_target.id))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    let mut parts: Vec<Option<i32>> = lotr_files.iter().map(|f| f.part_number).collect();
+    parts.sort();
+    assert_eq!(parts, vec![Some(1), Some(2)]);
+
+    // Single-file sequel Dune Part 2 must NOT set part_number.
+    let dune2_target = all_targets
+        .iter()
+        .find(|t| t.folder_path.contains("Dune Part 2"))
+        .unwrap();
+    let dune2_files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(dune2_target.id))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(dune2_files.len(), 1);
+    assert_eq!(dune2_files[0].part_number, None);
+
+    // Inception must only have its main movie file.
+    let inc_target = all_targets
+        .iter()
+        .find(|t| t.folder_path == "Inception (2010)")
+        .unwrap();
+    let inc_files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(inc_target.id))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(inc_files.len(), 1);
+    assert_eq!(inc_files[0].relative_path, "Inception (2010).mkv");
+}
+
+#[tokio::test]
+async fn library_scan_all_job_completes_across_multiple_libraries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_a = tmp.path().join("lib-a");
+    let root_b = tmp.path().join("lib-b");
+    std::fs::create_dir_all(root_a.join("Movie A (2020)")).unwrap();
+    std::fs::write(root_a.join("Movie A (2020)/Movie A (2020).mkv"), b"a").unwrap();
+    std::fs::create_dir_all(root_b.join("Movie B (2021)")).unwrap();
+    std::fs::write(root_b.join("Movie B (2021)/Movie B (2021).mkv"), b"b").unwrap();
+
+    let (_dir, rt) = test_runtime().await;
+    for (name, path) in [("Lib A", root_a), ("Lib B", root_b)] {
+        rt.libraries
+            .create(CreateLibraryInput {
+                name: name.to_string(),
+                media_type: MediaType::Movie,
+                default_quality_profile_id: None,
+                scan_quality_profile_mode: ScanProfileMode::None,
+                scan_quality_profile_id: None,
+                scan_label_mode: marquee_domain::ScanLabelMode::Default,
+                scan_custom_label: None,
+                default_monitor_preset: MonitorPreset::All,
+                default_minimum_availability: MinimumAvailability::Released,
+                default_use_season_folders: false,
+                monitor_on_scan: false,
+                enabled: true,
+                is_default: false,
+                root_folders: vec![path.to_string_lossy().to_string()],
+                default_tag_ids: vec![],
+            })
+            .await
+            .unwrap();
+    }
+
+    let enqueued = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: marquee_core::JOB_LIBRARY_SCAN_ALL.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some("test-scan-all".to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let final_job = loop {
+        let j = rt.jobs.get(enqueued.job_id).await.unwrap();
+        if !matches!(j.state, JobState::Queued | JobState::Running) {
+            break j;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "library_scan_all timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(
+        final_job.state,
+        JobState::Succeeded,
+        "error: {:?}",
+        final_job.error_message
+    );
+    assert_eq!(final_job.progress_total, 2_000);
+    assert_eq!(final_job.progress_current, 2_000);
+}
+
+#[tokio::test]
+async fn wave9c_tvdb_only_exclusion_does_not_disable_exclusions_and_relative_path_cap() {
+    use marquee_core::AddImportExclusionInput;
+
+    let (dir, rt) = test_runtime().await;
+    let anime_root = dir.path().join("anime");
+    std::fs::create_dir_all(&anime_root).unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Anime".to_string(),
+            media_type: MediaType::Anime,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![anime_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Seed a TVDB-only exclusion (`tmdb_id IS NULL`) under "series" AND a TMDB exclusion.
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Series,
+            tmdb_id: None,
+            tvdb_id: Some(55_555),
+            title: "TVDB Excluded Series".to_string(),
+            year: Some(2020),
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Series,
+            tmdb_id: Some(66_666),
+            tvdb_id: None,
+            title: "TMDB Excluded Series".to_string(),
+            year: Some(2021),
+        })
+        .await
+        .unwrap();
+
+    // Scanning the anime library with nullable `tmdb_id` rows must succeed cleanly.
+    let report = rt
+        .scanner
+        .scan_library(lib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(report.library_id, lib.id);
+
+    // Long relative path (> 512 chars) inside a movie target must be skipped without aborting.
+    let movies_root = dir.path().join("movies");
+    let show_dir = movies_root.join("LongPath Movie (2024)");
+    let nested = show_dir.join("a".repeat(200)).join("b".repeat(200));
+    if std::fs::create_dir_all(&nested).is_ok() {
+        let long_file = nested.join(format!("{}.mkv", "c".repeat(150)));
+        let _ = std::fs::write(&long_file, b"video-data");
+    }
+    let mlib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let mreport = rt
+        .scanner
+        .scan_library(mlib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(mreport.files_added, 0);
 }

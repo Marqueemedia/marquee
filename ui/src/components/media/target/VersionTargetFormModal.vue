@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal form for creating or editing a media version target (library, root folder, quality profile, monitoring, language, and edition).
+ */
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { AlertTriangle, Loader2, Sparkles } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -24,6 +27,7 @@ import { sanitizeFolderName } from '@/lib/format';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 import {
   EDITION_PRESETS,
+  MONITOR_NEW_ITEMS_OPTIONS,
   TARGET_LANGUAGE_OPTIONS,
   suggestLabelFromTargetingFields,
 } from '@/lib/targets';
@@ -64,6 +68,7 @@ const form = reactive({
   quality_profile_id: '',
   minimum_availability: 'released' as MinimumAvailability,
   monitor_preset: 'all' as MonitorPreset,
+  monitor_new_items: 'all' as 'all' | 'none',
   use_season_folders: true,
   monitored: true,
   search_on_add: false,
@@ -77,6 +82,7 @@ const selectedLibrary = computed(
 const availableRootFolders = computed(() => selectedLibrary.value?.root_folders ?? []);
 
 const labelTouched = ref(false);
+const tagsTouched = ref(false);
 const destinationOverridden = ref(false);
 const evalResult = ref<EvaluateRoutingResponse | null>(null);
 const evaluatingRouting = ref(false);
@@ -139,6 +145,7 @@ function onManualDestinationChange(): void {
 function hydrateCreateForm(): void {
   formError.value = '';
   labelTouched.value = false;
+  tagsTouched.value = false;
   destinationOverridden.value = false;
   evalResult.value = null;
   const existingLibIds = new Set(props.targets.map((t) => String(t.summary.library_id)));
@@ -167,10 +174,11 @@ function hydrateCreateForm(): void {
         : '';
   form.minimum_availability = (defaultLib?.default_minimum_availability ?? 'released') as MinimumAvailability;
   form.monitor_preset = (defaultLib?.default_monitor_preset ?? 'all') as MonitorPreset;
+  form.monitor_new_items = 'all';
   form.use_season_folders = defaultLib?.default_use_season_folders ?? true;
   form.monitored = true;
   form.search_on_add = false;
-  form.tag_ids = [];
+  form.tag_ids = (defaultLib?.default_tags ?? []).map((t) => String(t.id));
   form.routing_mode = 'auto';
   void runLiveRoutingEval();
 }
@@ -189,6 +197,7 @@ function hydrateEditForm(target: VersionTargetDetailResponse): void {
   form.quality_profile_id = s.quality_profile_id ? String(s.quality_profile_id) : '';
   form.minimum_availability = s.minimum_availability;
   form.monitor_preset = s.monitor_preset;
+  form.monitor_new_items = (s.monitor_new_items ?? 'all') as 'all' | 'none';
   form.use_season_folders = s.use_season_folders;
   form.monitored = s.monitored;
   form.tag_ids = s.tag_ids.map((id) => String(id));
@@ -264,6 +273,9 @@ watch(
     if (roots.length && !roots.some((r) => String(r.id) === form.root_folder_id)) {
       form.root_folder_id = String(roots[0]!.id);
     }
+    if (props.mode === 'create' && !tagsTouched.value && selectedLibrary.value) {
+      form.tag_ids = (selectedLibrary.value.default_tags ?? []).map((t) => String(t.id));
+    }
     if (!applyingRoutingEval && props.mode === 'create' && !labelTouched.value && selectedLibrary.value) {
       const hasOtherLibraries = props.targets.some(
         (t) => String(t.summary.library_id) !== form.library_id,
@@ -276,13 +288,14 @@ watch(
 );
 
 function toggleTag(tagId: string): void {
+  tagsTouched.value = true;
   const idx = form.tag_ids.indexOf(tagId);
   if (idx >= 0) form.tag_ids.splice(idx, 1);
   else form.tag_ids.push(tagId);
 }
 
 async function submitTarget(): Promise<void> {
-  if (!props.canManage) return;
+  if (!props.canManage || saving.value) return;
   if (!form.folder_path.trim()) {
     formError.value = 'Folder path is required.';
     return;
@@ -306,10 +319,13 @@ async function submitTarget(): Promise<void> {
         quality_profile_id: form.quality_profile_id || null,
         minimum_availability: form.minimum_availability,
         monitor_preset: form.monitor_preset,
+        monitor_new_items: form.monitor_new_items,
         use_season_folders: form.use_season_folders,
         monitored: form.monitored,
         search_on_add: props.canGrab ? form.search_on_add : false,
         tag_ids: form.tag_ids,
+        inherit_library_defaults: !form.quality_profile_id,
+        inherit_library_default_tags: !tagsTouched.value,
         routing_mode: form.routing_mode,
         routed_by_rule_id:
           form.routing_mode === 'auto' && evalResult.value?.evaluation.matched_rule_id
@@ -328,6 +344,7 @@ async function submitTarget(): Promise<void> {
         root_folder_id: form.root_folder_id || null,
         minimum_availability: form.minimum_availability,
         monitor_preset: form.monitor_preset,
+        monitor_new_items: form.monitor_new_items,
         use_season_folders: form.use_season_folders,
         monitored: form.monitored,
         tag_ids: form.tag_ids,
@@ -575,6 +592,14 @@ async function submitTarget(): Promise<void> {
             <option value="latest_season">Latest Season</option>
             <option value="pilot">Pilot Episode</option>
             <option value="none">None</option>
+          </select>
+        </label>
+        <label v-if="mediaType !== 'movie'" class="block space-y-1">
+          <span class="micro-label">Monitor New Seasons/Episodes</span>
+          <select v-model="form.monitor_new_items" class="field text-base sm:text-sm">
+            <option v-for="opt in MONITOR_NEW_ITEMS_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
           </select>
         </label>
       </div>

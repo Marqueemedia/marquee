@@ -20,8 +20,10 @@ use marquee_core::TagSummary;
 use marquee_domain::TagId;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireLibraryManage};
+use crate::extractors::JsonObject;
+use crate::middleware::{
+    RequireLibraryDelete, RequireLibraryManage, RequireLibraryView, ServerState,
+};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -32,6 +34,8 @@ pub struct TagResponse {
     pub indexers: u64,
     pub download_clients: u64,
     pub import_lists: u64,
+    pub notification_channels: u64,
+    pub media_servers: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -45,6 +49,8 @@ impl From<TagSummary> for TagResponse {
             indexers: s.indexers,
             download_clients: s.download_clients,
             import_lists: s.import_lists,
+            notification_channels: s.notification_channels,
+            media_servers: s.media_servers,
             total_usages: s.total_usages,
             created_at: s.created_at,
         }
@@ -68,14 +74,14 @@ pub struct RenameTagBody {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "List all tags with usage counts", body = [TagResponse]),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 async fn list_tags(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<Vec<TagResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let tags = state.runtime.tags.list().await?;
     Ok(Json(tags.into_iter().map(Into::into).collect()))
 }
@@ -89,16 +95,31 @@ async fn list_tags(
     responses(
         (status = 201, description = "Tag created", body = TagResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
-        (status = 409, description = "Duplicate tag name", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Duplicate tag name", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn create_tag(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<CreateTagBody>,
+    JsonObject(body): JsonObject<CreateTagBody>,
 ) -> Result<(StatusCode, Json<TagResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("tags.create", principal.user_id)
+        .await?;
     let tag = state.runtime.tags.create(&body.name).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "tag.created",
+            None,
+            &ctx,
+            json!({ "tag_id": tag.id.as_i64(), "name": tag.name }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(tag.into())))
 }
 
@@ -111,17 +132,24 @@ async fn create_tag(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Tag renamed", body = TagResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope),
-        (status = 409, description = "Target name already exists", body = ErrorEnvelope)
+        (status = 409, description = "Target name already exists", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn rename_tag(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<RenameTagBody>,
+    JsonObject(body): JsonObject<RenameTagBody>,
 ) -> Result<Json<TagResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("tags.rename", principal.user_id)
+        .await?;
     let tag = state
         .runtime
         .tags
@@ -131,6 +159,15 @@ async fn rename_tag(
             principal.has_permission("system.settings"),
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "tag.renamed",
+            None,
+            &ctx,
+            json!({ "tag_id": id, "name": tag.name }),
+        )
+        .await;
     Ok(Json(tag.into()))
 }
 
@@ -142,16 +179,22 @@ async fn rename_tag(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Tag deleted"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Tag is sole tag on an enabled release profile", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn delete_tag(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryDelete(principal): RequireLibraryDelete,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.delete")?;
+    state
+        .check_interactive_rate_limit("tags.delete", principal.user_id)
+        .await?;
     let tag_id = TagId::new(id);
     state
         .runtime

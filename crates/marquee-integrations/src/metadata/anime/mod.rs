@@ -20,7 +20,8 @@ use anyhow::Result;
 use moka::future::Cache;
 
 use crate::http::{
-    HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
+    HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url, reject_url_credentials,
+    validate_base_url,
 };
 use crate::resilience::HttpResilience;
 
@@ -81,6 +82,12 @@ impl AnimeClient {
         let fribb_url = normalize_endpoint(fribb_url.as_ref(), DEFAULT_FRIBB_URL);
         reject_cloud_metadata_url(&anilist_url)?;
         reject_cloud_metadata_url(&fribb_url)?;
+        if let Ok(u) = url::Url::parse(&anilist_url) {
+            reject_url_credentials(&u)?;
+        }
+        if let Ok(u) = url::Url::parse(&fribb_url) {
+            reject_url_credentials(&u)?;
+        }
         let xem_base_url = validate_base_url(xem_base_url.as_ref(), DEFAULT_XEM_BASE_URL)?;
 
         Ok(Self {
@@ -532,5 +539,113 @@ mod tests {
         let x2 = client.fetch_xem_by_tvdb(424536).await.unwrap();
         assert_eq!(x1.len(), 1);
         assert_eq!(x2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_anilist_by_ids_batches_cache_misses_in_one_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "Page": {
+                        "media": [
+                            {
+                                "id": 101,
+                                "idMal": 1001,
+                                "format": "TV",
+                                "status": "FINISHED",
+                                "episodes": 12,
+                                "title": { "romaji": "Show One", "english": "Show One" },
+                                "synonyms": []
+                            },
+                            {
+                                "id": 102,
+                                "idMal": 1002,
+                                "format": "TV",
+                                "status": "FINISHED",
+                                "episodes": 24,
+                                "title": { "romaji": "Show Two", "english": "Show Two" },
+                                "synonyms": []
+                            }
+                        ]
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AnimeClient::new(
+            HttpClientFactory::new_default(),
+            format!("{}/graphql", server.uri()),
+            format!("{}/fribb", server.uri()),
+            format!("{}/xem", server.uri()),
+        )
+        .unwrap();
+
+        let map = client.fetch_anilist_by_ids(&[101, 102, 101]).await.unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&101].title_english.as_deref(), Some("Show One"));
+        assert_eq!(map[&102].episodes, Some(24));
+    }
+
+    #[test]
+    fn correlate_skips_specials_and_unknown_prior_cour_blind_offset() {
+        let eps = vec![
+            ShowEpisodeContext {
+                season_number: 0,
+                episode_number: 1,
+                existing_absolute: None,
+                air_date: None,
+                existing_air_timestamp: None,
+            },
+            ShowEpisodeContext {
+                season_number: 1,
+                episode_number: 1,
+                existing_absolute: Some(1),
+                air_date: None,
+                existing_air_timestamp: None,
+            },
+        ];
+        let cours = vec![
+            AnimeCourContext {
+                anilist_id: 1001,
+                season_tmdb: Some(1),
+                season_tvdb: Some(1),
+                episode_count: None,
+                next_airing: None,
+                verified_season_one: true,
+            },
+            AnimeCourContext {
+                anilist_id: 1002,
+                season_tmdb: Some(1),
+                season_tvdb: Some(1),
+                episode_count: Some(12),
+                next_airing: Some(AniListNextAiring {
+                    episode: 1,
+                    airing_at: 1_750_000_000,
+                }),
+                verified_season_one: false,
+            },
+        ];
+        let updates = correlate_anime_episodes_detailed(
+            &eps,
+            &[],
+            &cours,
+            marquee_domain::EpisodeOrdering::TvdbAired,
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|u| !(u.season_number == 0 && u.air_timestamp.is_some())),
+            "season 0 special must never match regular cour airing: {updates:?}"
+        );
+        assert!(
+            updates.iter().all(|u| !(u.season_number == 1
+                && u.episode_number == 1
+                && u.air_timestamp.is_some())),
+            "unknown prior cour must prevent blind offset=0 matching: {updates:?}"
+        );
     }
 }

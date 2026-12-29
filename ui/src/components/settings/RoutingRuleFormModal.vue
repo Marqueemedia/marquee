@@ -509,7 +509,7 @@ async function submit(): Promise<void> {
               </button>
             </div>
             <input
-              v-model="form.custom_ratings"
+              v-model="form.custom_ratings" aria-label="Custom content ratings"
               type="text"
               class="field text-base sm:text-xs"
               placeholder="Other ratings (comma-separated, e.g. U, 12A)"
@@ -535,7 +535,7 @@ async function submit(): Promise<void> {
               </button>
             </div>
             <input
-              v-model="form.custom_languages"
+              v-model="form.custom_languages" aria-label="Custom languages"
               type="text"
               class="field text-base sm:text-xs"
               placeholder="Other language codes (comma-separated)"

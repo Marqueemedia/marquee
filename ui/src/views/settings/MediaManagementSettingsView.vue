@@ -2,16 +2,16 @@
 /**
  * Media management settings view for naming, importing safety, bulk organize, and exclusions (`/settings/media-management`).
  *
- * Uses `useAuthStore` (refreshing Read-Only Safe Mode state on save) and `useJobsStore`
- * across Naming Templates, Importing & Safety, Bulk Organize, and Import Exclusions tabs.
+ * Uses `useAuthStore` (refreshing Read-Only Safe Mode state on save), `useJobsStore`, and
+ * `useSettingsTab` across Naming Templates, Importing & Safety, and Bulk Organize tabs.
  * Route requires `system.settings`.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { onBeforeRouteLeave } from 'vue-router';
 import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import BulkOrganizeTab from '@/components/settings/media-management/BulkOrganizeTab.vue';
-import ImportExclusionsTab from '@/components/settings/media-management/ImportExclusionsTab.vue';
 import ImportingSafetyTab from '@/components/settings/media-management/ImportingSafetyTab.vue';
 import NamingTemplatesTab from '@/components/settings/media-management/NamingTemplatesTab.vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
@@ -19,10 +19,8 @@ import {
   cleanupRecycleBin,
   getMediaManagementConfig,
   getNamingReference,
-  listImportExclusions,
   previewNaming,
   putMediaManagementConfig,
-  type ImportExclusionResponse,
   type MediaManagementConfig,
   type NamingPresetsResponse,
   type NamingPreviewSet,
@@ -33,6 +31,8 @@ import {
   putAutomationSettings,
   type AutomationSettingsDto,
 } from '@/api/settings';
+import { triggerArtworkSync } from '@/api/system';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt } from '@/lib/formUtils';
 import { useAuthStore } from '@/stores/auth';
@@ -47,7 +47,14 @@ const PRESET_LABELS: Record<'trash' | 'plex' | 'jellyfin', string> = {
 const auth = useAuthStore();
 const jobsStore = useJobsStore();
 
-const activeTab = ref<'naming' | 'importing' | 'organize' | 'exclusions'>('naming');
+const canManageLibrary = computed(() => auth.hasPermission('library.manage'));
+const allowedTabIds = computed<readonly ('naming' | 'importing' | 'organize')[]>(() =>
+  canManageLibrary.value ? ['naming', 'importing', 'organize'] : ['naming', 'importing'],
+);
+const activeTab = useSettingsTab<'naming' | 'importing' | 'organize'>(
+  () => allowedTabIds.value,
+  'naming',
+);
 const loading = ref(true);
 const saving = ref(false);
 const error = ref('');
@@ -63,19 +70,26 @@ const tokens = ref<TokenDoc[]>([]);
 const presets = ref<NamingPresetsResponse | null>(null);
 const ffprobeAvailable = ref(false);
 const readOnlyEnvLocked = ref(false);
-const exclusions = ref<ImportExclusionResponse[]>([]);
 const libraries = ref<LibraryResponse[]>([]);
 
 const confirmCleanupOpen = ref(false);
 const cleaningRecycleBin = ref(false);
 const cleanupError = ref<string | null>(null);
+const syncingArtworkSidecars = ref(false);
 
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let namingPreviewSeq = 0;
+let isDisposed = false;
+const leaveConfirmOpen = ref(false);
+let resolveLeaveConfirm: ((allow: boolean) => void) | null = null;
 
 const hasRecycleBin = computed(() => Boolean(config.value?.recycle_bin_path?.trim()));
-const isReadOnlyEffective = computed(() =>
+// Draft checkbox state reflects unsaved edits; live mutating actions must obey persisted state.
+const isDraftReadOnly = computed(() =>
   Boolean(readOnlyEnvLocked.value || config.value?.read_only_mode),
+);
+const isReadOnlyEffective = computed(() =>
+  Boolean(readOnlyEnvLocked.value || auth.readOnlyMode),
 );
 
 const isNamingDirty = computed(() => {
@@ -96,24 +110,47 @@ const isImportingDirty = computed(() => {
   );
 });
 
-const tabs = computed(() => [
-  { id: 'naming', label: 'Naming & Folders' },
-  { id: 'importing', label: 'Importing & Safety' },
-  { id: 'organize', label: 'Bulk Organize' },
-  { id: 'exclusions', label: 'Import Exclusions', count: exclusions.value.length },
-]);
+const tabs = computed(() => {
+  const base = [
+    { id: 'naming', label: 'Naming & Folders' },
+    { id: 'importing', label: 'Importing & Safety' },
+  ];
+  if (canManageLibrary.value) {
+    base.push({ id: 'organize', label: 'Bulk Organize' });
+  }
+  return base;
+});
+
+function resolveLeave(allow: boolean): void {
+  leaveConfirmOpen.value = false;
+  const resolve = resolveLeaveConfirm;
+  resolveLeaveConfirm = null;
+  resolve?.(allow);
+}
+
+onBeforeRouteLeave(() => {
+  if (!isNamingDirty.value && !isImportingDirty.value) return true;
+  if (resolveLeaveConfirm) {
+    resolveLeaveConfirm(false);
+    resolveLeaveConfirm = null;
+  }
+  leaveConfirmOpen.value = true;
+  return new Promise<boolean>((resolve) => {
+    resolveLeaveConfirm = resolve;
+  });
+});
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [cfg, exc, libs, auto, namingRef] = await Promise.all([
+    const [cfg, libs, auto, namingRef] = await Promise.all([
       getMediaManagementConfig(),
-      listImportExclusions({ page: 1, page_size: 100 }),
-      listLibraries(),
+      listLibraries().catch(() => [] as LibraryResponse[]),
       getAutomationSettings().catch(() => null),
       getNamingReference().catch(() => null),
     ]);
+    if (isDisposed) return;
     config.value = cfg;
     savedConfigSnapshot.value = JSON.stringify(cfg);
     extraExtText.value = cfg.extra_file_extensions.join(', ');
@@ -127,19 +164,23 @@ async function loadAll(): Promise<void> {
       ffprobeAvailable.value = namingRef.ffprobe_available;
       readOnlyEnvLocked.value = namingRef.read_only_env_locked;
     }
-    exclusions.value = exc.items;
     libraries.value = libs;
-    preview.value = await previewNaming(cfg).catch(() => null);
+    const seq = ++namingPreviewSeq;
+    const initialPreview = await previewNaming(cfg).catch(() => null);
+    if (!isDisposed && seq === namingPreviewSeq) {
+      preview.value = initialPreview;
+    }
   } catch (err) {
+    if (isDisposed) return;
     error.value =
       err instanceof ApiClientError ? err.message : 'Failed to load media management settings.';
   } finally {
-    loading.value = false;
+    if (!isDisposed) loading.value = false;
   }
 }
 
 async function saveConfig(): Promise<void> {
-  if (!config.value) return;
+  if (!config.value || saving.value) return;
   saving.value = true;
   error.value = '';
   feedback.value = '';
@@ -158,10 +199,19 @@ async function saveConfig(): Promise<void> {
       minimum_free_space_mb: toFiniteInt(config.value.minimum_free_space_mb, 100, {
         min: 0,
       }),
+      availability_delay_days: toFiniteInt(config.value.availability_delay_days, 0, {
+        min: -365,
+        max: 365,
+      }),
     };
-    config.value = await putMediaManagementConfig(body);
-    extraExtText.value = config.value.extra_file_extensions.join(', ');
-    savedConfigSnapshot.value = JSON.stringify(config.value);
+    const savedCfg = await putMediaManagementConfig(body);
+    if (isDisposed) return;
+    config.value = savedCfg;
+    extraExtText.value = savedCfg.extra_file_extensions.join(', ');
+    savedConfigSnapshot.value = JSON.stringify(savedCfg);
+    // Sync persisted Read-Only Safe Mode immediately so a follow-up automation save error
+    // never leaves `auth.readOnlyMode` stale.
+    await auth.refreshReadOnlyMode();
     if (automationBase.value && warnOnCopyFallback.value !== automationBase.value.warn_on_copy_fallback) {
       automationBase.value = await putAutomationSettings({
         ...automationBase.value,
@@ -169,22 +219,27 @@ async function saveConfig(): Promise<void> {
         cross_seed_api_key: null,
       });
     }
-    await auth.refreshReadOnlyMode();
-    feedback.value = 'Media management configuration saved.';
+    if (!isDisposed) feedback.value = 'Media management configuration saved.';
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save configuration.';
+    if (!isDisposed) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to save configuration.';
+    }
   } finally {
-    saving.value = false;
+    if (!isDisposed) saving.value = false;
   }
 }
 
 async function runNamingPreview(): Promise<void> {
   if (!config.value) return;
   error.value = '';
+  const seq = ++namingPreviewSeq;
   try {
-    preview.value = await previewNaming(config.value);
+    const res = await previewNaming(config.value);
+    if (!isDisposed && seq === namingPreviewSeq) preview.value = res;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to render naming preview.';
+    if (!isDisposed && seq === namingPreviewSeq) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to render naming preview.';
+    }
   }
 }
 
@@ -225,12 +280,30 @@ async function handleCleanupRecycleBin(): Promise<void> {
   }
 }
 
+async function handleSyncArtworkSidecars(): Promise<void> {
+  if (syncingArtworkSidecars.value || isReadOnlyEffective.value) return;
+  syncingArtworkSidecars.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    await triggerArtworkSync();
+    feedback.value = 'Artwork sidecar sync queued.';
+    await jobsStore.hydrateRunning();
+  } catch (err) {
+    error.value =
+      err instanceof ApiClientError ? err.message : 'Failed to queue artwork sidecar sync.';
+  } finally {
+    syncingArtworkSidecars.value = false;
+  }
+}
+
 watch(
   () => {
     const c = config.value;
     if (!c) return null;
     return [
       c.colon_replacement,
+      c.custom_colon_replacement,
       c.multi_episode_style,
       c.movie_folder_format,
       c.movie_file_format,
@@ -246,11 +319,11 @@ watch(
     if (!vals || !config.value || loading.value) return;
     if (previewTimer) clearTimeout(previewTimer);
     previewTimer = setTimeout(() => {
-      if (!config.value) return;
+      if (!config.value || isDisposed) return;
       const seq = ++namingPreviewSeq;
       void previewNaming(config.value)
         .then((res) => {
-          if (seq === namingPreviewSeq) preview.value = res;
+          if (!isDisposed && seq === namingPreviewSeq) preview.value = res;
         })
         .catch(() => {
           // Ignore transient preview errors while typing
@@ -266,14 +339,16 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isDisposed = true;
   if (previewTimer) clearTimeout(previewTimer);
+  resolveLeave(false);
 });
 </script>
 
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Configure file &amp; folder naming templates, hardlinks, Recycle Bin, Read-Only Safe Mode, bulk renaming, and import exclusions.
+      Configure file &amp; folder naming templates, hardlinks, Recycle Bin, sidecars, Read-Only Safe Mode, and bulk renaming.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Media management sections" />
@@ -314,26 +389,22 @@ onBeforeUnmount(() => {
       :has-automation-settings="Boolean(automationBase)"
       :ffprobe-available="ffprobeAvailable"
       :read-only-env-locked="readOnlyEnvLocked"
+      :is-draft-read-only="isDraftReadOnly"
       :is-read-only-effective="isReadOnlyEffective"
       :has-recycle-bin="hasRecycleBin"
       :is-dirty="isImportingDirty"
       :saving="saving"
       :cleaning-recycle-bin="cleaningRecycleBin"
+      :syncing-artwork-sidecars="syncingArtworkSidecars"
       @save="saveConfig"
       @request-cleanup="cleanupError = null; confirmCleanupOpen = true"
+      @request-artwork-sync="handleSyncArtworkSidecars"
     />
 
     <BulkOrganizeTab
-      v-else-if="activeTab === 'organize'"
+      v-else-if="activeTab === 'organize' && canManageLibrary && config"
       :libraries="libraries"
       :is-read-only-effective="isReadOnlyEffective"
-      @feedback="feedback = $event"
-      @error="error = $event"
-    />
-
-    <ImportExclusionsTab
-      v-else-if="activeTab === 'exclusions'"
-      v-model:exclusions="exclusions"
       @feedback="feedback = $event"
       @error="error = $event"
     />
@@ -348,6 +419,16 @@ onBeforeUnmount(() => {
       :error="cleanupError"
       @close="confirmCleanupOpen = false; cleanupError = null"
       @confirm="handleCleanupRecycleBin"
+    />
+
+    <ConfirmModal
+      :open="leaveConfirmOpen"
+      title="Discard Unsaved Changes?"
+      message="You have unsaved media management changes. Leave this page and discard them?"
+      confirm-label="Discard Changes"
+      danger
+      @close="resolveLeave(false)"
+      @confirm="resolveLeave(true)"
     />
   </div>
 </template>

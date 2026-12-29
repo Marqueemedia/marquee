@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Reusable framed widget shell with header, count badge, and action slot.
+ */
 import { RouterLink } from 'vue-router';
 import { ArrowDown, ArrowRight, ArrowUp, Columns2, EyeOff, Maximize2 } from 'lucide-vue-next';
 

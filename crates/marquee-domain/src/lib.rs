@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artwork;
+pub mod download_options;
 pub mod download_state;
 pub mod enums;
 pub mod error;
@@ -19,6 +21,13 @@ pub mod quality;
 pub mod requests;
 pub mod routing;
 
+pub use artwork::{
+    ArtworkFormat, ArtworkKind, ArtworkVariant, ParsedMediaCoverFilename,
+    dotnet_ticks_from_unix_millis, is_valid_proxy_filename, parse_collection_cover_filename,
+    parse_mediacover_filename, short_revision_from_hash, sidecar_artwork_filename,
+    sidecar_season_poster_filename,
+};
+pub use download_options::DownloadClientOptions;
 pub use download_state::{DownloadEvent, DownloadState};
 pub use enums::*;
 pub use error::{DomainError, InvalidTransitionError, ParseEnumError};
@@ -32,7 +41,7 @@ pub use permissions::{
 };
 pub use requests::{
     DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,
-    MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,
+    MAX_QUOTA_LIMIT, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,
     RoleProfileGrantSpec, UserProfileGrantOverrideSpec, resolve_effective_profile_grants,
     resolve_effective_quotas,
 };
@@ -41,4 +50,5 @@ pub use routing::{
     RoutingConditions, RoutingEvalContext, RoutingEvaluationResult, RoutingRuleSpec,
     RuleEvaluationTrace, SiblingTargetInfo, assess_target_collision, compile_edition_regex,
     evaluate_routing_rules, normalize_resolution_token, profile_strict_resolutions,
+    resolve_proposed_label, sanitize_folder_segment,
 };

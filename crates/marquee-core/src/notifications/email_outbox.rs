@@ -161,7 +161,7 @@ mod tests {
                 SetupRequest {
                     username: "admin".to_string(),
                     email: Some("admin@example.com".to_string()),
-                    password: "CorrectHorseBatteryStaple123!".to_string(),
+                    password: secrecy::SecretString::from("CorrectHorseBatteryStaple123!".to_string()),
                 },
                 None,
                 None,
@@ -200,7 +200,7 @@ mod tests {
                 SetupRequest {
                     username: "admin".to_string(),
                     email: Some("admin@example.com".to_string()),
-                    password: "CorrectHorseBatteryStaple123!".to_string(),
+                    password: secrecy::SecretString::from("CorrectHorseBatteryStaple123!".to_string()),
                 },
                 None,
                 None,

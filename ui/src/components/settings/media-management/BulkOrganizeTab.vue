@@ -56,6 +56,8 @@ const jobsStore = useJobsStore();
 
 const selectedLibraryId = ref('all');
 const organizeSearch = ref('');
+const appliedSearch = ref('');
+const searchPending = ref(false);
 const organizePage = ref(1);
 const showOnlyChanged = ref(true);
 const bulkPreview = ref<BulkOrganizePreviewPageResponse | null>(null);
@@ -157,6 +159,8 @@ async function executeConfirmedAction(): Promise<void> {
 
 let bulkPreviewAbort: AbortController | null = null;
 let organizeSearchTimer: ReturnType<typeof setTimeout> | null = null;
+let isDisposed = false;
+let bulkReportSeq = 0;
 
 function targetKey(item: BulkOrganizeTargetPreviewResponse): string {
   return String(item.version_target_id);
@@ -221,23 +225,25 @@ async function loadBulkOrganizePreview(resetPage = false): Promise<void> {
   const controller = new AbortController();
   bulkPreviewAbort = controller;
 
+  const search = organizeSearch.value.trim();
+  appliedSearch.value = search;
   loadingBulkPreview.value = true;
   emit('error', '');
   try {
     const res = await previewOrganizeBulk(
       {
         library_id: selectedLibraryId.value === 'all' ? null : selectedLibraryId.value,
-        search: organizeSearch.value.trim() || null,
+        search: search || null,
         only_changed: showOnlyChanged.value,
         page: organizePage.value,
         page_size: ORGANIZE_PAGE_SIZE,
       },
       controller.signal,
     );
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || isDisposed) return;
     bulkPreview.value = res;
   } catch (err) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || isDisposed) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
     emit('error', err instanceof ApiClientError ? err.message : 'Failed to scan library for renames.');
   } finally {
@@ -249,7 +255,7 @@ async function loadBulkOrganizePreview(resetPage = false): Promise<void> {
 }
 
 async function handleApplyOrganize(targetId: string, title: string): Promise<void> {
-  if (props.isReadOnlyEffective) return;
+  if (applyingTargetId.value !== null || props.isReadOnlyEffective) return;
   applyingTargetId.value = targetId;
   confirmError.value = null;
   emit('error', '');
@@ -257,6 +263,11 @@ async function handleApplyOrganize(targetId: string, title: string): Promise<voi
   try {
     const job = await applyOrganize(targetId);
     jobsStore.track(job.job_id, 'organize_apply');
+    if (excludedTargetIds.value.has(targetId)) {
+      const next = new Set(excludedTargetIds.value);
+      next.delete(targetId);
+      excludedTargetIds.value = next;
+    }
     closeConfirm();
     emit('feedback', `Rename job queued for "${title}" (job #${job.job_id}).`);
   } catch (err) {
@@ -269,7 +280,14 @@ async function handleApplyOrganize(targetId: string, title: string): Promise<voi
 }
 
 async function handleApplyBulkOrganize(): Promise<void> {
-  if (effectiveRenameCount.value === 0 || props.isReadOnlyEffective) return;
+  if (
+    queueingBulk.value ||
+    searchPending.value ||
+    effectiveRenameCount.value === 0 ||
+    props.isReadOnlyEffective
+  ) {
+    return;
+  }
   queueingBulk.value = true;
   confirmError.value = null;
   emit('error', '');
@@ -279,7 +297,7 @@ async function handleApplyBulkOrganize(): Promise<void> {
   try {
     const job = await applyOrganizeBulk({
       library_id: selectedLibraryId.value === 'all' ? null : selectedLibraryId.value,
-      search: organizeSearch.value.trim() || null,
+      search: appliedSearch.value || null,
       exclude_target_ids: Array.from(excludedTargetIds.value),
     });
     activeBulkJobId.value = job.job_id;
@@ -328,28 +346,37 @@ function goToOrganizePage(nextPage: number): void {
   void loadBulkOrganizePreview(false);
 }
 
+function applyBulkReportFeedback(
+  report: BulkOrganizeJobReport,
+  forceCancelled: boolean,
+): void {
+  lastBulkReport.value = report;
+  if (forceCancelled || report.cancelled) {
+    emit(
+      'feedback',
+      `Bulk organize cancelled after ${report.processed_targets.toLocaleString()} of ${report.total_targets.toLocaleString()} title(s): renamed ${report.renamed_files.toLocaleString()} file(s).`,
+    );
+  } else {
+    emit(
+      'feedback',
+      `Bulk organize complete: renamed ${report.renamed_files.toLocaleString()} file(s) across ${report.renamed_targets.toLocaleString()} title(s).`,
+    );
+  }
+  if (report.failed_targets > 0) {
+    emit('error', `${report.failed_targets.toLocaleString()} title(s) failed during bulk organize.`);
+  }
+}
+
 useSseEvent('job.completed', (ev) => {
   if (ev.kind === 'organize_apply_bulk') {
     if (activeBulkJobId.value === ev.job_id) activeBulkJobId.value = null;
+    const seq = ++bulkReportSeq;
     void getJob(ev.job_id)
       .then((job) => {
+        if (isDisposed || seq !== bulkReportSeq) return;
         const report = job.result as BulkOrganizeJobReport | null | undefined;
         if (report && typeof report.renamed_files === 'number') {
-          lastBulkReport.value = report;
-          if (report.cancelled) {
-            emit(
-              'feedback',
-              `Bulk organize cancelled after ${report.processed_targets.toLocaleString()} of ${report.total_targets.toLocaleString()} title(s): renamed ${report.renamed_files.toLocaleString()} file(s).`,
-            );
-          } else {
-            emit(
-              'feedback',
-              `Bulk organize complete: renamed ${report.renamed_files.toLocaleString()} file(s) across ${report.renamed_targets.toLocaleString()} title(s).`,
-            );
-          }
-          if (report.failed_targets > 0) {
-            emit('error', `${report.failed_targets.toLocaleString()} title(s) failed during bulk organize.`);
-          }
+          applyBulkReportFeedback(report, false);
         }
       })
       .catch(() => undefined);
@@ -363,11 +390,37 @@ useSseEvent('job.completed', (ev) => {
 useSseEvent('job.failed', (ev) => {
   if (ev.kind !== 'organize_apply_bulk') return;
   if (activeBulkJobId.value === ev.job_id) activeBulkJobId.value = null;
-  emit('error', `Bulk organize failed: ${ev.error}`);
+  const seq = ++bulkReportSeq;
+  // `JobEngine` emits `job.failed` ("Job cancelled") for cancelled jobs; inspect the job record
+  // so cancelled runs surface neutral partial progress instead of a false failure banner.
+  void getJob(ev.job_id)
+    .then((job) => {
+      if (isDisposed || seq !== bulkReportSeq) return;
+      const report = job.result as BulkOrganizeJobReport | null | undefined;
+      const isCancelled = job.state === 'cancelled' || Boolean(report?.cancelled);
+      if (isCancelled) {
+        if (report && typeof report.renamed_files === 'number') {
+          applyBulkReportFeedback(report, true);
+        } else {
+          emit('feedback', `Bulk organize job #${ev.job_id} was cancelled.`);
+        }
+      } else {
+        emit('error', `Bulk organize failed: ${ev.error}`);
+      }
+    })
+    .catch(() => {
+      if (isDisposed || seq !== bulkReportSeq) return;
+      emit('error', `Bulk organize failed: ${ev.error}`);
+    });
   void loadBulkOrganizePreview(false);
 });
 
 watch([selectedLibraryId, showOnlyChanged], ([, ], [prevLib]) => {
+  if (organizeSearchTimer) {
+    clearTimeout(organizeSearchTimer);
+    organizeSearchTimer = null;
+  }
+  searchPending.value = false;
   if (selectedLibraryId.value !== prevLib) {
     excludedTargetIds.value = new Set();
     expandedDiffIds.value = new Set();
@@ -377,8 +430,10 @@ watch([selectedLibraryId, showOnlyChanged], ([, ], [prevLib]) => {
 
 watch(organizeSearch, () => {
   if (organizeSearchTimer) clearTimeout(organizeSearchTimer);
+  searchPending.value = true;
   organizeSearchTimer = setTimeout(() => {
     organizeSearchTimer = null;
+    searchPending.value = false;
     excludedTargetIds.value = new Set();
     void loadBulkOrganizePreview(true);
   }, 250);
@@ -389,6 +444,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isDisposed = true;
   if (organizeSearchTimer) clearTimeout(organizeSearchTimer);
   if (bulkPreviewAbort) {
     bulkPreviewAbort.abort();
@@ -443,6 +499,7 @@ onBeforeUnmount(() => {
           :disabled="
             queueingBulk ||
             loadingBulkPreview ||
+            searchPending ||
             Boolean(activeBulkJob) ||
             effectiveRenameCount === 0 ||
             isReadOnlyEffective

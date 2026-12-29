@@ -7,14 +7,17 @@
 
 use chrono::{DateTime, Utc};
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientType,
-    DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, LibraryId,
-    MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
+    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientOptions,
+    DownloadClientType, DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol,
+    LibraryId, MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId,
+    VersionTargetId,
 };
+use marquee_integrations::http::{redact_additional_params, redact_url_secrets};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveDownloadClientInput {
     pub name: String,
     pub client_type: DownloadClientType,
@@ -31,7 +34,40 @@ pub struct SaveDownloadClientInput {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub options: DownloadClientOptions,
     pub tag_ids: Vec<TagId>,
+}
+
+impl Drop for SaveDownloadClientInput {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.secret {
+            zeroize::Zeroize::zeroize(s);
+        }
+    }
+}
+
+impl std::fmt::Debug for SaveDownloadClientInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveDownloadClientInput")
+            .field("name", &self.name)
+            .field("client_type", &self.client_type)
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("category_movies", &self.category_movies)
+            .field("category_tv", &self.category_tv)
+            .field("category_anime", &self.category_anime)
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .field("remove_completed", &self.remove_completed)
+            .field("remove_failed", &self.remove_failed)
+            .field("add_paused", &self.add_paused)
+            .field("ignore_tls_errors", &self.ignore_tls_errors)
+            .field("seed_relocate_path", &self.seed_relocate_path)
+            .field("options", &self.options)
+            .field("tag_ids", &self.tag_ids)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +89,7 @@ pub struct DownloadClientView {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub options: DownloadClientOptions,
     pub tag_ids: Vec<TagId>,
     pub source: String,
     pub last_error: Option<String>,
@@ -78,12 +115,12 @@ pub struct RemotePathMappingView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveIndexerInput {
     pub name: String,
     pub protocol: IndexerProtocol,
     pub base_url: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<SecretString>,
     pub categories: Vec<i32>,
     pub enabled: bool,
     pub enable_rss: bool,
@@ -104,6 +141,43 @@ pub struct SaveIndexerInput {
     pub freeleech_mode: FreeleechMode,
     pub skip_stalled_strikes: bool,
     pub tag_ids: Vec<TagId>,
+}
+
+impl std::fmt::Debug for SaveIndexerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveIndexerInput")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("categories", &self.categories)
+            .field("enabled", &self.enabled)
+            .field("enable_rss", &self.enable_rss)
+            .field("enable_interactive_search", &self.enable_interactive_search)
+            .field("enable_automatic_search", &self.enable_automatic_search)
+            .field("priority", &self.priority)
+            .field("rate_limit_per_min", &self.rate_limit_per_min)
+            .field("minimum_seeders", &self.minimum_seeders)
+            .field("use_proxy", &self.use_proxy)
+            .field("download_client_id", &self.download_client_id)
+            .field("api_path", &self.api_path)
+            .field(
+                "additional_params",
+                &self
+                    .additional_params
+                    .as_deref()
+                    .map(redact_additional_params),
+            )
+            .field("retention_days", &self.retention_days)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("seed_ratio_limit", &self.seed_ratio_limit)
+            .field("seed_time_limit_mins", &self.seed_time_limit_mins)
+            .field("season_pack_seed_time_mins", &self.season_pack_seed_time_mins)
+            .field("freeleech_mode", &self.freeleech_mode)
+            .field("skip_stalled_strikes", &self.skip_stalled_strikes)
+            .field("tag_ids", &self.tag_ids)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,6 +225,7 @@ pub struct IndexerView {
 pub struct BlocklistEntryView {
     pub id: BlocklistId,
     pub media_item_id: Option<MediaItemId>,
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -159,9 +234,55 @@ pub struct BlocklistEntryView {
     pub created_at: DateTime<Utc>,
 }
 
+use crate::read_models::SortDirection;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityHistorySortKey {
+    #[default]
+    Date,
+    SourceTitle,
+    EventType,
+    DownloadId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlocklistSortKey {
+    #[default]
+    Date,
+    SourceTitle,
+    Indexer,
+    Protocol,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlocklistFilter {
+    pub media_item_id: Option<MediaItemId>,
+    pub library_id: Option<LibraryId>,
+    pub media_types: Option<Vec<MediaType>>,
+    pub protocols: Option<Vec<DownloadProtocol>>,
+    pub sort_key: BlocklistSortKey,
+    pub sort_direction: SortDirection,
+}
+
+impl Default for BlocklistFilter {
+    fn default() -> Self {
+        Self {
+            media_item_id: None,
+            library_id: None,
+            media_types: None,
+            protocols: None,
+            sort_key: BlocklistSortKey::Date,
+            sort_direction: SortDirection::Desc,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AddBlocklistInput {
     pub media_item_id: Option<MediaItemId>,
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -169,12 +290,20 @@ pub struct AddBlocklistInput {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+fn default_sort_desc() -> SortDirection {
+    SortDirection::Desc
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ActivityHistoryFilter {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub episode_id: Option<EpisodeId>,
+    #[serde(default)]
+    pub episode_ids: Option<Vec<EpisodeId>>,
     pub event_type: Option<ActivityEventType>,
+    #[serde(default)]
+    pub event_types: Option<Vec<ActivityEventType>>,
     pub download_id: Option<String>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
@@ -182,6 +311,30 @@ pub struct ActivityHistoryFilter {
     pub library_id: Option<LibraryId>,
     #[serde(default)]
     pub media_types: Option<Vec<MediaType>>,
+    #[serde(default)]
+    pub sort_key: ActivityHistorySortKey,
+    #[serde(default = "default_sort_desc")]
+    pub sort_direction: SortDirection,
+}
+
+impl Default for ActivityHistoryFilter {
+    fn default() -> Self {
+        Self {
+            media_item_id: None,
+            version_target_id: None,
+            episode_id: None,
+            episode_ids: None,
+            event_type: None,
+            event_types: None,
+            download_id: None,
+            since: None,
+            until: None,
+            library_id: None,
+            media_types: None,
+            sort_key: ActivityHistorySortKey::Date,
+            sort_direction: SortDirection::Desc,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -202,6 +355,12 @@ pub struct MarkFailedResult {
     pub version_target_id: Option<VersionTargetId>,
     pub media_item_id: Option<MediaItemId>,
     pub release_title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_ids: Vec<EpisodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,6 +370,7 @@ pub struct ActivityHistoryView {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub episode_id: Option<EpisodeId>,
+    pub episode_ids: Vec<EpisodeId>,
     pub tracked_download_id: Option<TrackedDownloadId>,
     pub source_title: String,
     pub quality: Option<String>,
@@ -256,13 +416,25 @@ pub struct ProwlarrConfigView {
     pub last_synced_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveProwlarrConfigInput {
     pub base_url: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<SecretString>,
     pub sync_indexers: bool,
     pub sync_download_clients: bool,
     pub tag_filter: String,
+}
+
+impl std::fmt::Debug for SaveProwlarrConfigInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveProwlarrConfigInput")
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("sync_indexers", &self.sync_indexers)
+            .field("sync_download_clients", &self.sync_download_clients)
+            .field("tag_filter", &self.tag_filter)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

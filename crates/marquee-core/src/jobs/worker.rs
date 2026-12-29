@@ -1,88 +1,39 @@
-//! Background job worker loop, lease management, housekeeping handler, and scheduler ticker.
+//! Background job worker loop, lease management, and attempt-scoped cancellation handling.
 //!
-//! Owns queue claiming (`write_tx_retry` + `FOR UPDATE SKIP LOCKED` on Postgres), lease heartbeats,
-//! shutdown-vs-user-cancel differentiation, secret redaction on persisted job errors, and
-//! [`HousekeepingPruningJobHandler`].
-//! Does *not* own job metadata definitions (`spec.rs`) or domain handlers.
+//! Owns queue claiming (`ReadDb` pre-check + `write_tx_retry` + `FOR UPDATE SKIP LOCKED` on PG),
+//! stale-lease recovery, lease heartbeats, shutdown-vs-user-cancel differentiation, and secret
+//! redaction on persisted job results and errors.
+//! Does *not* own job metadata (`spec.rs`), schedule loops (`scheduler.rs`), or housekeeping
+//! (`housekeeping.rs`).
 
-use marquee_db::PgLockExt;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
-use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use marquee_db::entities::{
-    job_schedules, jobs, media_items, outbox_events, pending_delayed_grabs, version_targets,
-};
-use marquee_domain::{DelayedGrabState, JobId, JobState, LibraryId, OutboxState, QueueClass};
-use marquee_integrations::http::{redact_secrets_in_text, redact_urls_in_text};
-use sea_orm::sea_query::{Expr, Query};
+use marquee_db::PgLockExt;
+use marquee_db::entities::{job_schedules, jobs};
+use marquee_domain::{JobId, JobState, LibraryId, QueueClass};
+use marquee_integrations::http::redact_secrets_in_text;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    Set,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::spec::{schedule_priority, schedule_queue_class};
-use super::types::{EnqueueJobRequest, JobContext, JobHandler};
-use super::{JobEngine, advance_schedule_from_payload_in_tx, canonical_schedule_dedup_key};
+use super::scheduler::{advance_schedule_from_payload_in_tx, spawn_scheduler_loops};
+use super::types::{JobContext, redact_job_error, redact_json_value};
+use super::{ActiveJobCancel, JobEngine};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::runtime::AppRuntime;
 
 const LEASE_DURATION_SECS: i64 = 60;
 const LEASE_RENEW_INTERVAL_SECS: u64 = 20;
-const HOUSEKEEPING_BATCH_SIZE: u64 = 500;
-const HOUSEKEEPING_JOBS_RETENTION_DAYS: i64 = 14;
-const HOUSEKEEPING_OUTBOX_SENT_RETENTION_DAYS: i64 = 14;
-const HOUSEKEEPING_OUTBOX_DEAD_RETENTION_DAYS: i64 = 60;
-const HOUSEKEEPING_DELAYED_GRABS_RETENTION_DAYS: i64 = 30;
-const HOUSEKEEPING_ORPHAN_MEDIA_GRACE_HOURS: i64 = 1;
-const HEALTH_NOTIFICATION_INTERVAL_SECS: u64 = 300;
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct HousekeepingPruneSummary {
-    pub jobs_pruned: u64,
-    pub outbox_sent_pruned: u64,
-    pub outbox_dead_pruned: u64,
-    pub delayed_grabs_pruned: u64,
-    pub orphaned_media_items_pruned: u64,
-}
-
-/// Registered `JobHandler` for `JOB_HOUSEKEEPING_PRUNING`.
-pub struct HousekeepingPruningJobHandler;
-
-#[async_trait]
-impl JobHandler for HousekeepingPruningJobHandler {
-    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-        let summary = ctx.runtime.jobs.prune_housekeeping(&ctx.cancel).await?;
-        Ok(Some(json!({
-            "jobs_pruned": summary.jobs_pruned,
-            "outbox_sent_pruned": summary.outbox_sent_pruned,
-            "outbox_dead_pruned": summary.outbox_dead_pruned,
-            "delayed_grabs_pruned": summary.delayed_grabs_pruned,
-            "orphaned_media_items_pruned": summary.orphaned_media_items_pruned,
-            "message": format!(
-                "Pruned {} jobs, {} sent + {} dead outbox events, {} delayed grabs, {} orphaned media items",
-                summary.jobs_pruned,
-                summary.outbox_sent_pruned,
-                summary.outbox_dead_pruned,
-                summary.delayed_grabs_pruned,
-                summary.orphaned_media_items_pruned
-            ),
-        })))
-    }
-}
-
-fn redact_job_error(raw: &str) -> String {
-    redact_secrets_in_text(&redact_urls_in_text(raw))
-}
+const RECOVERY_BATCH_SIZE: u64 = 500;
 
 impl JobEngine {
     /// Unconditionally reclaim ALL jobs left in `running` state on single-instance server startup.
@@ -108,327 +59,145 @@ impl JobEngine {
             "Interrupted by server restart"
         };
 
-        let recovered_jobs = self
-            .db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let mut q = jobs::Entity::find()
-                        .filter(jobs::Column::State.eq(JobState::Running.as_str()));
-                    if only_expired {
-                        q = q.filter(
-                            Condition::any()
-                                .add(jobs::Column::LeasedUntil.is_null())
-                                .add(jobs::Column::LeasedUntil.lte(now)),
-                        );
-                    }
-                    let expired = q.lock_update_skip_locked_pg(tx).all(tx).await?;
-
-                    let mut recovered = Vec::new();
-                    for row in expired {
-                        let can_retry = row.attempts < row.max_attempts;
-                        let row_id = row.id;
-                        let row_kind = row.kind;
-                        let row_attempts = row.attempts;
-                        let row_payload = row.payload_json;
-                        let mut upd = jobs::Entity::update_many().col_expr(
-                            jobs::Column::LeasedUntil,
-                            Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
-                        );
-                        if can_retry {
-                            upd = upd
-                                .col_expr(
-                                    jobs::Column::State,
-                                    Expr::value(JobState::Queued.as_str()),
-                                )
-                                .col_expr(jobs::Column::RunAfter, Expr::value(now))
-                                .col_expr(
-                                    jobs::Column::ErrorMessage,
-                                    Expr::value(Some(retry_msg.to_string())),
-                                );
-                        } else {
-                            upd = upd
-                                .col_expr(
-                                    jobs::Column::State,
-                                    Expr::value(JobState::Failed.as_str()),
-                                )
-                                .col_expr(jobs::Column::FinishedAt, Expr::value(Some(now)))
-                                .col_expr(
-                                    jobs::Column::ErrorMessage,
-                                    Expr::value(Some(fail_msg.to_string())),
-                                );
-                        }
-                        let mut filter_q = upd
-                            .filter(jobs::Column::Id.eq(row_id))
-                            .filter(jobs::Column::State.eq(JobState::Running.as_str()))
-                            .filter(jobs::Column::Attempts.eq(row_attempts));
+        let mut total_recovered = 0u64;
+        loop {
+            let recovered_jobs = self
+                .db
+                .write_tx_retry(|tx| {
+                    Box::pin(async move {
+                        let mut q = jobs::Entity::find()
+                            .filter(jobs::Column::State.eq(JobState::Running.as_str()));
                         if only_expired {
-                            filter_q = filter_q.filter(
+                            q = q.filter(
                                 Condition::any()
                                     .add(jobs::Column::LeasedUntil.is_null())
                                     .add(jobs::Column::LeasedUntil.lte(now)),
                             );
                         }
-                        let res = filter_q.exec(tx).await?;
-                        if res.rows_affected > 0 {
-                            if !can_retry {
-                                advance_schedule_from_payload_in_tx(
-                                    tx,
-                                    &row_payload,
-                                    now,
-                                    "error",
-                                    Some(fail_msg.to_string()),
-                                )
-                                .await?;
+                        let expired = q
+                            .order_by_asc(jobs::Column::Id)
+                            .limit(RECOVERY_BATCH_SIZE)
+                            .lock_update_skip_locked_pg(tx)
+                            .all(tx)
+                            .await?;
+
+                        let batch_len = expired.len() as u64;
+                        let mut recovered = Vec::new();
+                        for row in expired {
+                            let can_retry = row.attempts < row.max_attempts;
+                            let row_id = row.id;
+                            let row_kind = row.kind;
+                            let row_attempts = row.attempts;
+                            let row_payload = row.payload_json;
+                            let mut upd = jobs::Entity::update_many().col_expr(
+                                jobs::Column::LeasedUntil,
+                                Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                            );
+                            if can_retry {
+                                upd = upd
+                                    .col_expr(
+                                        jobs::Column::State,
+                                        Expr::value(JobState::Queued.as_str()),
+                                    )
+                                    .col_expr(jobs::Column::RunAfter, Expr::value(now))
+                                    .col_expr(
+                                        jobs::Column::ErrorMessage,
+                                        Expr::value(Some(retry_msg.to_string())),
+                                    );
+                            } else {
+                                upd = upd
+                                    .col_expr(
+                                        jobs::Column::State,
+                                        Expr::value(JobState::Failed.as_str()),
+                                    )
+                                    .col_expr(jobs::Column::FinishedAt, Expr::value(Some(now)))
+                                    .col_expr(
+                                        jobs::Column::ErrorMessage,
+                                        Expr::value(Some(fail_msg.to_string())),
+                                    );
                             }
-                            recovered.push((JobId::new(row_id), row_kind, can_retry));
+                            let mut filter_q = upd
+                                .filter(jobs::Column::Id.eq(row_id))
+                                .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                                .filter(jobs::Column::Attempts.eq(row_attempts));
+                            if only_expired {
+                                filter_q = filter_q.filter(
+                                    Condition::any()
+                                        .add(jobs::Column::LeasedUntil.is_null())
+                                        .add(jobs::Column::LeasedUntil.lte(now)),
+                                );
+                            }
+                            let res = filter_q.exec(tx).await?;
+                            if res.rows_affected > 0 {
+                                if !can_retry {
+                                    advance_schedule_from_payload_in_tx(
+                                        tx,
+                                        &row_payload,
+                                        now,
+                                        "error",
+                                        Some(fail_msg.to_string()),
+                                        None,
+                                    )
+                                    .await?;
+                                }
+                                recovered.push((JobId::new(row_id), row_attempts, row_kind, can_retry));
+                            }
+                        }
+                        Ok::<(Vec<(JobId, i32, String, bool)>, u64), CoreError>((
+                            recovered, batch_len,
+                        ))
+                    })
+                })
+                .await?;
+
+            let (batch, batch_len) = recovered_jobs;
+            if !batch.is_empty() {
+                // Cancel in-process `exec_cancel` for reclaimed attempts BEFORE waking workers
+                // so attempt N cannot continue running concurrently alongside attempt N+1.
+                {
+                    let active = self.active_cancellations.read().await;
+                    for (jid, reclaimed_attempt, _, _) in &batch {
+                        if let Some(entry) = active.get(jid)
+                            && entry.attempt == *reclaimed_attempt
+                        {
+                            entry.exec_cancel.cancel();
                         }
                     }
-                    Ok::<Vec<(JobId, String, bool)>, CoreError>(recovered)
-                })
-            })
-            .await?;
-
-        let recovered = recovered_jobs.len() as u64;
-        if !recovered_jobs.is_empty() {
-            let mut any_requeued = false;
-            for (jid, kind, can_retry) in &recovered_jobs {
-                self.pending_cancellations.invalidate(jid).await;
-                if *can_retry {
-                    any_requeued = true;
-                } else {
-                    self.events.publish(DomainEvent::JobFailed {
-                        job_id: *jid,
-                        kind: kind.clone(),
-                        error: fail_msg.to_string(),
-                    });
+                }
+                let mut any_requeued = false;
+                for (jid, _, kind, can_retry) in &batch {
+                    self.pending_cancellations.invalidate(jid).await;
+                    if *can_retry {
+                        any_requeued = true;
+                    } else {
+                        self.events.publish(DomainEvent::JobFailed {
+                            job_id: *jid,
+                            kind: kind.clone(),
+                            error: fail_msg.to_string(),
+                        });
+                    }
+                }
+                total_recovered += batch.len() as u64;
+                if any_requeued {
+                    self.notify.notify_one();
                 }
             }
+            if batch_len < RECOVERY_BATCH_SIZE {
+                break;
+            }
+        }
+
+        if total_recovered > 0 {
             if only_expired {
-                tracing::warn!(recovered, "recovered stale running jobs");
+                tracing::warn!(recovered = total_recovered, "recovered stale running jobs");
             } else {
-                tracing::warn!(recovered, "reclaimed in-flight running jobs on startup");
-            }
-            if any_requeued {
-                self.notify.notify_one();
-            }
-        }
-        Ok(recovered)
-    }
-
-    /// Delete aged terminal `jobs`, `outbox_events`, and `pending_delayed_grabs` in bounded
-    /// 500-row transactions so database tables stay bounded without holding long write locks.
-    pub async fn prune_housekeeping(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<HousekeepingPruneSummary, CoreError> {
-        let now = Utc::now();
-        let jobs_cutoff = (now - Duration::days(HOUSEKEEPING_JOBS_RETENTION_DAYS)).fixed_offset();
-        let outbox_sent_cutoff =
-            (now - Duration::days(HOUSEKEEPING_OUTBOX_SENT_RETENTION_DAYS)).fixed_offset();
-        let outbox_dead_cutoff =
-            (now - Duration::days(HOUSEKEEPING_OUTBOX_DEAD_RETENTION_DAYS)).fixed_offset();
-        let delayed_cutoff =
-            (now - Duration::days(HOUSEKEEPING_DELAYED_GRABS_RETENTION_DAYS)).fixed_offset();
-        let orphan_cutoff =
-            (now - Duration::hours(HOUSEKEEPING_ORPHAN_MEDIA_GRACE_HOURS)).fixed_offset();
-
-        let mut summary = HousekeepingPruneSummary::default();
-
-        // 1. Terminal jobs older than 14 days
-        while !cancel.is_cancelled() {
-            let deleted = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        let ids: Vec<i64> = jobs::Entity::find()
-                            .select_only()
-                            .column(jobs::Column::Id)
-                            .filter(jobs::Column::State.is_in([
-                                JobState::Succeeded.as_str(),
-                                JobState::Failed.as_str(),
-                                JobState::Cancelled.as_str(),
-                            ]))
-                            .filter(
-                                Condition::any()
-                                    .add(jobs::Column::FinishedAt.lt(jobs_cutoff))
-                                    .add(
-                                        Condition::all()
-                                            .add(jobs::Column::FinishedAt.is_null())
-                                            .add(jobs::Column::CreatedAt.lt(jobs_cutoff)),
-                                    ),
-                            )
-                            .order_by_asc(jobs::Column::Id)
-                            .limit(HOUSEKEEPING_BATCH_SIZE)
-                            .into_tuple::<i64>()
-                            .all(tx)
-                            .await?;
-                        if ids.is_empty() {
-                            return Ok::<u64, CoreError>(0);
-                        }
-                        let res = jobs::Entity::delete_many()
-                            .filter(jobs::Column::Id.is_in(ids))
-                            .exec(tx)
-                            .await?;
-                        Ok(res.rows_affected)
-                    })
-                })
-                .await?;
-            summary.jobs_pruned += deleted;
-            if deleted < HOUSEKEEPING_BATCH_SIZE {
-                break;
+                tracing::warn!(
+                    recovered = total_recovered,
+                    "reclaimed in-flight running jobs on startup"
+                );
             }
         }
-
-        // 2. Sent outbox events older than 14 days
-        while !cancel.is_cancelled() {
-            let deleted = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        let ids: Vec<i64> = outbox_events::Entity::find()
-                            .select_only()
-                            .column(outbox_events::Column::Id)
-                            .filter(outbox_events::Column::State.eq(OutboxState::Sent.as_str()))
-                            .filter(outbox_events::Column::CreatedAt.lt(outbox_sent_cutoff))
-                            .order_by_asc(outbox_events::Column::Id)
-                            .limit(HOUSEKEEPING_BATCH_SIZE)
-                            .into_tuple::<i64>()
-                            .all(tx)
-                            .await?;
-                        if ids.is_empty() {
-                            return Ok::<u64, CoreError>(0);
-                        }
-                        let res = outbox_events::Entity::delete_many()
-                            .filter(outbox_events::Column::Id.is_in(ids))
-                            .exec(tx)
-                            .await?;
-                        Ok(res.rows_affected)
-                    })
-                })
-                .await?;
-            summary.outbox_sent_pruned += deleted;
-            if deleted < HOUSEKEEPING_BATCH_SIZE {
-                break;
-            }
-        }
-
-        // 3. Dead outbox events older than 60 days
-        while !cancel.is_cancelled() {
-            let deleted = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        let ids: Vec<i64> = outbox_events::Entity::find()
-                            .select_only()
-                            .column(outbox_events::Column::Id)
-                            .filter(outbox_events::Column::State.eq(OutboxState::Dead.as_str()))
-                            .filter(outbox_events::Column::CreatedAt.lt(outbox_dead_cutoff))
-                            .order_by_asc(outbox_events::Column::Id)
-                            .limit(HOUSEKEEPING_BATCH_SIZE)
-                            .into_tuple::<i64>()
-                            .all(tx)
-                            .await?;
-                        if ids.is_empty() {
-                            return Ok::<u64, CoreError>(0);
-                        }
-                        let res = outbox_events::Entity::delete_many()
-                            .filter(outbox_events::Column::Id.is_in(ids))
-                            .exec(tx)
-                            .await?;
-                        Ok(res.rows_affected)
-                    })
-                })
-                .await?;
-            summary.outbox_dead_pruned += deleted;
-            if deleted < HOUSEKEEPING_BATCH_SIZE {
-                break;
-            }
-        }
-
-        // 4. Terminal pending_delayed_grabs older than 30 days
-        while !cancel.is_cancelled() {
-            let deleted = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        let ids: Vec<i64> = pending_delayed_grabs::Entity::find()
-                            .select_only()
-                            .column(pending_delayed_grabs::Column::Id)
-                            .filter(pending_delayed_grabs::Column::State.is_in([
-                                DelayedGrabState::Grabbed.as_str(),
-                                DelayedGrabState::Superseded.as_str(),
-                                DelayedGrabState::Cancelled.as_str(),
-                            ]))
-                            .filter(pending_delayed_grabs::Column::UpdatedAt.lt(delayed_cutoff))
-                            .order_by_asc(pending_delayed_grabs::Column::Id)
-                            .limit(HOUSEKEEPING_BATCH_SIZE)
-                            .into_tuple::<i64>()
-                            .all(tx)
-                            .await?;
-                        if ids.is_empty() {
-                            return Ok::<u64, CoreError>(0);
-                        }
-                        let res = pending_delayed_grabs::Entity::delete_many()
-                            .filter(pending_delayed_grabs::Column::Id.is_in(ids))
-                            .exec(tx)
-                            .await?;
-                        Ok(res.rows_affected)
-                    })
-                })
-                .await?;
-            summary.delayed_grabs_pruned += deleted;
-            if deleted < HOUSEKEEPING_BATCH_SIZE {
-                break;
-            }
-        }
-
-        // 5. Orphaned media_items (zero version_targets) older than 1 hour
-        while !cancel.is_cancelled() {
-            let deleted = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        use sea_orm::sea_query::ExprTrait;
-
-                        let mut has_target = Query::select();
-                        has_target
-                            .expr(Expr::val(1))
-                            .from(version_targets::Entity)
-                            .and_where(
-                                Expr::col((
-                                    version_targets::Entity,
-                                    version_targets::Column::MediaItemId,
-                                ))
-                                .equals((media_items::Entity, media_items::Column::Id)),
-                            );
-                        let ids: Vec<i64> = media_items::Entity::find()
-                            .select_only()
-                            .column(media_items::Column::Id)
-                            .filter(media_items::Column::UpdatedAt.lt(orphan_cutoff))
-                            .filter(Expr::exists(has_target).not())
-                            .order_by_asc(media_items::Column::Id)
-                            .limit(HOUSEKEEPING_BATCH_SIZE)
-                            .into_tuple::<i64>()
-                            .all(tx)
-                            .await?;
-                        if ids.is_empty() {
-                            return Ok::<u64, CoreError>(0);
-                        }
-                        let res = media_items::Entity::delete_many()
-                            .filter(media_items::Column::Id.is_in(ids))
-                            .exec(tx)
-                            .await?;
-                        Ok(res.rows_affected)
-                    })
-                })
-                .await?;
-            summary.orphaned_media_items_pruned += deleted;
-            if deleted < HOUSEKEEPING_BATCH_SIZE {
-                break;
-            }
-        }
-
-        Ok(summary)
+        Ok(total_recovered)
     }
 
     /// Process all currently due queued jobs across worker pools (useful in tests and tick loops).
@@ -500,45 +269,30 @@ impl JobEngine {
             }
         });
 
-        let sched_rt = runtime.clone();
-        runtime.tasks.spawn(async move {
-            let mut ticker = tokio::time::interval(StdDuration::from_secs(15));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut lease_reaper = tokio::time::interval(StdDuration::from_secs(30));
-            lease_reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut health_tick =
-                tokio::time::interval(StdDuration::from_secs(HEALTH_NOTIFICATION_INTERVAL_SECS));
-            health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Skip immediate boot tick so startup finishes before health alert evaluation.
-            health_tick.tick().await;
-            loop {
-                tokio::select! {
-                    _ = sched_rt.shutdown.cancelled() => break,
-                    _ = lease_reaper.tick() => {
-                        if let Err(err) = sched_rt.jobs.recover_stale_leases().await {
-                            tracing::warn!(error = ?err, "periodic stale job lease reaper failed");
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        if let Err(err) = enqueue_due_schedules(&sched_rt).await {
-                            tracing::warn!(error = ?err, "schedule ticker failed");
-                        }
-                    }
-                    _ = health_tick.tick() => {
-                        if let Err(err) = sched_rt.system.check_health_and_notify().await {
-                            tracing::warn!(error = ?err, "periodic health notification check failed");
-                        }
-                    }
-                }
-            }
-        });
+        spawn_scheduler_loops(&runtime);
     }
 
     async fn claim_next(&self, queue_class: QueueClass) -> Result<Option<jobs::Model>, CoreError> {
         let now = Utc::now();
         let now_fixed = now.fixed_offset();
-        let lease_until = (now + Duration::seconds(LEASE_DURATION_SECS)).fixed_offset();
 
+        // Cheap ReadDb probe avoids opening idle write transactions when no job is due.
+        let has_due = jobs::Entity::find()
+            .select_only()
+            .column(jobs::Column::Id)
+            .filter(jobs::Column::State.eq(JobState::Queued.as_str()))
+            .filter(jobs::Column::QueueClass.eq(queue_class.as_str()))
+            .filter(jobs::Column::RunAfter.lte(now_fixed))
+            .limit(1)
+            .into_tuple::<i64>()
+            .one(self.db.read().conn())
+            .await?
+            .is_some();
+        if !has_due {
+            return Ok(None);
+        }
+
+        let lease_until = (now + Duration::seconds(LEASE_DURATION_SECS)).fixed_offset();
         self.db
             .write_tx_retry(|tx| {
                 Box::pin(async move {
@@ -580,6 +334,38 @@ impl JobEngine {
             .await
     }
 
+    async fn requeue_for_shutdown(&self, job_id: JobId, job_attempt: i32) {
+        let now = Utc::now().fixed_offset();
+        let _ = self
+            .db
+            .write_tx_retry(|tx| {
+                Box::pin(async move {
+                    jobs::Entity::update_many()
+                        .col_expr(jobs::Column::State, Expr::value(JobState::Queued.as_str()))
+                        .col_expr(
+                            jobs::Column::Attempts,
+                            Expr::value((job_attempt - 1).max(0)),
+                        )
+                        .col_expr(
+                            jobs::Column::LeasedUntil,
+                            Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                        )
+                        .col_expr(
+                            jobs::Column::StartedAt,
+                            Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                        )
+                        .col_expr(jobs::Column::RunAfter, Expr::value(now))
+                        .filter(jobs::Column::Id.eq(job_id.as_i64()))
+                        .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                        .filter(jobs::Column::Attempts.eq(job_attempt))
+                        .exec(tx)
+                        .await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await;
+    }
+
     async fn execute_claimed_job(&self, runtime: Arc<AppRuntime>, job: jobs::Model) {
         let job_id = JobId::new(job.id);
         let job_attempt = job.attempts;
@@ -592,6 +378,12 @@ impl JobEngine {
             .and_then(Value::as_str)
             .map(str::to_string);
 
+        // Synchronous shutdown check before emitting JobStarted or spawning the handler.
+        if runtime.shutdown.is_cancelled() {
+            self.requeue_for_shutdown(job_id, job_attempt).await;
+            return;
+        }
+
         let library_id = payload
             .get("library_id")
             .and_then(|v| {
@@ -602,29 +394,27 @@ impl JobEngine {
 
         let user_cancel = CancellationToken::new();
         let cancel = user_cancel.child_token();
-        self.active_cancellations
-            .write()
-            .await
-            .insert(job_id, user_cancel.clone());
+        self.active_cancellations.write().await.insert(
+            job_id,
+            ActiveJobCancel {
+                attempt: job_attempt,
+                user_cancel: user_cancel.clone(),
+                exec_cancel: cancel.clone(),
+            },
+        );
         if self.pending_cancellations.remove(&job_id).await.is_some() {
             user_cancel.cancel();
         }
-        // Propagate server shutdown into `cancel` without marking `user_cancel`, so graceful
-        // shutdown cleanly requeues interrupted jobs without burning attempts or advancing schedules.
-        let shutdown_triggered = Arc::new(AtomicBool::new(false));
+        // Forward server shutdown into `exec_cancel` without touching `user_cancel`.
         let shutdown_bridge = {
             let shutdown_tok = runtime.shutdown.clone();
             let exec_cancel = cancel.clone();
-            let triggered = shutdown_triggered.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     biased;
                     _ = exec_cancel.cancelled() => {}
                     _ = shutdown_tok.cancelled() => {
-                        if !exec_cancel.is_cancelled() {
-                            triggered.store(true, Ordering::SeqCst);
-                            exec_cancel.cancel();
-                        }
+                        exec_cancel.cancel();
                     }
                 }
             })
@@ -647,6 +437,7 @@ impl JobEngine {
         let heartbeat_handle = tokio::spawn(async move {
             let mut ticker =
                 tokio::time::interval(StdDuration::from_secs(LEASE_RENEW_INTERVAL_SECS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -708,32 +499,58 @@ impl JobEngine {
             attempt = job_attempt,
         );
         let missing_kind = kind.clone();
+        let exec_user_cancel = user_cancel.clone();
+        let exec_cancel_snap = cancel.clone();
+        let exec_shutdown_snap = runtime.shutdown.clone();
         let exec_handle = tokio::spawn(
             async move {
-                if let Some(handler) = custom_handler {
+                let res = if let Some(handler) = custom_handler {
                     handler.handle(ctx).await
                 } else {
-                    anyhow::bail!("Unknown job kind '{missing_kind}' (no handler registered)")
-                }
+                    Err(anyhow::anyhow!(
+                        "Unknown job kind '{missing_kind}' (no handler registered)"
+                    ))
+                };
+                // Snapshot cancellation state right when the handler returns (before shutdown_bridge
+                // or task scheduling races).
+                (
+                    res,
+                    exec_user_cancel.is_cancelled(),
+                    exec_cancel_snap.is_cancelled(),
+                    exec_shutdown_snap.is_cancelled(),
+                )
             }
             .instrument(job_span),
         );
 
-        let outcome = match exec_handle.await {
-            Ok(res) => res,
-            Err(join_err) => Err(anyhow::anyhow!("Job task panicked: {join_err}")),
-        };
+        let (outcome, is_panic, user_cancelled, exec_cancelled, shutdown_cancelled) =
+            match exec_handle.await {
+                Ok((res, uc, ec, sc)) => (res, false, uc, ec, sc),
+                Err(join_err) => (
+                    Err(anyhow::anyhow!("Job task panicked: {join_err}")),
+                    true,
+                    user_cancel.is_cancelled(),
+                    cancel.is_cancelled(),
+                    runtime.shutdown.is_cancelled(),
+                ),
+            };
 
         heartbeat_handle.abort();
         shutdown_bridge.abort();
-        self.active_cancellations.write().await.remove(&job_id);
+        // Guard removal by attempt number so an exiting stale attempt cannot wipe attempt N+1's token.
+        {
+            let mut active = self.active_cancellations.write().await;
+            if active
+                .get(&job_id)
+                .is_some_and(|e| e.attempt == job_attempt)
+            {
+                active.remove(&job_id);
+            }
+        }
         self.pending_cancellations.invalidate(&job_id).await;
 
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let finished_at = Utc::now().fixed_offset();
-        let user_cancelled = user_cancel.is_cancelled();
-        let shutdown_interrupted = !user_cancelled && shutdown_triggered.load(Ordering::SeqCst);
-        let cancelled = cancel.is_cancelled();
 
         let (
             final_state,
@@ -745,22 +562,18 @@ impl JobEngine {
             sched_message,
         ) = match outcome {
             Ok(val) => {
-                let msg = val
+                // Recursively redact secrets from persisted result_json and schedule message.
+                let redacted_val = val.map(redact_json_value);
+                let msg = redacted_val
                     .as_ref()
                     .and_then(|v| v.get("message").and_then(Value::as_str))
-                    .map(str::to_string);
-                let rjson = val.as_ref().and_then(|v| serde_json::to_string(v).ok());
-                if shutdown_interrupted {
-                    (
-                        JobState::Queued,
-                        Some(finished_at),
-                        true,
-                        None,
-                        None,
-                        "requeued".to_string(),
-                        None,
-                    )
-                } else if cancelled {
+                    .map(redact_secrets_in_text);
+                let rjson = redacted_val
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok());
+                // Only treat Ok as Cancelled when explicitly cancelled by user or cooperatively
+                // without a shutdown race; never discard completed work during server shutdown.
+                if user_cancelled || (exec_cancelled && !shutdown_cancelled) {
                     (
                         JobState::Cancelled,
                         None,
@@ -784,6 +597,7 @@ impl JobEngine {
             }
             Err(err) => {
                 let err_str = redact_job_error(&err.to_string());
+                let shutdown_interrupted = !is_panic && !user_cancelled && shutdown_cancelled;
                 if shutdown_interrupted {
                     (
                         JobState::Queued,
@@ -794,7 +608,7 @@ impl JobEngine {
                         "requeued".to_string(),
                         None,
                     )
-                } else if cancelled {
+                } else if user_cancelled || (exec_cancelled && !is_panic) {
                     (
                         JobState::Cancelled,
                         None,
@@ -970,62 +784,4 @@ impl JobEngine {
             _ => {}
         }
     }
-}
-
-async fn enqueue_due_schedules(runtime: &Arc<AppRuntime>) -> Result<(), CoreError> {
-    let now = Utc::now().fixed_offset();
-    let due = job_schedules::Entity::find()
-        .filter(job_schedules::Column::Enabled.eq(true))
-        .filter(job_schedules::Column::NextRunAt.lte(now))
-        .all(runtime.db.read().conn())
-        .await?;
-
-    if due.is_empty() {
-        return Ok(());
-    }
-
-    // Pre-check active queued/running dedup keys on ReadDb to avoid repetitive
-    // unique-violation rollback churn on PostgreSQL every 15s while a job is still running.
-    let candidate_keys: Vec<String> = due
-        .iter()
-        .map(|s| canonical_schedule_dedup_key(&s.task_key))
-        .collect();
-    let active_keys: HashSet<String> = jobs::Entity::find()
-        .select_only()
-        .column(jobs::Column::DedupKey)
-        .filter(jobs::Column::State.is_in([JobState::Queued.as_str(), JobState::Running.as_str()]))
-        .filter(jobs::Column::DedupKey.is_in(candidate_keys))
-        .into_tuple::<Option<String>>()
-        .all(runtime.db.read().conn())
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
-
-    for sched in due {
-        let dedup_key = canonical_schedule_dedup_key(&sched.task_key);
-        if active_keys.contains(&dedup_key) {
-            continue;
-        }
-        if let Err(err) = runtime
-            .jobs
-            .enqueue(EnqueueJobRequest {
-                kind: sched.task_key.clone(),
-                queue_class: schedule_queue_class(&sched.task_key),
-                dedup_key: Some(dedup_key),
-                priority: schedule_priority(&sched.task_key),
-                payload: json!({ "schedule_task_key": sched.task_key }),
-                max_attempts: 1,
-                created_by_user_id: None,
-            })
-            .await
-        {
-            tracing::warn!(
-                task_key = %sched.task_key,
-                error = %err,
-                "failed enqueuing due scheduled job"
-            );
-        }
-    }
-    Ok(())
 }

@@ -64,83 +64,69 @@
     "settingsGroups": {
       "mediaLibraries": "MEDIA & LIBRARIES",
       "acquisition": "ACQUISITION",
-      "integrations": "INTEGRATIONS",
-      "accessIdentity": "ACCESS & IDENTITY",
-      "system": "SYSTEM",
-      "account": "PERSONAL"
+      "connections": "CONNECTIONS",
+      "accessSystem": "ACCESS & SYSTEM"
     },
     "settingsPages": {
       "libraries": {
-        "label": "Libraries & Roots",
-        "desc": "Manage physical libraries, root folders, and virtual libraries."
-      },
-      "tags": {
-        "label": "Tags",
-        "desc": "Create and manage tags shared across libraries, routing rules, indexers, download clients, and delay profiles."
+        "label": "Libraries",
+        "desc": "Physical libraries, root folders, virtual libraries, and cross-cutting tags."
       },
       "versions": {
-        "label": "Versions & Multi-Library",
+        "label": "Versions & Routing",
         "desc": "Version folder layout, automatic library routing rules, live simulator, and reconciliation."
       },
       "mediaManagement": {
         "label": "Media Management",
-        "desc": "Naming templates, hardlink behavior, recycle bin, bulk organize, import exclusions, and Safe Mode."
+        "desc": "Naming templates, hardlink behavior, recycle bin, sidecars, bulk organize, and Safe Mode."
       },
       "quality": {
         "label": "Quality & Profiles",
-        "desc": "Quality definitions, profiles, custom formats, SeaDex scoring, and TRaSH/Profilarr sync."
+        "desc": "Quality profiles, custom formats, size limits, release & delay profiles, and TRaSH/Profilarr sync."
+      },
+      "metadata": {
+        "label": "Metadata & Artwork",
+        "desc": "TheTVDB, TMDB, Marquee Relay, enrichment sources, catalog preferences, and local artwork cache."
       },
       "indexers": {
-        "label": "Indexers & Profiles",
-        "desc": "Newznab/Torznab indexers, Prowlarr sync, release & delay profiles, and RSS/search automation."
+        "label": "Indexers",
+        "desc": "Newznab/Torznab indexers, Prowlarr sync, and RSS/search automation."
       },
       "downloads": {
         "label": "Download Clients",
-        "desc": "Download clients, remote path mappings, completed download handling, download hygiene, seeding, and stalled cleanup."
+        "desc": "Download clients, remote path mappings, completed download handling, Cross-Seed, and file hygiene."
+      },
+      "importLists": {
+        "label": "Import Lists",
+        "desc": "Subscribe to MDBList, Trakt, TMDB, Plex, Letterboxd, Simkl, AniList, MAL, JSON, and RSS lists, plus import exclusions."
       },
       "mediaServers": {
         "label": "Media Servers",
         "desc": "Plex, Jellyfin, Emby, and Silo library refresh integrations."
       },
-      "integrations": {
-        "label": "External Apps",
-        "desc": "*arr v3 shims, Cross-Seed webhooks, and Native API / Homepage widget."
-      },
-      "metadata": {
-        "label": "Metadata",
-        "desc": "TMDB, TVDB, TVMaze, MDBList, Trakt, Fribb Anime Mappings, IMDb Ratings, and catalog language & region preferences."
-      },
-      "importLists": {
-        "label": "Import Lists",
-        "desc": "Subscribe to MDBList, Trakt, and external lists for automated library additions, requests, and custom Discover shelves."
-      },
       "notifications": {
-        "label": "Notifications",
-        "desc": "Discord, ntfy, Gotify, Pushover, Telegram, and webhook alerts."
+        "label": "Notifications & Email",
+        "desc": "Outbound SMTP email and alerts via Discord, Email, ntfy, Gotify, Pushover, Telegram, Apprise, webhooks, and scripts."
+      },
+      "integrations": {
+        "label": "API & External Apps",
+        "desc": "Scoped API keys, *arr v3 shims, native OpenAPI docs, and Homepage widgets."
+      },
+      "users": {
+        "label": "Users & Access",
+        "desc": "User accounts, RBAC roles, request quotas, shareable invites, and Plex imports."
       },
       "auth": {
         "label": "Authentication",
         "desc": "Local login, OIDC SSO, Plex, Jellyfin, and Forward-Auth settings."
       },
-      "requests": {
-        "label": "Requests & Quotas",
-        "desc": "Global request defaults, role profile grants, rolling quotas, and per-user overrides."
-      },
-      "iam": {
-        "label": "Users & Roles",
-        "desc": "User accounts, RBAC roles, and per-user permission overrides."
-      },
-      "security": {
-        "label": "Security & API Keys",
-        "desc": "Your API keys, active sessions, and instance audit logs."
-      },
       "general": {
         "label": "General & Network",
-        "desc": "Instance identity, timezone, log level, PUBLIC_URL subpath routing, trusted proxies, and proxy diagnostics."
+        "desc": "Instance identity, timezone, PUBLIC_URL subpath routing, trusted proxies, and proxy diagnostics."
       },
       "system": {
-        "label": "System & Health",
-        "desc": "Runtime telemetry, disk space, SSE stream, logs, backups, and scheduled tasks."
+        "label": "System",
+        "desc": "Runtime health, disk space, scheduled tasks, encrypted backups, live logs, and security audit log."
       },
       "appearance": {
         "label": "Appearance & Theme",
@@ -148,7 +134,7 @@
       },
       "profile": {
         "label": "Profile & Password",
-        "desc": "Your account roles, password, personal API keys, and active sessions."
+        "desc": "Account roles, email notifications, My Lists, password, personal API keys, and active sessions."
       }
     },
     "settingsFilterPlaceholder": "Filter settings…",
@@ -325,15 +311,10 @@
       "creating": "Creating account…"
     }
   },
-  "placeholder": {
-    "phaseNotice": "Scheduled for Phase {phase}",
-    "description": "The v2 AppShell, navigation rail, GlobalSearch, and Modernist Obi token engine are live. Full view implementation for {route} lands in Phase {phase}.",
-    "goAppearance": "Customize Theme & Appearance"
-  },
   "settingsNetwork": {
     "subtitle": "Configure instance identity, external public URL, reverse-proxy trust, and CSP framing policy, and inspect live proxy headers.",
     "tabsAria": "General and network sections",
-    "tabProxy": "Proxy & URLs",
+    "tabProxy": "General & Proxy",
     "tabDiagnostics": "Proxy & Auth Diagnostics",
     "loading": "Loading network settings…",
     "retry": "Retry",
@@ -372,7 +353,7 @@
     "saving": "Saving…",
     "discard": "Discard",
     "instanceCardTitle": "Instance Identity & Runtime",
-    "instanceCardDesc": "Display name, timezone, and live log verbosity.",
+    "instanceCardDesc": "Display name and timezone metadata.",
     "instanceName": "Instance Name",
     "timezone": "Timezone",
     "timezoneHint": "Display metadata only — UI timestamps use your browser's local timezone.",
@@ -384,7 +365,7 @@
     "diagDesc": "Headers, TCP peer IP, TLS detection, and active runtime proxy state observed on this request.",
     "refresh": "Refresh",
     "suggestionsTitle": "Configuration Suggestions",
-    "trustPeerAndReview": "Trust {ip} in Proxy & URLs",
+    "trustPeerAndReview": "Trust {ip} in General & Proxy",
     "tcpPeerIp": "TCP Peer IP",
     "resolvedClientIp": "Resolved Client IP",
     "effectiveOriginTls": "Effective Origin & TLS",

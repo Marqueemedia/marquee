@@ -31,6 +31,7 @@ import {
   type AuthSettingsResponse,
   type UpdateAuthSettingsBody,
 } from '@/api/settings';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { resolvePublicOrigin, toFiniteInt } from '@/lib/formUtils';
 import { useAuthStore } from '@/stores/auth';
@@ -43,9 +44,14 @@ export interface AuthTabReloadHandles {
 
 export function useAuthSettings(handles: AuthTabReloadHandles) {
   const authStore = useAuthStore();
-  const canManageUsers = computed(() => authStore.hasPermission('system.users'));
+  const canManageExternalUsers = computed(() => authStore.hasPermission('system.users'));
+  const canEditAuthSettings = computed(
+    () => Boolean(authStore.principal?.roles?.includes('Admin')) && authStore.hasPermission('system.users'),
+  );
+  const canManageUsers = canEditAuthSettings;
 
-  const activeTab = ref<AuthTab>('local');
+  const AUTH_TAB_IDS = ['local', 'sso', 'plex', 'jellyfin'] as const;
+  const activeTab = useSettingsTab<AuthTab>(() => AUTH_TAB_IDS, 'local');
   const loading = ref(true);
   const saving = ref(false);
   const error = ref('');
@@ -340,7 +346,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
       const [a, servers, rolesRes, generalRes] = await Promise.all([
         getAuthSettings(),
         listMediaServers().catch(() => [] as MediaServerResponse[]),
-        canManageUsers.value ? listRoles().catch(() => null) : Promise.resolve(null),
+        canManageExternalUsers.value ? listRoles().catch(() => null) : Promise.resolve(null),
         getGeneralSettings().catch(() => null),
       ]);
       if (rolesRes && rolesRes.length > 0) {
@@ -393,6 +399,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
         }
       }
       const saved = await putAuthSettings(payload);
+      void authStore.loadProviders();
       if (sectionOnly) {
         // Preserve any unsaved drafts on other tabs while adopting the saved section & server metadata.
         const savedLocal = {
@@ -432,7 +439,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   function requestRevokeUser(provider: 'plex' | 'jellyfin', externalId: string, label: string): void {
-    if (!canManageUsers.value) return;
+    if (!canManageExternalUsers.value) return;
     revokeUserError.value = null;
     pendingRevokeUser.value = { provider, externalId, label };
   }
@@ -443,7 +450,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   async function confirmRevokeUser(): Promise<void> {
-    if (!pendingRevokeUser.value || !canManageUsers.value) return;
+    if (!pendingRevokeUser.value || !canManageExternalUsers.value) return;
     const { provider, externalId, label } = pendingRevokeUser.value;
     busyRevokeId.value = externalId;
     revokeUserError.value = null;
@@ -628,7 +635,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   function openPlexUsersModal(machineId: string | null): void {
-    if (!canManageUsers.value) return;
+    if (!canManageExternalUsers.value) return;
     modalSaveError.value = '';
     plexModalMode.value = 'users';
     plexModalMachineId.value = machineId;
@@ -721,6 +728,8 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   return {
+    canEditAuthSettings,
+    canManageExternalUsers,
     canManageUsers,
     activeTab,
     loading,

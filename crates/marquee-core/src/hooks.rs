@@ -1,13 +1,15 @@
 //! Core-to-Sidecar lifecycle hook contracts.
 //!
-//! Owns narrow, one-way trait interfaces (`RoleDeleteGuard`, `IdentityLifecycleHook`,
-//! `TargetLifecycleHook`) so Core Kernel modules (`iam`, `external_auth`, `catalog`, `targets`,
-//! `scanner`, `importer`) never import sidecar modules or sidecar SeaORM entities (`requests`,
-//! `invites`, `watchlist`, `import_lists`).
+//! Owns narrow, one-way trait interfaces (`RoleDeleteGuard`, `UserPrivilegeGuard`,
+//! `IdentityLifecycleHook`, `TargetLifecycleHook`) so Core Kernel modules (`iam`, `external_auth`,
+//! `catalog`, `targets`, `scanner`, `importer`) never import sidecar modules or sidecar SeaORM
+//! entities (`requests`, `invites`, `watchlist`, `import_lists`).
 //! Does *not* own any concrete sidecar implementations (those live inside each sidecar and are
 //! wired during `AppRuntime` bootstrap).
 //! Invariants: all hooks execute inside the caller's existing `DatabaseTransaction` — hooks must
 //! never perform external network I/O or slow disk I/O inside `tx`.
+
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -15,6 +17,7 @@ use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
 use marquee_domain::{LibraryId, MediaItemId, UserId, VersionTargetId};
 
+use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 
@@ -30,6 +33,77 @@ pub trait RoleDeleteGuard: Send + Sync {
         tx: &DatabaseTransaction,
         role_id: i64,
     ) -> Result<(), CoreError>;
+}
+
+/// Hook invoked by Core IAM (`create_user`, `update_user`, `delete_user`,
+/// `set_user_permission_overrides`) inside the write transaction so sidecars (such as
+/// `requests`) can enforce non-RBAC capability anti-escalation (e.g. request profile
+/// grants, auto-approve, and quotas) without Core `iam/` importing sidecar entities.
+#[async_trait]
+pub trait UserPrivilegeGuard: Send + Sync {
+    /// Verify that `live_actor` may assign `role_ids` to a user.
+    async fn ensure_actor_can_assign_roles_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _live_actor: &AuthPrincipal,
+        _role_ids: &[i64],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Verify that `live_actor` may mutate, take over credentials for, override, delete,
+    /// or delegate automated actions to `target_principal`.
+    async fn ensure_actor_can_manage_target_user_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _live_actor: &AuthPrincipal,
+        _target_principal: &AuthPrincipal,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Verify that `live_actor` may edit or delete a role given its existing/post-update
+    /// expanded RBAC permissions and any sidecar policies attached to `role_id`.
+    async fn ensure_actor_can_manage_role_policy_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _live_actor: &AuthPrincipal,
+        _role_id: i64,
+        _effective_role_permissions: &BTreeSet<String>,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+/// Hook invoked by Core IAM (`delete_user`, `update_user`, `set_user_permission_overrides`,
+/// `update_role`) inside the write transaction so sidecars (such as `invites`) can revoke active
+/// invites whose inviter is deleted, disabled, demoted, or no longer authorized for a role.
+#[async_trait]
+pub trait IamLifecycleHook: Send + Sync {
+    async fn before_user_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _user_id: UserId,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn after_user_updated_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _user_id: UserId,
+        _disabled: bool,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn after_role_updated_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _role_id: i64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Hook invoked by `ExternalAuthService` when a login identity is unlinked or reassigned.
@@ -120,6 +194,16 @@ pub trait TargetLifecycleHook: Send + Sync {
         _tx: &DatabaseTransaction,
         _from_media_item_id: MediaItemId,
         _to_media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn on_media_rematched_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _media_item_id: MediaItemId,
+        _new_tmdb_id: Option<i32>,
+        _new_tvdb_id: Option<i32>,
     ) -> Result<Vec<DomainEvent>, CoreError> {
         Ok(Vec::new())
     }

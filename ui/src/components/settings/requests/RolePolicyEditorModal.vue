@@ -58,17 +58,20 @@ async function saveRolePolicy(): Promise<void> {
   if (!props.role || saving.value) return;
   saving.value = true;
   modalError.value = '';
+  const movieLimit = parseOptionalInt(draft.movie_limit);
+  const tvLimit = parseOptionalInt(draft.tv_limit);
   try {
     await putRoleRequestPolicy(String(props.role.role_id), {
       profile_grants: draft.grants,
       quota: {
-        movie_limit: parseOptionalInt(draft.movie_limit),
-        movie_window_days: parseOptionalInt(draft.movie_window_days),
-        tv_limit: parseOptionalInt(draft.tv_limit),
-        tv_window_days: parseOptionalInt(draft.tv_window_days),
+        movie_limit: movieLimit,
+        movie_window_days: movieLimit === null ? null : parseOptionalInt(draft.movie_window_days),
+        tv_limit: tvLimit,
+        tv_window_days: tvLimit === null ? null : parseOptionalInt(draft.tv_window_days),
       },
     });
     emit('saved', props.role.role_name);
+    emit('close');
   } catch (err) {
     modalError.value = errorMessage(err, 'Failed to save role policy.');
   } finally {

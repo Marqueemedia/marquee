@@ -276,6 +276,54 @@ function selectTarget(id: string): void {
   emit('update:activeTargetId', id);
 }
 
+function handleTargetTabKeydown(ev: KeyboardEvent, idx: number): void {
+  const list = props.targets;
+  if (list.length === 0) return;
+  let nextIdx = idx;
+  if (ev.key === 'ArrowRight') {
+    ev.preventDefault();
+    nextIdx = (idx + 1) % list.length;
+  } else if (ev.key === 'ArrowLeft') {
+    ev.preventDefault();
+    nextIdx = (idx - 1 + list.length) % list.length;
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    nextIdx = 0;
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    nextIdx = list.length - 1;
+  } else {
+    return;
+  }
+  const target = list[nextIdx];
+  if (!target) return;
+  selectTarget(String(target.summary.id));
+  const tabs = (ev.currentTarget as HTMLElement)?.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  tabs?.[nextIdx]?.focus();
+}
+
+function handleTargetMenuKeydown(ev: KeyboardEvent): void {
+  if (!menuOpen.value || !menuContainerRef.value) return;
+  const items = Array.from(
+    menuContainerRef.value.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+  );
+  if (items.length === 0) return;
+  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    items[(idx + 1) % items.length]?.focus();
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    items[(idx - 1 + items.length) % items.length]?.focus();
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    items[0]?.focus();
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    items[items.length - 1]?.focus();
+  }
+}
+
 function triggerMenuAction(action: () => void): void {
   closeMenu();
   action();
@@ -343,11 +391,12 @@ async function toggleActiveMonitor(): Promise<void> {
         aria-label="Version targets"
       >
         <button
-          v-for="target in targets"
+          v-for="(target, targetIdx) in targets"
           :key="String(target.summary.id)"
           type="button"
           role="tab"
           :aria-selected="String(target.summary.id) === String(activeTarget?.summary.id)"
+          :tabindex="String(target.summary.id) === String(activeTarget?.summary.id) ? 0 : -1"
           class="inline-flex items-center gap-1.5 px-2.5 py-2 border-b-2 text-xs font-medium transition-colors cursor-pointer shrink-0"
           :class="
             String(target.summary.id) === String(activeTarget?.summary.id)
@@ -355,6 +404,7 @@ async function toggleActiveMonitor(): Promise<void> {
               : 'border-transparent text-muted hover:text-fg'
           "
           @click="selectTarget(String(target.summary.id))"
+          @keydown="handleTargetTabKeydown($event, targetIdx)"
         >
           <span
             class="h-2 w-2 rounded-full shrink-0"
@@ -490,6 +540,7 @@ async function toggleActiveMonitor(): Promise<void> {
                 role="menu"
                 aria-label="Version actions"
                 class="absolute right-0 mt-1.5 w-52 border border-border-strong bg-card rounded-ui shadow-lg py-1 z-30 text-xs"
+                @keydown="handleTargetMenuKeydown"
               >
                 <button
                   type="button"

@@ -3,11 +3,8 @@
 //! Owns [`NtfyChannel`] implementing [`NotificationChannel`] via ntfy's JSON publish endpoint
 //! (preserving reverse-proxy subpaths and UTF-8/emoji titles cleanly).
 //! Does *not* own outbox persistence or channel CRUD (`marquee-core::notifications`).
-//!
-//! # Authentication Quirk
-//! - When both `public_config.username` and `secret_config.token` are set, authenticates with
-//!   HTTP Basic Auth (`username:password`) for self-hosted ntfy servers.
-//! - When only `secret_config.token` is set, authenticates with `Authorization: Bearer <token>`.
+//! Invariant: uses Basic Auth when `username`+`token` are set, Bearer auth when only `token`
+//! is set, and caps JSON message bodies at 4,096 UTF-8 bytes.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -20,7 +17,21 @@ use crate::resilience::ClassifiedHttpError;
 use super::{
     ChannelPublicConfig, ChannelSecretConfig, NotificationChannel, NotificationPayload,
     classified_http_error, format_plain_message, percent_decode_segment,
+    validate_basic_auth_username, validate_http_header_token,
 };
+
+const NTFY_MAX_MESSAGE_BYTES: usize = 4096;
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
 
 #[derive(Debug, Clone)]
 pub struct NtfyChannel {
@@ -96,10 +107,11 @@ impl NotificationChannel for NtfyChannel {
             .await?;
 
         let full_message = format_plain_message(&payload.message, payload.details.as_ref());
+        let capped_message = truncate_utf8_bytes(&full_message, NTFY_MAX_MESSAGE_BYTES);
         let mut body = json!({
             "topic": topic_name,
             "title": payload.title.replace(['\r', '\n'], " "),
-            "message": full_message,
+            "message": capped_message,
             "tags": ["marquee", payload.event.as_str()],
         });
         if let Some(prio) = self.public_config.priority {
@@ -121,9 +133,12 @@ impl NotificationChannel for NtfyChannel {
             .filter(|s| !s.is_empty());
         match (username, token) {
             (Some(user), Some(pass)) => {
+                validate_basic_auth_username(user)?;
+                validate_http_header_token("ntfy auth token", pass)?;
                 req = req.basic_auth(user, Some(pass));
             }
             (None, Some(tok)) => {
+                validate_http_header_token("ntfy auth token", tok)?;
                 req = req.bearer_auth(tok);
             }
             _ => {}
@@ -173,10 +188,7 @@ mod tests {
                 username: Some("ntfy-user".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("ntfy-pass".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default().with_token("ntfy-pass"),
             false,
         );
         ch.send(&NotificationPayload::new(
@@ -206,10 +218,7 @@ mod tests {
                 url: Some(format!("{}/my-topic", srv.uri())),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("tk_secret".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default().with_token("tk_secret"),
             false,
         );
         ch.send(&NotificationPayload::new(

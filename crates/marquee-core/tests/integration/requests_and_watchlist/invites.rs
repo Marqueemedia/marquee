@@ -41,7 +41,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             CreateUserInput {
                 username: "mod_alice".to_string(),
                 email: None,
-                password: Some("ModPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ModPass123!".to_string())),
                 role_ids: vec![marquee_domain::RoleId::new(mod_role_id)],
                 disabled: false,
             },
@@ -259,7 +259,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             AcceptLocalInviteInput {
                 username: "cousin_sam".to_string(),
                 email: Some("sam@example.test".to_string()),
-                password: "SamPassword123!".to_string(),
+                password: secrecy::SecretString::from("SamPassword123!".to_string()),
             },
             AuditContext::default(),
         )
@@ -296,7 +296,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             AcceptLocalInviteInput {
                 username: "other_person".to_string(),
                 email: None,
-                password: "OtherPassword123!".to_string(),
+                password: secrecy::SecretString::from("OtherPassword123!".to_string()),
             },
             AuditContext::default(),
         )
@@ -383,7 +383,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             AcceptLocalInviteInput {
                 username: "blocked".to_string(),
                 email: None,
-                password: "BlockedPassword123!".to_string(),
+                password: secrecy::SecretString::from("BlockedPassword123!".to_string()),
             },
             AuditContext::default(),
         )
@@ -414,11 +414,12 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
     ));
 
     let pin = invite_svc.plex_invite_start(&plex_code).await.unwrap();
+    let pin_nonce = pin.poll_nonce.as_deref().unwrap();
 
     // Fail-closed server access check (FED-05): when require_server_access is true and no
     // allowed_machine_ids are configured, plex_invite_poll must reject with 403 Forbidden.
     let no_servers_err = invite_svc
-        .plex_invite_poll(&plex_code, pin.pin_id, AuditContext::default())
+        .plex_invite_poll(&plex_code, pin.pin_id, pin_nonce, AuditContext::default())
         .await;
     assert!(matches!(
         no_servers_err,
@@ -449,8 +450,9 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
         .await;
 
     let pin2 = invite_svc.plex_invite_start(&plex_code).await.unwrap();
+    let pin2_nonce = pin2.poll_nonce.as_deref().unwrap();
     let (poll_res, plex_sess) = invite_svc
-        .plex_invite_poll(&plex_code, pin2.pin_id, AuditContext::default())
+        .plex_invite_poll(&plex_code, pin2.pin_id, pin2_nonce, AuditContext::default())
         .await
         .unwrap();
     assert!(poll_res.authorized);
@@ -600,6 +602,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                     profile_grants: vec![],
                     quota: QuotaOverrideSpec::default(),
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -615,6 +618,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                     plex_auto_request_movies: None,
                     plex_auto_request_tv: None,
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -632,6 +636,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                     }],
                     quota: QuotaOverrideSpec::default(),
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -648,6 +653,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                         ..Default::default()
                     },
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -891,7 +897,7 @@ async fn stage1b_revoke_invite_anti_escalation_and_reassignment_clears_oauth_tok
             CreateUserInput {
                 username: "mod_user".to_string(),
                 email: Some("mod@example.test".to_string()),
-                password: Some("password1234".to_string()),
+                password: Some(secrecy::SecretString::from("password1234".to_string())),
                 role_ids: vec![mod_role.id],
                 disabled: false,
             },

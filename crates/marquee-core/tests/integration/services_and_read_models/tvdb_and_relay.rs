@@ -107,7 +107,7 @@ async fn relay_mode_defaults_byok_precedence_and_disable_toggle() {
         .update_metadata(UpdateMetadataSettingsInput {
             settings: view.settings.clone(),
             tmdb_api_key: None,
-            tvdb_api_key: Some("personal-tvdb-key".to_string()),
+            tvdb_api_key: Some(secrecy::SecretString::from("personal-tvdb-key".to_string())),
             tvdb_pin: None,
             mdblist_api_key: None,
             trakt_client_secret: None,

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Manual single-file import modal scoped to a media detail target (`canDelete`-gated).
+ */
 import { reactive, ref, watch } from 'vue';
 import { FolderInput, Loader2 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -6,15 +9,21 @@ import type { EpisodeResponse, MediaType } from '@/api/media';
 import { importFile, type ImportModeDto } from '@/api/mediaManagement';
 import { ApiClientError } from '@/lib/api';
 
-const props = defineProps<{
-  open: boolean;
-  targetId: string | null;
-  mediaTitle: string;
-  mediaType: MediaType;
-  episodes: EpisodeResponse[];
-  canManage: boolean;
-  readOnlyMode: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    targetId: string | null;
+    mediaTitle: string;
+    mediaType: MediaType;
+    episodes: EpisodeResponse[];
+    canManage: boolean;
+    canDelete?: boolean;
+    readOnlyMode: boolean;
+  }>(),
+  {
+    canDelete: false,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -35,7 +44,7 @@ watch(
   ([isOpen]) => {
     if (!isOpen) return;
     form.source_path = '';
-    form.mode = 'auto';
+    form.mode = props.canDelete ? 'auto' : 'hardlink_or_copy';
     form.replace_existing = false;
     form.episode_ids = [];
     error.value = '';
@@ -108,16 +117,21 @@ async function submit(): Promise<void> {
         <label class="block space-y-1">
           <span class="micro-label">Import Mode</span>
           <select v-model="form.mode" class="field text-base sm:text-sm">
-            <option value="auto">Auto (configured default)</option>
+            <option value="auto" :disabled="!canDelete">Auto (configured default)</option>
             <option value="hardlink_or_copy">Hardlink or Copy</option>
             <option value="copy">Copy</option>
-            <option value="move">Move</option>
+            <option value="move" :disabled="!canDelete">Move</option>
           </select>
         </label>
-        <label class="flex items-center gap-2 text-xs text-fg pt-5 cursor-pointer">
+        <label
+          class="flex items-center gap-2 text-xs text-fg pt-5"
+          :class="canDelete ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'"
+          :title="!canDelete ? 'Requires library.delete permission' : undefined"
+        >
           <input
             v-model="form.replace_existing"
             type="checkbox"
+            :disabled="!canDelete"
             class="accent-[var(--accent)]"
           />
           <span>Replace existing file(s)</span>

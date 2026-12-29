@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Paginated download/import/grab activity history tab inside QueueView.
+ */
 import { RouterLink } from 'vue-router';
 import type { ActivityHistoryResponse } from '@/api/acquisition';
 import { formatRelative } from '@/lib/format';

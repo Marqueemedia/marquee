@@ -25,9 +25,9 @@ pub const DEDUP_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
 pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
 pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
 pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
+pub const DEDUP_ARTWORK_SYNC: &str = "artwork_sync";
 pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
 pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
-pub const DEDUP_MDBLIST_RATINGS_SYNC: &str = "mdblist_ratings_sync";
 pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
 pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
 
@@ -171,6 +171,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         visibility: JobVisibility::Library,
     },
     JobSpec {
+        kind: "artwork_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_ARTWORK_SYNC),
+        default_interval_secs: Some(21_600),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
         kind: "library_rescan",
         queue_class: QueueClass::DiskIo,
         default_priority: 0,
@@ -200,14 +208,6 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_priority: 0,
         schedule_dedup_key: Some(DEDUP_IMPORT_LIST_SYNC_ALL),
         default_interval_secs: Some(3600),
-        visibility: JobVisibility::System,
-    },
-    JobSpec {
-        kind: "mdblist_ratings_sync",
-        queue_class: QueueClass::ExternalApi,
-        default_priority: 0,
-        schedule_dedup_key: Some(DEDUP_MDBLIST_RATINGS_SYNC),
-        default_interval_secs: Some(86_400),
         visibility: JobVisibility::System,
     },
     JobSpec {
@@ -281,7 +281,7 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_priority: 0,
         schedule_dedup_key: None,
         default_interval_secs: None,
-        visibility: JobVisibility::Library,
+        visibility: JobVisibility::Queue,
     },
     JobSpec {
         kind: "recompute_profile_cutoffs",
@@ -348,6 +348,154 @@ pub fn schedule_queue_class(task_key: &str) -> QueueClass {
     find_job_spec(task_key)
         .map(|s| s.queue_class)
         .unwrap_or(QueueClass::Fast)
+}
+
+pub fn target_search_dedup_key(target_id: impl std::fmt::Display) -> String {
+    format!("target_search:{target_id}")
+}
+
+/// Returns an episode- or season-scoped dedup key when searching a single episode/season
+/// so parallel retries on different episodes of the same series do not deduplicate each other.
+pub fn target_search_scoped_dedup_key(
+    target_id: impl std::fmt::Display,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> String {
+    match (season, episode) {
+        (Some(s), Some(e)) => format!("target_search:{target_id}:s{s}:e{e}"),
+        (Some(s), None) => format!("target_search:{target_id}:s{s}"),
+        _ => target_search_dedup_key(target_id),
+    }
+}
+
+pub fn library_scan_dedup_key(library_id: impl std::fmt::Display) -> String {
+    format!("scan:library:{library_id}")
+}
+
+pub fn target_move_dedup_key(target_id: impl std::fmt::Display) -> String {
+    format!("target_move:{target_id}")
+}
+
+pub fn organize_apply_dedup_key(target_id: impl std::fmt::Display) -> String {
+    format!("organize_apply:{target_id}")
+}
+
+fn sorted_target_ids_digest_hex(target_ids: &[marquee_domain::VersionTargetId]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut ids: Vec<i64> = target_ids.iter().map(|id| id.as_i64()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut hasher = Sha256::new();
+    for id in ids {
+        hasher.update(id.to_le_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    digest[..16].to_string()
+}
+
+/// Deterministic, sorted-ID SHA-256 deduplication key for bulk routing reconciliation jobs.
+pub fn routing_reconcile_dedup_key(target_ids: &[marquee_domain::VersionTargetId]) -> String {
+    format!(
+        "routing_reconcile_apply:{}",
+        sorted_target_ids_digest_hex(target_ids)
+    )
+}
+
+/// Deterministic, sorted-ID SHA-256 deduplication key for explicit-target bulk organize jobs.
+pub fn organize_apply_bulk_dedup_key(target_ids: &[marquee_domain::VersionTargetId]) -> String {
+    format!(
+        "organize_apply_bulk:targets:{}",
+        sorted_target_ids_digest_hex(target_ids)
+    )
+}
+
+/// Deterministic SHA-256 deduplication key covering the full bulk organize scope
+/// `(library_id, sorted+deduped target_ids, sorted+deduped exclude_target_ids, normalized search)`.
+pub fn organize_apply_bulk_scope_dedup_key(
+    library_id: Option<marquee_domain::LibraryId>,
+    target_ids: Option<&[marquee_domain::VersionTargetId]>,
+    exclude_target_ids: &[marquee_domain::VersionTargetId],
+    search: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    match library_id {
+        Some(lid) => {
+            hasher.update(b"L:");
+            hasher.update(lid.as_i64().to_le_bytes());
+        }
+        None => hasher.update(b"L:all"),
+    }
+    hasher.update(b"\0");
+    match target_ids {
+        Some(ids) => {
+            hasher.update(b"T:");
+            hasher.update(sorted_target_ids_digest_hex(ids).as_bytes());
+        }
+        None => hasher.update(b"T:all"),
+    }
+    hasher.update(b"\0");
+    hasher.update(b"X:");
+    hasher.update(sorted_target_ids_digest_hex(exclude_target_ids).as_bytes());
+    hasher.update(b"\0");
+    let norm_search = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    hasher.update(b"S:");
+    hasher.update(norm_search.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("organize_apply_bulk:{}", &digest[..24])
+}
+
+pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
+    format!("import_list_sync:{list_id}")
+}
+
+/// Deterministic, length-bounded dedup key for path-scoped completed-download scans
+/// (`DownloadedMoviesScan` / `DownloadedEpisodesScan` with an explicit `path`).
+pub fn cdh_path_scan_dedup_key(
+    scan_path: &str,
+    scope_tag: &str,
+    arr_command: &str,
+    library_id: Option<i64>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut collapsed = String::with_capacity(scan_path.len());
+    let mut prev_slash = false;
+    for ch in scan_path.trim().chars() {
+        let c = if ch == '\\' { '/' } else { ch };
+        if c == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(c);
+            prev_slash = false;
+        }
+    }
+    let trimmed = if collapsed.len() > 1 {
+        collapsed.trim_end_matches('/')
+    } else {
+        collapsed.as_str()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(arr_command.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(scope_tag.as_bytes());
+    hasher.update(b"\0");
+    if let Some(lib_id) = library_id {
+        hasher.update(lib_id.to_string().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(trimmed.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("cdh:path:{}", &digest[..32])
 }
 
 #[cfg(test)]

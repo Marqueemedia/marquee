@@ -22,6 +22,8 @@ export type BulkOrganizeApplyBody = Schema<'BulkOrganizeApplyBody'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 export type ImportFileBody = Schema<'ImportFileBody'>;
 export type ImportFileResultResponse = Schema<'ImportFileResultResponse'>;
+export type ManualImportScanBody = Schema<'ManualImportScanBody'>;
+export type ManualImportCandidateResponse = Schema<'ManualImportCandidateResponse'>;
 export type ImportExclusionResponse = Schema<'ImportExclusionResponse'>;
 export type ImportExclusionPage = Schema<'Paginated_ImportExclusionResponse'>;
 export type AddImportExclusionBody = Schema<'AddImportExclusionBody'>;
@@ -88,6 +90,11 @@ export function applyOrganizeBulk(body: BulkOrganizeApplyBody): Promise<AsyncJob
 /** Imports an arbitrary file on disk into a target (synchronous; may take a while). */
 export function importFile(body: ImportFileBody): Promise<ImportFileResultResponse> {
   return api.post('/api/v1/media-management/import', { body, timeoutMs: 120_000 });
+}
+
+/** Performs a read-only scan of a folder to detect importable files and episode matches. */
+export function scanManualImport(body: ManualImportScanBody): Promise<ManualImportCandidateResponse[]> {
+  return api.post('/api/v1/media-management/import/scan', { body, timeoutMs: 60_000 });
 }
 
 /** Enqueues recycle-bin retention cleanup. 202 → `{ job_id }`. */

@@ -21,8 +21,7 @@ use super::dto::{
     TraktAccountLinkStatusResponse, TraktDeviceLinkPollBody, TraktDeviceLinkPollResponse,
     TraktDeviceLinkStartResponse, UpdateAccountMdbListBody, UpdateAccountTraktBody,
 };
-use super::{SessionWatchlistWriteAccess};
-use super::require_watchlist_write_access;
+use super::SessionWatchlistWriteAccess;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
 use crate::middleware::{ServerState, SessionUser};
@@ -66,6 +65,9 @@ pub(super) async fn start_account_plex_link(
     State(state): State<Arc<ServerState>>,
     SessionUser(principal): SessionUser,
 ) -> Result<Json<PlexLinkPinResponse>, ApiError> {
+    state
+        .check_ops_rate_limit("account.plex_start", principal.user_id)
+        .await?;
     let pin = state
         .runtime
         .external_auth
@@ -92,8 +94,11 @@ pub(super) async fn poll_account_plex_link(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionUser(principal): SessionUser,
-    Json(body): Json<PlexLinkPollBody>,
+    JsonObject(body): JsonObject<PlexLinkPollBody>,
 ) -> Result<Json<PlexAccountLinkPollResponseDto>, ApiError> {
+    state
+        .check_interactive_rate_limit("account.plex_poll", principal.user_id)
+        .await?;
     if body.pin_id <= 0 {
         return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
     }
@@ -141,9 +146,8 @@ pub(super) async fn unlink_account_plex(
 )]
 pub(super) async fn get_account_mdblist_status(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
-    require_watchlist_write_access(&principal)?;
     let status = state
         .runtime
         .watchlist
@@ -162,37 +166,54 @@ pub(super) async fn get_account_mdblist_status(
         (status = 200, description = "MDBList account linked or updated", body = MdbListAccountLinkStatusResponse),
         (status = 400, description = "Invalid API key or request", body = ErrorEnvelope),
         (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope),
-        (status = 409, description = "MDBList account is already linked to another user", body = ErrorEnvelope)
+        (status = 409, description = "MDBList account is already linked to another user", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn put_account_mdblist(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
     JsonObject(body): JsonObject<UpdateAccountMdbListBody>,
 ) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
-    require_watchlist_write_access(&principal)?;
-    let status = if let Some(key) = body
+    let has_key = body
         .api_key
         .as_ref()
-        .map(|s| s.expose_secret().trim())
-        .filter(|s| !s.is_empty())
-    {
+        .is_some_and(|s| !s.expose_secret().trim().is_empty());
+    let (status, event_type) = if let Some(key) = body.api_key.as_ref().filter(|_| has_key) {
         state
+            .check_ops_rate_limit("account.mdblist_link", principal.user_id)
+            .await?;
+        let st = state
             .runtime
             .watchlist
             .link_mdblist_account(principal.user_id, key, body.auto_request_enabled)
-            .await?
+            .await?;
+        (st, "account.mdblist_linked")
     } else if let Some(auto_req) = body.auto_request_enabled {
-        state
+        let st = state
             .runtime
             .watchlist
             .update_mdblist_auto_request(principal.user_id, auto_req)
-            .await?
+            .await?;
+        (st, "account.mdblist_updated")
     } else {
         return Err(ApiError::BadRequest(
             "Provide api_key or auto_request_enabled".to_string(),
         ));
     };
+    state
+        .record_audit(
+            Some(principal.user_id),
+            event_type,
+            Some("mdblist"),
+            &ctx,
+            json!({
+                "username": status.username,
+                "auto_request_enabled": status.auto_request_enabled,
+            }),
+        )
+        .await;
     Ok(Json(status.into()))
 }
 
@@ -208,14 +229,23 @@ pub(super) async fn put_account_mdblist(
 )]
 pub(super) async fn unlink_account_mdblist(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    Extension(ctx): Extension<RequestContext>,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<StatusCode, ApiError> {
-    require_watchlist_write_access(&principal)?;
     state
         .runtime
         .watchlist
         .unlink_mdblist_account(principal.user_id)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "account.mdblist_unlinked",
+            Some("mdblist"),
+            &ctx,
+            json!({}),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -227,14 +257,17 @@ pub(super) async fn unlink_account_mdblist(
     responses(
         (status = 202, description = "Personal MDBList watchlist sync job queued", body = AsyncJobAcceptedResponse),
         (status = 400, description = "MDBList account not linked", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn trigger_account_mdblist_sync(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    require_watchlist_write_access(&principal)?;
+    state
+        .check_ops_rate_limit("account.mdblist_sync", principal.user_id)
+        .await?;
     let link = state
         .runtime
         .watchlist
@@ -274,9 +307,8 @@ pub(super) async fn trigger_account_mdblist_sync(
 )]
 pub(super) async fn get_account_trakt_status(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<Json<TraktAccountLinkStatusResponse>, ApiError> {
-    require_watchlist_write_access(&principal)?;
     let status = state
         .runtime
         .watchlist
@@ -293,14 +325,17 @@ pub(super) async fn get_account_trakt_status(
     responses(
         (status = 200, description = "Trakt OAuth Device Code created for account linking", body = TraktDeviceLinkStartResponse),
         (status = 400, description = "Trakt app credentials not configured", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn start_account_trakt_link(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<Json<TraktDeviceLinkStartResponse>, ApiError> {
-    require_watchlist_write_access(&principal)?;
+    state
+        .check_ops_rate_limit("account.trakt_start", principal.user_id)
+        .await?;
     let started = state
         .runtime
         .watchlist
@@ -317,21 +352,32 @@ pub(super) async fn start_account_trakt_link(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Trakt Device Code poll outcome", body = TraktDeviceLinkPollResponse),
+        (status = 400, description = "Invalid poll_id", body = ErrorEnvelope),
         (status = 403, description = "Requires interactive session or poll_id belongs to another user", body = ErrorEnvelope),
-        (status = 409, description = "Trakt account already linked to another user", body = ErrorEnvelope)
+        (status = 409, description = "Trakt account already linked to another user", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn poll_account_trakt_link(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
-    Json(body): Json<TraktDeviceLinkPollBody>,
+    JsonObject(body): JsonObject<TraktDeviceLinkPollBody>,
 ) -> Result<Json<TraktDeviceLinkPollResponse>, ApiError> {
-    require_watchlist_write_access(&principal)?;
+    state
+        .check_interactive_rate_limit("account.trakt_poll", principal.user_id)
+        .await?;
+    let poll_id = body.poll_id.trim();
+    if poll_id.is_empty() || poll_id.len() > 128 || poll_id.chars().any(char::is_control) {
+        return Err(ApiError::validation(
+            "poll_id",
+            "poll_id must be 1-128 characters without control characters",
+        ));
+    }
     let res = state
         .runtime
         .watchlist
-        .poll_trakt_device_link(principal.user_id, &body.poll_id)
+        .poll_trakt_device_link(principal.user_id, poll_id)
         .await?;
     if res.status == "linked" {
         state
@@ -365,9 +411,8 @@ pub(super) async fn put_account_trakt(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
-    Json(body): Json<UpdateAccountTraktBody>,
+    JsonObject(body): JsonObject<UpdateAccountTraktBody>,
 ) -> Result<Json<TraktAccountLinkStatusResponse>, ApiError> {
-    require_watchlist_write_access(&principal)?;
     let status = state
         .runtime
         .watchlist
@@ -398,9 +443,8 @@ pub(super) async fn put_account_trakt(
 pub(super) async fn unlink_account_trakt(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<StatusCode, ApiError> {
-    require_watchlist_write_access(&principal)?;
     state
         .runtime
         .watchlist
@@ -426,14 +470,17 @@ pub(super) async fn unlink_account_trakt(
     responses(
         (status = 202, description = "Personal Trakt watchlist sync job queued", body = AsyncJobAcceptedResponse),
         (status = 400, description = "Trakt account not linked", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn trigger_account_trakt_sync(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    require_watchlist_write_access(&principal)?;
+    state
+        .check_ops_rate_limit("account.trakt_sync", principal.user_id)
+        .await?;
     let link = state
         .runtime
         .watchlist

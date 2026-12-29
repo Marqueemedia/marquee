@@ -13,14 +13,19 @@ use std::collections::HashMap;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, DatabaseTransaction, EntityTrait, Set};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use marquee_db::entities::user_watchlist_preferences;
+use marquee_db::{acquire_tx_advisory_locks, entities::user_watchlist_preferences};
 use marquee_domain::UserId;
 
+use crate::auth::{AuditContext, AuthMethod, AuthPrincipal, record_audit_tx};
 use crate::error::CoreError;
-use crate::iam::IamService;
+use crate::hooks::UserPrivilegeGuard;
+use crate::iam::{IamService, ManageUserOptions};
 use crate::jobs::JobEngine;
-use crate::requests::{UpdateUserRequestPreferencesInput, UserRequestPreferencesView};
+use crate::requests::{
+    RequestUserPrivilegeGuard, UpdateUserRequestPreferencesInput, UserRequestPreferencesView,
+};
 
 use super::{JOB_PLEX_WATCHLIST_SYNC, WatchlistService};
 
@@ -72,27 +77,49 @@ impl WatchlistService {
         &self,
         input: UpdateWatchlistSettingsInput,
     ) -> Result<WatchlistSettings, CoreError> {
-        let mut next = self.get_settings().await?;
-        if let Some(enabled) = input.plex_watchlist_sync_enabled {
-            next.plex_watchlist_sync_enabled = enabled;
-        }
-        if let Some(interval) = input.plex_watchlist_sync_interval_secs {
-            if !(MIN_WATCHLIST_SYNC_INTERVAL_SECS..=MAX_WATCHLIST_SYNC_INTERVAL_SECS)
+        if let Some(interval) = input.plex_watchlist_sync_interval_secs
+            && !(MIN_WATCHLIST_SYNC_INTERVAL_SECS..=MAX_WATCHLIST_SYNC_INTERVAL_SECS)
                 .contains(&interval)
-            {
-                return Err(CoreError::validation(
-                    format!(
-                        "plex_watchlist_sync_interval_secs must be between {MIN_WATCHLIST_SYNC_INTERVAL_SECS} and {MAX_WATCHLIST_SYNC_INTERVAL_SECS}"
-                    ),
-                    Some("plex_watchlist_sync_interval_secs"),
-                ));
-            }
-            next.plex_watchlist_sync_interval_secs = interval;
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "plex_watchlist_sync_interval_secs must be between {MIN_WATCHLIST_SYNC_INTERVAL_SECS} and {MAX_WATCHLIST_SYNC_INTERVAL_SECS}"
+                ),
+                Some("plex_watchlist_sync_interval_secs"),
+            ));
         }
 
-        self.config_store()
-            .set_json(CONFIG_KEY_WATCHLIST_SETTINGS, &next, 1)
+        let store = self.config_store();
+        let next = self
+            .db
+            .write_tx(|tx| {
+                let store = store.clone();
+                let input = input.clone();
+                Box::pin(async move {
+                    let lock_key = format!("setting:{CONFIG_KEY_WATCHLIST_SETTINGS}");
+                    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+                    let mut next = store
+                        .get_json_tx::<WatchlistSettings>(tx, CONFIG_KEY_WATCHLIST_SETTINGS)
+                        .await?
+                        .unwrap_or_default();
+                    if let Some(enabled) = input.plex_watchlist_sync_enabled {
+                        next.plex_watchlist_sync_enabled = enabled;
+                    }
+                    if let Some(interval) = input.plex_watchlist_sync_interval_secs {
+                        next.plex_watchlist_sync_interval_secs = interval;
+                    }
+                    store
+                        .upsert_json_tx(tx, CONFIG_KEY_WATCHLIST_SETTINGS, &next, 1)
+                        .await?;
+                    Ok::<WatchlistSettings, CoreError>(next)
+                })
+            })
             .await?;
+
+        self.config_store()
+            .invalidate_key(CONFIG_KEY_WATCHLIST_SETTINGS)
+            .await;
 
         JobEngine::sync_schedule_db(
             &self.db,
@@ -138,6 +165,114 @@ impl WatchlistService {
             .collect())
     }
 
+    /// Updates a user's Plex auto-request preferences under interactive-session enforcement,
+    /// live-DB authorization (self or `system.users`/`requests.manage`), and transactional auditing.
+    pub async fn put_user_preferences_for_actor(
+        &self,
+        actor: &AuthPrincipal,
+        target_user_id: UserId,
+        input: UpdateUserRequestPreferencesInput,
+        audit: AuditContext,
+    ) -> Result<UserRequestPreferencesView, CoreError> {
+        actor.require_session()?;
+        let actor_clone = actor.clone();
+        let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
+        let config_store = self.config_store.clone();
+        let (movies, tv) = self
+            .db
+            .write_tx(|tx| {
+                let actor_clone = actor_clone.clone();
+                let audit = audit.clone();
+                let config_store = config_store.clone();
+                Box::pin(async move {
+                    if actor_clone.user_id == target_user_id {
+                        let live =
+                            IamService::resolve_live_principal_tx(tx, &actor_clone).await?;
+                        if !live.has_permission("requests.create")
+                            && !live.has_permission("requests.manage")
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'requests.create'".to_string(),
+                            ));
+                        }
+                    } else {
+                        let (_actor_ctx, target_principal) =
+                            IamService::ensure_actor_can_manage_user_tx(
+                                tx,
+                                Some(actor_clone.user_id),
+                                Some(&actor_clone.permissions),
+                                actor_is_scoped_key,
+                                target_user_id,
+                                ManageUserOptions {
+                                    required_any_perms: &["system.users", "requests.manage"],
+                                    forbid_self: false,
+                                },
+                            )
+                            .await?;
+                        if let Some(ref cs) = config_store {
+                            let live_actor =
+                                IamService::resolve_live_principal_tx(tx, &actor_clone).await?;
+                            RequestUserPrivilegeGuard::new(cs.clone())
+                                .ensure_actor_can_manage_target_user_tx(
+                                    tx,
+                                    &live_actor,
+                                    &target_principal,
+                                )
+                                .await?;
+                        }
+                    }
+                    let (next_movies, next_tv) = Self::update_user_preferences_partial_tx(
+                        tx,
+                        target_user_id,
+                        input.plex_auto_request_movies,
+                        input.plex_auto_request_tv,
+                    )
+                    .await?;
+                    let actor_uid = actor_clone.user_id.to_string();
+                    record_audit_tx(
+                        tx,
+                        Some(&actor_uid),
+                        "requests.preferences_updated",
+                        Some("requests"),
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(json!({
+                            "target_user_id": target_user_id.to_string(),
+                            "plex_auto_request_movies": next_movies,
+                            "plex_auto_request_tv": next_tv,
+                        })),
+                    )
+                    .await?;
+                    Ok::<(bool, bool), CoreError>((next_movies, next_tv))
+                })
+            })
+            .await?;
+
+        Ok(UserRequestPreferencesView {
+            plex_auto_request_movies: movies,
+            plex_auto_request_tv: tv,
+        })
+    }
+
+    /// Partially updates a user's Plex auto-request preferences inside an existing transaction
+    /// (reused by `requests::policy::user_policies` for atomic combined policy updates).
+    pub(crate) async fn update_user_preferences_partial_tx(
+        tx: &DatabaseTransaction,
+        user_id: UserId,
+        plex_auto_request_movies: Option<bool>,
+        plex_auto_request_tv: Option<bool>,
+    ) -> Result<(bool, bool), CoreError> {
+        let existing = user_watchlist_preferences::Entity::find_by_id(user_id.to_string())
+            .one(tx)
+            .await?;
+        let cur_movies = existing.as_ref().is_some_and(|r| r.plex_auto_request_movies);
+        let cur_tv = existing.as_ref().is_some_and(|r| r.plex_auto_request_tv);
+        let next_movies = plex_auto_request_movies.unwrap_or(cur_movies);
+        let next_tv = plex_auto_request_tv.unwrap_or(cur_tv);
+        Self::set_user_preferences_tx(tx, user_id, next_movies, next_tv).await?;
+        Ok((next_movies, next_tv))
+    }
+
     /// Updates a user's Plex auto-request preferences in `user_watchlist_preferences`.
     pub async fn put_user_preferences(
         &self,
@@ -151,15 +286,13 @@ impl WatchlistService {
                     if !IamService::user_exists_conn(tx, user_id).await? {
                         return Err(CoreError::NotFound(format!("User {user_id} not found")));
                     }
-                    let existing = user_watchlist_preferences::Entity::find_by_id(user_id.to_string())
-                        .one(tx)
-                        .await?;
-                    let cur_movies = existing.as_ref().is_some_and(|r| r.plex_auto_request_movies);
-                    let cur_tv = existing.as_ref().is_some_and(|r| r.plex_auto_request_tv);
-                    let next_movies = input.plex_auto_request_movies.unwrap_or(cur_movies);
-                    let next_tv = input.plex_auto_request_tv.unwrap_or(cur_tv);
-                    Self::set_user_preferences_tx(tx, user_id, next_movies, next_tv).await?;
-                    Ok::<(bool, bool), CoreError>((next_movies, next_tv))
+                    Self::update_user_preferences_partial_tx(
+                        tx,
+                        user_id,
+                        input.plex_auto_request_movies,
+                        input.plex_auto_request_tv,
+                    )
+                    .await
                 })
             })
             .await?;

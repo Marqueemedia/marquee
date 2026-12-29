@@ -66,7 +66,7 @@ const selectedLabel = computed(
     <SelectTrigger
       data-ui-select-trigger
       :aria-label="ariaLabel"
-      class="inline-flex items-center justify-between gap-2 rounded-ui border border-border bg-card text-fg shadow-xs transition-colors hover:border-border-strong focus:border-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 cursor-pointer"
+      class="inline-flex items-center justify-between gap-2 rounded-ui border border-border bg-card text-fg shadow-xs transition-colors hover:border-border-strong focus:border-accent focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-55 cursor-pointer"
       :class="
         size === 'sm'
           ? 'min-h-10 sm:min-h-8 px-2.5 text-base sm:text-xs'

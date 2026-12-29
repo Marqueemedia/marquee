@@ -12,7 +12,7 @@
 
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 
 use marquee_db::entities::{sessions, user_identities, users};
 use marquee_domain::UserId;
@@ -21,10 +21,14 @@ use marquee_integrations::media_servers::{
     PlexPinCreated, PlexTvClient, PlexTvError, PlexUserProfile,
 };
 
+use subtle::ConstantTimeEq;
+
 use crate::auth::{
     AuditContext, load_auth_login_policy_tx, record_audit_tx, user_has_usable_login_tx,
 };
+use crate::crypto::generate_opaque_token;
 use crate::error::{CoreError, is_unique_violation};
+use crate::iam::anti_escalation::{lock_admin_role_tx, lock_users_sorted_tx};
 
 use super::identity::{IdentityResolutionInput, ResolvedRoles, validate_subject};
 use super::{
@@ -35,8 +39,17 @@ use super::{
 #[derive(Clone)]
 pub(super) struct PendingPlexLoginPin {
     code: String,
+    poll_nonce: String,
     client_identifier: String,
     api_base_url: String,
+}
+
+/// Verifies a client-supplied Plex PIN cookie nonce against the server-stored value in constant time.
+pub(crate) fn verify_poll_nonce(expected: &str, supplied: &str) -> bool {
+    if expected.is_empty() || supplied.is_empty() {
+        return false;
+    }
+    expected.as_bytes().ct_eq(supplied.as_bytes()).into()
 }
 
 #[derive(Clone)]
@@ -89,12 +102,11 @@ pub(crate) async fn poll_plex_pin(
     client_identifier: &str,
     pin_id: i64,
     code: &str,
-) -> Result<Option<String>, CoreError> {
-    let token = PlexTvClient::new(http.clone(), base_url, client_identifier)
+) -> Result<Option<SecretString>, CoreError> {
+    PlexTvClient::new(http.clone(), base_url, client_identifier)
         .poll_pin(pin_id, code)
         .await
-        .map_err(|e| CoreError::External(e.to_string()))?;
-    Ok(token.map(|s| s.expose_secret().to_string()))
+        .map_err(|e| CoreError::External(e.to_string()))
 }
 
 /// Fetches the authenticated Plex account profile via [`PlexTvClient`].
@@ -108,7 +120,9 @@ pub(crate) async fn fetch_plex_user(
         .fetch_user(auth_token)
         .await
         .map_err(|e| match e {
-            PlexTvError::Unauthorized(msg) => CoreError::Unauthorized(msg),
+            PlexTvError::Unauthorized(msg) | PlexTvError::PinExpired(msg) => {
+                CoreError::Unauthorized(msg)
+            }
             PlexTvError::Forbidden { message, .. } => CoreError::Forbidden(message),
             PlexTvError::External(msg) => CoreError::External(msg),
         })
@@ -130,7 +144,9 @@ pub(crate) async fn verify_plex_server_access(
         .await
         .map_err(|e| match e {
             PlexTvError::Forbidden { reason, message } => (reason, CoreError::Forbidden(message)),
-            PlexTvError::Unauthorized(msg) => ("unauthorized", CoreError::Unauthorized(msg)),
+            PlexTvError::Unauthorized(msg) | PlexTvError::PinExpired(msg) => {
+                ("unauthorized", CoreError::Unauthorized(msg))
+            }
             PlexTvError::External(msg) => ("resources_lookup_failed", CoreError::External(msg)),
         })
 }
@@ -146,12 +162,14 @@ impl ExternalAuthService {
         let base = self.plex_api_base.clone();
         let client_identifier = self.instance_client_id().await?;
         let pin = create_plex_pin(&self.http, &base, &client_identifier).await?;
+        let poll_nonce = generate_opaque_token();
 
         self.plex_pins
             .insert(
                 pin.id,
                 PendingPlexLoginPin {
                     code: pin.code.clone(),
+                    poll_nonce: poll_nonce.clone(),
                     client_identifier,
                     api_base_url: base,
                 },
@@ -162,20 +180,24 @@ impl ExternalAuthService {
             pin_id: pin.id,
             code: pin.code,
             auth_url: pin.auth_url,
+            poll_nonce: Some(poll_nonce),
         })
     }
 
     pub async fn plex_poll(
         &self,
         pin_id: i64,
+        poll_nonce: &str,
         audit: AuditContext,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
-        self.plex_poll_with_prev(pin_id, audit, None).await
+        self.plex_poll_with_prev(pin_id, poll_nonce, audit, None)
+            .await
     }
 
     pub async fn plex_poll_with_prev(
         &self,
         pin_id: i64,
+        poll_nonce: &str,
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
@@ -190,6 +212,13 @@ impl ExternalAuthService {
                 "Plex login PIN is unknown or expired".into(),
             ));
         };
+        if !verify_poll_nonce(&pending.poll_nonce, poll_nonce) {
+            self.record_login_failure("plex", None, &audit, "pin_nonce_mismatch")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Missing or mismatched Plex PIN cookie".into(),
+            ));
+        }
         let Some(auth_token) = poll_plex_pin(
             &self.http,
             &pending.api_base_url,
@@ -219,7 +248,7 @@ impl ExternalAuthService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
             cfg.plex.require_server_access,
             &cfg.plex.allowed_machine_ids,
         )
@@ -234,7 +263,7 @@ impl ExternalAuthService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
         )
         .await
         {
@@ -307,13 +336,13 @@ impl ExternalAuthService {
         subject: &str,
         username: &str,
         email: Option<&str>,
-        auth_token: &str,
+        auth_token: &SecretString,
     ) -> Result<(), CoreError> {
         let uid_str = user_id.to_string();
         let subject_owned = subject.to_string();
         let username_owned = username.to_string();
         let email_owned = email.map(str::to_string);
-        let auth_token_owned = auth_token.to_string();
+        let auth_token_owned = auth_token.clone();
         let secret_key = self.secret_key.clone();
 
         self.db
@@ -344,7 +373,7 @@ impl ExternalAuthService {
                     let now = Utc::now().fixed_offset();
                     let aad = plex_identity_token_aad(ident.id);
                     let enc = secret_key
-                        .encrypt_with_aad(&auth_token_owned, aad.as_bytes())
+                        .encrypt_with_aad(auth_token_owned.expose_secret(), aad.as_bytes())
                         .map_err(CoreError::Internal)?;
                     let meta = build_plex_metadata_json(
                         ident.metadata_json.as_deref(),
@@ -379,7 +408,8 @@ impl ExternalAuthService {
             .await?;
 
         let plex_ident = identities.iter().find(|i| i.provider == "plex");
-        let policy = load_auth_login_policy_tx(conn).await?;
+        let policy =
+            load_auth_login_policy_tx(conn, self.auth.env_trusted_proxies_configured()).await?;
         let can_remove_identity = match (&user_row, plex_ident) {
             (Some(u), Some(ident)) => {
                 user_has_usable_login_tx(conn, u, &policy, Some(ident.id)).await?
@@ -456,6 +486,7 @@ impl ExternalAuthService {
             pin_id: pin.id,
             code: pin.code,
             auth_url: pin.auth_url,
+            poll_nonce: None,
         })
     }
 
@@ -504,13 +535,13 @@ impl ExternalAuthService {
             ));
         }
 
-        let cfg = self.settings.get_auth().await?.settings;
+        let cfg = self.settings.get_auth_public().await?;
         if cfg.plex.enabled
             && let Err((_, err)) = verify_plex_server_access(
                 &self.http,
                 &pending.api_base_url,
                 &pending.client_identifier,
-                &auth_token,
+                auth_token.expose_secret(),
                 cfg.plex.require_server_access,
                 &cfg.plex.allowed_machine_ids,
             )
@@ -523,7 +554,7 @@ impl ExternalAuthService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
         )
         .await?;
 
@@ -546,9 +577,11 @@ impl ExternalAuthService {
                 let secret_key = secret_key.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    if let Some(u) = users::Entity::find_by_id(&uid_str).one(tx).await?
-                        && u.disabled
-                    {
+                    let user_row = users::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("User {user_id} not found")))?;
+                    if user_row.disabled {
                         return Err(CoreError::Forbidden("Account is disabled".into()));
                     }
                     if let Some(owner) = user_identities::Entity::find()
@@ -582,7 +615,7 @@ impl ExternalAuthService {
                         }
                         let aad = plex_identity_token_aad(ident.id);
                         let enc = secret_key
-                            .encrypt_with_aad(&auth_token, aad.as_bytes())
+                            .encrypt_with_aad(auth_token.expose_secret(), aad.as_bytes())
                             .map_err(CoreError::Internal)?;
                         let meta = build_plex_metadata_json(
                             ident.metadata_json.as_deref(),
@@ -630,7 +663,7 @@ impl ExternalAuthService {
 
                         let aad = plex_identity_token_aad(inserted.id);
                         let enc = secret_key
-                            .encrypt_with_aad(&auth_token, aad.as_bytes())
+                            .encrypt_with_aad(auth_token.expose_secret(), aad.as_bytes())
                             .map_err(CoreError::Internal)?;
                         let mut active: user_identities::ActiveModel = inserted.into();
                         active.access_token_enc = Set(Some(enc));
@@ -674,13 +707,18 @@ impl ExternalAuthService {
     ) -> Result<bool, CoreError> {
         let uid_str = user_id.to_string();
         let hooks = self.identity_hooks.clone();
+        let env_proxy = self.auth.env_trusted_proxies_configured();
         let (changed, identity_removed) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
                 let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: Admin role -> target user before lockout checks.
+                    let _ = lock_admin_role_tx(tx).await?;
+                    lock_users_sorted_tx(tx, &[user_id]).await?;
+
                     let user_row = users::Entity::find_by_id(&uid_str).one(tx).await?;
                     let identities = user_identities::Entity::find()
                         .filter(user_identities::Column::UserId.eq(&uid_str))
@@ -692,7 +730,7 @@ impl ExternalAuthService {
                         return Ok::<(bool, bool), CoreError>((false, false));
                     };
 
-                    let policy = load_auth_login_policy_tx(tx).await?;
+                    let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
                     let can_remove_identity = match &user_row {
                         Some(u) => {
                             user_has_usable_login_tx(tx, u, &policy, Some(plex_ident.id)).await?
@@ -727,11 +765,9 @@ impl ExternalAuthService {
                         active.updated_at = Set(now);
                         active.update(tx).await?;
                     }
-
                     for hook in &hooks {
                         hook.on_identity_unlinked_tx(tx, user_id, "plex").await?;
                     }
-
                     record_audit_tx(
                         tx,
                         Some(&uid_str),
@@ -739,13 +775,9 @@ impl ExternalAuthService {
                         Some("plex"),
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(serde_json::json!({
-                            "plex_subject": subject,
-                            "identity_removed": can_remove_identity,
-                        })),
+                        Some(serde_json::json!({ "plex_subject": subject, "identity_removed": can_remove_identity })),
                     )
                     .await?;
-
                     Ok((true, can_remove_identity))
                 })
             })

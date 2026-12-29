@@ -1,15 +1,14 @@
 <script setup lang="ts">
 /**
  * Self-service Personal API Keys management card for `/account/profile`.
- * Owns create/edit draft state (defaulting to least-privilege restricted scopes + optional
- * expiration) and delegates persistence to `createApiKey` / `updateApiKey`.
+ * Owns create draft state (defaulting to least-privilege restricted scopes + optional expiration),
+ * dismissible revealed key banner, and reuses `ApiKeyEditModal` for editing existing keys.
  */
-import { computed, onBeforeUnmount, reactive, ref } from 'vue';
-import { Check, Copy, KeyRound, Pencil, Plus, Trash2 } from 'lucide-vue-next';
-import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
+import { Check, Copy, KeyRound, Pencil, Plus, Trash2, X } from 'lucide-vue-next';
+import ApiKeyEditModal from '@/components/settings/security/ApiKeyEditModal.vue';
 import {
   createApiKey,
-  updateApiKey,
   type ApiKeyResponse,
   type CreatedApiKeyResponse,
 } from '@/api/security';
@@ -42,31 +41,15 @@ const expiresPreset = ref<'never' | '30d' | '90d' | '365d'>('never');
 const creatingKey = ref(false);
 const createdKey = ref<CreatedApiKeyResponse | null>(null);
 const copiedRawKey = ref(false);
+const editKey = ref<ApiKeyResponse | null>(null);
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
-// Edit API Key modal
-const editKey = ref<ApiKeyResponse | null>(null);
-const savingEdit = ref(false);
-const editError = ref('');
-const editForm = reactive({
-  name: '',
-  scopeMode: 'restricted' as 'restricted' | 'full',
-  scopes: [] as string[],
-  expiresAt: '',
-  initialExpiresAt: '',
-});
-
-const editVisibleScopes = computed(() => {
-  const merged = new Set<string>(availableScopes.value);
-  for (const s of editForm.scopes) merged.add(s);
-  return Array.from(merged).sort();
-});
-
 onBeforeUnmount(() => {
-  if (copyResetTimer) {
+  if (copyResetTimer !== null) {
     clearTimeout(copyResetTimer);
     copyResetTimer = null;
   }
+  createdKey.value = null;
 });
 
 function formatDate(iso: string | null | undefined): string {
@@ -85,13 +68,14 @@ function computePresetExpiry(preset: 'never' | '30d' | '90d' | '365d'): string |
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
 }
 
-function toggleScope(list: string[], scope: string): void {
-  const idx = list.indexOf(scope);
-  if (idx >= 0) list.splice(idx, 1);
-  else list.push(scope);
+function toggleScope(scope: string): void {
+  const idx = selectedScopes.value.indexOf(scope);
+  if (idx >= 0) selectedScopes.value.splice(idx, 1);
+  else selectedScopes.value.push(scope);
 }
 
 async function handleCreateKey(): Promise<void> {
+  if (creatingKey.value) return;
   const name = newKeyName.value.trim();
   if (!name) return;
   if (keyScopeMode.value === 'restricted' && selectedScopes.value.length === 0) {
@@ -109,6 +93,7 @@ async function handleCreateKey(): Promise<void> {
     createdKey.value = created;
     copiedRawKey.value = false;
     newKeyName.value = '';
+    keyScopeMode.value = availableScopes.value.length > 0 ? 'restricted' : 'full';
     selectedScopes.value = [];
     expiresPreset.value = 'never';
     emit('created', created.key);
@@ -119,48 +104,16 @@ async function handleCreateKey(): Promise<void> {
   }
 }
 
-function openEditModal(k: ApiKeyResponse): void {
-  if (isExpired(k.expires_at)) return;
-  editKey.value = k;
-  editError.value = '';
-  editForm.name = k.name;
-  editForm.scopeMode = k.scopes && k.scopes.length > 0 ? 'restricted' : 'full';
-  editForm.scopes = [...(k.scopes ?? [])];
-  const datePart = k.expires_at ? k.expires_at.slice(0, 10) : '';
-  editForm.expiresAt = datePart;
-  editForm.initialExpiresAt = datePart;
+function handleRevoke(k: ApiKeyResponse): void {
+  if (createdKey.value && String(createdKey.value.key.id) === String(k.id)) {
+    createdKey.value = null;
+  }
+  emit('revoke', k);
 }
 
-async function handleSaveEdit(): Promise<void> {
-  if (!editKey.value) return;
-  const name = editForm.name.trim();
-  if (!name) {
-    editError.value = 'API key name is required.';
-    return;
-  }
-  if (editForm.scopeMode === 'restricted' && editForm.scopes.length === 0) {
-    editError.value = 'Select at least one permission scope for a restricted API key.';
-    return;
-  }
-  savingEdit.value = true;
-  editError.value = '';
-  try {
-    const expiresChanged = editForm.expiresAt.trim() !== editForm.initialExpiresAt.trim();
-    const expiresIso = editForm.expiresAt.trim()
-      ? new Date(`${editForm.expiresAt.trim()}T23:59:59Z`).toISOString()
-      : null;
-    const updated = await updateApiKey(String(editKey.value.id), {
-      name,
-      scopes: editForm.scopeMode === 'restricted' ? [...editForm.scopes] : null,
-      ...(expiresChanged ? { expires_at: expiresIso } : {}),
-    });
-    emit('updated', updated);
-    editKey.value = null;
-  } catch (err) {
-    editError.value = err instanceof ApiClientError ? err.message : 'Failed to update API key.';
-  } finally {
-    savingEdit.value = false;
-  }
+function handleUpdated(updated: ApiKeyResponse): void {
+  emit('updated', updated);
+  editKey.value = null;
 }
 
 async function copyRawKey(): Promise<void> {
@@ -168,7 +121,7 @@ async function copyRawKey(): Promise<void> {
   const ok = await copyToClipboard(createdKey.value.raw_key);
   if (ok) {
     copiedRawKey.value = true;
-    if (copyResetTimer) clearTimeout(copyResetTimer);
+    if (copyResetTimer !== null) clearTimeout(copyResetTimer);
     copyResetTimer = setTimeout(() => {
       copyResetTimer = null;
       copiedRawKey.value = false;
@@ -195,12 +148,12 @@ async function copyRawKey(): Promise<void> {
             aria-label="New API key label"
             placeholder="New API key label (e.g. Recyclarr, Seerr)"
             maxlength="128"
-            class="h-10 sm:h-9 flex-1 border border-border bg-bg px-3 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+            class="h-10 sm:h-9 min-w-0 max-w-full flex-1 border border-border bg-bg px-3 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
           />
           <select
             v-model="expiresPreset"
             aria-label="API key expiration"
-            class="h-10 sm:h-9 border border-border bg-bg px-2.5 text-base sm:text-xs font-mono text-fg rounded-ui"
+            class="h-10 sm:h-9 min-w-0 max-w-full border border-border bg-bg px-2.5 text-base sm:text-xs font-mono text-fg rounded-ui"
           >
             <option value="never">No expiry</option>
             <option value="30d">Expires in 30d</option>
@@ -243,7 +196,7 @@ async function copyRawKey(): Promise<void> {
                 type="checkbox"
                 class="accent-[var(--accent)]"
                 :checked="selectedScopes.includes(scope)"
-                @change="toggleScope(selectedScopes, scope)"
+                @change="toggleScope(scope)"
               />
               <span>{{ scope }}</span>
             </label>
@@ -254,9 +207,21 @@ async function copyRawKey(): Promise<void> {
       <div
         v-if="createdKey"
         class="border border-ok/50 bg-ok-soft p-3 space-y-2 rounded-ui"
+        role="status"
       >
-        <div class="text-xs font-semibold text-ok">
-          API key "{{ createdKey.key.name }}" created — copy it now, it will not be shown again:
+        <div class="flex items-center justify-between gap-2">
+          <div class="text-xs font-semibold text-ok">
+            API key "{{ createdKey.key.name }}" created — copy it now, it will not be shown again:
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm shrink-0"
+            aria-label="Dismiss revealed API key"
+            @click="createdKey = null"
+          >
+            <X class="h-3.5 w-3.5" />
+            <span>Dismiss</span>
+          </button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <code
@@ -323,7 +288,7 @@ async function copyRawKey(): Promise<void> {
               type="button"
               class="inline-flex h-10 sm:h-8 items-center gap-1 border border-border bg-bg px-2.5 text-xs text-fg hover:border-border-strong rounded-ui cursor-pointer"
               :aria-label="`Edit API key ${k.name}`"
-              @click="openEditModal(k)"
+              @click="editKey = k"
             >
               <Pencil class="h-3.5 w-3.5" />
               Edit
@@ -331,7 +296,7 @@ async function copyRawKey(): Promise<void> {
             <button
               type="button"
               class="inline-flex h-10 sm:h-8 items-center gap-1 border border-border bg-bg px-2.5 text-xs text-err hover:border-err/50 rounded-ui cursor-pointer"
-              @click="emit('revoke', k)"
+              @click="handleRevoke(k)"
             >
               <Trash2 class="h-3.5 w-3.5" />
               Revoke
@@ -341,62 +306,11 @@ async function copyRawKey(): Promise<void> {
       </div>
     </div>
 
-    <ArchitecturalModal
-      :open="editKey !== null"
-      title="Edit API Key"
-      size="md"
-      :busy="savingEdit"
+    <ApiKeyEditModal
+      :api-key="editKey"
+      :available-scopes="availableScopes"
       @close="editKey = null"
-    >
-      <form id="personal-edit-key-form" class="space-y-4" @submit.prevent="handleSaveEdit">
-        <p v-if="editError" class="alert alert-err text-xs" role="alert">{{ editError }}</p>
-        <label class="block space-y-1">
-          <span class="micro-label">Key Name</span>
-          <input v-model="editForm.name" type="text" class="field text-base sm:text-sm" maxlength="128" required />
-        </label>
-        <label class="block space-y-1">
-          <span class="micro-label">Expiration Date (optional, UTC)</span>
-          <input v-model="editForm.expiresAt" type="date" class="field text-base sm:text-sm font-mono" />
-        </label>
-        <div class="flex flex-wrap items-center gap-4 text-xs">
-          <label class="inline-flex items-center gap-1.5 cursor-pointer">
-            <input v-model="editForm.scopeMode" type="radio" value="restricted" class="accent-[var(--accent)]" />
-            <span>Restricted Scopes</span>
-          </label>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer">
-            <input v-model="editForm.scopeMode" type="radio" value="full" class="accent-[var(--accent)]" />
-            <span>Full Account Access</span>
-          </label>
-        </div>
-        <div
-          v-if="editForm.scopeMode === 'restricted' && editVisibleScopes.length > 0"
-          class="border border-border bg-bg rounded-ui p-3 grid grid-cols-1 sm:grid-cols-2 gap-2"
-        >
-          <label
-            v-for="scope in editVisibleScopes"
-            :key="scope"
-            class="inline-flex items-center gap-2 text-xs font-mono text-fg cursor-pointer"
-          >
-            <input
-              type="checkbox"
-              class="accent-[var(--accent)]"
-              :checked="editForm.scopes.includes(scope)"
-              :disabled="!availableScopes.includes(scope) && !editForm.scopes.includes(scope)"
-              @change="toggleScope(editForm.scopes, scope)"
-            />
-            <span>
-              {{ scope }}
-              <span v-if="!availableScopes.includes(scope)" class="text-[10px] text-warn">(uncheck to remove)</span>
-            </span>
-          </label>
-        </div>
-      </form>
-      <template #footer>
-        <button type="button" class="btn" :disabled="savingEdit" @click="editKey = null">Cancel</button>
-        <button type="submit" form="personal-edit-key-form" class="btn btn-primary" :disabled="savingEdit">
-          Save Changes
-        </button>
-      </template>
-    </ArchitecturalModal>
+      @saved="handleUpdated"
+    />
   </section>
 </template>

@@ -26,7 +26,10 @@ import { listLibraryPeople, type LocalPersonSummaryResponse } from '@/api/people
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { listTags, type TagResponse } from '@/api/tags';
 import { useLibraryBrowse } from '@/composables/useLibraryBrowse';
-import { useLibraryFilters } from '@/composables/useLibraryFilters';
+import {
+  useLibraryFilters,
+  type LibraryFilterOptions,
+} from '@/composables/useLibraryFilters';
 import { useLibrarySelection } from '@/composables/useLibrarySelection';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatNumber } from '@/lib/format';
@@ -178,10 +181,10 @@ const libraryNames = computed<Record<string, string>>(() => {
 });
 
 const {
+  controller: filterController,
   viewMode,
   density,
   showScrubber,
-  searchText,
   debouncedSearch,
   quickStatus,
   filterVersions,
@@ -195,15 +198,12 @@ const {
   filterTagId,
   filterStatus,
   filterMediaType,
-  filterYearMin,
-  filterYearMax,
   debouncedYearMin,
   debouncedYearMax,
   startsWith,
   sortBy,
   sortDir,
   yearRangeInvalid,
-  secondaryFilterCount,
   hasAnyFilter,
   isHydratingFromRoute,
   buildBrowseQuery,
@@ -285,6 +285,16 @@ const showStatusFilter = computed(
 const showMediaTypeFilter = computed(
   () => !props.libraryId && ((facets.value?.media_types?.length ?? 0) > 1 || Boolean(filterMediaType.value)),
 );
+
+const filterOptions = computed<LibraryFilterOptions>(() => ({
+  facets: facets.value,
+  profiles: profiles.value,
+  genres: genres.value,
+  people: people.value,
+  tags: tags.value,
+  showStatusFilter: showStatusFilter.value,
+  showMediaTypeFilter: showMediaTypeFilter.value,
+}));
 
 const effectiveSizeBytes = computed(() =>
   totalSizeBytes.value !== null
@@ -369,6 +379,8 @@ watch(
       clearSelection();
       activeScanJobId.value = null;
       scanNotice.value = '';
+      activeBulkSearchJobId.value = null;
+      bulkSearchNotice.value = '';
       hydrateFiltersFromRoute();
     }
     if (!isHydratingFromRoute() && !scopeChanged) {
@@ -424,14 +436,20 @@ onKeyStroke(['ArrowDown', 'ArrowUp'], (e) => {
   }
 });
 
+let libraryPeopleSeq = 0;
+
 async function loadLibraryPeople(): Promise<void> {
+  const seq = ++libraryPeopleSeq;
   try {
     const libId = props.libraryId ? Number(props.libraryId) : undefined;
-    people.value = await listLibraryPeople({
+    const list = await listLibraryPeople({
       library_id: Number.isFinite(libId) ? libId : undefined,
       limit: 100,
     });
+    if (seq !== libraryPeopleSeq) return;
+    people.value = list;
   } catch {
+    if (seq !== libraryPeopleSeq) return;
     people.value = [];
   }
 }
@@ -456,38 +474,9 @@ onMounted(async () => {
 <template>
   <div class="space-y-4 min-w-0">
     <LibraryFilterBar
-      v-model:quick-status="quickStatus"
-      v-model:filter-versions="filterVersions"
-      v-model:filter-label="filterLabel"
-      v-model:search-text="searchText"
-      v-model:sort-by="sortBy"
-      v-model:sort-dir="sortDir"
-      v-model:density="density"
-      v-model:show-scrubber="showScrubber"
-      v-model:filter-profile-id="filterProfileId"
-      v-model:filter-resolution="filterResolution"
-      v-model:filter-hdr="filterHdr"
-      v-model:filter-content-rating="filterContentRating"
-      v-model:filter-genre-id="filterGenreId"
-      v-model:filter-person-id="filterPersonId"
-      v-model:filter-tag-id="filterTagId"
-      v-model:filter-status="filterStatus"
-      v-model:filter-media-type="filterMediaType"
-      v-model:filter-year-min="filterYearMin"
-      v-model:filter-year-max="filterYearMax"
-      v-model:starts-with="startsWith"
+      :filters="filterController"
+      :options="filterOptions"
       :metrics="commandMetrics"
-      :secondary-filter-count="secondaryFilterCount"
-      :has-any-filter="hasAnyFilter"
-      :view-mode="viewMode"
-      :year-range-invalid="yearRangeInvalid"
-      :show-status-filter="showStatusFilter"
-      :show-media-type-filter="showMediaTypeFilter"
-      :facets="facets"
-      :profiles="profiles"
-      :genres="genres"
-      :people="people"
-      :tags="tags"
       :can-manage="canManage"
       :library-id="libraryId ?? null"
       :scanning="scanning"
@@ -500,7 +489,6 @@ onMounted(async () => {
       @toggle-select-mode="selectMode ? clearSelection() : (selectMode = true)"
       @trigger-scan="triggerLibraryScan"
       @open-add="addModalOpen = true"
-      @reset-filters="resetFilters"
     />
 
     <!-- Floating / Sticky Select-Mode Action Bar -->

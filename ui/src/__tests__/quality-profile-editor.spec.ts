@@ -117,6 +117,7 @@ function makeSimpleProfile(overrides: Partial<QualityProfileResponse> = {}): Qua
     id: 'prof-simple-1',
     name: '1080p Living Room',
     media_type: 'movie',
+    language: 'any',
     mode: 'simple',
     source: 'marquee',
     upgrade_allowed: true,
@@ -380,6 +381,7 @@ const compactAllDefinitions: QualityDefinitionResponse[] = sampleStrategies
   .find((p) => p.key === 'compact')!
   .tiers.map((t, i) => ({
     id: String(i + 1),
+    media_type: 'movie',
     quality_name: t.name,
     title: t.name,
     min_mb_per_min: t.min_mb_per_min,
@@ -432,11 +434,18 @@ describe('QualityProfileEditor presets helpers', () => {
     expect(detectActiveSizeStrategy(modifiedCam, sampleStrategies)).toBe('custom');
   });
 
-  it('exposes all 12 ConditionKind options and includes Telesync and CAM in TIER_META', () => {
-    expect(CONDITION_TYPE_OPTIONS).toHaveLength(12);
+  it('exposes all 14 ConditionKind options and includes Telesync and CAM in TIER_META', () => {
+    expect(CONDITION_TYPE_OPTIONS).toHaveLength(16);
     const values = CONDITION_TYPE_OPTIONS.map((o) => o.value);
     expect(values).toEqual(
-      expect.arrayContaining(['quality_modifier', 'language', 'size', 'indexer_flag']),
+      expect.arrayContaining([
+        'quality_modifier',
+        'language',
+        'language_except',
+        'release_type',
+        'size',
+        'indexer_flag',
+      ]),
     );
     const metaIds = TIER_META.map((m) => m.id);
     expect(metaIds).toEqual(expect.arrayContaining(['Telesync', 'CAM']));
@@ -587,7 +596,7 @@ describe('QualityProfileEditor component', () => {
     expect(wrapper.text()).toContain('1 warning');
 
     // Default showRawScores = true exposes exact numeric input with precision score 1500
-    const scoreInput = wrapper.find('input[aria-label="Custom format score"]');
+    const scoreInput = wrapper.find('input[aria-label^="Score for "]');
     expect(scoreInput.exists()).toBe(true);
     expect((scoreInput.element as HTMLInputElement).value).toBe('1500');
 

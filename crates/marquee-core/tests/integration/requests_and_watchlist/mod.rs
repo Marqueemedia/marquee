@@ -1,9 +1,10 @@
 //! Integration test suite for `RequestService`, `WatchlistService`, and `InviteService`.
 //!
 //! Shared user, profile, and library fixtures live here; tests are split into
-//! `requests_and_quotas`, `watchlist`, and `invites`.
+//! `requests_and_quotas`, `watchlist`, `invites`, and `personal_lists`.
 
 mod invites;
+mod personal_lists;
 mod requests_and_quotas;
 mod watchlist;
 
@@ -44,7 +45,7 @@ pub(super) async fn setup_admin_and_requester(
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.test".to_string()),
-                password: "password1234".to_string(),
+                password: secrecy::SecretString::from("password1234".to_string()),
             },
             None,
             None,
@@ -66,7 +67,7 @@ pub(super) async fn setup_admin_and_requester(
             CreateUserInput {
                 username: "alice".to_string(),
                 email: Some("alice@example.test".to_string()),
-                password: Some("password1234".to_string()),
+                password: Some(secrecy::SecretString::from("password1234".to_string())),
                 role_ids: vec![req_role_id],
                 disabled: false,
             },
@@ -98,6 +99,7 @@ pub(super) async fn create_simple_profile(
     let p = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: name.to_string(),
             media_type,
             mode: ProfileMode::Advanced,
@@ -108,6 +110,7 @@ pub(super) async fn create_simple_profile(
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -115,6 +118,7 @@ pub(super) async fn create_simple_profile(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,

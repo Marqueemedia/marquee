@@ -1,17 +1,10 @@
 //! Apprise API notification channel adapter (stateless `/notify` and stateful `/notify/{key}`).
 //!
 //! Owns [`AppriseChannel`] implementing [`NotificationChannel`] against an Apprise API server,
-//! supporting both stateless URL lists (stored encrypted) and stateful server-side configuration
-//! keys with optional tag filtering.
+//! supporting encrypted stateless URL lists and stateful config keys with optional tag filtering.
 //! Does *not* own outbox persistence or channel CRUD (`marquee-core::notifications`).
-//!
-//! # Security & Protocol Quirks
-//! - Uses `HttpClientFactory::get_or_build_no_redirects` with a 15-second request timeout and
-//!   cloud-metadata SSRF rejection.
-//! - Apprise URLs (e.g. `slack://TokenA/TokenB`, `mailto://user:pass@host`) and stateful config
-//!   keys contain credentials and are scrubbed from every error string via `classified_http_error`.
-//! - When both `username` and `token` are set, authenticates with HTTP Basic Auth; when only
-//!   `token` is set, sends `Authorization: Bearer <token>`.
+//! Invariants: no redirects, 15s timeout, cloud-metadata SSRF block, and aggressive scrubbing of
+//! Apprise URL credential sub-components and arbitrary `scheme://...` tokens from errors.
 
 use std::time::Duration;
 
@@ -25,7 +18,8 @@ use crate::resilience::ClassifiedHttpError;
 
 use super::{
     ChannelPublicConfig, ChannelSecretConfig, NotificationChannel, NotificationEvent,
-    NotificationPayload, classified_http_error, format_plain_message,
+    NotificationPayload, classified_http_error_with_options, format_plain_message,
+    validate_basic_auth_username, validate_http_header_token,
 };
 
 const APPRISE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -65,12 +59,65 @@ pub fn validate_apprise_config_key(key: &str) -> Result<&str, &'static str> {
     Ok(trimmed)
 }
 
-/// Splits newline- or comma-separated Apprise service URLs into trimmed non-empty entries.
+/// Splits newline-separated Apprise service URLs into trimmed non-empty entries, preserving
+/// commas inside query parameters or multi-recipient URL syntax.
 pub fn parse_apprise_urls(raw: &str) -> Vec<&str> {
-    raw.split(['\n', '\r', ','])
+    raw.split(['\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Extracts credential-bearing sub-components (userinfo, path segments, query values) from
+/// Apprise service URLs so partial token echoes in upstream error messages are redacted.
+fn extract_apprise_secret_parts(urls: &[&str]) -> Vec<String> {
+    let mut parts = Vec::new();
+    for raw in urls {
+        if let Some((_, rest)) = raw.split_once("://") {
+            let (authority_and_path, query_opt) = match rest.split_once('?') {
+                Some((before, q)) => (before, Some(q)),
+                None => (rest, None),
+            };
+            let authority_and_path = authority_and_path
+                .split_once('#')
+                .map_or(authority_and_path, |(before, _)| before);
+            if let Some((userinfo, after_at)) = authority_and_path.split_once('@') {
+                if let Some((u, p)) = userinfo.split_once(':') {
+                    if !p.is_empty() {
+                        parts.push(p.to_string());
+                    }
+                    if u.len() >= 4 {
+                        parts.push(u.to_string());
+                    }
+                } else if userinfo.len() >= 4 {
+                    parts.push(userinfo.to_string());
+                }
+                for seg in after_at.split('/').skip(1) {
+                    if seg.len() >= 4 {
+                        parts.push(seg.to_string());
+                    }
+                }
+            } else {
+                // Scheme-specific formats like `slack://TokenA/TokenB/TokenC` or `tgram://bottoken/chat`.
+                for seg in authority_and_path.split('/') {
+                    if seg.len() >= 4 {
+                        parts.push(seg.to_string());
+                    }
+                }
+            }
+            if let Some(query) = query_opt {
+                let query = query.split_once('#').map_or(query, |(q, _)| q);
+                for pair in query.split('&') {
+                    if let Some((_, val)) = pair.split_once('=')
+                        && val.len() >= 4
+                    {
+                        parts.push(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    parts
 }
 
 #[derive(Debug, Clone)]
@@ -218,9 +265,12 @@ impl NotificationChannel for AppriseChannel {
             .filter(|s| !s.is_empty());
         match (username, token) {
             (Some(user), Some(pass)) => {
+                validate_basic_auth_username(user)?;
+                validate_http_header_token("Apprise auth token", pass)?;
                 req = req.basic_auth(user, Some(pass));
             }
             (None, Some(tok)) => {
+                validate_http_header_token("Apprise auth token", tok)?;
                 req = req.bearer_auth(tok);
             }
             _ => {}
@@ -233,6 +283,7 @@ impl NotificationChannel for AppriseChannel {
             .context("Failed to deliver Apprise notification")?;
 
         if !res.status().is_success() {
+            let extra_parts = extract_apprise_secret_parts(&parsed_urls);
             let mut secrets: Vec<&str> = vec![raw_url];
             if let Some(tok) = token {
                 secrets.push(tok);
@@ -246,7 +297,12 @@ impl NotificationChannel for AppriseChannel {
             for u in &parsed_urls {
                 secrets.push(u);
             }
-            return Err(classified_http_error("Apprise", res, &secrets).await.into());
+            for p in &extra_parts {
+                secrets.push(p.as_str());
+            }
+            return Err(classified_http_error_with_options("Apprise", res, &secrets, true)
+                .await
+                .into());
         }
         Ok(())
     }
@@ -312,11 +368,9 @@ mod tests {
                 apprise_format: Some("markdown".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("apprise-pass".to_string()),
-                apprise_urls: Some("slack://TokenA/TokenB\nmailto://alice:pass@example.com".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default()
+                .with_token("apprise-pass")
+                .with_apprise_urls("slack://TokenA/TokenB\nmailto://alice:pass@example.com"),
             false,
         );
         ch.send(&NotificationPayload::new(
@@ -347,11 +401,9 @@ mod tests {
                 apprise_tags: Some("alerts,ops".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("apprise-bearer".to_string()),
-                apprise_config_key: Some("super-secret-key".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default()
+                .with_token("apprise-bearer")
+                .with_apprise_config_key("super-secret-key"),
             false,
         );
         let err = err_ch
@@ -366,5 +418,48 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("super-secret-key"), "config_key leaked: {msg}");
         assert!(!msg.contains("apprise-bearer"), "bearer token leaked: {msg}");
+    }
+
+    #[tokio::test]
+    async fn apprise_redacts_url_subcomponents_and_generic_scheme_tokens_in_errors() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/notify"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "Bad destination slack://TokPartOne/TokPartTwo and tgram://999888:SecretBot/12345"
+            })))
+            .mount(&srv)
+            .await;
+
+        let ch = AppriseChannel::new(
+            HttpClientFactory::new_default(),
+            ChannelPublicConfig {
+                url: Some(srv.uri()),
+                ..Default::default()
+            },
+            ChannelSecretConfig::default().with_apprise_urls("slack://TokPartOne/TokPartTwo"),
+            false,
+        );
+        let err = ch
+            .send(&NotificationPayload::new(
+                NotificationEvent::Test,
+                "T",
+                "M",
+                None,
+            ))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("TokPartOne"), "leaked TokPartOne: {msg}");
+        assert!(!msg.contains("TokPartTwo"), "leaked TokPartTwo: {msg}");
+        assert!(!msg.contains("SecretBot"), "leaked SecretBot: {msg}");
+    }
+
+    #[test]
+    fn parse_apprise_urls_splits_only_on_newlines_preserving_commas() {
+        let urls = parse_apprise_urls("mailto://u:p@host?to=a@b.com,c@d.com\r\nslack://A/B");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "mailto://u:p@host?to=a@b.com,c@d.com");
+        assert_eq!(urls[1], "slack://A/B");
     }
 }

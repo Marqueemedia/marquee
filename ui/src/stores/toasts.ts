@@ -38,7 +38,10 @@ const DEDUPE_WINDOW_MS = 1500;
 
 export const useToastStore = defineStore('toasts', () => {
   const items = ref<ToastItem[]>([]);
-  const timers = new Map<string, { handle: ReturnType<typeof setTimeout>; remaining: number; startedAt: number }>();
+  const timers = new Map<
+    string,
+    { handle: ReturnType<typeof setTimeout>; remaining: number; startedAt: number; paused: boolean }
+  >();
   let seq = 0;
 
   function clearTimer(id: string): void {
@@ -57,20 +60,21 @@ export const useToastStore = defineStore('toasts', () => {
       timers.delete(id);
       dismiss(id);
     }, durationMs);
-    timers.set(id, { handle, remaining: durationMs, startedAt });
+    timers.set(id, { handle, remaining: durationMs, startedAt, paused: false });
   }
 
   function pause(id: string): void {
     const entry = timers.get(id);
-    if (!entry) return;
+    if (!entry || entry.paused) return;
     clearTimeout(entry.handle);
     const elapsed = Date.now() - entry.startedAt;
     entry.remaining = Math.max(800, entry.remaining - elapsed);
+    entry.paused = true;
   }
 
   function resume(id: string): void {
     const entry = timers.get(id);
-    if (!entry) return;
+    if (!entry || !entry.paused) return;
     scheduleDismiss(id, entry.remaining);
   }
 

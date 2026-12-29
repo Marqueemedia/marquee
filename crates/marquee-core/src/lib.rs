@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acquisition;
+pub mod artwork;
 pub mod auth;
 pub mod bootstrap;
 pub mod catalog;
@@ -43,23 +44,26 @@ pub mod watchlist;
 
 pub use marquee_db::{PageRequest, Paginated};
 pub use marquee_integrations::http::{
-    redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
+    redact_http_path_secrets, redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
 };
 pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
-    AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
-    AutoSearchOutcome, BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary,
+    AcquisitionService, ActivityHistoryFilter, ActivityHistorySortKey, ActivityHistoryView,
+    AddBlocklistInput, AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, BlocklistSortKey,
+    CachedSearchRelease, CdhCycleSummary, CdhFallbackSearchSpec, DelayedProcessSummary,
     DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView, GrabOutcome,
-    GrabReleaseRequest,
-    IndexerSearchTelemetry, IndexerView,
-    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
-    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView,
-    ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult, PushReleaseOutcome,
-    PushReleaseRequest, QueueEntryView, QueueStatusView,
-    RemotePathMappingView, RssSyncSummary,
+    GrabReleaseRequest, IndexerSearchTelemetry, IndexerView, JOB_COMPLETED_DOWNLOAD_HANDLING,
+    JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
+    JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView, ProwlarrConfigView,
+    ProwlarrSyncSummary, ProwlarrTestResult, PushReleaseOutcome, PushReleaseRequest,
+    QueueEntryView, QueueStatusView, RemotePathMappingView, RssSyncSummary,
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
-    SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler, TargetSearchResult,
-    TrackedDownloadView,
+    SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler,
+    TargetSearchResult, TrackedDownloadView,
+};
+pub use artwork::{
+    ArtworkCacheStats, ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC, MediaArtworkRevs,
+    SeasonPosterRev, ServedArtwork, SidecarExportSummary,
 };
 pub use auth::{
     ALL_PERMISSIONS, ActorContext, ApiKeySummary, AuditContext, AuthInvalidation, AuthMethod,
@@ -74,8 +78,8 @@ pub use catalog::{
     AnimeMappingQuery, AnimeMappingSyncJobHandler, AnimeMappingView, CatalogService,
     CollectionDetail, CollectionPartView, CollectionSummary, EpisodeDetailView, EpisodeListFilter,
     EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, ImdbRatingsSyncJobHandler,
-    JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC, JOB_MDBLIST_RATINGS_SYNC,
-    JOB_METADATA_REFRESH, MediaAliasView,
+    JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC, JOB_METADATA_REFRESH,
+    MediaAliasView,
     MediaCatalogFilter, MediaCreditView, MediaItemDetail, MediaItemSummary, MediaRatingView,
     MovieDetailsView,
     SeasonWithEpisodesView, SeriesDetailsView, UnmatchedCountView, UnmatchedFileView,
@@ -94,7 +98,10 @@ pub use external_auth::{
     MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
-pub use hooks::{IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook};
+pub use hooks::{
+    IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook,
+    UserPrivilegeGuard,
+};
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
     JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, MAX_PREFERENCES_JSON_BYTES,
@@ -102,9 +109,14 @@ pub use iam::{
     UserIdentityView, UserRoleAssignmentView, UserView,
 };
 pub use import_lists::{
-    CreateImportListInput, ImportListService, ImportListSyncOutcome, ImportListTestOutcome,
-    ImportListTraktOAuthPoll, ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC,
-    JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
+    AccountListsOverview, CONFIG_KEY_IMPORT_LISTS_SETTINGS, CreateImportListInput,
+    CreatePersonalImportListInput, DEFAULT_MAX_PERSONAL_LISTS_PER_USER, ImportListOAuthPoll,
+    ImportListOAuthProviders, ImportListOAuthStart, ImportListService, ImportListSyncOutcome,
+    ImportListTestOutcome, ImportListView,
+    ImportListsSettings, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
+    MAX_MAX_PERSONAL_LISTS_PER_USER, MIN_MAX_PERSONAL_LISTS_PER_USER, MultiUserImportListStatus,
+    MultiUserSharingMode, SharedImportListPreferenceView, UpdateImportListInput,
+    UpdatePersonalImportListInput,
 };
 pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
@@ -196,7 +208,8 @@ pub use settings::{
 };
 pub use system::{
     AppliedDbRestoreSummary, BackupEntryView, BackupKind, BackupPolicy, BackupRestoreSummary,
-    ChangelogEntry, DEFAULT_BACKUP_RETENTION_PER_KIND, DiskSpaceView, FsBrowseResult, FsEntryView,
+    ChangelogEntry, DEFAULT_BACKUP_RETENTION_PER_KIND, DiskSpaceView, FsBrowseResult, FsEntryKind,
+    FsEntryView,
     HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, KeyRotationSummary, LogFileView,
     LogTailView, PENDING_DB_RESTORE_FILENAME, PENDING_DB_RESTORE_META_FILENAME, SettingDescriptor,
     StagedDbRestoreView, SystemDiagnosticsView, SystemService, SystemStatusView, UpdateCheckView,
@@ -210,7 +223,7 @@ pub use targets::{
     JOB_TARGET_MOVE, MediaFileListFilter, MediaFileView, MoveCollisionAction, MoveTargetRequest,
     MoveTargetResult, QuickAddMediaInput, QuickAddMediaResult, TargetEpisodeView, TargetListFilter,
     TargetMoveJobHandler, TargetService, UpdateMediaFileInput, UpdateVersionTargetInput,
-    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
+    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary, sanitize_default_folder_name,
 };
 pub use watchlist::{
     AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,

@@ -5,14 +5,14 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import MediaServersSettingsView from '@/views/settings/MediaServersSettingsView.vue';
 import NotificationChannelModal from '@/components/settings/NotificationChannelModal.vue';
+import SmtpSettingsCard from '@/components/settings/SmtpSettingsCard.vue';
 import NotificationsSettingsView from '@/views/settings/NotificationsSettingsView.vue';
 import IntegrationsSettingsView from '@/views/settings/IntegrationsSettingsView.vue';
 import MetadataSettingsView from '@/views/settings/MetadataSettingsView.vue';
 import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
 import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import AuthSettingsView from '@/views/settings/AuthSettingsView.vue';
-import IamSettingsView from '@/views/settings/IamSettingsView.vue';
-import SecuritySettingsView from '@/views/settings/SecuritySettingsView.vue';
+import UsersAccessSettingsView from '@/views/settings/UsersAccessSettingsView.vue';
 import SystemSettingsView from '@/views/settings/SystemSettingsView.vue';
 import SystemBackupsTab from '@/components/settings/system/SystemBackupsTab.vue';
 import * as integrationsApi from '@/api/integrations';
@@ -164,6 +164,7 @@ vi.mock('@/api/settings', () => ({
     seadex_best_bonus: 2000,
     seadex_preferred_bonus: 1000,
     cross_seed_webhook_url: null,
+    cross_seed_allow_insecure_tls: false,
     has_cross_seed_api_key: false,
   }),
   putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
@@ -389,8 +390,17 @@ describe('Settings — Integrations, Access & System', () => {
       global: { plugins: [i18n], stubs: { Teleport: true } },
     });
     await flushPromises();
-    expect(wrapper.text()).toContain('Outbound Email (SMTP)');
     expect(wrapper.text()).toContain('Homelab Discord');
+
+    const smtpTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('SMTP Email'));
+    expect(smtpTab).toBeDefined();
+    await smtpTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Outbound Email (SMTP)');
+
+    const channelsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Channels'));
+    await channelsTab!.trigger('click');
+    await flushPromises();
 
     const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Channel'));
     expect(addBtn).toBeDefined();
@@ -593,7 +603,24 @@ describe('Settings — Integrations, Access & System', () => {
     );
   });
 
-  it('renders IntegrationsSettingsView with *arr v3 endpoints', async () => {
+  it('renders IntegrationsSettingsView with API Keys tab and *arr v3 endpoints', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: [
+        'library.view',
+        'library.manage',
+        'library.delete',
+        'queue.view',
+        'queue.manage',
+        'system.audit',
+        'system.settings',
+      ],
+      read_only_mode: false,
+    });
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -604,6 +631,14 @@ describe('Settings — Integrations, Access & System', () => {
     await router.push('/');
     await router.isReady();
     const wrapper = mount(IntegrationsSettingsView, { global: { plugins: [i18n, router] } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Jellyseerr');
+    expect(wrapper.text()).toContain('mq_live_ab');
+    expect(wrapper.text()).toContain('View *arr & API Endpoints');
+
+    const arrTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('*arr v3 Shims'));
+    expect(arrTab).toBeDefined();
+    await arrTab!.trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('https://marquee.lab/radarr');
     expect(wrapper.text()).toContain('https://marquee.lab/sonarr');
@@ -623,7 +658,18 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('TVMaze');
     expect(wrapper.text()).toContain('Anime Mappings');
     expect(wrapper.text()).toContain('IMDb Ratings');
+
+    // Switch to Preferences tab to verify episode ordering
+    const prefsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Preferences'));
+    expect(prefsTab).toBeTruthy();
+    await prefsTab!.trigger('click');
+    await flushPromises();
     expect(wrapper.text()).toContain('TVDB Aired');
+
+    // Switch back to Providers tab to open TheTVDB / TMDB modals
+    const providersTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Providers'));
+    await providersTab!.trigger('click');
+    await flushPromises();
 
     // Open TheTVDB config modal
     const setTvdbBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Set API Key');
@@ -647,11 +693,23 @@ describe('Settings — Integrations, Access & System', () => {
   });
 
   it('renders GeneralSettingsView Proxy & URLs tab, trusts peer IP, saves, and switches to Diagnostics tab', async () => {
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings', 'system.users'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
     const settingsApi = await import('@/api/settings');
-    const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(GeneralSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
 
-    expect(wrapper.text()).toContain('Proxy & URLs');
+    expect(wrapper.text()).toContain('General & Proxy');
     expect(wrapper.text()).toContain('Proxy & Auth Diagnostics');
     expect(wrapper.text()).toContain('172.18.0.5');
     expect(wrapper.text()).toContain('Direct / Untrusted');
@@ -661,7 +719,9 @@ describe('Settings — Integrations, Access & System', () => {
     await trustBtn!.trigger('click');
     expect(wrapper.text()).toContain('Unsaved changes');
 
-    await wrapper.find('form').trigger('submit');
+    const proxyForm = wrapper.findAll('form').find((f) => f.text().includes('Save Proxy Settings'));
+    expect(proxyForm).toBeTruthy();
+    await proxyForm!.trigger('submit');
     await flushPromises();
     expect(settingsApi.putGeneralSettings).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -706,7 +766,9 @@ describe('Settings — Integrations, Access & System', () => {
       suggestions: [],
     });
 
-    const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(GeneralSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Restart required to apply subpath change');
     expect(wrapper.text()).toContain('/marquee');
@@ -828,7 +890,7 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('OIDC / SSO');
   });
 
-  it('renders IamSettingsView users and roles, defaults new users to Viewer, and prevents self-delete', async () => {
+  it('renders UsersAccessSettingsView users and roles, defaults new users to Viewer, and prevents self-delete', async () => {
     const auth = useAuthStore();
     auth.adoptPrincipal({
       user_id: 'u1',
@@ -838,7 +900,7 @@ describe('Settings — Integrations, Access & System', () => {
       permissions: ['system.users', 'system.settings', 'library.view', 'calendar.view', 'queue.view'],
       read_only_mode: false,
     });
-    const wrapper = mount(IamSettingsView, {
+    const wrapper = mount(UsersAccessSettingsView, {
       global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' }, Teleport: true } },
     });
     await flushPromises();
@@ -862,7 +924,7 @@ describe('Settings — Integrations, Access & System', () => {
     expect(adminRoleBtn?.classes()).not.toContain('bg-accent');
   });
 
-  it('renders SecuritySettingsView API keys, presets, and pointer to External Apps', async () => {
+  it('renders IntegrationsSettingsView API keys presets and pointer to *arr & API Endpoints', async () => {
     const auth = useAuthStore();
     auth.adoptPrincipal({
       user_id: '00000000-0000-0000-0000-000000000001',
@@ -880,11 +942,13 @@ describe('Settings — Integrations, Access & System', () => {
       ],
       read_only_mode: false,
     });
-    const wrapper = mount(SecuritySettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(IntegrationsSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Jellyseerr');
     expect(wrapper.text()).toContain('mq_live_ab');
-    expect(wrapper.text()).toContain('Open External Apps');
+    expect(wrapper.text()).toContain('View *arr & API Endpoints');
 
     // Verify key ecosystem presets are present and select expected least-privilege scopes
     for (const label of [
@@ -989,10 +1053,12 @@ describe('Settings — Integrations, Access & System', () => {
       has_more: true,
     });
 
-    const wrapper = mount(SecuritySettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(SystemSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
 
-    const auditTab = wrapper.findAll('button').find((b) => b.text().includes('Audit Log'));
+    const auditTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Audit Log'));
     expect(auditTab).toBeDefined();
     await auditTab!.trigger('click');
     await flushPromises();
@@ -1019,10 +1085,48 @@ describe('Settings — Integrations, Access & System', () => {
   });
 
   it('renders SystemSettingsView runtime status and diagnostics', async () => {
-    const wrapper = mount(SystemSettingsView, { global: { plugins: [i18n] } });
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings', 'system.audit', 'system.users'],
+      read_only_mode: false,
+    });
+    const wrapper = mount(SystemSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('2.0.0-alpha.1');
     expect(wrapper.text()).toContain('No health issues detected.');
+  });
+
+  it('isolates SystemSettingsView to Audit Log only for system.audit-only principals', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000099',
+      username: 'auditor',
+      email: 'auditor@example.com',
+      roles: ['Auditor'],
+      permissions: ['system.audit'],
+      read_only_mode: false,
+    });
+    vi.mocked(systemApi.getSystemStatus).mockClear();
+    vi.mocked(securityApi.listAuditLogs).mockClear().mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 25,
+      has_more: false,
+    });
+    const wrapper = mount(SystemSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
+    await flushPromises();
+    expect(wrapper.findAll('[role="tab"]').map((t) => t.text())).toEqual(['Audit Log']);
+    expect(systemApi.getSystemStatus).not.toHaveBeenCalled();
+    expect(securityApi.listAuditLogs).toHaveBeenCalledTimes(1);
   });
 
   it('SystemBackupsTab supports SQLite snapshots, staged DB restore banner/cancel, and PostgreSQL guidance', async () => {
@@ -1099,6 +1203,83 @@ describe('Settings — Integrations, Access & System', () => {
     expect(pgWrapper.text()).toContain('Create Settings Backup (.json)');
     expect(pgWrapper.text()).toContain('pg_dump');
     expect(pgWrapper.text()).not.toContain('Create Full DB Backup');
+
+    // Non-Admin (canRestoreBackups: false) hides Download (Admin session only) and Restore, while keeping .json Delete.
+    const nonAdminWrapper = mount(SystemBackupsTab, {
+      props: {
+        backups,
+        canRestoreBackups: false,
+        databaseBackend: 'sqlite',
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    const downloadLinks = nonAdminWrapper.findAll('a[download]').map((a) => a.attributes('download'));
+    expect(downloadLinks).toEqual([]);
+    const deleteLabels = nonAdminWrapper
+      .findAll('button[aria-label^="Delete backup "]')
+      .map((b) => b.attributes('aria-label'));
+    expect(deleteLabels).toEqual(['Delete backup marquee-backup-20260101-120000-def456.json']);
+    expect(nonAdminWrapper.findAll('button').filter((b) => b.text().trim() === 'Restore')).toHaveLength(0);
+  });
+
+  it('SmtpSettingsCard uses design-system .field classes (never nonexistent .input)', async () => {
+    const wrapper = mount(SmtpSettingsCard, { global: { plugins: [i18n] } });
+    await flushPromises();
+    expect(wrapper.findAll('.input')).toHaveLength(0);
+    expect(wrapper.findAll('input.field, select.field').length).toBeGreaterThanOrEqual(9);
+  });
+
+  it('NotificationChannelModal preserves multiline Apprise URLs across Show/Hide and isolates provider payloads', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+    });
+
+    const createMock = vi.mocked(integrationsApi.createNotificationChannel);
+    createMock.mockClear();
+
+    const wrapper = mount(NotificationChannelModal, {
+      props: { open: true, editing: null },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    // Enter a Discord webhook secret first, then switch provider to Apprise.
+    await wrapper.find('#notif-discord-webhook-url').setValue('https://discord.com/api/webhooks/1/secret');
+    await wrapper.find('select').setValue('apprise');
+    await flushPromises();
+
+    // Enter multiline Apprise URLs in hidden (default) state, toggle Show -> Hide -> Show, verify newline intact.
+    const multiline = 'slack://TokenA/TokenB/TokenC\nmailto://user:pass@example.com';
+    const urlsEl = wrapper.find<HTMLTextAreaElement>('#notif-apprise-urls');
+    expect(urlsEl.element.tagName).toBe('TEXTAREA');
+    await urlsEl.setValue(multiline);
+
+    const toggleBtn = wrapper.find('button[aria-label="Show secrets"]');
+    await toggleBtn.trigger('click');
+    await flushPromises();
+    await wrapper.find('button[aria-label="Hide secrets"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find<HTMLTextAreaElement>('#notif-apprise-urls').element.value).toBe(multiline);
+
+    // Fill required fields and submit: Discord webhook_url must NOT leak into Apprise payload.
+    const nameInput = wrapper.findAll('input[type="text"]')[0];
+    await nameInput.setValue('Homelab Apprise');
+    await wrapper.find('input[type="url"]').setValue('http://apprise:8000');
+    await wrapper.find('#notif-channel-form').trigger('submit');
+    await flushPromises();
+
+    expect(createMock).toHaveBeenCalledTimes(1);
+    const sent = createMock.mock.calls[0][0];
+    expect(sent.channel_type).toBe('apprise');
+    expect(sent.secrets?.webhook_url).toBeNull();
+    expect(sent.secrets?.apprise_urls).toBe(multiline);
   });
 
   it('TvdbConfigModal renders saveError and never emits hidden setDefaultTvdbOrdering=true', async () => {

@@ -17,7 +17,7 @@ use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload, hmac_sha256_hex,
 };
-use marquee_integrations::resilience::{HttpResilience, TransientError, is_transient_status};
+use marquee_integrations::resilience::HttpResilience;
 use secrecy::SecretString;
 use serde_json::json;
 use tempfile::TempDir;
@@ -44,16 +44,7 @@ async fn http_ssrf_and_resilience_rate_limit_and_retry() {
         .expect("first call allowed");
     assert!(resilience.check_rate_limit("idx:1", 1).await.is_err());
 
-    // Cache stores and retrieves short-lived values
-    resilience
-        .put_cached("tmdb:1".to_string(), "{\"ok\":true}".to_string())
-        .await;
-    assert_eq!(
-        resilience.get_cached("tmdb:1").await.as_deref(),
-        Some("{\"ok\":true}")
-    );
-
-    // Retry transient 503 then succeed on attempt 2
+    // Retry transient 503 then succeed on attempt 2 via send_with_retry
     let server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_clone = attempts.clone();
@@ -76,31 +67,17 @@ async fn http_ssrf_and_resilience_rate_limit_and_retry() {
         .mount(&server)
         .await;
 
-    let http = HttpClientFactory::new_default().default_client().unwrap();
+    let http = HttpClientFactory::new_default()
+        .get_or_build_no_redirects(false, None)
+        .await
+        .unwrap();
     let url = format!("{}/flaky", server.uri());
 
-    let body = resilience
-        .retry_transient(|| async {
-            let res = http
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| TransientError::Transient(e.to_string()))?;
-            let status = res.status();
-            if is_transient_status(status) {
-                return Err(TransientError::Transient(format!("HTTP {status}")));
-            }
-            if !status.is_success() {
-                return Err(TransientError::Permanent(format!("HTTP {status}")));
-            }
-            res.text()
-                .await
-                .map_err(|e| TransientError::Permanent(e.to_string()))
-        })
+    let res = resilience
+        .send_with_retry("test_flaky", || http.get(&url))
         .await
         .expect("retry succeeds on second attempt");
-
-    assert_eq!(body, "ok-second-try");
+    assert_eq!(res.text().await.unwrap(), "ok-second-try");
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
@@ -271,11 +248,10 @@ async fn notification_channels_all_six_providers() {
             username: Some("MarqueeBot".to_string()),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            webhook_url: Some(format!("{}/discord/hook", server.uri())),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_webhook_url(format!("{}/discord/hook", server.uri())),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -298,11 +274,9 @@ async fn notification_channels_all_six_providers() {
             priority: Some(4),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("ntfy-tok".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_token("ntfy-tok"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -324,11 +298,9 @@ async fn notification_channels_all_six_providers() {
             priority: Some(7),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("app-secret".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_token("app-secret"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -350,12 +322,11 @@ async fn notification_channels_all_six_providers() {
             priority: Some(0),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("po-app".to_string()),
-            user_key: Some("po-user".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_token("po-app")
+            .with_user_key("po-user"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -366,7 +337,7 @@ async fn notification_channels_all_six_providers() {
         .and(path("/tg/botbot-tok/sendMessage"))
         .and(body_string_contains("&lt;Dune&gt;"))
         .and(body_string_contains("&amp; Atmos"))
-        .respond_with(ResponseTemplate::new(200))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
         .mount(&server)
         .await;
 
@@ -378,11 +349,9 @@ async fn notification_channels_all_six_providers() {
             chat_id: Some("-100123456".to_string()),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("bot-tok".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_token("bot-tok"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -407,11 +376,9 @@ async fn notification_channels_all_six_providers() {
             url: Some(format!("{}/webhook", server.uri())),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            signing_secret: Some("wh-secret".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_signing_secret("wh-secret"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -438,12 +405,11 @@ async fn notification_channels_all_six_providers() {
             url: Some(format!("{}/apprise", server.uri())),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("apprise-tok".to_string()),
-            apprise_urls: Some("slack://TokenA/TokenB".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_token("apprise-tok")
+            .with_apprise_urls("slack://TokenA/TokenB"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -476,11 +442,9 @@ async fn notification_channels_all_six_providers() {
             apprise_format: Some("markdown".to_string()),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            apprise_config_key: Some("homelab-key".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_apprise_config_key("homelab-key"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&failure_payload)
     .await
@@ -817,6 +781,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -875,6 +840,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -907,7 +873,9 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
     bh_client
         .add(&AddDownloadRequest {
             download_url: "http://ignored".to_string(),
-            torrent_bytes: Some(b"d8:announce1:xe".to_vec()),
+            torrent_bytes: Some(
+                b"d8:announce1:x4:infod6:pieces20:01234567890123456789ee".to_vec(),
+            ),
             nzb_bytes: None,
             title: "My.Release".to_string(),
             category: "movies".to_string(),
@@ -915,6 +883,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1078,6 +1047,7 @@ async fn download_client_session_caching_and_invalidation() {
                 paused: false,
                 seed_ratio_limit: None,
                 seed_time_limit_mins: None,
+                ..Default::default()
             })
             .await
             .is_err()
@@ -1132,6 +1102,7 @@ async fn download_client_input_guards_and_bencode_safety() {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect_err("rTorrent must reject command-injection characters in category");
@@ -1189,6 +1160,7 @@ async fn download_client_input_guards_and_bencode_safety() {
         paused: false,
         seed_ratio_limit: None,
         seed_time_limit_mins: None,
+        ..Default::default()
     };
 
     for client_type in [
@@ -1296,11 +1268,10 @@ async fn http_redirect_ssrf_and_notification_error_redaction() {
         http: http.clone(),
         channel_type: NotificationChannelType::Discord,
         public_config: ChannelPublicConfig::default(),
-        secret_config: ChannelSecretConfig {
-            webhook_url: Some(format!("{}{}", discord_srv.uri(), webhook_path)),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_webhook_url(format!("{}{}", discord_srv.uri(), webhook_path)),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     };
     let notif_err = channel
         .send(&NotificationPayload::new(
@@ -1328,10 +1299,16 @@ async fn http_redirect_ssrf_and_notification_error_redaction() {
         .await;
     let resilience = HttpResilience::new();
     let default_client = http.default_client().unwrap();
-    let ssrf_err = resilience
+    // Default client never follows redirects automatically; direct metadata requests are blocked.
+    let redir_resp = resilience
         .send_with_retry("test", || default_client.get(format!("{}/ssrf", redirect_srv.uri())))
         .await
-        .expect_err("redirect to metadata must fail");
+        .expect("default client returns 302 without following redirect");
+    assert_eq!(redir_resp.status(), reqwest::StatusCode::FOUND);
+    let ssrf_err = resilience
+        .send_with_retry("test", || default_client.get("http://metadata.google.internal/latest/meta-data"))
+        .await
+        .expect_err("direct request to metadata hostname must fail");
     assert!(ssrf_err
         .to_string()
         .contains("Blocked outbound request targeting restricted address"));
@@ -1345,7 +1322,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
     let rt_srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(body_string_contains("d.erase"))
-        .and(body_string_contains("AABBCCDD"))
+        .and(body_string_contains("0123456789ABCDEF0123456789ABCDEF01234567"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             "<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>",
         ))
@@ -1366,7 +1343,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
         },
     );
     rt_client
-        .remove("AABBCCDD", true)
+        .remove("0123456789ABCDEF0123456789ABCDEF01234567", true)
         .await
         .expect("rTorrent d.erase should succeed even when delete_files=true");
 
@@ -1429,6 +1406,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
             paused: false,
             seed_ratio_limit: Some(1.5),
             seed_time_limit_mins: Some(60),
+            ..Default::default()
         })
         .await
         .expect("Transmission add should succeed even if labels torrent-set fails");
@@ -1493,6 +1471,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
             paused: false,
             seed_ratio_limit: Some(2.0),
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect("Deluge add should succeed even if set_torrent_options fails");
@@ -1540,13 +1519,16 @@ async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
         .expect("html fallback");
     assert!(matches!(fallback, ResolvedNzbPayload::Url(u) if u == html_url));
 
-    // 2. SABnzbd add with `nzb_bytes` uploads multipart via `mode=addfile`
+    // 2. SABnzbd add with `nzb_bytes` uploads multipart via `mode=addfile` (params in body, not query)
     let sab_srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api"))
-        .and(query_param("mode", "addfile"))
-        .and(query_param("apikey", "sab-key"))
-        .and(query_param("cat", "movies"))
+        .and(body_string_contains("name=\"mode\""))
+        .and(body_string_contains("addfile"))
+        .and(body_string_contains("name=\"apikey\""))
+        .and(body_string_contains("sab-key"))
+        .and(body_string_contains("name=\"cat\""))
+        .and(body_string_contains("movies"))
         .and(body_string_contains("<nzb"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "status": true,
@@ -1579,6 +1561,7 @@ async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect("SABnzbd addfile should succeed");
@@ -1622,6 +1605,7 @@ async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect("NZBGet base64 append should succeed");

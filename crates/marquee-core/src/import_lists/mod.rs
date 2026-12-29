@@ -5,10 +5,17 @@
 //! Invariant: operates as a strictly one-way sidecar delegating to Core services (`CatalogService`, `TargetService`, `RoutingService`).
 
 mod jobs;
+mod oauth;
+mod personal;
+mod provider_factory;
+mod reconcile;
+mod resolve;
 mod service;
+mod settings;
 mod sync;
 mod trakt_oauth;
 mod types;
+mod validation;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,11 +35,19 @@ use crate::settings::SettingsService;
 use crate::targets::TargetService;
 
 pub use jobs::ImportListSyncJobHandler;
-pub use trakt_oauth::{ImportListTraktOAuthPoll, ImportListTraktOAuthStart};
-pub use types::{
-    CreateImportListInput, ImportListSyncOutcome, ImportListTestOutcome, ImportListView,
-    UpdateImportListInput,
+pub use reconcile::ImportListTargetLifecycleHook;
+pub use oauth::{ImportListOAuthPoll, ImportListOAuthProviders, ImportListOAuthStart};
+pub use settings::{
+    CONFIG_KEY_IMPORT_LISTS_SETTINGS, DEFAULT_MAX_PERSONAL_LISTS_PER_USER, ImportListsSettings,
+    MAX_MAX_PERSONAL_LISTS_PER_USER, MIN_MAX_PERSONAL_LISTS_PER_USER, MultiUserImportListStatus,
+    MultiUserSharingMode,
 };
+pub use types::{
+    AccountListsOverview, CreateImportListInput, CreatePersonalImportListInput,
+    ImportListSyncOutcome, ImportListTestOutcome, ImportListView, SharedImportListPreferenceView,
+    UpdateImportListInput, UpdatePersonalImportListInput,
+};
+pub use validation::import_list_secret_aad;
 
 pub const JOB_IMPORT_LIST_SYNC: &str = "import_list_sync";
 pub const JOB_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
@@ -47,14 +62,16 @@ pub struct ImportListService {
     pub(super) routing: RoutingService,
     pub(super) requests: RequestService,
     pub(super) jobs: JobEngine,
-    #[allow(dead_code)]
     pub(super) http: HttpClientFactory,
-    #[allow(dead_code)]
     pub(super) http_resilience: HttpResilience,
     pub(super) events: EventBus,
-    trakt_pending_codes: Cache<String, trakt_oauth::PendingImportListTraktCode>,
-    trakt_oauth_grants: Cache<String, trakt_oauth::AuthorizedImportListTraktGrant>,
-    trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
+    pub(super) plex_discover_base_url: Option<String>,
+    oauth_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
+    grant_refresh_locks: Cache<String, Arc<tokio::sync::Mutex<()>>>,
+    list_sync_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
+    provider_oauth_pending: Cache<String, oauth::PendingProviderOAuth>,
+    provider_oauth_grants: Cache<String, oauth::AuthorizedProviderOAuthGrant>,
+    oauth_providers_cache: Cache<String, marquee_integrations::lists::RelayOAuthProviders>,
 }
 
 impl ImportListService {
@@ -72,17 +89,29 @@ impl ImportListService {
         http_resilience: HttpResilience,
         events: EventBus,
     ) -> Self {
-        let trakt_pending_codes = Cache::builder()
-            .max_capacity(256)
-            .time_to_live(Duration::from_secs(900))
-            .build();
-        let trakt_oauth_grants = Cache::builder()
-            .max_capacity(256)
-            .time_to_live(Duration::from_secs(900))
-            .build();
-        let trakt_refresh_locks = Cache::builder()
-            .max_capacity(256)
+        let oauth_refresh_locks = Cache::builder()
+            .max_capacity(1024)
             .time_to_idle(Duration::from_secs(600))
+            .build();
+        let grant_refresh_locks = Cache::builder()
+            .max_capacity(512)
+            .time_to_idle(Duration::from_secs(600))
+            .build();
+        let list_sync_locks = Cache::builder()
+            .max_capacity(512)
+            .time_to_idle(Duration::from_secs(600))
+            .build();
+        let provider_oauth_pending = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
+        let provider_oauth_grants = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
+        let oauth_providers_cache = Cache::builder()
+            .max_capacity(8)
+            .time_to_live(Duration::from_secs(300))
             .build();
         Self {
             db,
@@ -96,9 +125,21 @@ impl ImportListService {
             http,
             http_resilience,
             events,
-            trakt_pending_codes,
-            trakt_oauth_grants,
-            trakt_refresh_locks,
+            plex_discover_base_url: None,
+            oauth_refresh_locks,
+            grant_refresh_locks,
+            list_sync_locks,
+            provider_oauth_pending,
+            provider_oauth_grants,
+            oauth_providers_cache,
         }
+    }
+
+    /// Overrides the Plex Discover API base URL for `plex` token-mode lists (intended for tests).
+    pub fn with_plex_discover_base_url(mut self, base_url: Option<String>) -> Self {
+        self.plex_discover_base_url = base_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 }

@@ -32,6 +32,7 @@ pub struct BadGroupsFeedOverrides<'a> {
     pub trash_urls: Option<&'a [&'a str]>,
     pub dictionarry_url: Option<&'a str>,
     pub if_none_match: Option<&'a str>,
+    pub url_etags: Option<&'a BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,6 +44,12 @@ pub struct BadGroupsFetchResult {
     pub etag: Option<String>,
     #[serde(default)]
     pub not_modified: bool,
+    /// `true` when at least one source URL failed to fetch/parse (callers must NOT wipe existing groups).
+    #[serde(default)]
+    pub partial: bool,
+    /// Per-URL ETag map captured across multi-URL feeds (`"trash"`, `"both"`).
+    #[serde(default)]
+    pub url_etags: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +66,8 @@ struct TrashBadGroupSpec {
     implementation: String,
     #[serde(default)]
     negate: bool,
+    #[serde(default)]
+    fields: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -80,9 +89,11 @@ struct DictionarryCondition {
 fn is_valid_group_name(clean: &str) -> bool {
     !clean.is_empty()
         && clean.len() <= 40
-        && !clean
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+        && !clean.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '{' | '}' | '"' | '=' | '/' | ';' | ':')
+        })
 }
 
 fn insert_case_insensitive(map: &mut BTreeMap<String, String>, raw: &str) {
@@ -91,6 +102,38 @@ fn insert_case_insensitive(map: &mut BTreeMap<String, String>, raw: &str) {
         map.entry(clean.to_ascii_lowercase())
             .or_insert_with(|| clean.to_string());
     }
+}
+
+/// Extract literal group names from simple TRaSH regexes like `^(A|B|C)$` or `(?i)\b(FOO|BAR)\b`.
+fn extract_literal_groups_from_regex(pattern: &str) -> Vec<String> {
+    let mut s = pattern.trim();
+    for prefix in ["(?i)", "^"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    if let Some(rest) = s.strip_suffix('$') {
+        s = rest;
+    }
+    if let Some(inner) = s
+        .strip_prefix("(?:")
+        .and_then(|r| r.strip_suffix(')'))
+        .or_else(|| s.strip_prefix('(').and_then(|r| r.strip_suffix(')')))
+    {
+        s = inner;
+    }
+    let mut out = Vec::new();
+    for part in s.split('|') {
+        let cleaned = part.trim().replace(r"\.", ".").replace(r"\-", "-");
+        if is_valid_group_name(&cleaned)
+            && !cleaned
+                .chars()
+                .any(|c| matches!(c, '\\' | '[' | ']' | '(' | ')' | '?' | '*' | '+' | '^' | '$'))
+        {
+            out.push(cleaned);
+        }
+    }
+    out
 }
 
 fn parse_trash_json_with_warnings(body: &str) -> (Vec<String>, Option<String>) {
@@ -107,7 +150,15 @@ fn parse_trash_json_with_warnings(body: &str) -> (Vec<String>, Option<String>) {
         {
             continue;
         }
-        insert_case_insensitive(&mut out, &spec.name);
+        let before = out.len();
+        if let Some(val) = spec.fields.get("value").and_then(serde_json::Value::as_str) {
+            for grp in extract_literal_groups_from_regex(val) {
+                insert_case_insensitive(&mut out, &grp);
+            }
+        }
+        if out.len() == before {
+            insert_case_insensitive(&mut out, &spec.name);
+        }
     }
     (out.into_values().collect(), None)
 }
@@ -140,6 +191,24 @@ pub fn extract_groups_from_trash_json(body: &str) -> Vec<String> {
 /// Extract clean release group names from Dictionarry / Profilarr YAML via `serde-saphyr`.
 pub fn extract_groups_from_dictionarry_yaml(body: &str) -> Vec<String> {
     parse_dictionarry_yaml_with_warnings(body).0
+}
+
+fn parse_custom_body_with_warnings(body: &str) -> (Vec<String>, Option<String>) {
+    let trimmed = body.trim();
+    let lower_head = trimmed.chars().take(64).collect::<String>().to_ascii_lowercase();
+    if lower_head.starts_with("<!doctype") || lower_head.starts_with("<html") {
+        return (
+            Vec::new(),
+            Some("Custom bad-groups feed returned HTML instead of a group list".to_string()),
+        );
+    }
+    if trimmed.starts_with('{') {
+        return (
+            Vec::new(),
+            Some("Custom bad-groups feed returned a JSON object instead of a string array".to_string()),
+        );
+    }
+    (extract_groups_from_custom_body(body), None)
 }
 
 /// Parse custom URL body as either a JSON string array or newline/comma-separated plain text.
@@ -271,40 +340,63 @@ pub async fn fetch_bad_groups_feed_with_resilience(
         targets.push((url, FeedFormat::Custom));
     }
 
-    let single_target = targets.len() == 1;
-    let if_none_match = if single_target {
+    let total_targets = targets.len();
+    let single_target = total_targets == 1;
+    let saved_etags = overrides.url_etags;
+    let fallback_single_etag = if single_target {
         overrides.if_none_match
     } else {
         None
     };
 
-    let results = join_all(targets.into_iter().map(|(url, fmt)| async move {
-        (fmt, fetch_feed_text(http, resilience, url, if_none_match).await)
+    let results = join_all(targets.into_iter().map(|(url, fmt)| {
+        let req_etag = saved_etags
+            .and_then(|m| m.get(url).map(String::as_str))
+            .or(fallback_single_etag);
+        async move {
+            (
+                url.to_string(),
+                fmt,
+                fetch_feed_text(http, resilience, url, req_etag).await,
+            )
+        }
     }))
     .await;
 
     let mut collected = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut new_url_etags: BTreeMap<String, String> = BTreeMap::new();
     let mut succeeded_parses = 0usize;
     let mut not_modified_count = 0usize;
     let mut captured_etag: Option<String> = None;
 
-    for (fmt, res) in results {
+    for (url, fmt, res) in results {
         match res {
             Ok(FeedFetchOutcome::NotModified) => {
                 not_modified_count += 1;
+                if let Some(prev) = saved_etags
+                    .and_then(|m| m.get(&url))
+                    .cloned()
+                    .or_else(|| fallback_single_etag.map(str::to_string))
+                {
+                    new_url_etags.insert(url, prev);
+                }
             }
             Ok(FeedFetchOutcome::Updated { text, etag }) => {
                 if single_target {
-                    captured_etag = etag;
+                    captured_etag = etag.clone();
+                }
+                if let Some(tag) = etag {
+                    new_url_etags.insert(url.clone(), tag);
                 }
                 let (groups, parse_warn) = match fmt {
                     FeedFormat::Trash => parse_trash_json_with_warnings(&text),
                     FeedFormat::Dictionarry => parse_dictionarry_yaml_with_warnings(&text),
-                    FeedFormat::Custom => (extract_groups_from_custom_body(&text), None),
+                    FeedFormat::Custom => parse_custom_body_with_warnings(&text),
                 };
                 if let Some(w) = parse_warn {
                     warnings.push(w);
+                    new_url_etags.remove(&url);
                 } else {
                     succeeded_parses += 1;
                 }
@@ -316,22 +408,28 @@ pub async fn fetch_bad_groups_feed_with_resilience(
         }
     }
 
-    if single_target && not_modified_count == 1 {
+    if total_targets > 0 && not_modified_count == total_targets {
         return Ok(BadGroupsFetchResult {
             source: normalized,
             groups: Vec::new(),
             warnings,
-            etag: if_none_match.map(str::to_string),
+            etag: fallback_single_etag.map(str::to_string),
             not_modified: true,
+            partial: false,
+            url_etags: new_url_etags,
         });
     }
 
-    if succeeded_parses == 0 {
+    if succeeded_parses == 0 && not_modified_count == 0 {
         bail!(
             "All bad-groups feed requests failed ({})",
             warnings.join("; ")
         );
     }
+
+    // Mark `partial = true` whenever any target failed to fetch/parse OR only a subset updated
+    // (mixed 304 + 200), so callers never wipe previously cached groups from unchanged/failed URLs.
+    let partial = (succeeded_parses + not_modified_count) < total_targets || not_modified_count > 0;
 
     Ok(BadGroupsFetchResult {
         source: normalized,
@@ -339,6 +437,8 @@ pub async fn fetch_bad_groups_feed_with_resilience(
         warnings,
         etag: captured_etag,
         not_modified: false,
+        partial,
+        url_etags: new_url_etags,
     })
 }
 

@@ -14,7 +14,7 @@ use chrono::Utc;
 use marquee_domain::{
     EpisodeId, LibraryId, MediaFileId, MediaItemId, QualityProfileId, VersionTargetId,
 };
-use marquee_db::{PageRequest, Paginated};
+use marquee_db::{PageRequest, Paginated, PgLockExt, acquire_tx_advisory_locks};
 use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -25,13 +25,16 @@ use serde_json::json;
 use marquee_db::entities::{
     episodes, media_file_episodes, media_files, media_items, root_folders, version_targets,
 };
-use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
+use marquee_db::rollups::{
+    load_domain_quality_profile_in_tx, recompute_target_rollups,
+    recompute_target_rollups_with_options,
+};
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, hash_dedup_key,
-    load_media_management_config, resolve_target_base_dir,
+    load_media_management_config, resolve_target_base_dir_async,
 };
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use super::{MAX_BATCH_INPUT, TargetService};
@@ -71,7 +74,7 @@ impl TargetService {
 
         let (file_model, media_item_id, hook_events) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let input = input.clone();
                 let rel_path = rel_path.clone();
                 let ep_ids_raw = ep_ids_raw.clone();
@@ -80,6 +83,7 @@ impl TargetService {
                 Box::pin(async move {
                     let Some(target) =
                         version_targets::Entity::find_by_id(input.version_target_id.as_i64())
+                            .lock_exclusive_pg(tx)
                             .one(tx)
                             .await?
                     else {
@@ -110,6 +114,25 @@ impl TargetService {
                         }
                     }
 
+                    let existing_file = media_files::Entity::find()
+                        .filter(media_files::Column::VersionTargetId.eq(target.id))
+                        .filter(media_files::Column::RelativePath.eq(&rel_path))
+                        .one(tx)
+                        .await?;
+                    let normalized_flags: Vec<String> = input
+                        .indexer_flags
+                        .iter()
+                        .map(|f| f.trim())
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let next_indexer_flags_json = if !normalized_flags.is_empty() {
+                        serde_json::to_string(&normalized_flags).ok()
+                    } else {
+                        existing_file.as_ref().and_then(|f| f.indexer_flags_json.clone())
+                    };
+                    let next_revision = clean_opt_len(input.revision, 32)
+                        .or_else(|| existing_file.as_ref().and_then(|f| f.revision.clone()));
                     let active_model = media_files::ActiveModel {
                         version_target_id: Set(target.id),
                         relative_path: Set(rel_path.clone()),
@@ -128,6 +151,8 @@ impl TargetService {
                         custom_format_score: Set(input.custom_format_score),
                         edition: Set(clean_opt_len(input.edition, 128)),
                         original_filename: Set(clean_opt_len(input.original_filename, 512)),
+                        indexer_flags_json: Set(next_indexer_flags_json),
+                        revision: Set(next_revision),
                         media_info_json: Set(input.media_info_json),
                         discovered_at: Set(now),
                         ..Default::default()
@@ -154,6 +179,8 @@ impl TargetService {
                                 media_files::Column::CustomFormatScore,
                                 media_files::Column::Edition,
                                 media_files::Column::OriginalFilename,
+                                media_files::Column::IndexerFlagsJson,
+                                media_files::Column::Revision,
                                 media_files::Column::MediaInfoJson,
                             ])
                             .to_owned(),
@@ -346,12 +373,14 @@ impl TargetService {
                     .await?
             {
                 let root_path = PathBuf::from(&rf.path);
-                let resolved_refresh = resolve_target_base_dir(&root_path, &target.folder_path)
-                    .ok()
-                    .map(|(target_dir, _)| {
-                        let file_path = target_dir.join(&row.relative_path);
-                        (target_dir, file_path)
-                    });
+                let resolved_refresh =
+                    resolve_target_base_dir_async(root_path.clone(), target.folder_path.clone())
+                        .await
+                        .ok()
+                        .map(|(target_dir, _)| {
+                            let file_path = target_dir.join(&row.relative_path);
+                            (target_dir, file_path)
+                        });
                 if let Some((target_dir, file_path)) = resolved_refresh {
                     let refresh_str = file_path.to_string_lossy().to_string();
                     let del = if tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
@@ -378,10 +407,21 @@ impl TargetService {
 
         let (deleted_row, media_item_id, ep_ids) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let ruleset = Arc::clone(&ruleset);
                 let refresh_path = refresh_path_precomputed.clone();
                 Box::pin(async move {
+                    let refresh_dk = refresh_path
+                        .as_deref()
+                        .map(|p| hash_dedup_key("ms_refresh:delete", p));
+                    if let Some(ref dk) = refresh_dk
+                        && let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                            OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                            Some(dk.as_str()),
+                        )
+                    {
+                        acquire_tx_advisory_locks(tx, &[lk.as_str()]).await?;
+                    }
                     let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
                         .one(tx)
                         .await?
@@ -391,6 +431,12 @@ impl TargetService {
                             file_id.as_i64()
                         )));
                     };
+                    // Canonical PG lock order: lock parent `version_targets` FOR UPDATE before
+                    // deleting child `media_files` and recomputing rollups.
+                    let target = version_targets::Entity::find_by_id(row.version_target_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?;
                     let ep_ids: Vec<EpisodeId> = media_file_episodes::Entity::find()
                         .filter(media_file_episodes::Column::MediaFileId.eq(row.id))
                         .all(tx)
@@ -398,9 +444,6 @@ impl TargetService {
                         .into_iter()
                         .map(|j| EpisodeId::new(j.episode_id))
                         .collect();
-                    let target = version_targets::Entity::find_by_id(row.version_target_id)
-                        .one(tx)
-                        .await?;
                     let profile = match target.as_ref().and_then(|t| t.quality_profile_id) {
                         Some(pid) => {
                             load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid))
@@ -420,20 +463,21 @@ impl TargetService {
 
                     media_files::Entity::delete_by_id(row.id).exec(tx).await?;
                     if let Some(ref t) = target {
-                        recompute_target_rollups(
+                        recompute_target_rollups_with_options(
                             tx,
                             VersionTargetId::new(t.id),
                             profile.as_ref(),
                             Some(ruleset.as_ref()),
+                            true,
                         )
                         .await?;
 
                         if let Some(ref path_str) = refresh_path {
-                            OutboxDispatcher::enqueue_in_tx_debounced(
+                            OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                    dedup_key: Some(hash_dedup_key("ms_refresh:delete", path_str)),
+                                    dedup_key: refresh_dk,
                                     payload: json!({
                                         "event": "delete",
                                         "library_id": LibraryId::new(t.library_id),
@@ -595,7 +639,7 @@ impl TargetService {
         let ruleset = self.quality.compiled_ruleset().await?;
         let (saved, media_item_id, ep_ids) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let input = input.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
@@ -609,6 +653,12 @@ impl TargetService {
                         )));
                     };
                     let target_id = existing.version_target_id;
+                    // Canonical PG lock order: lock parent `version_targets` FOR UPDATE before
+                    // mutating child `media_files` and recomputing rollups.
+                    let target = version_targets::Entity::find_by_id(target_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?;
                     let mut active: media_files::ActiveModel = existing.into();
                     if let Some(v) = input.quality_tier {
                         active.quality_tier = Set(clean_opt_len(v, 64));
@@ -641,9 +691,6 @@ impl TargetService {
                         .map(|l| EpisodeId::new(l.episode_id))
                         .collect();
 
-                    let target = version_targets::Entity::find_by_id(target_id)
-                        .one(tx)
-                        .await?;
                     if let Some(ref t) = target {
                         let profile = match t.quality_profile_id {
                             Some(pid) => {
@@ -652,11 +699,12 @@ impl TargetService {
                             }
                             None => None,
                         };
-                        recompute_target_rollups(
+                        recompute_target_rollups_with_options(
                             tx,
                             VersionTargetId::new(t.id),
                             profile.as_ref(),
                             Some(ruleset.as_ref()),
+                            true,
                         )
                         .await?;
                     }

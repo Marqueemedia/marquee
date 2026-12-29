@@ -7,7 +7,8 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
     pub media_type: String,
-    pub tmdb_id: i32,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
     pub created_at: DateTimeWithTimeZone,

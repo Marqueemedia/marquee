@@ -289,14 +289,14 @@ async fn config_store_encrypts_and_caches_secrets() {
 #[tokio::test]
 async fn crypto_v2_aad_and_legacy_v1_compat() {
     let key = SecretKey::ephemeral_for_tests();
-    let v2 = key.encrypt_with_aad("hello-v2", b"setting:alpha").unwrap();
-    assert!(v2.starts_with("v2:"));
+    let v3 = key.encrypt_with_aad("hello-v3", b"setting:alpha").unwrap();
+    assert!(v3.starts_with("v3:"));
     assert_eq!(
-        key.decrypt_with_aad(&v2, b"setting:alpha").unwrap().expose_secret(),
-        "hello-v2"
+        key.decrypt_with_aad(&v3, b"setting:alpha").unwrap().expose_secret(),
+        "hello-v3"
     );
     assert!(
-        key.decrypt_with_aad(&v2, b"setting:beta").is_err(),
+        key.decrypt_with_aad(&v3, b"setting:beta").is_err(),
         "wrong AAD must reject ciphertext transplant"
     );
 }
@@ -315,7 +315,7 @@ async fn scoped_api_key_rejects_empty_and_malformed_scopes() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: None,
-                password: "super-strong-password".to_string(),
+                password: secrecy::SecretString::from("super-strong-password".to_string()),
             },
             None,
             None,
@@ -612,8 +612,11 @@ async fn jobs_and_outbox_hardening_regressions() {
 
     let (dir, rt) = test_runtime().await;
 
-    // 1. ConfigStore must reject v2 empty-AAD secret transplant and set_raw downgrade.
-    let transplanted = rt.secret_key.encrypt("other-table-secret").unwrap();
+    // 1. ConfigStore must reject mismatched-AAD secret transplant and set_raw downgrade.
+    let transplanted = rt
+        .secret_key
+        .encrypt_with_aad("other-table-secret", b"other-table:aad")
+        .unwrap();
     rt.db
         .write_tx(|tx| {
             let val = transplanted.clone();
@@ -668,7 +671,7 @@ async fn jobs_and_outbox_hardening_regressions() {
                 SetupRequest {
                     username: "admin2h3".to_string(),
                     email: Some(long_email),
-                    password: "super-strong-password".to_string(),
+                    password: secrecy::SecretString::from("super-strong-password".to_string()),
                 },
                 None,
                 None,

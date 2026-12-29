@@ -15,20 +15,40 @@ pub use config::{
     TokenDoc, token_reference,
 };
 pub use previews::generate_previews;
-pub use sanitize::{sanitize_segment, truncate_filename_bytes};
+pub use sanitize::{sanitize_folder_path, sanitize_segment, truncate_filename_bytes};
 pub use template::render_template;
 
 use sanitize::{fallback_episode_name, fallback_title_year, sanitize_extension};
 
-/// Render a movie folder name (single path segment).
-pub fn render_movie_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
-    let rendered = render_template(&config.movie_folder_format, config, ctx);
-    let sanitized = sanitize_segment(&rendered, config);
-    if sanitized.is_empty() {
+fn render_folder_levels(
+    template: &str,
+    config: &MediaManagementConfig,
+    ctx: &NamingContext,
+) -> String {
+    let parts: Vec<String> = template
+        .split('/')
+        .filter_map(|raw_seg| {
+            let trimmed = raw_seg.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                return None;
+            }
+            let rendered = render_template(trimmed, config, ctx);
+            let clean = sanitize_segment(&rendered, config);
+            (!clean.is_empty()).then_some(clean)
+        })
+        .collect();
+    if parts.is_empty() {
         fallback_title_year(&ctx.title, ctx.year, config)
     } else {
-        sanitized
+        parts.join("/")
     }
+}
+
+/// Render a movie folder path (supports multi-level templates separated by `/`).
+/// Renders and sanitizes each template level independently so titles/collections containing `/`
+/// cannot inject extra nested subdirectories.
+pub fn render_movie_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
+    render_folder_levels(&config.movie_folder_format, config, ctx)
 }
 
 fn append_extension(stem: String, ext: &str) -> String {
@@ -73,15 +93,11 @@ pub fn render_movie_filename(
     append_extension(stem, &ext)
 }
 
-/// Render a series root folder name.
+/// Render a series root folder path (supports multi-level templates separated by `/`).
+/// Renders and sanitizes each template level independently so titles containing `/`
+/// cannot inject extra nested subdirectories.
 pub fn render_series_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
-    let rendered = render_template(&config.series_folder_format, config, ctx);
-    let sanitized = sanitize_segment(&rendered, config);
-    if sanitized.is_empty() {
-        fallback_title_year(&ctx.title, ctx.year, config)
-    } else {
-        sanitized
-    }
+    render_folder_levels(&config.series_folder_format, config, ctx)
 }
 
 /// Render a season subfolder name (handles Season 0 -> Specials).
@@ -618,5 +634,133 @@ mod tests {
             render_template("{Quality Title}", &cfg, &repack_ctx),
             "WEB-DL-1080p"
         );
+    }
+
+    #[test]
+    fn renders_multilevel_folders_custom_colon_and_track_a_tokens() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.movie_folder_format = "{Movie TitleFirstCharacter}/{Movie Collection}/{Movie Title} ({Release Year})".into();
+        cfg.colon_replacement = ColonReplacement::Custom;
+        cfg.custom_colon_replacement = " _ ".into();
+        cfg.movie_file_format = "{Movie OriginalTitle} [{Movie Certification}][{MediaInfo SubtitleLanguages}]".into();
+
+        let ctx = NamingContext {
+            title: "Dune: Part Two".into(),
+            original_title: Some("Dune: Part Two Orig".into()),
+            year: Some(2024),
+            collection: Some("Dune Collection".into()),
+            certification: Some("PG-13".into()),
+            subtitle_languages: vec!["en".into(), "es".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            render_movie_folder(&cfg, &ctx),
+            "D/Dune Collection/Dune _ Part Two (2024)"
+        );
+        assert_eq!(
+            render_movie_filename(&cfg, &ctx, "mkv"),
+            "Dune _ Part Two Orig [PG-13][EN+ES].mkv"
+        );
+
+        // Traversal segments are stripped from multi-level folder templates.
+        cfg.movie_folder_format = "../../{Movie TitleFirstCharacter}/../{Movie Title}".into();
+        assert_eq!(render_movie_folder(&cfg, &ctx), "D/Dune _ Part Two");
+    }
+
+    #[test]
+    fn hardens_folder_slashes_non_contiguous_multi_ep_split_brackets_and_first_char() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+
+        // Titles with `/` stay inside a single folder segment instead of splitting subdirectories.
+        let slash_ctx = NamingContext {
+            title: "Face/Off".into(),
+            year: Some(1997),
+            tmdb_id: Some(754),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_movie_folder(&cfg, &slash_ctx),
+            "Face Off (1997) {tmdb-754}"
+        );
+
+        // Non-contiguous multi-episode `[1, 5]` must never render a bogus `S01E01-E05` range.
+        let gap_ctx = NamingContext {
+            title: "Show".into(),
+            season: Some(1),
+            episode: Some(1),
+            episodes: vec![1, 5],
+            episode_title: Some("Special Pair".into()),
+            ..Default::default()
+        };
+        cfg.multi_episode_style = MultiEpisodeStyle::PrefixedRange;
+        assert_eq!(
+            render_episode_filename(&MediaManagementConfig::preset_plex(), &gap_ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Show - S01E01E05 - Special Pair.mkv"
+        );
+        let mut range_cfg = MediaManagementConfig::preset_plex();
+        range_cfg.multi_episode_style = MultiEpisodeStyle::Range;
+        assert_eq!(
+            render_episode_filename(&range_cfg, &gap_ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Show - S01E01E05 - Special Pair.mkv"
+        );
+
+        // 3-part TRaSH split brackets stay balanced even when outer or middle tokens are empty.
+        let tpl = "{[MediaInfo AudioCodec}{ MediaInfo AudioChannels}{ MediaInfo AudioLanguages]}";
+        let only_lang = NamingContext {
+            audio_languages: vec!["en".into()],
+            ..Default::default()
+        };
+        assert_eq!(render_template(tpl, &cfg, &only_lang), "[EN]");
+        let codec_lang = NamingContext {
+            audio_codec: Some("TrueHD".into()),
+            audio_languages: vec!["en".into()],
+            ..Default::default()
+        };
+        assert_eq!(render_template(tpl, &cfg, &codec_lang), "[TrueHD EN]");
+        assert_eq!(render_template(tpl, &cfg, &NamingContext::default()), "");
+
+        // Split-bracket leading separators are stripped when the first part resolves empty.
+        assert_eq!(
+            render_template(
+                "{[MediaInfo VideoDynamicRangeType}{ - MediaInfo VideoCodec]}",
+                &cfg,
+                &NamingContext {
+                    video_codec: Some("HEVC".into()),
+                    ..Default::default()
+                }
+            ),
+            "[HEVC]"
+        );
+
+        // preset_trash omits `-` when empty tokens precede `{-Release Group}`.
+        let bare_ep = NamingContext {
+            title: "Breaking Bad".into(),
+            season: Some(1),
+            episode: Some(1),
+            release_group: Some("NTb".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_episode_filename(&cfg, &bare_ep, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01 - NTb.mkv"
+        );
+
+        // Accented Latin & leading punctuation fold properly in TitleFirstCharacter.
+        for (title, expected) in [
+            ("Élite", "E"),
+            ("Älska mig", "A"),
+            ("¡Three Amigos!", "T"),
+            ("(500) Days of Summer", "#"),
+        ] {
+            let tctx = NamingContext {
+                title: title.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                render_template("{Movie TitleFirstCharacter}", &cfg, &tctx),
+                expected,
+                "title={title}"
+            );
+        }
     }
 }

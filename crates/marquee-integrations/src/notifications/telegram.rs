@@ -1,28 +1,24 @@
 //! Telegram Bot API notification channel adapter.
 //!
 //! Owns [`TelegramChannel`] implementing [`NotificationChannel`] via
-//! `POST {base}/bot{token}/sendMessage` using `parse_mode: "HTML"` (never legacy Markdown v1)
-//! within Telegram's 4,096-character limit.
+//! `POST {base}/bot{token}/sendMessage` (`parse_mode: "HTML"`, 4,096-char limit).
 //! Does *not* own outbox persistence or channel CRUD (`marquee-core::notifications`).
-//!
-//! # Protocol Quirks & Invariants
-//! - Inspects the JSON response body even on HTTP 2xx and fails if `{"ok": false}` is returned,
-//!   redacting the bot token from any returned error description.
-//! - Rejects URL-unsafe control/path characters in the bot token before constructing the path.
+//! Invariants: requires JSON `{"ok": true}` on 2xx, parses `parameters.retry_after` on 429,
+//! rejects `%`/path/control chars in bot tokens, and scrubs tokens from every error string.
+
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::http::{
-    HttpClientFactory, read_limited_text, redact_urls_in_text, reject_cloud_metadata_url,
-};
-use crate::resilience::ClassifiedHttpError;
+use crate::http::{HttpClientFactory, read_limited_text, reject_cloud_metadata_url};
+use crate::resilience::{ClassifiedHttpError, parse_rate_limit_retry_after};
 
 use super::{
     ChannelPublicConfig, ChannelSecretConfig, NotificationChannel, NotificationPayload,
-    classified_http_error, extract_detail_fields,
+    extract_detail_fields, scrub_secrets_in_error_text,
 };
 
 const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
@@ -83,9 +79,9 @@ impl NotificationChannel for TelegramChannel {
                 ))
             })?;
         if token.contains("..")
-            || token
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\'))
+            || token.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\' | '%')
+            })
         {
             return Err(ClassifiedHttpError::permanent(
                 "Telegram bot token contains invalid URL characters",
@@ -133,33 +129,91 @@ impl NotificationChannel for TelegramChannel {
             .context("Failed to deliver Telegram notification")?;
 
         if !res.status().is_success() {
-            return Err(classified_http_error("Telegram", res, &[token]).await.into());
-        }
-
-        // Telegram Bot API can return HTTP 200 with `{"ok": false, "description": "..."}` via
-        // proxies or malformed payloads; inspect JSON body so silent failures are surfaced.
-        if let Ok(raw_body) = read_limited_text(res, 64 * 1024).await
-            && let Ok(val) = serde_json::from_str::<Value>(raw_body.trim())
-            && val.get("ok").and_then(Value::as_bool) == Some(false)
-        {
-            let desc = val
-                .get("description")
+            let status = res.status();
+            let header_retry = matches!(
+                status,
+                reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            )
+            .then(|| parse_rate_limit_retry_after(res.headers()))
+            .flatten();
+            let body_text = read_limited_text(res, 64 * 1024).await.unwrap_or_default();
+            let parsed_json = serde_json::from_str::<Value>(body_text.trim()).ok();
+            let body_retry = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                .then(|| parse_telegram_retry_after(parsed_json.as_ref()))
+                .flatten();
+            let desc = parsed_json
+                .as_ref()
+                .and_then(|v| v.get("description"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| redact_urls_in_text(s).replace(token, "[REDACTED]"))
-                .unwrap_or_else(|| "Telegram API reported ok=false".to_string());
-            let code = val.get("error_code").and_then(Value::as_u64);
-            let is_transient = matches!(code, Some(429 | 500..=599));
-            let err = if is_transient {
-                ClassifiedHttpError::transient(format!("Telegram error: {desc}"), None)
-            } else {
-                ClassifiedHttpError::permanent(format!("Telegram error: {desc}"))
+                .map(|s| sanitize_telegram_desc(s, token))
+                .or_else(|| {
+                    let trimmed = body_text.trim();
+                    (!trimmed.is_empty()).then(|| sanitize_telegram_desc(trimmed, token))
+                });
+            let msg = match desc {
+                Some(d) => format!("Telegram returned HTTP {status}: {d}"),
+                None => format!("Telegram returned HTTP {status}"),
             };
-            return Err(err.into());
+            return Err(
+                ClassifiedHttpError::from_status_and_retry(status, body_retry.or(header_retry), msg)
+                    .into(),
+            );
         }
-        Ok(())
+
+        // Telegram Bot API requires `{"ok": true}` on success; proxies or error payloads may still
+        // return HTTP 200 with `{"ok": false}` or non-JSON bodies.
+        let raw_body = read_limited_text(res, 64 * 1024)
+            .await
+            .map_err(|e| ClassifiedHttpError::transient(format!("Failed reading Telegram response: {e}"), None))?;
+        let val = serde_json::from_str::<Value>(raw_body.trim()).map_err(|_| {
+            ClassifiedHttpError::permanent("Telegram API returned a non-JSON 2xx response")
+        })?;
+        match val.get("ok").and_then(Value::as_bool) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                let desc = val
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| sanitize_telegram_desc(s, token))
+                    .unwrap_or_else(|| "Telegram API reported ok=false".to_string());
+                let code = val.get("error_code").and_then(Value::as_u64);
+                let is_transient = matches!(code, Some(429 | 500..=599));
+                let retry_after = (code == Some(429))
+                    .then(|| parse_telegram_retry_after(Some(&val)))
+                    .flatten();
+                let err = if is_transient {
+                    ClassifiedHttpError::transient(format!("Telegram error: {desc}"), retry_after)
+                } else {
+                    ClassifiedHttpError::permanent(format!("Telegram error: {desc}"))
+                };
+                Err(err.into())
+            }
+            None => Err(ClassifiedHttpError::permanent(
+                "Telegram API response missing 'ok' boolean field",
+            )
+            .into()),
+        }
     }
+}
+
+fn sanitize_telegram_desc(raw: &str, token: &str) -> String {
+    let single_line = raw.replace(['\r', '\n'], " ");
+    scrub_secrets_in_error_text(&single_line, &[token])
+        .chars()
+        .take(180)
+        .collect()
+}
+
+fn parse_telegram_retry_after(val: Option<&Value>) -> Option<Duration> {
+    let secs = val?
+        .get("parameters")?
+        .get("retry_after")?
+        .as_u64()?;
+    Some(Duration::from_secs(secs.min(1800)))
 }
 
 fn format_telegram_html(title: &str, message: &str, details: Option<&Value>) -> String {
@@ -242,10 +296,7 @@ mod tests {
                 chat_id: Some("-100123".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("123:supersecret".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default().with_token("123:supersecret"),
             false,
         );
         let err = ch
@@ -261,5 +312,54 @@ mod tests {
         assert!(msg.contains("chat not found"));
         assert!(!msg.contains("123:supersecret"));
         assert!(err.downcast_ref::<ClassifiedHttpError>().unwrap().permanent);
+    }
+
+    #[tokio::test]
+    async fn telegram_rejects_percent_in_token_and_parses_retry_after_on_429() {
+        let ch = TelegramChannel::new(
+            HttpClientFactory::new_default(),
+            ChannelPublicConfig {
+                url: Some("https://api.telegram.org".to_string()),
+                chat_id: Some("-100".to_string()),
+                ..Default::default()
+            },
+            ChannelSecretConfig::default().with_token("123:bad%2ftok"),
+            false,
+        );
+        let err = ch
+            .send(&NotificationPayload::new(NotificationEvent::Test, "T", "M", None))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<ClassifiedHttpError>().unwrap().permanent);
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:oktok/sendMessage"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 17",
+                "parameters": { "retry_after": 17 }
+            })))
+            .mount(&srv)
+            .await;
+
+        let ch429 = TelegramChannel::new(
+            HttpClientFactory::new_default(),
+            ChannelPublicConfig {
+                url: Some(srv.uri()),
+                chat_id: Some("-100".to_string()),
+                ..Default::default()
+            },
+            ChannelSecretConfig::default().with_token("123:oktok"),
+            false,
+        );
+        let err429 = ch429
+            .send(&NotificationPayload::new(NotificationEvent::Test, "T", "M", None))
+            .await
+            .unwrap_err();
+        let classified = err429.downcast_ref::<ClassifiedHttpError>().unwrap();
+        assert!(!classified.permanent);
+        assert_eq!(classified.retry_after, Some(Duration::from_secs(17)));
     }
 }

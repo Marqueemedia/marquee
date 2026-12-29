@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Direct JSON/YAML paste import card for custom formats and quality profiles.
+ */
 import { Loader2, Upload } from 'lucide-vue-next';
 import { ref } from 'vue';
 import { importRawQualityPayload } from '@/api/quality';
@@ -54,11 +57,11 @@ async function handleImportRaw(): Promise<void> {
         Paste a single Profilarr YAML or TRaSH JSON Custom Format or Quality Profile to import immediately.
       </p>
       <div class="flex flex-wrap gap-2 min-w-0">
-        <select v-model="importKind" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
+        <select v-model="importKind" aria-label="Import format kind" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
           <option value="profilarr">Profilarr YAML</option>
           <option value="trash">TRaSH JSON</option>
         </select>
-        <select v-model="importMediaType" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
+        <select v-model="importMediaType" aria-label="Import media type" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
           <option value="movie">Movies</option>
           <option value="series">TV Series</option>
           <option value="anime">Anime</option>
@@ -66,7 +69,7 @@ async function handleImportRaw(): Promise<void> {
         </select>
       </div>
       <textarea
-        v-model="importPayload"
+        v-model="importPayload" aria-label="Profile JSON or YAML payload"
         rows="4"
         placeholder="Paste Profilarr YAML or TRaSH JSON payload here…"
         class="field w-full font-mono text-base sm:text-xs"

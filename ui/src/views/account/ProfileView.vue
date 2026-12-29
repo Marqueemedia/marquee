@@ -2,8 +2,9 @@
 /**
  * Signed-in user profile and self-service security view (`/account/profile`).
  *
- * Uses `useAuthStore` and `/api/v1/security/*` APIs to orchestrate password changes, active
- * session management, personal API keys, and Plex/MDBList/Trakt watchlist account links.
+ * Uses `useAuthStore`, `usePreferencesStore`, and `/api/v1/security/*` APIs to orchestrate
+ * password changes, active session management, personal API keys, request email notification
+ * opt-out preferences, and Plex/MDBList/Trakt watchlist account links.
  * Accessible to any authenticated user; session/API-key/watchlist mutations require a cookie session.
  */
 import { computed, onMounted, ref } from 'vue';
@@ -11,10 +12,8 @@ import { RouterLink, useRouter } from 'vue-router';
 import { CheckCircle2, Mail, Palette } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
+import MyListsSection from '@/components/account/MyListsSection.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
-import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
-import MdbListWatchlistAccountCard from '@/components/account/MdbListWatchlistAccountCard.vue';
-import TraktWatchlistAccountCard from '@/components/account/TraktWatchlistAccountCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   deleteApiKey,
@@ -47,9 +46,6 @@ const busyAction = ref(false);
 
 const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
 const showLocalPasswordCard = computed(() => auth.providers?.local_enabled === true);
-const canManageWatchlistLinks = computed(() =>
-  auth.hasAnyPermission(['requests.create', 'requests.manage', 'library.manage']),
-);
 
 async function loadProfileSecurity(): Promise<void> {
   loading.value = true;
@@ -148,7 +144,9 @@ const emailNotificationsEnabled = computed(
 const savingEmailPref = ref(false);
 
 async function toggleEmailNotifications(ev: Event): Promise<void> {
-  const checked = (ev.target as HTMLInputElement).checked;
+  const input = ev.target as HTMLInputElement;
+  const checked = input.checked;
+  const previous = prefs.getSection<boolean>('email_notifications_enabled');
   savingEmailPref.value = true;
   errorMsg.value = '';
   feedbackMsg.value = '';
@@ -159,6 +157,8 @@ async function toggleEmailNotifications(ev: Event): Promise<void> {
         ? 'Email notifications for request updates enabled.'
         : 'Email notifications for request updates disabled.';
     } else {
+      prefs.restoreSection('email_notifications_enabled', previous);
+      input.checked = previous !== false;
       errorMsg.value = 'Unable to save email notification preference.';
     }
   } finally {
@@ -167,9 +167,7 @@ async function toggleEmailNotifications(ev: Event): Promise<void> {
 }
 
 onMounted(() => {
-  if (!auth.providers) {
-    void auth.loadProviders();
-  }
+  void auth.loadProviders();
   void prefs.load();
   void loadProfileSecurity();
 });
@@ -262,10 +260,16 @@ onMounted(() => {
       <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div class="space-y-0.5 min-w-0">
           <div class="text-xs font-medium text-fg">Request status updates</div>
-          <p class="text-xs text-muted">
-            Receive an email at
-            <strong class="font-mono text-fg">{{ auth.principal?.email || 'your account email' }}</strong>
-            when your media requests are approved, declined, or become available.
+          <p class="text-xs text-muted break-words">
+            <template v-if="auth.principal?.email">
+              Receive an email at
+              <strong class="font-mono text-fg break-all">{{ auth.principal.email }}</strong>
+              when your media requests are approved, declined, or become available.
+            </template>
+            <template v-else>
+              No email address is currently configured on your account. Once an email address is
+              added, this setting controls whether you receive request status emails.
+            </template>
           </p>
         </div>
         <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer select-none shrink-0">
@@ -282,19 +286,7 @@ onMounted(() => {
       </div>
     </section>
 
-    <PlexWatchlistAccountCard
-      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
-      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
-    />
-
-    <MdbListWatchlistAccountCard
-      v-if="canManageWatchlistLinks"
-      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
-      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
-    />
-
-    <TraktWatchlistAccountCard
-      v-if="canManageWatchlistLinks"
+    <MyListsSection
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
       @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
     />

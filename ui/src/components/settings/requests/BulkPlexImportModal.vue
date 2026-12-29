@@ -75,6 +75,7 @@ const draft = reactive({
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let pollSeq = 0;
+let isDisposed = false;
 
 function stopPolling(): void {
   pollSeq += 1;
@@ -86,7 +87,10 @@ function stopPolling(): void {
   plexAuthUrl.value = null;
 }
 
-onBeforeUnmount(stopPolling);
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPolling();
+});
 
 const availableToImport = computed(() =>
   serverUsers.value.filter((u) => !u.linked_user_id),
@@ -166,6 +170,7 @@ async function beginDiscovery(): Promise<void> {
   plexPolling.value = true;
   try {
     const pin = await startPlexPin();
+    if (isDisposed || seq !== pollSeq || !props.open) return;
     if (!isSafeHttpUrl(pin.auth_url)) {
       throw new Error('Server returned an unsafe Plex authentication URL.');
     }
@@ -175,7 +180,10 @@ async function beginDiscovery(): Promise<void> {
     const startedAt = Date.now();
     let pollInFlight = false;
     pollTimer = setInterval(async () => {
-      if (seq !== pollSeq) return;
+      if (isDisposed || seq !== pollSeq || !props.open) {
+        stopPolling();
+        return;
+      }
       if (pollInFlight) return;
       if (Date.now() - startedAt > 180_000) {
         stopPolling();
@@ -185,7 +193,7 @@ async function beginDiscovery(): Promise<void> {
       pollInFlight = true;
       try {
         const res = await pollPlexPin(pin.pin_id);
-        if (seq !== pollSeq || !props.open) return;
+        if (isDisposed || seq !== pollSeq || !props.open) return;
         if (res.status === 'authenticated') {
           stopPolling();
           plexDiscoveryToken.value = res.discovery_token;
@@ -201,6 +209,7 @@ async function beginDiscovery(): Promise<void> {
           await loadServerUsers();
         }
       } catch (err) {
+        if (isDisposed || seq !== pollSeq || !props.open) return;
         stopPolling();
         modalError.value = errorMessage(err, 'Plex sign-in failed.');
       } finally {
@@ -208,6 +217,7 @@ async function beginDiscovery(): Promise<void> {
       }
     }, 2000);
   } catch (err) {
+    if (isDisposed || seq !== pollSeq || !props.open) return;
     stopPolling();
     modalError.value = errorMessage(err, 'Unable to start Plex discovery.');
   }
@@ -390,7 +400,7 @@ watch(
         <div v-if="plexServers.length > 1" class="flex flex-wrap items-center gap-2">
           <label class="text-[11px] text-muted font-mono">SERVER</label>
           <select
-            v-model="selectedMachineId"
+            v-model="selectedMachineId" aria-label="Plex server"
             class="field text-base sm:text-xs sm:w-64"
             @change="loadServerUsers"
           >
@@ -481,7 +491,7 @@ watch(
             <label class="text-xs font-medium text-fg">Requester Role</label>
             <select
               v-if="roleOptions.length > 1"
-              v-model="draft.roleName"
+              v-model="draft.roleName" aria-label="Assigned role for imported users"
               class="field w-full text-base sm:text-sm"
             >
               <option v-for="r in roleOptions" :key="r" :value="r">{{ r }}</option>

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Version target draft cards editor inside AddMediaModal.
+ */
 import { ref } from 'vue';
 import {
   AlertTriangle,
@@ -16,10 +19,11 @@ import type { MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
 import type { VersionFolderLayout } from '@/api/routing';
 import type { TagResponse } from '@/api/tags';
-import type { MonitorPreset, RoutingMode } from '@/api/targets';
+import type { MonitorNewItems, MonitorPreset, RoutingMode } from '@/api/targets';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 import {
   EDITION_PRESETS,
+  MONITOR_NEW_ITEMS_OPTIONS,
   MONITOR_PRESET_OPTIONS,
   TARGET_LANGUAGE_OPTIONS,
 } from '@/lib/targets';
@@ -50,6 +54,7 @@ const emit = defineEmits<{
   updatePreferredLanguage: [key: string, language: string];
   updateMonitored: [key: string, monitored: boolean];
   updateMonitorPreset: [key: string, preset: MonitorPreset];
+  updateMonitorNewItems: [key: string, mode: MonitorNewItems];
   toggleTag: [key: string, tagId: string];
   createTag: [key: string, name: string];
   updateFolderPath: [key: string, folderPath: string];
@@ -228,7 +233,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :id="`add-lib-${draft.key}`"
               :value="draft.libraryId"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateLibrary', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option v-for="lib in matchingLibraries" :key="String(lib.id)" :value="String(lib.id)">
@@ -245,7 +250,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :id="`add-prof-${draft.key}`"
               :value="draft.profileId"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateProfile', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option value="">Library Default</option>
@@ -263,7 +268,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :id="`add-rf-${draft.key}`"
               :value="draft.rootFolderId"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateRootFolder', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option v-if="rootFoldersFor(draft.libraryId).length === 0" value="">
@@ -286,7 +291,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :value="draft.label"
               :disabled="draft.created || submitting"
               placeholder="e.g. 4K Remux, Director's Cut"
-              class="h-10 sm:h-8 w-full border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               :class="validationErrors[draft.key] ? 'border-err/60' : 'border-border'"
               @input="emit('updateLabel', draft.key, ($event.target as HTMLInputElement).value)"
             />
@@ -301,7 +306,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               data-testid="version-language-select"
               :value="draft.preferredLanguage"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updatePreferredLanguage', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option value="">Inherit Quality Profile</option>
@@ -323,7 +328,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :value="draft.edition"
               :disabled="draft.created || submitting"
               placeholder="Director's Cut, Extended, IMAX..."
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @input="emit('updateEdition', draft.key, ($event.target as HTMLInputElement).value)"
             />
             <div class="flex flex-wrap gap-1.5">
@@ -345,23 +350,42 @@ function advancedSummary(draft: DraftVersionTarget): string {
             </div>
           </div>
 
-          <!-- TV / Anime Per-Version Monitor Preset -->
-          <div v-else class="min-w-0 space-y-1 sm:col-span-2">
-            <label :for="`add-mon-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
-              Monitor Preset
-            </label>
-            <select
-              :id="`add-mon-${draft.key}`"
-              data-testid="version-monitor-preset-select"
-              :value="draft.monitorPreset"
-              :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
-              @change="emit('updateMonitorPreset', draft.key, ($event.target as HTMLSelectElement).value as MonitorPreset)"
-            >
-              <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
-              </option>
-            </select>
+          <!-- TV / Anime Per-Version Monitor Preset & Future Items -->
+          <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:col-span-2">
+            <div class="min-w-0 space-y-1">
+              <label :for="`add-mon-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Monitor Preset
+              </label>
+              <select
+                :id="`add-mon-${draft.key}`"
+                data-testid="version-monitor-preset-select"
+                :value="draft.monitorPreset"
+                :disabled="draft.created || submitting"
+                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+                @change="emit('updateMonitorPreset', draft.key, ($event.target as HTMLSelectElement).value as MonitorPreset)"
+              >
+                <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+            <div class="min-w-0 space-y-1">
+              <label :for="`add-mon-new-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Monitor New Items
+              </label>
+              <select
+                :id="`add-mon-new-${draft.key}`"
+                data-testid="version-monitor-new-items-select"
+                :value="draft.monitorNewItems"
+                :disabled="draft.created || submitting"
+                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+                @change="emit('updateMonitorNewItems', draft.key, ($event.target as HTMLSelectElement).value as MonitorNewItems)"
+              >
+                <option v-for="opt in MONITOR_NEW_ITEMS_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
           </div>
 
           <!-- Tags (always visible, with inline tag creation) -->
@@ -394,7 +418,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                 type="text"
                 :disabled="submitting"
                 placeholder="Add new tag (e.g. kids, 4k, anime)..."
-                class="h-9 sm:h-7 flex-1 min-w-0 border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                class="h-9 sm:h-7 flex-1 min-w-0 border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                 @keydown.enter.prevent="submitNewTag(draft.key)"
               />
               <button
@@ -449,7 +473,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                 :value="draft.edition"
                 :disabled="draft.created || submitting"
                 placeholder="Extended, Remastered, Uncut..."
-                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                 @input="emit('updateEdition', draft.key, ($event.target as HTMLInputElement).value)"
               />
             </div>
@@ -470,7 +494,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                   :value="draft.folderPath"
                   :placeholder="baseFolderName"
                   :disabled="draft.created || submitting"
-                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                   @input="emit('updateFolderPath', draft.key, ($event.target as HTMLInputElement).value)"
                 />
               </div>
@@ -490,7 +514,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                   :id="`add-rmode-${draft.key}`"
                   :value="draft.routingMode"
                   :disabled="draft.created || submitting"
-                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                   @change="emit('updateRoutingMode', draft.key, ($event.target as HTMLSelectElement).value as RoutingMode)"
                 >
                   <option value="auto">Auto (follow rules)</option>

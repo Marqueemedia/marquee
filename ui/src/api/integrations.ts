@@ -74,7 +74,7 @@ export function startPlexPin(): Promise<PlexPinResponse> {
 }
 
 export function pollPlexPin(pinId: number): Promise<PlexDiscoveryPollResponse> {
-  return api.get('/api/v1/media-servers/plex/pin/{pin_id}', { path: { pin_id: pinId } });
+  return api.post('/api/v1/media-servers/plex/pin/{pin_id}', { path: { pin_id: pinId } });
 }
 
 // ── Notification channels ────────────────────────────────────────────────
@@ -104,10 +104,10 @@ export async function deleteNotificationChannel(id: string): Promise<void> {
 
 /** Sends a test notification; resolves on success (204), throws on failure. */
 export async function testNotificationChannel(id: string): Promise<void> {
-  await api.post('/api/v1/notifications/{id}/test', { path: { id } });
+  await api.post('/api/v1/notifications/{id}/test', { path: { id }, timeoutMs: 130_000 });
 }
 
 /** Tests an unsaved notification channel configuration before saving. */
 export async function testUnsavedNotificationChannel(body: SaveNotificationChannelBody): Promise<void> {
-  await api.post('/api/v1/notifications/test', { body });
+  await api.post('/api/v1/notifications/test', { body, timeoutMs: 130_000 });
 }

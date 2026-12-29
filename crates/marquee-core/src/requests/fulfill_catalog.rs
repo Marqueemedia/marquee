@@ -226,6 +226,7 @@ impl RequestService {
                                 .or_default()
                                 .push(UpsertEpisodeInput {
                                     episode_number: ep.episode_number,
+                                    tvdb_id: (ep.id > 0).then_some(ep.id),
                                     absolute_number: ep.absolute_number,
                                     scene_season_number: None,
                                     scene_episode_number: None,
@@ -319,18 +320,42 @@ impl RequestService {
                         && let Some(ref client) = tmdb_opt
                     {
                         if let Ok(details) = client.tv_details(req.tmdb_id).await {
+                            // Only fetch valid seasons returned by TMDB so bogus requested season
+                            // numbers cannot trigger unbounded external API calls.
                             let seasons_to_fetch: BTreeSet<i32> = details
                                 .seasons
                                 .iter()
                                 .map(|s| s.season_number)
-                                .chain(requested_seasons.iter().copied())
                                 .collect();
-                            let mut fetched_eps = Vec::new();
-                            for sn in seasons_to_fetch {
-                                if let Ok(eps) = client.tv_season_episodes(req.tmdb_id, sn).await {
-                                    fetched_eps.push((sn, eps));
+                            for &rsn in requested_seasons {
+                                if !seasons_to_fetch.contains(&rsn) {
+                                    tracing::warn!(
+                                        request_id = req.id,
+                                        tmdb_id = req.tmdb_id,
+                                        season_number = rsn,
+                                        "Requested season not found in TMDB show details; skipping fetch"
+                                    );
                                 }
                             }
+                            let sem = tokio::sync::Semaphore::new(6);
+                            let fetched_eps: Vec<(i32, Vec<TmdbEpisodeSummary>)> =
+                                futures::future::join_all(seasons_to_fetch.into_iter().map(|sn| {
+                                    let sem = &sem;
+                                    async move {
+                                        let Ok(_permit) = sem.acquire().await else {
+                                            return None;
+                                        };
+                                        client
+                                            .tv_season_episodes(req.tmdb_id, sn)
+                                            .await
+                                            .ok()
+                                            .map(|eps| (sn, eps))
+                                    }
+                                }))
+                                .await
+                                .into_iter()
+                                .flatten()
+                                .collect();
                             (Some(details), fetched_eps)
                         } else {
                             (None, Vec::new())
@@ -360,6 +385,7 @@ impl RequestService {
                                     .into_iter()
                                     .map(|e| UpsertEpisodeInput {
                                         episode_number: e.episode_number,
+                                        tvdb_id: None,
                                         absolute_number: None,
                                         scene_season_number: None,
                                         scene_episode_number: None,

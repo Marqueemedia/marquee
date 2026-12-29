@@ -33,9 +33,9 @@ pub use jellyfin::{
 };
 pub use plex::PlexMediaServerClient;
 pub use plex::cloud::{
-    DiscoveredPlexConnection, DiscoveredPlexServer, DiscoveredPlexUser,
-    PlexDiscoveryPollResponse, PlexDiscoveryStore, PlexPinCreated, PlexPinResponse, PlexTvClient,
-    PlexTvError, PlexUserProfile,
+    DEFAULT_PLEX_TV_BASE_URL, DiscoveredPlexConnection, DiscoveredPlexServer, DiscoveredPlexUser,
+    PlexDiscoveryPinError, PlexDiscoveryPollResponse, PlexDiscoveryStore, PlexPinCreated,
+    PlexPinResponse, PlexTvClient, PlexTvError, PlexUserProfile,
 };
 pub use plex::watchlist::{
     DEFAULT_PLEX_DISCOVER_BASE_URL, PlexWatchlistClient, PlexWatchlistEntry, PlexWatchlistError,
@@ -83,7 +83,7 @@ pub const fn media_server_capabilities(server_type: MediaServerType) -> MediaSer
         },
         MediaServerType::Silo => MediaServerCapabilities {
             targeted_path_refresh: true,
-            delete_event_aware: true,
+            delete_event_aware: false,
             async_refresh_jobs: true,
             supports_pin_discovery: false,
             supports_user_directory: false,
@@ -148,15 +148,32 @@ impl MediaServerSectionCache {
             .await;
     }
 
-    /// Returns `true` if a full-scan fallback is permitted (and records the cooldown window),
-    /// or `false` if one already ran within the cooldown window.
+    /// Atomically returns `true` if a full-scan fallback is permitted (and records the cooldown
+    /// window), or `false` if one already ran within the cooldown window.
     pub async fn try_acquire_full_scan_fallback(&self, base_url: &str) -> bool {
+        use moka::ops::compute::Op;
         let key = Self::normalize_key(base_url);
-        if self.full_scan_cooldown.contains_key(&key) {
-            return false;
-        }
-        self.full_scan_cooldown.insert(key, ()).await;
-        true
+        let result = self
+            .full_scan_cooldown
+            .entry(key)
+            .and_compute_with(|maybe_entry| async move {
+                if maybe_entry.is_some() {
+                    Op::Nop
+                } else {
+                    Op::Put(())
+                }
+            })
+            .await;
+        // `and_compute_with` returns `Put` when freshly inserted, `Unchanged` when already present.
+        matches!(result, moka::ops::compute::CompResult::Inserted(_))
+    }
+
+    /// Clears the full-scan fallback cooldown window after a failed HTTP refresh attempt so the
+    /// next delivery can retry promptly.
+    pub async fn clear_full_scan_fallback(&self, base_url: &str) {
+        self.full_scan_cooldown
+            .invalidate(&Self::normalize_key(base_url))
+            .await;
     }
 }
 
@@ -318,9 +335,19 @@ impl MediaServerClient for HttpMediaServerClient {
 }
 
 /// Translate a local Marquee filesystem path to the media server's remote mount path
-/// using longest-prefix matching.
+/// using longest-prefix matching (with case-insensitive Windows drive letters).
 pub fn apply_path_mappings(local_path: &str, mappings: &[PathMapping]) -> String {
     let normalized = local_path.replace('\\', "/");
+    let is_windows_drive = |s: &str| {
+        s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+    };
+    let norm_cmp = if is_windows_drive(&normalized) {
+        let mut s = normalized.clone();
+        s[..1].make_ascii_lowercase();
+        s
+    } else {
+        normalized.clone()
+    };
     let mut best: Option<(&PathMapping, usize, usize)> = None;
 
     for mapping in mappings {
@@ -328,15 +355,22 @@ pub fn apply_path_mappings(local_path: &str, mappings: &[PathMapping]) -> String
         if lp.is_empty() {
             continue;
         }
-        let (matched, score_len, strip_len) = if lp == "/" {
-            (normalized.starts_with('/'), 1usize, 0usize)
+        let lp_cmp = if is_windows_drive(&lp) {
+            let mut s = lp.clone();
+            s[..1].make_ascii_lowercase();
+            s
         } else {
-            let lp_trimmed = lp.trim_end_matches('/');
+            lp.clone()
+        };
+        let (matched, score_len, strip_len) = if lp_cmp == "/" {
+            (norm_cmp.starts_with('/'), 1usize, 0usize)
+        } else {
+            let lp_trimmed = lp_cmp.trim_end_matches('/');
             if lp_trimmed.is_empty() {
                 (false, 0, 0)
             } else {
                 let is_match =
-                    normalized == lp_trimmed || normalized.starts_with(&format!("{lp_trimmed}/"));
+                    norm_cmp == lp_trimmed || norm_cmp.starts_with(&format!("{lp_trimmed}/"));
                 (is_match, lp_trimmed.len(), lp_trimmed.len())
             }
         };

@@ -322,6 +322,7 @@ describe('Versions & Multi-Library Settings and MoveTargetModal', () => {
         quality_profile_id: '100',
         monitored: true,
         monitor_preset: 'all',
+        monitor_new_items: 'all',
         minimum_availability: 'released',
         use_season_folders: true,
         source_kind: 'manual',

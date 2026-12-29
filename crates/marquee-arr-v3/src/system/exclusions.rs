@@ -1,60 +1,19 @@
 //! Arr v3 `/exclusions` and `/importlistexclusion` compatibility handlers.
+//!
+//! Owns import-exclusion list/paged/get/create/delete handlers delegating strictly to
+//! `TargetService::{list_import_exclusions_scoped, get_import_exclusion, add_import_exclusion,
+//! remove_import_exclusion}`. Does *not* own exclusion storage or import-list sync scheduling.
+//! Invariants: resolves `ArrScope` media types once per request (no N+1) and enforces pre-body
+//! `ArrRequireLibraryManage` on mutations.
 
 use super::*;
-
-// ---------------------------------------------------------------------------
-// Import List Exclusions (`/exclusions`, `/importlistexclusion`)
-// ---------------------------------------------------------------------------
-
-async fn exclusion_matches_scope(
-    runtime: &AppRuntime,
-    scope: ArrScope,
-    media_type: MediaType,
-) -> Result<bool, ArrError> {
-    match scope {
-        ArrScope::Unified => Ok(true),
-        ArrScope::Radarr => Ok(media_type == MediaType::Movie),
-        ArrScope::Sonarr => Ok(matches!(media_type, MediaType::Series | MediaType::Anime)),
-        ArrScope::Library(lib_id) => {
-            let lib = runtime.libraries.get(lib_id).await?;
-            Ok(lib.media_type == media_type)
-        }
-    }
-}
-
-async fn load_scoped_exclusions(
-    runtime: &AppRuntime,
-    scope: ArrScope,
-) -> Result<Vec<ImportExclusionView>, ArrError> {
-    let mut out = Vec::new();
-    let mut page_num: u64 = 1;
-    loop {
-        let page = runtime
-            .targets
-            .list_import_exclusions(PageRequest {
-                page: Some(page_num),
-                page_size: Some(200),
-            })
-            .await?;
-        for ex in page.items {
-            if exclusion_matches_scope(runtime, scope, ex.media_type).await? {
-                out.push(ex);
-            }
-        }
-        if !page.has_more || page_num >= 100 {
-            break;
-        }
-        page_num += 1;
-    }
-    Ok(out)
-}
 
 fn exclusion_to_arr_json(ex: &ImportExclusionView, is_sonarr: bool) -> Value {
     if is_sonarr {
         json!({
             "id": ex.id.as_i64(),
-            "tvdbId": ex.tmdb_id,
-            "tmdbId": ex.tmdb_id,
+            "tvdbId": ex.tvdb_id.unwrap_or(0),
+            "tmdbId": ex.tmdb_id.unwrap_or(0),
             "title": ex.title,
             "movieTitle": ex.title,
             "movieYear": ex.year.unwrap_or(0),
@@ -62,12 +21,17 @@ fn exclusion_to_arr_json(ex: &ImportExclusionView, is_sonarr: bool) -> Value {
     } else {
         json!({
             "id": ex.id.as_i64(),
-            "tmdbId": ex.tmdb_id,
+            "tmdbId": ex.tmdb_id.unwrap_or(0),
+            "tvdbId": ex.tvdb_id.unwrap_or(0),
             "movieTitle": ex.title,
             "movieYear": ex.year.unwrap_or(0),
             "title": ex.title,
         })
     }
+}
+
+fn scope_allows_media_type_list(mts: &Option<Vec<MediaType>>, mt: MediaType) -> bool {
+    mts.as_ref().is_none_or(|allowed| allowed.contains(&mt))
 }
 
 pub async fn list_import_exclusions(
@@ -77,11 +41,30 @@ pub async fn list_import_exclusions(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let items = load_scoped_exclusions(&runtime, scope).await?;
-    let out: Vec<Value> = items
-        .iter()
-        .map(|ex| exclusion_to_arr_json(ex, is_sonarr))
-        .collect();
+    let allowed_mts = crate::resolve_scope_media_types(&runtime, scope).await?;
+    let mut out = Vec::new();
+    let mut page_num: u64 = 1;
+    loop {
+        let page = runtime
+            .targets
+            .list_import_exclusions_scoped(
+                PageRequest {
+                    page: Some(page_num),
+                    page_size: Some(200),
+                },
+                allowed_mts.as_deref(),
+                Some("id"),
+                true,
+            )
+            .await?;
+        for ex in &page.items {
+            out.push(exclusion_to_arr_json(ex, is_sonarr));
+        }
+        if !page.has_more || page_num >= 100 {
+            break;
+        }
+        page_num += 1;
+    }
     Ok(Json(Value::Array(out)))
 }
 
@@ -93,23 +76,45 @@ pub async fn list_import_exclusions_paged(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let items = load_scoped_exclusions(&runtime, scope).await?;
-    let total = items.len() as u64;
-    let page = q.page().unwrap_or(1).max(1);
+    let allowed_mts = crate::resolve_scope_media_types(&runtime, scope).await?;
+    let page_num = q.page().unwrap_or(1).max(1);
     let page_size = q.page_size().unwrap_or(20).clamp(1, 200);
-    let offset = usize::try_from((page - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let records: Vec<Value> = items
+    let raw_sort = q.sort_key().unwrap_or_else(|| "id".to_string());
+    let sort_key = match raw_sort.to_ascii_lowercase().as_str() {
+        "title" | "movietitle" => "title",
+        "year" | "movieyear" => "year",
+        "tmdbid" | "tmdb_id" => "tmdb_id",
+        "tvdbid" | "tvdb_id" => "tvdb_id",
+        "createdat" | "created_at" => "created_at",
+        _ => "id",
+    };
+    let sort_desc = q
+        .sort_direction()
+        .map(|d| !d.eq_ignore_ascii_case("ascending") && !d.eq_ignore_ascii_case("asc"))
+        .unwrap_or(true);
+    let page = runtime
+        .targets
+        .list_import_exclusions_scoped(
+            PageRequest {
+                page: Some(page_num),
+                page_size: Some(page_size),
+            },
+            allowed_mts.as_deref(),
+            Some(sort_key),
+            sort_desc,
+        )
+        .await?;
+    let records: Vec<Value> = page
+        .items
         .iter()
-        .skip(offset)
-        .take(page_size as usize)
         .map(|ex| exclusion_to_arr_json(ex, is_sonarr))
         .collect();
     Ok(Json(json!({
-        "page": page,
+        "page": page_num,
         "pageSize": page_size,
-        "sortKey": q.sort_key().unwrap_or_else(|| "id".to_string()),
-        "sortDirection": q.sort_direction().unwrap_or_else(|| "descending".to_string()),
-        "totalRecords": total,
+        "sortKey": sort_key,
+        "sortDirection": if sort_desc { "descending" } else { "ascending" },
+        "totalRecords": page.total,
         "records": records,
     })))
 }
@@ -117,73 +122,99 @@ pub async fn list_import_exclusions_paged(
 pub async fn get_import_exclusion(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryManage(_principal): crate::ArrRequireLibraryManage,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let items = load_scoped_exclusions(&runtime, scope).await?;
-    let found = items
-        .into_iter()
-        .find(|ex| ex.id.as_i64() == id)
+    let allowed_mts = crate::resolve_scope_media_types(&runtime, scope).await?;
+    let found = runtime
+        .targets
+        .get_import_exclusion(ImportExclusionId::new(id))
+        .await?
+        .filter(|ex| scope_allows_media_type_list(&allowed_mts, ex.media_type))
         .ok_or_else(|| ArrError::not_found(format!("Import exclusion {id} not found")))?;
     Ok(Json(exclusion_to_arr_json(&found, is_sonarr)))
+}
+
+fn parse_optional_non_neg_i32(body: &Value, key: &str) -> Result<Option<i32>, ArrError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_i64()
+                .ok_or_else(|| ArrError::bad_request(format!("'{key}' must be an integer")))?;
+            if raw < 0 {
+                return Err(ArrError::bad_request(format!(
+                    "'{key}' must be a non-negative integer"
+                )));
+            }
+            if raw == 0 {
+                return Ok(None);
+            }
+            let val = i32::try_from(raw)
+                .map_err(|_| ArrError::bad_request(format!("'{key}' is out of range")))?;
+            Ok(Some(val))
+        }
+    }
 }
 
 pub async fn create_import_exclusion(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
+    crate::ArrRequireLibraryManage(principal): crate::ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("library.manage")?;
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
 
+    let mut tmdb_id = parse_optional_non_neg_i32(&body, "tmdbId")?;
+    let tvdb_id = parse_optional_non_neg_i32(&body, "tvdbId")?;
+
     let media_type = match scope {
-        ArrScope::Radarr | ArrScope::Unified => MediaType::Movie,
+        ArrScope::Radarr => MediaType::Movie,
         ArrScope::Sonarr => MediaType::Series,
+        ArrScope::Unified => {
+            if tmdb_id.is_none() && tvdb_id.is_some() {
+                MediaType::Series
+            } else {
+                MediaType::Movie
+            }
+        }
         ArrScope::Library(lib_id) => runtime.libraries.get(lib_id).await?.media_type,
     };
 
-    let mut tmdb_id = body
-        .get("tmdbId")
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| *v > 0);
-
-    // Sonarr clients send `tvdbId`; try resolving to TMDB via local catalog first.
+    // Enrich `tmdb_id` from local catalog only when the matched item shares the same media_type.
     if tmdb_id.is_none()
-        && let Some(tvdb_id) = body
-            .get("tvdbId")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .filter(|v| *v > 0)
-    {
-        if let Ok(Some(local)) = runtime
+        && let Some(tvdb) = tvdb_id
+        && let Ok(Some(local)) = runtime
             .catalog
-            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb_id.to_string())
+            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
             .await
-        {
-            tmdb_id = local
-                .external_ids
-                .iter()
-                .find(|ext| {
-                    matches!(
-                        ext.provider,
-                        ExternalIdProvider::TmdbTv | ExternalIdProvider::TmdbMovie
-                    )
-                })
-                .and_then(|ext| ext.external_id.parse::<i32>().ok())
-                .filter(|v| *v > 0);
-        }
-        if tmdb_id.is_none() {
-            tmdb_id = Some(tvdb_id);
-        }
+        && (local.media_type == media_type
+            || (matches!(media_type, MediaType::Series | MediaType::Anime)
+                && matches!(local.media_type, MediaType::Series | MediaType::Anime)))
+    {
+        tmdb_id = local
+            .external_ids
+            .iter()
+            .find(|ext| {
+                matches!(
+                    ext.provider,
+                    ExternalIdProvider::TmdbTv | ExternalIdProvider::TmdbMovie
+                )
+            })
+            .and_then(|ext| ext.external_id.parse::<i32>().ok())
+            .filter(|v| *v > 0);
     }
 
-    let tmdb_id = tmdb_id.ok_or_else(|| {
-        ArrError::bad_request("Import exclusion requires a positive 'tmdbId' or 'tvdbId'")
-    })?;
+    if tmdb_id.is_none() && tvdb_id.is_none() {
+        return Err(ArrError::bad_request(
+            "Import exclusion requires a positive 'tmdbId' or 'tvdbId'",
+        ));
+    }
 
     let title = body
         .get("movieTitle")
@@ -206,10 +237,27 @@ pub async fn create_import_exclusion(
         .add_import_exclusion(AddImportExclusionInput {
             media_type,
             tmdb_id,
+            tvdb_id,
             title,
             year,
         })
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "import_exclusion.created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "media_type": saved.media_type.as_str(),
+                "tmdb_id": saved.tmdb_id,
+                "tvdb_id": saved.tvdb_id,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
 
     Ok((
         StatusCode::CREATED,
@@ -220,12 +268,17 @@ pub async fn create_import_exclusion(
 pub async fn delete_import_exclusion(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
+    crate::ArrRequireLibraryManage(principal): crate::ArrRequireLibraryManage,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.manage")?;
-    let items = load_scoped_exclusions(&runtime, scope).await?;
-    if !items.iter().any(|ex| ex.id.as_i64() == id) {
+    let allowed_mts = crate::resolve_scope_media_types(&runtime, scope).await?;
+    let exists_in_scope = runtime
+        .targets
+        .get_import_exclusion(ImportExclusionId::new(id))
+        .await?
+        .is_some_and(|ex| scope_allows_media_type_list(&allowed_mts, ex.media_type));
+    if !exists_in_scope {
         return Err(ArrError::not_found(format!(
             "Import exclusion {id} not found"
         )));
@@ -234,5 +287,15 @@ pub async fn delete_import_exclusion(
         .targets
         .remove_import_exclusion(ImportExclusionId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "import_exclusion.deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }

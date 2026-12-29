@@ -13,7 +13,9 @@ use marquee_domain::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+use marquee_integrations::http::redact_url_secrets;
+
+#[derive(Clone, Deserialize)]
 pub struct GrabReleaseRequest {
     pub version_target_id: VersionTargetId,
     pub episode_ids: Vec<EpisodeId>,
@@ -32,6 +34,28 @@ pub struct GrabReleaseRequest {
     pub bypass_delay: bool,
     #[serde(default)]
     pub fallback_triggered: bool,
+}
+
+impl std::fmt::Debug for GrabReleaseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrabReleaseRequest")
+            .field("version_target_id", &self.version_target_id)
+            .field("episode_ids", &self.episode_ids)
+            .field("release_title", &self.release_title)
+            .field("download_url", &redact_url_secrets(&self.download_url))
+            .field("protocol", &self.protocol)
+            .field("indexer_id", &self.indexer_id)
+            .field("indexer_name", &self.indexer_name)
+            .field("download_client_id", &self.download_client_id)
+            .field("quality", &self.quality)
+            .field("custom_format_score", &self.custom_format_score)
+            .field("size_bytes", &self.size_bytes)
+            .field("info_hash", &self.info_hash)
+            .field("is_season_pack", &self.is_season_pack)
+            .field("bypass_delay", &self.bypass_delay)
+            .field("fallback_triggered", &self.fallback_triggered)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +93,7 @@ pub struct PendingDelayedGrabView {
     pub version_target_id: VersionTargetId,
     pub indexer_id: Option<IndexerId>,
     pub indexer_name: Option<String>,
+    pub download_client_id: Option<DownloadClientId>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
     pub quality: Option<String>,
@@ -146,6 +171,7 @@ pub(crate) fn model_to_delayed_view(
         version_target_id: VersionTargetId::new(r.version_target_id),
         indexer_id: r.indexer_id.map(IndexerId::new),
         indexer_name: r.indexer_name,
+        download_client_id: r.download_client_id.map(DownloadClientId::new),
         protocol: r
             .protocol
             .parse::<DownloadProtocol>()

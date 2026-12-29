@@ -5,6 +5,7 @@ mod api_v1_and_openapi;
 mod arr_v3_ecosystem;
 mod audit_logging;
 mod auth_and_session_security;
+mod postgres_parity;
 mod proxy_and_forward_auth;
 mod rbac_zero_escape_matrix;
 mod requests_and_watchlist_http;

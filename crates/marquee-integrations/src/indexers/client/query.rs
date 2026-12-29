@@ -1,8 +1,9 @@
 //! Pure Newznab/Torznab URL building, category resolution, query sanitization, and flag normalization.
 //!
 //! Owns `build_api_url_with_path`, `resolve_search_categories`, `sanitize_indexer_search_query`,
-//! `normalize_torznab_flag`, `select_primary_media_id`, `merge_unique_releases`, and IMDb/date
-//! helpers. Does *not* perform HTTP requests (`client::mod`) or XML parsing (`client::xml`).
+//! `append_movie_year_if_missing`, `normalize_torznab_flag`, `select_media_ids`,
+//! `merge_unique_releases`, and IMDb/date helpers. Does *not* perform HTTP requests
+//! (`client::mod`) or XML parsing (`client::xml`).
 
 use std::collections::HashSet;
 
@@ -63,12 +64,18 @@ pub fn resolve_search_categories(
         .iter()
         .copied()
         .filter(|&cat| match search_type {
-            "movie" => (2000..3000).contains(&cat),
-            "tvsearch" => (5000..6000).contains(&cat),
-            _ => (2000..3000).contains(&cat) || (5000..6000).contains(&cat),
+            "movie" => (2000..3000).contains(&cat) || cat >= 100_000,
+            "tvsearch" => (5000..6000).contains(&cat) || cat >= 100_000,
+            _ => {
+                (2000..3000).contains(&cat) || (5000..6000).contains(&cat) || cat >= 100_000
+            }
         })
         .collect();
-    if filtered.is_empty() {
+    if matches!(search_type, "movie" | "tvsearch") {
+        // Never fall back to the opposite media type's category band (e.g. 5000 on movie search
+        // or 2000 on tvsearch); returning empty omits `cat=` so the indexer can apply its default.
+        filtered
+    } else if filtered.is_empty() {
         configured.to_vec()
     } else {
         filtered
@@ -205,7 +212,12 @@ pub fn normalize_torznab_flag(raw: &str) -> String {
     }
 }
 
+pub(super) const MAX_ITEM_FLAGS: usize = 64;
+
 pub(super) fn push_unique_flag(flags: &mut Vec<String>, raw: &str) {
+    if flags.len() >= MAX_ITEM_FLAGS {
+        return;
+    }
     let norm = normalize_torznab_flag(raw);
     if !norm.is_empty() && !flags.iter().any(|f| f.eq_ignore_ascii_case(&norm)) {
         flags.push(norm);
@@ -228,51 +240,83 @@ pub(super) fn parse_daily_air_date(raw: Option<&str>) -> Option<(&str, &str, &st
     {
         return None;
     }
+    let year_num: u32 = y.parse().ok()?;
+    let month_num: u32 = m.parse().ok()?;
+    let day_num: u32 = d.parse().ok()?;
+    if !(1888..=2200).contains(&year_num)
+        || !(1..=12).contains(&month_num)
+        || !(1..=31).contains(&day_num)
+    {
+        return None;
+    }
     Some((y, m, d))
 }
 
-pub(super) fn select_primary_media_id(
+pub(super) fn append_movie_year_if_missing(title: &str, year: Option<i32>) -> String {
+    if let Some(y) = year.filter(|&y| (1888..=2200).contains(&y)) {
+        let year_str = y.to_string();
+        if !title.contains(&year_str) {
+            return format!("{title} {year_str}");
+        }
+    }
+    title.to_string()
+}
+
+pub(super) fn select_media_ids(
     search_type: &str,
     query: &SearchQueryParams,
     caps: Option<&IndexerCapabilities>,
-) -> Option<(&'static str, String)> {
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
     match search_type {
         "movie" => {
             let params = caps.map(|c| c.movie_search_params.as_slice()).unwrap_or(&[]);
-            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
-            let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
+            let allow_imdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("imdbid"));
+            let allow_tmdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("tmdbid"));
             if allow_imdb
                 && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Some(digits) = normalize_imdb_digits(imdb)
             {
-                return Some(("imdbid", digits.to_string()));
+                out.push(("imdbid", digits.to_string()));
             }
-            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
-                return Some(("tmdbid", tmdb.to_string()));
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id.filter(|&id| id > 0) {
+                out.push(("tmdbid", tmdb.to_string()));
             }
-            None
         }
         "tvsearch" => {
             let params = caps.map(|c| c.tv_search_params.as_slice()).unwrap_or(&[]);
-            let allow_tvdb = params.is_empty() || params.iter().any(|p| p == "tvdbid");
-            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
-            let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
-            if allow_tvdb && let Some(tvdb) = query.tvdb_id {
-                return Some(("tvdbid", tvdb.to_string()));
+            let allow_tvdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("tvdbid"));
+            let allow_tmdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("tmdbid"));
+            let allow_imdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("imdbid"));
+            let allow_anidb = params.iter().any(|p| p.eq_ignore_ascii_case("anidbid"));
+            let allow_anilist = params.iter().any(|p| p.eq_ignore_ascii_case("anilistid"));
+            if allow_tvdb && let Some(tvdb) = query.tvdb_id.filter(|&id| id > 0) {
+                out.push(("tvdbid", tvdb.to_string()));
+            }
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id.filter(|&id| id > 0) {
+                out.push(("tmdbid", tmdb.to_string()));
             }
             if allow_imdb
                 && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Some(digits) = normalize_imdb_digits(imdb)
             {
-                return Some(("imdbid", digits.to_string()));
+                out.push(("imdbid", digits.to_string()));
             }
-            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
-                return Some(("tmdbid", tmdb.to_string()));
+            if allow_anidb && let Some(anidb) = query.anidb_id.filter(|&id| id > 0) {
+                out.push(("anidbid", anidb.to_string()));
             }
-            None
+            if allow_anilist && let Some(anilist) = query.anilist_id.filter(|&id| id > 0) {
+                out.push(("anilistid", anilist.to_string()));
+            }
         }
-        _ => None,
+        _ => {}
     }
+    out
 }
 
 pub(super) fn merge_unique_releases(base: &mut Vec<RawRelease>, extra: Vec<RawRelease>) {

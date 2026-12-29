@@ -119,6 +119,7 @@ impl CatalogService {
                 .write_tx(|tx| {
                     let chunk_owned = chunk_owned.clone();
                     Box::pin(async move {
+                        marquee_db::acquire_tx_advisory_locks(tx, &["catalog:fribb_sync"]).await?;
                         let models: Vec<anime_id_mappings::ActiveModel> = chunk_owned
                             .into_iter()
                             .map(|row| anime_id_mappings::ActiveModel {
@@ -155,6 +156,7 @@ impl CatalogService {
                 .write_tx(|tx| {
                     let ids_chunk = ids_chunk.clone();
                     Box::pin(async move {
+                        marquee_db::acquire_tx_advisory_locks(tx, &["catalog:fribb_sync"]).await?;
                         anime_id_mappings::Entity::delete_many()
                             .filter(anime_id_mappings::Column::Source.eq("fribb"))
                             .filter(anime_id_mappings::Column::Id.is_in(ids_chunk))
@@ -235,12 +237,22 @@ impl CatalogService {
             }
         }
 
-        let rows = anime_id_mappings::Entity::find()
+        let mut rows = anime_id_mappings::Entity::find()
             .filter(cond)
             .order_by_asc(anime_id_mappings::Column::Id)
             .limit(200)
             .all(self.db.read().conn())
             .await?;
+
+        // Prioritize primary TV/ONA rows ahead of OVA/SPECIAL/MUSIC entries sharing the same ID.
+        rows.sort_by_key(|r| {
+            let prio = match r.media_type.trim().to_ascii_lowercase().as_str() {
+                "tv" | "movie" => 0u8,
+                "ona" => 1u8,
+                _ => 2u8,
+            };
+            (prio, r.id)
+        });
 
         Ok(rows
             .into_iter()

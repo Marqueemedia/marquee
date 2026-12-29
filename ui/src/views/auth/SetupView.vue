@@ -117,6 +117,7 @@ async function loadWizardResources(): Promise<void> {
 }
 
 async function submitAdmin(payload: { username: string; email: string | null; password: string }): Promise<void> {
+  if (creatingAdmin.value) return;
   adminError.value = '';
   creatingAdmin.value = true;
   try {
@@ -349,7 +350,7 @@ onMounted(() => {
 
             <template v-else-if="currentStep === 'finish'">
               <button
-                v-if="libraries.length > 0"
+                v-if="libraries.length > 0 && !auth.readOnlyMode"
                 type="button"
                 class="btn"
                 :disabled="scanningOnFinish"

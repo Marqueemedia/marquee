@@ -111,11 +111,15 @@ export function useDashboardData() {
 
   let dashboardAbort: AbortController | null = null;
   let dashboardLoadSeq = 0;
+  let discoverSeq = 0;
+  let queueAbort: AbortController | null = null;
   let sseRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let queueRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let unmounted = false;
 
   async function loadDashboardData(options: { includeDiscover?: boolean } = {}): Promise<void> {
-    const includeDiscover = options.includeDiscover ?? true;
+    const canViewLibrary = auth.hasPermission('library.view');
+    const includeDiscover = (options.includeDiscover ?? true) && canViewLibrary;
     if (dashboardAbort) dashboardAbort.abort();
     const controller = new AbortController();
     dashboardAbort = controller;
@@ -123,18 +127,21 @@ export function useDashboardData() {
     const signal = controller.signal;
 
     loading.value = !dashboard.value;
+    actionError.value = null;
     const tasks = [
-      getDashboard(signal),
+      canViewLibrary ? getDashboard(signal) : Promise.resolve(null),
       auth.hasPermission('queue.view') ? getQueue(signal) : Promise.resolve([] as QueueEntryResponse[]),
-      getWantedMissing({ page: 1, page_size: 10 }, signal),
-      getWantedCutoff({ page: 1, page_size: 10 }, signal),
-      browseLibrary({ page: 1, page_size: 18, sort_by: 'added', sort_dir: 'desc' }, signal),
+      canViewLibrary ? getWantedMissing({ page: 1, page_size: 10 }, signal) : Promise.resolve(null),
+      canViewLibrary ? getWantedCutoff({ page: 1, page_size: 10 }, signal) : Promise.resolve(null),
+      canViewLibrary
+        ? browseLibrary({ page: 1, page_size: 18, sort_by: 'added', sort_dir: 'desc' }, signal)
+        : Promise.resolve(null),
       includeDiscover
         ? getDiscoverShelves({ shelf: discoverShelf.value }, signal)
         : Promise.resolve(null),
       canManageSystem.value ? getDiskSpace() : Promise.resolve([] as DiskSpaceResponse[]),
       canManageSystem.value ? listSchedules() : Promise.resolve([] as JobScheduleResponse[]),
-      listWatchlist({ page: 1, page_size: 20 }, signal),
+      canViewLibrary ? listWatchlist({ page: 1, page_size: 20 }, signal) : Promise.resolve(null),
       canAccessRequests.value
         ? listRequests(
             {
@@ -151,23 +158,27 @@ export function useDashboardData() {
     const [dashRes, queueRes, missRes, cutRes, recRes, discRes, diskRes, schedRes, wlRes, reqRes] =
       await Promise.allSettled(tasks);
 
-    if (signal.aborted || seq !== dashboardLoadSeq) return;
+    if (signal.aborted || seq !== dashboardLoadSeq || unmounted) return;
 
-    if (dashRes.status === 'fulfilled') dashboard.value = dashRes.value;
+    if (dashRes.status === 'fulfilled' && dashRes.value !== null) {
+      dashboard.value = dashRes.value;
+    } else if (dashRes.status === 'rejected' && canViewLibrary && !dashboard.value) {
+      actionError.value = errorMessage(dashRes.reason, 'Failed to load dashboard summary.');
+    }
     if (queueRes.status === 'fulfilled') queue.value = queueRes.value;
-    if (missRes.status === 'fulfilled') {
+    if (missRes.status === 'fulfilled' && missRes.value !== null) {
       missingItems.value = missRes.value.items;
       missingTotal.value = missRes.value.total;
     }
-    if (cutRes.status === 'fulfilled') {
+    if (cutRes.status === 'fulfilled' && cutRes.value !== null) {
       cutoffItems.value = cutRes.value.items;
       cutoffTotal.value = cutRes.value.total;
     }
-    if (recRes.status === 'fulfilled') recentItems.value = recRes.value.items;
+    if (recRes.status === 'fulfilled' && recRes.value !== null) recentItems.value = recRes.value.items;
     if (discRes.status === 'fulfilled' && discRes.value !== null) discoverItems.value = discRes.value;
     if (diskRes.status === 'fulfilled') diskSpaces.value = diskRes.value;
     if (schedRes.status === 'fulfilled') schedules.value = schedRes.value;
-    if (wlRes.status === 'fulfilled') watchlistItems.value = wlRes.value.items;
+    if (wlRes.status === 'fulfilled' && wlRes.value !== null) watchlistItems.value = wlRes.value.items;
     if (reqRes.status === 'fulfilled' && reqRes.value !== null) pendingRequests.value = reqRes.value.items;
 
     loading.value = false;
@@ -186,9 +197,15 @@ export function useDashboardData() {
     if (queueRefreshTimer !== null) clearTimeout(queueRefreshTimer);
     queueRefreshTimer = setTimeout(() => {
       queueRefreshTimer = null;
-      void getQueue()
+      if (unmounted) return;
+      if (queueAbort) queueAbort.abort();
+      const controller = new AbortController();
+      queueAbort = controller;
+      void getQueue(controller.signal)
         .then((q) => {
-          queue.value = q;
+          if (!controller.signal.aborted && !unmounted) {
+            queue.value = q;
+          }
         })
         .catch(() => {});
     }, 250);
@@ -222,9 +239,13 @@ export function useDashboardData() {
 
   async function switchDiscoverKind(shelf: 'trending' | 'tv'): Promise<void> {
     discoverShelf.value = shelf;
+    const seq = ++discoverSeq;
     try {
-      discoverItems.value = await getDiscoverShelves({ shelf });
+      const items = await getDiscoverShelves({ shelf });
+      if (seq !== discoverSeq || unmounted) return;
+      discoverItems.value = items;
     } catch {
+      if (seq !== discoverSeq || unmounted) return;
       discoverItems.value = [];
     }
   }
@@ -293,6 +314,7 @@ export function useDashboardData() {
   });
 
   onBeforeUnmount(() => {
+    unmounted = true;
     if (sseRefreshTimer !== null) {
       clearTimeout(sseRefreshTimer);
       sseRefreshTimer = null;
@@ -304,6 +326,10 @@ export function useDashboardData() {
     if (dashboardAbort) {
       dashboardAbort.abort();
       dashboardAbort = null;
+    }
+    if (queueAbort) {
+      queueAbort.abort();
+      queueAbort = null;
     }
   });
 

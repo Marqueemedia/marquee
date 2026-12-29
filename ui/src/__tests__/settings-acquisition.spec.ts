@@ -16,6 +16,7 @@ vi.mock('vue-router', async (importOriginal) => {
 });
 import IndexersSettingsView from '@/views/settings/IndexersSettingsView.vue';
 import DownloadsSettingsView from '@/views/settings/DownloadsSettingsView.vue';
+import QualitySettingsView from '@/views/settings/QualitySettingsView.vue';
 
 vi.mock('@/api/settings', () => ({
   getGeneralSettings: vi.fn().mockResolvedValue({
@@ -117,6 +118,19 @@ vi.mock('@/api/mediaManagement', () => ({
 }));
 
 vi.mock('@/api/quality', () => ({
+  listQualityProfiles: vi.fn().mockResolvedValue([]),
+  listCustomFormats: vi.fn().mockResolvedValue([]),
+  listQualityDefinitions: vi.fn().mockResolvedValue([]),
+  listSyncSources: vi.fn().mockResolvedValue([]),
+  getSimpleCatalog: vi.fn().mockResolvedValue({
+    movie_stages: [],
+    series_stages: [],
+    anime_stages: [],
+    movie_presets: [],
+    series_presets: [],
+    anime_presets: [],
+    quick_fill_templates: [],
+  }),
   listReleaseProfiles: vi.fn().mockResolvedValue([]),
   createReleaseProfile: vi.fn(),
   updateReleaseProfile: vi.fn(),
@@ -250,7 +264,7 @@ describe('Settings — Indexers & Downloads', () => {
     setActivePinia(createPinia());
   });
 
-  it('renders IndexersSettingsView indexers list and search automation tab', async () => {
+  it('renders IndexersSettingsView indexers list and Search & RSS tab without Release/Delay tabs', async () => {
     const wrapper = mount(IndexersSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('Prowlarr Torrent');
@@ -262,16 +276,17 @@ describe('Settings — Indexers & Downloads', () => {
     expect(wrapper.text()).toContain('newznab');
     expect(wrapper.html()).toContain('text-info');
     expect(wrapper.html()).toContain('text-warn');
-    expect(wrapper.text()).toContain('Search & Automation');
+    expect(wrapper.text()).toContain('Search & RSS');
+    expect(wrapper.text()).not.toContain('Release Profiles');
+    expect(wrapper.text()).not.toContain('Delay Profiles');
 
-    // Switch to Search & Automation and confirm Protocol Preference was moved to Delay Profiles
-    const autoTab = wrapper.findAll('button').find((b) => b.text().includes('Search & Automation'));
+    const autoTab = wrapper.findAll('button').find((b) => b.text().includes('Search & RSS'));
     await autoTab!.trigger('click');
     expect(wrapper.text()).toContain('RSS SYNC, SWEEP CADENCE');
     expect(wrapper.text()).not.toContain('Protocol Preference');
   });
 
-  it('renders Delay Profiles tab with Global Hybrid Protocol Preference, profile boxes, and full-parity modal', async () => {
+  it('renders Release & Delay tab in QualitySettingsView with Global Hybrid Protocol Preference, profile boxes, and full-parity modal', async () => {
     const qualityApi = await import('@/api/quality');
     const settingsApi = await import('@/api/settings');
     vi.mocked(qualityApi.listDelayProfiles).mockResolvedValue([
@@ -281,6 +296,9 @@ describe('Settings — Indexers & Downloads', () => {
         priority: 100,
         enabled: true,
         is_default: true,
+        media_type: 'any',
+        enable_usenet: true,
+        enable_torrent: true,
         preferred_protocol: 'usenet',
         usenet_delay_mins: 180,
         torrent_delay_mins: 180,
@@ -298,6 +316,9 @@ describe('Settings — Indexers & Downloads', () => {
         priority: 10,
         enabled: true,
         is_default: false,
+        media_type: 'any',
+        enable_usenet: true,
+        enable_torrent: true,
         preferred_protocol: 'torrent',
         usenet_delay_mins: 60,
         torrent_delay_mins: 60,
@@ -316,6 +337,9 @@ describe('Settings — Indexers & Downloads', () => {
       priority: 10,
       enabled: true,
       is_default: false,
+      media_type: 'any',
+      enable_usenet: true,
+      enable_torrent: true,
       preferred_protocol: 'torrent',
       usenet_delay_mins: 60,
       torrent_delay_mins: 60,
@@ -328,14 +352,16 @@ describe('Settings — Indexers & Downloads', () => {
       updated_at: '2026-01-01T00:00:00Z',
     });
 
-    const wrapper = mount(IndexersSettingsView, {
+    const wrapper = mount(QualitySettingsView, {
       attachTo: document.body,
       global: { plugins: [i18n] },
     });
     await flushPromises();
 
-    const delayTab = wrapper.findAll('button').find((b) => b.text().includes('Delay Profiles'));
+    const delayTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Release & Delay'));
+    expect(delayTab).toBeDefined();
     await delayTab!.trigger('click');
+    await flushPromises();
 
     // Global Hybrid Protocol Preference card is present
     expect(wrapper.text()).toContain('GLOBAL HYBRID PROTOCOL PREFERENCE');
@@ -398,6 +424,9 @@ describe('Settings — Indexers & Downloads', () => {
         priority: 10,
         enabled: true,
         is_default: false,
+        media_type: 'any',
+        enable_usenet: true,
+        enable_torrent: true,
         preferred_protocol: 'torrent',
         usenet_delay_mins: 60,
         torrent_delay_mins: 60,
@@ -431,6 +460,17 @@ describe('Settings — Indexers & Downloads', () => {
       add_paused: false,
       ignore_tls_errors: false,
       seed_relocate_path: null,
+      options: {
+        post_import_category: null,
+        qbit_content_layout: null,
+        qbit_sequential_download: false,
+        qbit_first_last_piece_prio: false,
+        qbit_force_start: false,
+        qbit_tags: [],
+        usenet_recent_priority: 'default',
+        usenet_older_priority: 'default',
+        usenet_recent_age_days: null,
+      },
       tag_ids: [],
       source: 'prowlarr',
       last_error: null,
@@ -520,18 +560,25 @@ describe('Settings — Indexers & Downloads', () => {
     );
   });
 
-  it('renders Download Hygiene Policy inside DownloadsSettingsView Download Handling tab', async () => {
+  it('renders Cross-Seed in Download Handling and Download Hygiene Policy in dedicated File Hygiene tab', async () => {
     const mmApi = await import('@/api/mediaManagement');
     const wrapper = mount(DownloadsSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
-    const handlingTab = wrapper.findAll('button').find((b) => b.text().includes('Download Handling'));
+    const handlingTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Download Handling'));
     expect(handlingTab).toBeDefined();
     await handlingTab!.trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('DOWNLOAD HYGIENE POLICY');
+    expect(wrapper.text()).toContain('CROSS-SEED WEBHOOK INTEGRATION');
     expect(wrapper.text()).toContain('Min Speed Floor');
     expect(wrapper.text()).toContain('Max ETA Ceiling');
     expect(wrapper.text()).toContain('H&R Progress Guard');
+    expect(wrapper.text()).not.toContain('DOWNLOAD HYGIENE POLICY');
+
+    const hygieneTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('File Hygiene'));
+    expect(hygieneTab).toBeDefined();
+    await hygieneTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('DOWNLOAD HYGIENE POLICY');
     expect(wrapper.text()).toContain('Blocked Filename Patterns');
     expect(wrapper.text()).toContain('Allowed Exceptions');
     expect(wrapper.text()).toContain('Packed Archive Unpack Wait');
@@ -602,6 +649,116 @@ describe('Settings — Indexers & Downloads', () => {
     blackholeBtn!.click();
     await flushPromises();
     expect(dialog.textContent).toContain('Completed Downloads Folder');
+    wrapper.unmount();
+  });
+
+  it('ReleaseProfilesTab preserves media_type, indexer_id, and tag_ids across edit and toggle', async () => {
+    const qualityApi = await import('@/api/quality');
+    vi.mocked(qualityApi.updateReleaseProfile).mockReset();
+    vi.mocked(qualityApi.updateReleaseProfile).mockResolvedValue({
+      id: '7',
+      name: 'Anime Subs',
+      enabled: true,
+      media_type: 'anime',
+      required: ['SubsPlease'],
+      ignored: ['CAM'],
+      indexer_id: '2',
+      tag_ids: ['1'],
+      compile_warnings: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    } as never);
+
+    const { default: ReleaseProfilesTab } = await import(
+      '@/components/settings/indexers/ReleaseProfilesTab.vue'
+    );
+    const rp = {
+      id: '7',
+      name: 'Anime Subs',
+      enabled: true,
+      media_type: 'anime',
+      required: ['SubsPlease'],
+      ignored: ['CAM'],
+      indexer_id: '2',
+      tag_ids: ['1'],
+      compile_warnings: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const wrapper = mount(ReleaseProfilesTab, {
+      props: {
+        releaseProfiles: [rp as never],
+        indexers: [{ id: '2', name: 'Nyaa' } as never],
+        tags: [{ id: '1', name: 'uhd' } as never],
+        tagNameMap: { '1': 'uhd' },
+      },
+      attachTo: document.body,
+      global: { plugins: [i18n] },
+    });
+
+    // Toggle enabled -> must preserve media_type, indexer_id, and tag_ids.
+    const toggleBtn = wrapper.find('button[aria-label="Disable release profile"]');
+    await toggleBtn.trigger('click');
+    await flushPromises();
+    expect(qualityApi.updateReleaseProfile).toHaveBeenCalledWith('7', {
+      name: 'Anime Subs',
+      enabled: false,
+      media_type: 'anime',
+      required: ['SubsPlease'],
+      ignored: ['CAM'],
+      indexer_id: '2',
+      tag_ids: ['1'],
+    });
+
+    vi.mocked(qualityApi.updateReleaseProfile).mockClear();
+    // Edit and save without touching scope fields -> must preserve them all.
+    await wrapper.find('button[aria-label="Edit release profile"]').trigger('click');
+    await flushPromises();
+    const form = document.body.querySelector('#release-profile-form')!;
+    form.dispatchEvent(new Event('submit'));
+    await flushPromises();
+    expect(qualityApi.updateReleaseProfile).toHaveBeenCalledWith('7', {
+      name: 'Anime Subs',
+      enabled: true,
+      media_type: 'anime',
+      required: ['SubsPlease'],
+      ignored: ['CAM'],
+      indexer_id: '2',
+      tag_ids: ['1'],
+    });
+    wrapper.unmount();
+  });
+
+  it('DelayProfileFormModal disables Save when both protocols are unchecked and quality lib exposes Phase 0 condition types', async () => {
+    const { default: DelayProfileFormModal } = await import(
+      '@/components/settings/DelayProfileFormModal.vue'
+    );
+    const { CONDITION_TYPE_OPTIONS } = await import('@/lib/quality');
+    expect(CONDITION_TYPE_OPTIONS.some((o) => o.value === 'language_except')).toBe(true);
+    expect(CONDITION_TYPE_OPTIONS.some((o) => o.value === 'release_type')).toBe(true);
+
+    const wrapper = mount(DelayProfileFormModal, {
+      props: { open: true, editing: null, tags: [] },
+      attachTo: document.body,
+      global: { plugins: [i18n] },
+    });
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const checkboxes = Array.from(dialog.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    const usenetCb = checkboxes.find((c) => c.parentElement?.textContent?.includes('Enable Usenet'));
+    const torrentCb = checkboxes.find((c) => c.parentElement?.textContent?.includes('Enable Torrent'));
+    expect(usenetCb).toBeDefined();
+    expect(torrentCb).toBeDefined();
+    usenetCb!.click();
+    torrentCb!.click();
+    await flushPromises();
+
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Save Delay Profile'),
+    ) as HTMLButtonElement | undefined;
+    expect(saveBtn?.disabled).toBe(true);
+    expect(dialog.textContent).toContain('At least one protocol (Usenet or Torrent) must remain enabled.');
     wrapper.unmount();
   });
 });

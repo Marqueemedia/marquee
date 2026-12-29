@@ -294,12 +294,16 @@ export function normalizeAppearance(raw: unknown): AppearancePreferences {
   const rawPreset = typeof obj.preset === 'string' ? obj.preset : '';
   const preset = isThemePresetId(rawPreset)
     ? rawPreset
-    : (LEGACY_PRESET_MAP[rawPreset] ?? DEFAULT_APPEARANCE.preset);
+    : Object.hasOwn(LEGACY_PRESET_MAP, rawPreset)
+      ? LEGACY_PRESET_MAP[rawPreset]
+      : DEFAULT_APPEARANCE.preset;
 
   const rawRadius = typeof obj.radius === 'string' ? obj.radius : '';
   const radius = isCornerRadius(rawRadius)
     ? rawRadius
-    : (LEGACY_RADIUS_MAP[rawRadius] ?? DEFAULT_APPEARANCE.radius);
+    : Object.hasOwn(LEGACY_RADIUS_MAP, rawRadius)
+      ? LEGACY_RADIUS_MAP[rawRadius]
+      : DEFAULT_APPEARANCE.radius;
 
   return {
     preset,

@@ -57,6 +57,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: Some(1),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -69,6 +70,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: Some(2),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -89,6 +91,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(3),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -381,7 +384,7 @@ async fn catalog_audit_rematch_collection_unlink_and_job_handlers() {
                 tmdb_base_url: server.uri(),
                 ..MetadataSettings::default()
             },
-            tmdb_api_key: Some("test-key".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("test-key".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
@@ -607,6 +610,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             quality_profile_id: None,
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -614,6 +618,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -660,6 +665,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             quality_profile_id: None,
             monitored: false,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: Some("Director's Cut".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -667,6 +673,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -682,6 +689,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             quality_profile_id: None,
             monitored: false,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -689,6 +697,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -742,7 +751,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
                 tmdb_base_url: server.uri(),
                 ..MetadataSettings::default()
             },
-            tmdb_api_key: Some("test-key".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("test-key".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
@@ -990,6 +999,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
                 quality_profile_id: None,
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -997,6 +1007,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
                 source_kind: SourceKind::Scan,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -1081,6 +1092,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
             quality_profile_id: None,
             monitored: false,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1088,6 +1100,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1215,4 +1228,268 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
     ));
     assert!(rt.catalog.get_item(fresh_orphan.id).await.is_ok());
     assert!(rt.catalog.get_item(shared_movie.id).await.is_ok());
+}
+
+#[tokio::test]
+async fn sidecar_merge_and_rematch_hooks_sync_requests_and_import_list_provenance() {
+    use marquee_core::TargetLifecycleHook;
+    use marquee_core::import_lists::ImportListTargetLifecycleHook;
+    use marquee_core::requests::RequestTargetLifecycleHook;
+    use marquee_db::entities::{
+        import_list_managed_targets, import_lists, media_requests, users,
+    };
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let (dir, rt) = test_runtime().await;
+    let rf_dir = dir.path().join("movies-hooks");
+    std::fs::create_dir_all(&rf_dir).unwrap();
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Hook Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![rf_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let src = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Wrong Match".to_string(),
+            year: Some(2001),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(90),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "91001".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let dst = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Canonical Movie".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: Some("https://img.example/poster.jpg".to_string()),
+            backdrop_url: None,
+            runtime_mins: Some(120),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "92002".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: dst.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "1080p".to_string(),
+            folder_path: "Canonical Movie (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (req_id, list_id) = rt
+        .db
+        .write_tx(|tx| {
+            let now = chrono::Utc::now().fixed_offset();
+            let src_i = src.id.as_i64();
+            let vt_i = vt.summary.id.as_i64();
+            let lib_i = lib.id.as_i64();
+            Box::pin(async move {
+                let qp_id = marquee_db::entities::quality_profiles::Entity::find()
+                    .one(tx)
+                    .await?
+                    .expect("bootstrapped profile")
+                    .id;
+                let user = users::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4().to_string()),
+                    username: Set("hook-user".to_string()),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let req = media_requests::ActiveModel {
+                    user_id: Set(user.id),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(91001),
+                    title: Set("Wrong Match".to_string()),
+                    quality_profile_id: Set(qp_id),
+                    status: Set("processing".to_string()),
+                    source: Set("manual".to_string()),
+                    monitor_future_seasons: Set(false),
+                    media_item_id: Set(Some(src_i)),
+                    version_target_id: Set(Some(vt_i)),
+                    target_library_id: Set(Some(lib_i)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let list = import_lists::ActiveModel {
+                    name: Set("Hook List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("add_to_library".to_string()),
+                    media_filter: Set("movie".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(false),
+                    discover_sort_order: Set(0),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(100),
+                    sync_interval_minutes: Set(60),
+                    shared_with_users: Set(false),
+                    sync_level: Set("remove_and_keep_files".to_string()),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                import_list_managed_targets::ActiveModel {
+                    import_list_id: Set(list.id),
+                    version_target_id: Set(vt_i),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(91001),
+                    added_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((req.id, list.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. Merge hook syncs request metadata + returns RequestUpdated, and updates provenance TMDB ID.
+    let merge_events = rt
+        .db
+        .write_tx(|tx| {
+            let s = src.id;
+            let d = dst.id;
+            Box::pin(async move {
+                let mut evs = RequestTargetLifecycleHook
+                    .on_media_merged_tx(tx, s, d)
+                    .await?;
+                evs.extend(
+                    ImportListTargetLifecycleHook
+                        .on_media_merged_tx(tx, s, d)
+                        .await?,
+                );
+                Ok::<_, CoreError>(evs)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(merge_events.len(), 1, "expected RequestUpdated event on merge");
+
+    let req_after_merge = media_requests::Entity::find_by_id(req_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(req_after_merge.media_item_id, Some(dst.id.as_i64()));
+    assert_eq!(req_after_merge.tmdb_id, 92002);
+    assert_eq!(req_after_merge.title, "Canonical Movie");
+
+    let prov_after_merge =
+        import_list_managed_targets::Entity::find_by_id((list_id, vt.summary.id.as_i64()))
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(prov_after_merge.tmdb_id, 92002);
+
+    // 2. In-place rematch hook unlinks/fails mismatched processing request and detaches provenance.
+    let rematch_events = rt
+        .db
+        .write_tx(|tx| {
+            let d = dst.id;
+            Box::pin(async move {
+                let mut evs = RequestTargetLifecycleHook
+                    .on_media_rematched_tx(tx, d, Some(93003), None)
+                    .await?;
+                evs.extend(
+                    ImportListTargetLifecycleHook
+                        .on_media_rematched_tx(tx, d, Some(93003), None)
+                        .await?,
+                );
+                Ok::<_, CoreError>(evs)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(rematch_events.len(), 1, "expected RequestUpdated event on rematch");
+
+    let req_after_rematch = media_requests::Entity::find_by_id(req_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(req_after_rematch.status, "failed");
+    assert_eq!(req_after_rematch.media_item_id, None);
+    assert_eq!(req_after_rematch.version_target_id, None);
+
+    let prov_after_rematch =
+        import_list_managed_targets::Entity::find_by_id((list_id, vt.summary.id.as_i64()))
+            .one(rt.db.read().conn())
+            .await
+            .unwrap();
+    assert!(
+        prov_after_rematch.is_none(),
+        "manual rematch to different TMDB ID must detach stale import list provenance"
+    );
 }

@@ -18,6 +18,7 @@ export type ReleaseProfileResponse = Schema<'ReleaseProfileResponse'>;
 export type SaveReleaseProfileBody = Schema<'SaveReleaseProfileBody'>;
 export type DelayProfileResponse = Schema<'DelayProfileResponse'>;
 export type SaveDelayProfileBody = Schema<'SaveDelayProfileBody'>;
+export type RuleMediaScope = 'any' | 'movie' | 'series' | 'anime';
 export type ProfileSyncSourceResponse = Schema<'ProfileSyncSourceResponse'>;
 export type SaveProfileSyncSourceBody = Schema<'SaveProfileSyncSourceBody'>;
 export type EvaluateReleaseBody = Schema<'EvaluateReleaseBody'>;
@@ -54,8 +55,10 @@ export type SaveSyncSourceWithPolicy = SaveProfileSyncSourceBody;
 
 // ── Definitions ──────────────────────────────────────────────────────────
 
-export function listQualityDefinitions(): Promise<QualityDefinitionResponse[]> {
-  return api.get('/api/v1/quality/definitions');
+export function listQualityDefinitions(mediaType?: 'movie' | 'series'): Promise<QualityDefinitionResponse[]> {
+  return api.get('/api/v1/quality/definitions', {
+    query: mediaType ? { media_type: mediaType } : undefined,
+  });
 }
 
 export function updateQualityDefinition(

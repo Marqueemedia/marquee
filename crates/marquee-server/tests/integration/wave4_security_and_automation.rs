@@ -87,28 +87,58 @@ async fn failed_api_key_and_bearer_rate_limiting_spans_v1_and_v3_without_throttl
     assert_eq!(res_v3_429.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(res_v3_429.headers().contains_key(header::RETRY_AFTER));
 
-    // Valid authenticated traffic from the SAME rate-limited IP is NEVER throttled (both v1 and v3).
-    let mut req_v1_ok = Request::builder()
+    // Once an IP trips the failed-credential quota, the 60s pre-auth cooldown rejects further
+    // API-key attempts from that IP (v1 and v3) with 429 + Retry-After before touching ReadDb.
+    let mut req_v1_blocked = Request::builder()
         .method(Method::GET)
         .uri("/api/v1/dashboard")
         .header("x-api-key", &valid_key)
         .body(Body::empty())
         .unwrap();
-    req_v1_ok.extensions_mut().insert(ConnectInfo(peer_v4));
-    let res_v1_ok = app.clone().oneshot(req_v1_ok).await.unwrap();
-    assert_eq!(res_v1_ok.status(), StatusCode::OK);
+    req_v1_blocked.extensions_mut().insert(ConnectInfo(peer_v4));
+    let res_v1_blocked = app.clone().oneshot(req_v1_blocked).await.unwrap();
+    assert_eq!(res_v1_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res_v1_blocked.headers().contains_key(header::RETRY_AFTER));
 
-    let mut req_v3_ok = Request::builder()
+    let mut req_v3_blocked = Request::builder()
         .method(Method::GET)
         .uri("/api/v3/system/status")
         .header("x-api-key", &valid_key)
         .body(Body::empty())
         .unwrap();
-    req_v3_ok.extensions_mut().insert(ConnectInfo(peer_v6_mapped));
-    let res_v3_ok = app.clone().oneshot(req_v3_ok).await.unwrap();
-    assert_eq!(res_v3_ok.status(), StatusCode::OK);
+    req_v3_blocked
+        .extensions_mut()
+        .insert(ConnectInfo(peer_v6_mapped));
+    let res_v3_blocked = app.clone().oneshot(req_v3_blocked).await.unwrap();
+    assert_eq!(res_v3_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res_v3_blocked.headers().contains_key(header::RETRY_AFTER));
 
-    // A different IP is unaffected and still gets 401 on its first invalid attempt.
+    // A different IP is unaffected: valid keys succeed (200) on both v1 and v3, and its first
+    // invalid attempt still returns 401.
+    let mut req_other_v1_ok = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/dashboard")
+        .header("x-api-key", &valid_key)
+        .body(Body::empty())
+        .unwrap();
+    req_other_v1_ok
+        .extensions_mut()
+        .insert(ConnectInfo(other_peer));
+    let res_other_v1_ok = app.clone().oneshot(req_other_v1_ok).await.unwrap();
+    assert_eq!(res_other_v1_ok.status(), StatusCode::OK);
+
+    let mut req_other_v3_ok = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v3/system/status")
+        .header("x-api-key", &valid_key)
+        .body(Body::empty())
+        .unwrap();
+    req_other_v3_ok
+        .extensions_mut()
+        .insert(ConnectInfo(other_peer));
+    let res_other_v3_ok = app.clone().oneshot(req_other_v3_ok).await.unwrap();
+    assert_eq!(res_other_v3_ok.status(), StatusCode::OK);
+
     let mut req_other = Request::builder()
         .method(Method::GET)
         .uri("/api/v1/dashboard")
@@ -134,7 +164,7 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
             CreateUserInput {
                 username: "cal_viewer".to_string(),
                 email: None,
-                password: Some("ViewerPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ViewerPass123!".to_string())),
                 role_ids: vec![viewer_role.id],
                 disabled: false,
             },
@@ -520,6 +550,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
         .create_profile(SaveQualityProfileInput {
             name: "Wave4 1080p".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Advanced,
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
@@ -531,6 +562,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             }],
             format_scores: std::collections::BTreeMap::new(),
@@ -578,6 +610,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            options: Default::default(),
             tag_ids: Vec::new(),
         })
         .await
@@ -626,7 +659,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             name: "MockTorznab".to_string(),
             protocol: IndexerProtocol::Torznab,
             base_url: mock.uri(),
-            api_key: Some("k".to_string()),
+            api_key: Some(secrecy::SecretString::from("k".to_string())),
             api_path: Some("/api".to_string()),
             additional_params: None,
             categories: vec![2000],
@@ -705,6 +738,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
                 quality_profile_id: Some(prof.id),
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -712,6 +746,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
                 source_kind: SourceKind::Manual,
                 tag_ids: Vec::new(),
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -819,9 +854,9 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
         .missing_upgrade_sweep(10, CancellationToken::new())
         .await
         .unwrap();
-    // Movie One skipped by cooldown; Movie Two + Future PreAir Movie returned by query,
-    // Future PreAir Movie skipped before searching -> searches_run == 1, grabs_triggered == 1!
-    assert_eq!(s2.targets_checked, 2);
+    // Movie One skipped by cooldown; Future PreAir Movie skipped before consuming a batch slot
+    // or searching -> only Movie Two is checked/searched/grabbed!
+    assert_eq!(s2.targets_checked, 1);
     assert_eq!(s2.searches_run, 1);
     assert_eq!(s2.grabs_triggered, 1);
 }
@@ -941,6 +976,7 @@ async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_sea
             quality_profile_id: Some(initial_profile_id),
             monitored: true,
             monitor_preset: marquee_domain::MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: marquee_domain::MinimumAvailability::Released,
@@ -948,6 +984,7 @@ async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_sea
             source_kind: marquee_domain::SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

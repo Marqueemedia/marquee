@@ -29,10 +29,10 @@ use marquee_domain::{
     },
 };
 
-use crate::auth::{AuthPrincipal, find_user_by_username_ci, load_principal_conn};
+use crate::auth::{AuthMethod, AuthPrincipal, find_user_by_username_ci, load_principal_conn};
 use crate::error::{CoreError, is_unique_violation};
 
-use super::users::{
+use super::anti_escalation::{
     ResolvedActor, ensure_perms_subset, principal_is_system_admin, resolve_actor_context_tx,
 };
 use super::IamService;
@@ -104,7 +104,63 @@ fn expand_single_role(role: &roles::Model, raw_perms: &[String]) -> BTreeSet<Str
     })
 }
 
+/// Counts of non-disabled user accounts exposed to sidecars without leaking IAM tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveUserCounts {
+    pub total_active_users: u64,
+    pub non_admin_active_users: u64,
+}
+
 impl IamService {
+    /// Counts active (non-disabled) users and how many do not hold the system `Admin` role.
+    pub(crate) async fn active_user_counts_conn<C: ConnectionTrait>(
+        conn: &C,
+    ) -> Result<ActiveUserCounts, CoreError> {
+        let active_users: Vec<String> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .filter(users::Column::Disabled.eq(false))
+            .into_tuple::<String>()
+            .all(conn)
+            .await?;
+        let total_active_users = active_users.len() as u64;
+        if active_users.is_empty() {
+            return Ok(ActiveUserCounts {
+                total_active_users: 0,
+                non_admin_active_users: 0,
+            });
+        }
+        let admin_role_ids: Vec<i64> = roles::Entity::find()
+            .select_only()
+            .column(roles::Column::Id)
+            .filter(roles::Column::Name.eq(ROLE_ADMIN))
+            .filter(roles::Column::IsSystem.eq(true))
+            .into_tuple::<i64>()
+            .all(conn)
+            .await?;
+        let admin_user_ids: HashSet<String> = if admin_role_ids.is_empty() {
+            HashSet::new()
+        } else {
+            user_roles::Entity::find()
+                .select_only()
+                .column(user_roles::Column::UserId)
+                .filter(user_roles::Column::RoleId.is_in(admin_role_ids))
+                .into_tuple::<String>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        let non_admin_active_users = active_users
+            .iter()
+            .filter(|uid| !admin_user_ids.contains(*uid))
+            .count() as u64;
+        Ok(ActiveUserCounts {
+            total_active_users,
+            non_admin_active_users,
+        })
+    }
+
     /// Single source of truth for batch-loading all users' RBAC summaries (`users`, `roles`,
     /// `role_permissions`, `user_roles`, `user_permission_overrides`).
     pub(crate) async fn batch_user_rbac_summaries_conn<C: ConnectionTrait>(
@@ -137,17 +193,15 @@ impl IamService {
         }
         let mut ov_by_user: HashMap<String, Vec<PermissionOverride>> = HashMap::new();
         for ov in ov_rows {
-            let effect = match ov.effect.as_str() {
-                "deny" => PermissionEffect::Deny,
-                _ => PermissionEffect::Grant,
-            };
-            ov_by_user
-                .entry(ov.user_id)
-                .or_default()
-                .push(PermissionOverride {
-                    permission: ov.permission,
-                    effect,
-                });
+            if let Ok(effect) = ov.effect.parse::<PermissionEffect>() {
+                ov_by_user
+                    .entry(ov.user_id)
+                    .or_default()
+                    .push(PermissionOverride {
+                        permission: ov.permission,
+                        effect,
+                    });
+            }
         }
 
         let mut out = Vec::with_capacity(user_rows.len());
@@ -361,15 +415,22 @@ impl IamService {
         if user_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows: Vec<(String, String)> = users::Entity::find()
-            .select_only()
-            .column(users::Column::Id)
-            .column(users::Column::Username)
-            .filter(users::Column::Id.is_in(user_ids.to_vec()))
-            .into_tuple::<(String, String)>()
-            .all(conn)
-            .await?;
-        Ok(rows.into_iter().collect())
+        let mut unique: Vec<String> = user_ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        let mut out = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let rows: Vec<(String, String)> = users::Entity::find()
+                .select_only()
+                .column(users::Column::Id)
+                .column(users::Column::Username)
+                .filter(users::Column::Id.is_in(chunk.to_vec()))
+                .into_tuple::<(String, String)>()
+                .all(conn)
+                .await?;
+            out.extend(rows);
+        }
+        Ok(out)
     }
 
     /// Returns the distinct role IDs currently assigned to `user_id`.
@@ -446,6 +507,44 @@ impl IamService {
         Ok(Some(load_principal_conn(conn, &user).await?))
     }
 
+    /// Reloads a caller's live DB principal inside `tx`, rejecting missing or disabled accounts,
+    /// intersecting live permissions with the API-key scope when `principal.auth_method` is a
+    /// scoped API key, and preserving credential/session metadata.
+    pub(crate) async fn resolve_live_principal_tx(
+        tx: &DatabaseTransaction,
+        principal: &AuthPrincipal,
+    ) -> Result<AuthPrincipal, CoreError> {
+        let user = users::Entity::find_by_id(principal.user_id.to_string())
+            .one(tx)
+            .await?
+            .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
+        if user.disabled {
+            return Err(CoreError::Forbidden("Acting user is disabled".into()));
+        }
+        let mut live = load_principal_conn(tx, &user).await?;
+        if matches!(principal.auth_method, AuthMethod::ApiKey { scoped: true }) {
+            live.permissions
+                .retain(|p| principal.permissions.contains(p));
+        }
+        live.auth_method = principal.auth_method;
+        live.api_key_id = principal.api_key_id;
+        live.session_token_hash = principal.session_token_hash.clone();
+        live.session_provider = principal.session_provider.clone();
+        live.session_subject = principal.session_subject.clone();
+        live.credential_expires_at = principal.credential_expires_at;
+        live.auth_epoch = principal.auth_epoch;
+        Ok(live)
+    }
+
+    /// Acquires canonical PG locks for a single role (`roles(Admin)` anchor -> `roles(role_id)`)
+    /// so sidecars (`invites/`) preserve canonical lock ordering without importing `entities::roles`.
+    pub(crate) async fn lock_role_row_tx(
+        tx: &DatabaseTransaction,
+        role_id: i64,
+    ) -> Result<(), CoreError> {
+        super::anti_escalation::lock_role_with_admin_anchor_tx(tx, role_id).await
+    }
+
     /// Live-DB anti-escalation check for sidecar operations that manage or grant a target role.
     ///
     /// Reloads live actor permissions inside `tx`, checks `required_any_perms`, blocks granting or
@@ -455,10 +554,13 @@ impl IamService {
         tx: &DatabaseTransaction,
         actor_id: Option<UserId>,
         actor_permissions_cap: Option<&BTreeSet<String>>,
+        actor_is_scoped_key: bool,
         role_id: i64,
         opts: ManageRoleOptions,
     ) -> Result<(Option<ResolvedActor>, RoleRbacSummary), CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap).await?;
+        let actor =
+            resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, actor_is_scoped_key)
+                .await?;
         let role = Self::get_role_summary_conn(tx, role_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Role {role_id} not found")))?;
@@ -526,10 +628,13 @@ impl IamService {
         tx: &DatabaseTransaction,
         actor_id: Option<UserId>,
         actor_permissions_cap: Option<&BTreeSet<String>>,
+        actor_is_scoped_key: bool,
         target_user_id: UserId,
         opts: ManageUserOptions,
     ) -> Result<(Option<ResolvedActor>, AuthPrincipal), CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap).await?;
+        let actor =
+            resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, actor_is_scoped_key)
+                .await?;
         let target_user = users::Entity::find_by_id(target_user_id.to_string())
             .one(tx)
             .await?
@@ -574,16 +679,20 @@ impl IamService {
     /// list's `request_user_id`) to `target_user_id`, rejecting disabled targets, targets missing
     /// `target_required_any_perms`, and privilege amplification even when `actor_id == Some(target_user_id)`
     /// (prevents scoped API keys from self-escalating through background workers).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn validate_actor_delegates_to_user_tx(
         tx: &DatabaseTransaction,
         actor_id: Option<UserId>,
         actor_permissions_cap: Option<&BTreeSet<String>>,
+        actor_is_scoped_key: bool,
         target_user_id: UserId,
         target_required_any_perms: &[&str],
         target_missing_perm_msg: &str,
         cross_user_required_perms: &[&str],
     ) -> Result<AuthPrincipal, CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap).await?;
+        let actor =
+            resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, actor_is_scoped_key)
+                .await?;
         let target_user = users::Entity::find_by_id(target_user_id.to_string())
             .one(tx)
             .await?
@@ -632,18 +741,20 @@ impl IamService {
         Ok(target_principal)
     }
 
-    /// Canonical transactional user creation helper (inserts `users` with Unicode-safe collision
-    /// check and assigns `role_ids` tagged with `role_source`).
-    ///
-    /// Used by `invites/redeem.rs` (and available to Core services) so sidecars never directly
-    /// insert into `users` or `user_roles`.
+    /// Exclusive PostgreSQL row locks on `users` sorted by `id` for sidecars preserving canonical lock order.
+    pub(crate) async fn lock_users_sorted_tx(
+        tx: &DatabaseTransaction,
+        user_ids: &[UserId],
+    ) -> Result<(), CoreError> {
+        super::anti_escalation::lock_users_sorted_tx(tx, user_ids).await
+    }
+
+    /// Canonical transactional user creation helper (inserts `users` with Unicode-safe check and assigns `role_ids`).
     pub(crate) async fn provision_user_tx(
         tx: &DatabaseTransaction,
         spec: ProvisionUserSpec,
     ) -> Result<users::Model, CoreError> {
-        if !spec.username.is_ascii()
-            && find_user_by_username_ci(tx, &spec.username).await?.is_some()
-        {
+        if !spec.username.is_ascii() && find_user_by_username_ci(tx, &spec.username).await?.is_some() {
             return Err(CoreError::Conflict("Username already exists".to_string()));
         }
         let now = Utc::now().fixed_offset();
@@ -666,19 +777,17 @@ impl IamService {
                 CoreError::from(e)
             }
         })?;
-
         let mut seen = HashSet::new();
         for rid in spec.role_ids {
-            if !seen.insert(rid) {
-                continue;
+            if seen.insert(rid) {
+                user_roles::ActiveModel {
+                    user_id: Set(inserted.id.clone()),
+                    role_id: Set(rid),
+                    source: Set(spec.role_source.to_string()),
+                }
+                .insert(tx)
+                .await?;
             }
-            user_roles::ActiveModel {
-                user_id: Set(inserted.id.clone()),
-                role_id: Set(rid),
-                source: Set(spec.role_source.to_string()),
-            }
-            .insert(tx)
-            .await?;
         }
         Ok(inserted)
     }

@@ -30,13 +30,12 @@ pub(super) use std::sync::Arc;
 
 pub(super) use axum::{
     Extension, Json,
-    extract::{FromRequestParts, Path, Query, State},
+    extract::{FromRequestParts, OriginalUri, Path, Query, State},
     http::{StatusCode, header, request::Parts},
     response::IntoResponse,
 };
 pub(super) use chrono::{DateTime, NaiveDate, Utc};
 pub(super) use serde::{Deserialize, Serialize};
-pub(super) use serde_json::json;
 pub(super) use url::form_urlencoded;
 pub(super) use utoipa::{IntoParams, ToSchema};
 pub(super) use utoipa_axum::{router::OpenApiRouter, routes};
@@ -50,14 +49,16 @@ pub(super) use marquee_core::{
 };
 pub(super) use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, LibraryId, MediaItemId, MediaType,
-    PersonId, QualityProfileId, RequestStatus, TagId, VersionTargetId, VirtualLibraryId,
+    PersonId, QualityProfileId, RequestStatus, TagId, UserId, VersionTargetId, VirtualLibraryId,
     VirtualMediaType,
 };
 pub(super) use marquee_integrations::TmdbDiscoverEntry;
 
 pub(super) use crate::error::{ApiError, ErrorEnvelope};
+pub(super) use crate::extractors::JsonObject;
 pub(super) use crate::middleware::{
-    AuthUser, ServerState, SessionUser, check_failed_credential_rate_limit,
+    AuthUser, RequireCalendarView, RequireDiscoverView, RequireLibraryManage, RequireLibraryView,
+    ServerState, SessionCalendarView, check_failed_credential_rate_limit,
 };
 pub(super) use crate::proxy::RequestContext;
 
@@ -153,20 +154,21 @@ impl From<DashboardSummary> for DashboardResponse {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Dashboard overview counts, activity, and upcoming calendar", body = DashboardResponse),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 async fn get_dashboard(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
 ) -> Result<Json<DashboardResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let mut dash = state.runtime.read_models.dashboard().await?;
     if !principal.has_permission("calendar.view") {
         dash.upcoming.clear();
     }
     if !principal.has_permission("queue.view") {
         dash.active_downloads = 0;
+        dash.recent_activity.clear();
     }
     Ok(Json(dash.into()))
 }

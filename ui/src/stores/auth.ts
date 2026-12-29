@@ -50,6 +50,7 @@ const DEMO_PRINCIPAL: PrincipalResponse = {
     'requests.auto_approve',
     'requests.unlimited',
     'requests.manage',
+    'lists.personal',
   ],
   read_only_mode: false,
   recycle_bin_path: null,
@@ -94,6 +95,13 @@ export const useAuthStore = defineStore('auth', () => {
   const canCreateRequests = computed(
     () => (hasPermission('requests.create') || hasPermission('requests.manage')) && canWrite.value,
   );
+  const canWriteWatchlist = computed(
+    () =>
+      canWrite.value &&
+      (hasPermission('requests.create') ||
+        hasPermission('requests.manage') ||
+        hasPermission('library.manage')),
+  );
   const canManageRequests = computed(() => hasPermission('requests.manage') && canWrite.value);
   const isOperator = computed(() =>
     hasAnyPermission([
@@ -134,7 +142,24 @@ export const useAuthStore = defineStore('auth', () => {
 
   /** Reads app-level Read-Only Safe Mode & recycle-bin flags for any authenticated user. */
   async function refreshReadOnlyMode(expectedEpoch = sessionEpoch): Promise<void> {
-    if (!hasPermission('library.view')) return;
+    if (!hasPermission('library.view')) {
+      try {
+        const fresh = await getCurrentUser();
+        if (
+          expectedEpoch !== sessionEpoch ||
+          !principal.value ||
+          !fresh ||
+          typeof fresh !== 'object' ||
+          !('user_id' in fresh)
+        ) {
+          return;
+        }
+        syncPrincipal(fresh);
+      } catch {
+        // keep previous value
+      }
+      return;
+    }
     try {
       const rt = await getMediaManagementRuntime();
       if (expectedEpoch !== sessionEpoch || !principal.value) return;
@@ -242,8 +267,11 @@ export const useAuthStore = defineStore('auth', () => {
     return user;
   }
 
-  /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth). */
+  /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth, Invite). */
   function adoptPrincipal(user: PrincipalResponse): void {
+    if ((principal.value && principal.value.user_id !== user.user_id) || demoPreview.value) {
+      clearSessionState();
+    }
     const epoch = ++sessionEpoch;
     initialized.value = true;
     principal.value = user;
@@ -264,6 +292,13 @@ export const useAuthStore = defineStore('auth', () => {
     if (!wasDemo) {
       await logoutSession().catch(() => undefined);
     }
+  }
+
+  /** Updates the active principal from a live `/auth/me` refresh without tearing down session state. */
+  function syncPrincipal(fresh: PrincipalResponse): void {
+    if (demoPreview.value) return;
+    principal.value = fresh;
+    applyPrincipalRuntimeFlags(fresh);
   }
 
   /** Called when any API call returns 401 (expired/revoked session). */
@@ -290,6 +325,7 @@ export const useAuthStore = defineStore('auth', () => {
     providers,
     canWrite,
     canCreateRequests,
+    canWriteWatchlist,
     canManageRequests,
     isOperator,
     isRequesterMode,
@@ -301,6 +337,7 @@ export const useAuthStore = defineStore('auth', () => {
     bootstrap,
     login,
     adoptPrincipal,
+    syncPrincipal,
     setup,
     logout,
     handleSessionExpired,

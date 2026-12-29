@@ -16,7 +16,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderName, HeaderValue, header},
     response::{
-        IntoResponse,
+        IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
 };
@@ -26,13 +26,13 @@ use serde_json::json;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use utoipa::IntoParams;
 
-use marquee_core::AuthInvalidation;
 use marquee_core::events::DomainEvent;
+use marquee_core::{AuthInvalidation, AuthMethod};
 use marquee_domain::UserId;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, MAX_SSE_CONNECTIONS_PER_USER, ServerState};
-use crate::routes::jobs::is_library_job_kind;
+use crate::routes::jobs::{is_library_job_kind, is_queue_job_kind};
 
 struct SseUserGuard {
     counts: Arc<Mutex<HashMap<UserId, usize>>>,
@@ -52,28 +52,41 @@ impl Drop for SseUserGuard {
     }
 }
 
+const MAX_SSE_EVENT_FILTER_NAMES: usize = 32;
+
+#[allow(clippy::too_many_arguments)]
 fn event_allowed_for_principal(
     event: &DomainEvent,
     principal_user_id: UserId,
+    is_interactive_session: bool,
     can_view_library: bool,
     can_view_system: bool,
     can_view_queue: bool,
     can_create_requests: bool,
     can_manage_requests: bool,
+    can_manage_personal_lists: bool,
 ) -> bool {
     match event {
         DomainEvent::JobStarted { kind, .. }
         | DomainEvent::JobProgress { kind, .. }
         | DomainEvent::JobCompleted { kind, .. }
         | DomainEvent::JobFailed { kind, .. } => {
-            (can_view_library && is_library_job_kind(kind)) || can_view_system
+            (can_view_library && is_library_job_kind(kind))
+                || (can_view_queue && is_queue_job_kind(kind))
+                || can_view_system
         }
         DomainEvent::HealthUpdated => can_view_system,
         DomainEvent::QueueUpdated
         | DomainEvent::DownloadImported { .. }
         | DomainEvent::DownloadFailed { .. } => can_view_queue,
         DomainEvent::MediaUpdated { .. } => can_view_library,
-        DomainEvent::ImportListSynced { .. } => can_view_system,
+        DomainEvent::ImportListSynced { owner_user_id, .. } => match owner_user_id {
+            // Personal list sync events require an interactive session with `lists.personal` (M-15).
+            Some(owner) => {
+                *owner == principal_user_id && is_interactive_session && can_manage_personal_lists
+            }
+            None => can_view_system,
+        },
         DomainEvent::RequestCreated { user_id, .. }
         | DomainEvent::RequestUpdated { user_id, .. } => {
             (*user_id == principal_user_id && can_create_requests) || can_manage_requests
@@ -91,6 +104,42 @@ pub struct SseEventsQuery {
     pub events: Option<String>,
 }
 
+fn sse_too_many_requests(message: &str) -> Response {
+    (
+        [(header::RETRY_AFTER, HeaderValue::from_static("5"))],
+        ApiError::TooManyRequests(message.to_string()).into_response(),
+    )
+        .into_response()
+}
+
+fn sanitize_event_for_principal(
+    event: &DomainEvent,
+    can_manage_library: bool,
+    can_manage_queue: bool,
+    can_view_system: bool,
+) -> Option<DomainEvent> {
+    if can_view_system {
+        return None;
+    }
+    match event {
+        DomainEvent::JobFailed {
+            job_id, kind, ..
+        } if is_library_job_kind(kind) && !can_manage_library => Some(DomainEvent::JobFailed {
+            job_id: *job_id,
+            kind: kind.clone(),
+            error: "Job failed".to_string(),
+        }),
+        DomainEvent::JobFailed {
+            job_id, kind, ..
+        } if is_queue_job_kind(kind) && !can_manage_queue => Some(DomainEvent::JobFailed {
+            job_id: *job_id,
+            kind: kind.clone(),
+            error: "Job failed".to_string(),
+        }),
+        _ => None,
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/events",
@@ -100,7 +149,7 @@ pub struct SseEventsQuery {
     responses(
         (status = 200, description = "Server-Sent Events stream for real-time domain updates"),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing library.view permission", body = ErrorEnvelope),
+        (status = 403, description = "Missing permission to subscribe to real-time events", body = ErrorEnvelope),
         (status = 429, description = "Too many concurrent SSE streams", body = ErrorEnvelope)
     )
 )]
@@ -108,27 +157,41 @@ pub async fn sse_events(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
     Query(q): Query<SseEventsQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let can_view_library = principal.has_permission("library.view");
-    let can_create_requests = principal.has_permission("requests.create");
-    let can_manage_requests = principal.has_permission("requests.manage");
-    if !can_view_library && !can_create_requests && !can_manage_requests {
-        principal.require_permission("library.view")?;
-    }
-    let principal_user_id = principal.user_id;
-    let principal_session_hash = principal.session_token_hash.clone();
-    let principal_api_key_id = principal.api_key_id;
+    let can_manage_library = principal.has_permission("library.manage");
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
-    let allowed_names: Option<HashSet<String>> = q.events.and_then(|raw| {
+    let can_manage_queue = principal.has_permission("queue.manage");
+    let can_create_requests = principal.has_permission("requests.create");
+    let can_manage_requests = principal.has_permission("requests.manage");
+    let can_manage_personal_lists = principal.has_permission("lists.personal");
+    let is_interactive_session = matches!(principal.auth_method, AuthMethod::Session);
+    if !(can_view_library
+        || can_view_system
+        || can_view_queue
+        || can_create_requests
+        || can_manage_requests
+        || (is_interactive_session && can_manage_personal_lists))
+    {
+        return Err(ApiError::Forbidden(
+            "Missing permission to subscribe to real-time events".to_string(),
+        ));
+    }
+    let principal_user_id = principal.user_id;
+    let is_admin = principal.is_effective_admin();
+    let principal_session_hash = principal.session_token_hash.clone();
+    let principal_api_key_id = principal.api_key_id;
+    let allowed_names: Arc<Option<HashSet<String>>> = Arc::new(q.events.and_then(|raw| {
         let set: HashSet<String> = raw
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .take(MAX_SSE_EVENT_FILTER_NAMES)
             .map(|s| s.to_ascii_lowercase())
             .collect();
         (!set.is_empty()).then_some(set)
-    });
+    }));
 
     let user_guard = {
         let mut guard = state
@@ -137,8 +200,8 @@ pub async fn sse_events(
             .unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(principal.user_id).or_insert(0);
         if *entry >= MAX_SSE_CONNECTIONS_PER_USER {
-            return Err(ApiError::TooManyRequests(
-                "Too many active real-time event connections for user".to_string(),
+            return Ok(sse_too_many_requests(
+                "Too many active real-time event connections for user",
             ));
         }
         *entry += 1;
@@ -148,20 +211,80 @@ pub async fn sse_events(
         }
     };
 
-    let permit = state.sse_semaphore.clone().try_acquire_owned().map_err(|_| {
-        ApiError::TooManyRequests("Too many active real-time event connections".to_string())
-    })?;
+    let permit = match state.sse_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) if is_admin || can_view_system => {
+            match state.sse_admin_semaphore.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(sse_too_many_requests(
+                        "Too many active real-time event connections",
+                    ));
+                }
+            }
+        }
+        Err(_) => {
+            return Ok(sse_too_many_requests(
+                "Too many active real-time event connections",
+            ));
+        }
+    };
 
     let keep_guards = Arc::new((permit, user_guard));
     let event_seq = Arc::new(AtomicU64::new(1));
     let rx = state.runtime.events.subscribe();
     let mut inv_rx = state.runtime.auth.sessions().subscribe_invalidations();
+    // Close the subscribe-after-auth TOCTOU window: if any revocation occurred between
+    // `AuthUser` extraction and `subscribe_invalidations()`, re-verify live on `ReadDb`.
+    if state.runtime.auth.sessions().epoch() != principal.auth_epoch
+        && !state
+            .runtime
+            .auth
+            .is_principal_still_valid(&principal)
+            .await?
+    {
+        return Err(ApiError::Unauthorized(
+            "Session or API key has been revoked or expired".to_string(),
+        ));
+    }
+
+    // Enforce credential expiration on long-lived SSE streams, and bound Forward-Auth SSE
+    // streams to 5 minutes so `EventSource` periodically re-validates live proxy headers.
+    const FORWARD_AUTH_SSE_MAX_TTL: Duration = Duration::from_secs(300);
+    let mut max_stream_ttl: Option<Duration> = principal.credential_expires_at.map(|exp| {
+        let remaining = (exp - chrono::Utc::now()).num_milliseconds();
+        if remaining <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(remaining as u64)
+        }
+    });
+    if principal.session_provider.as_deref() == Some("forward_auth") {
+        max_stream_ttl = Some(match max_stream_ttl {
+            Some(existing) => existing.min(FORWARD_AUTH_SSE_MAX_TTL),
+            None => FORWARD_AUTH_SSE_MAX_TTL,
+        });
+    }
+    if max_stream_ttl == Some(Duration::ZERO) {
+        return Err(ApiError::Unauthorized(
+            "Session or API key has expired".to_string(),
+        ));
+    }
+
     let shutdown = state.runtime.shutdown.clone();
 
     let stop_signal = async move {
+        let expiry_sleep = async {
+            match max_stream_ttl {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(expiry_sleep);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = &mut expiry_sleep => break,
                 recv = inv_rx.recv() => {
                     match recv {
                         Ok(AuthInvalidation::All) => break,
@@ -186,34 +309,43 @@ pub async fn sse_events(
                 .filter_map(move |msg| {
                     let _keep = Arc::clone(&keep_guards);
                     let seq = Arc::clone(&event_seq);
-                    let filter = allowed_names.clone();
+                    let filter = Arc::clone(&allowed_names);
                     future::ready(match msg {
                         Ok(event)
                             if event_allowed_for_principal(
                                 &event,
                                 principal_user_id,
+                                is_interactive_session,
                                 can_view_library,
                                 can_view_system,
                                 can_view_queue,
                                 can_create_requests,
                                 can_manage_requests,
+                                can_manage_personal_lists,
                             ) =>
                         {
                             let name = event.event_name();
-                            if let Some(ref set) = filter
+                            if let Some(ref set) = *filter
                                 && !set.contains(name)
                             {
                                 return future::ready(None);
                             }
                             let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
+                            let sanitized = sanitize_event_for_principal(
+                                &event,
+                                can_manage_library,
+                                can_manage_queue,
+                                can_view_system,
+                            );
+                            let emitted = sanitized.as_ref().unwrap_or(&event);
                             let payload =
-                                serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                                serde_json::to_string(emitted).unwrap_or_else(|_| "{}".to_string());
                             Some(Ok(Event::default().id(id).event(name).data(payload)))
                         }
                         Ok(_) => None,
-                        Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                        Err(BroadcastStreamRecvError::Lagged(_missed)) => {
                             let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
-                            let payload = json!({ "missed": missed }).to_string();
+                            let payload = json!({ "resync": true }).to_string();
                             Some(Ok(Event::default()
                                 .id(id)
                                 .event("system.resync")
@@ -234,5 +366,46 @@ pub async fn sse_events(
             HeaderValue::from_static("no-cache, no-store"),
         ),
     ];
-    Ok((headers, sse))
+    Ok((headers, sse).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marquee_domain::ImportListId;
+
+    #[test]
+    fn import_list_synced_sse_filter_isolates_personal_lists_from_admins() {
+        let alice = UserId::new_v7();
+        let admin = UserId::new_v7();
+        let personal = DomainEvent::ImportListSynced {
+            import_list_id: ImportListId::new(1),
+            owner_user_id: Some(alice),
+            item_count: 5,
+        };
+        let global = DomainEvent::ImportListSynced {
+            import_list_id: ImportListId::new(2),
+            owner_user_id: None,
+            item_count: 10,
+        };
+
+        assert!(event_allowed_for_principal(
+            &personal, alice, true, false, false, false, false, false, true
+        ));
+        assert!(!event_allowed_for_principal(
+            &personal, alice, false, true, true, true, true, true, true
+        ));
+        assert!(!event_allowed_for_principal(
+            &personal, alice, true, true, true, true, true, true, false
+        ));
+        assert!(!event_allowed_for_principal(
+            &personal, admin, true, true, true, true, true, true, true
+        ));
+        assert!(event_allowed_for_principal(
+            &global, admin, true, false, true, false, false, false, false
+        ));
+        assert!(!event_allowed_for_principal(
+            &global, alice, true, true, false, false, true, false, true
+        ));
+    }
 }

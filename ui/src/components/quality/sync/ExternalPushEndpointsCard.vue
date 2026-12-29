@@ -1,6 +1,9 @@
 <script setup lang="ts">
+/**
+ * Radarr/Sonarr compatibility endpoint and scoped API key helper card for Recyclarr/Profilarr.
+ */
 import { Check, ChevronDown, ChevronUp, Copy, Key, Loader2, X } from 'lucide-vue-next';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { createApiKey } from '@/api/security';
 import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
@@ -24,6 +27,14 @@ const {
 const radarrUrl = computed(() => `${origin.value}/radarr`);
 const sonarrUrl = computed(() => `${origin.value}/sonarr`);
 const copiedKey = ref<string | null>(null);
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+onBeforeUnmount(() => {
+  if (copiedTimer !== null) {
+    clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
+});
 
 const quickKeyName = ref('Profilarr');
 const generatingKey = ref(false);
@@ -34,8 +45,10 @@ async function copyUrl(key: string, value: string): Promise<void> {
   const ok = await copyToClipboard(value);
   if (ok) {
     copiedKey.value = key;
-    setTimeout(() => {
+    if (copiedTimer !== null) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null;
+      copiedTimer = null;
     }, 1800);
   } else {
     emit('error', 'Unable to copy automatically — please select and copy manually.');
@@ -104,7 +117,7 @@ onMounted(() => {
             Public URL
           </button>
         </div>
-        <RouterLink to="/settings/integrations" class="font-mono text-[11px] text-accent hover:underline">
+        <RouterLink to="/settings/integrations?tab=arr" class="font-mono text-[11px] text-accent hover:underline">
           All Connection URLs →
         </RouterLink>
       </div>
@@ -125,7 +138,7 @@ onMounted(() => {
             <span class="chip text-[10px]">RADARR V3</span>
           </div>
           <div class="flex items-center gap-1.5">
-            <input :value="radarrUrl" readonly class="field flex-1 font-mono text-base sm:text-xs" />
+            <input :value="radarrUrl" aria-label="Radarr compatibility endpoint URL" readonly class="field flex-1 font-mono text-base sm:text-xs" />
             <button
               type="button"
               class="btn btn-sm shrink-0"
@@ -145,7 +158,7 @@ onMounted(() => {
             <span class="chip text-[10px]">SONARR V3</span>
           </div>
           <div class="flex items-center gap-1.5">
-            <input :value="sonarrUrl" readonly class="field flex-1 font-mono text-base sm:text-xs" />
+            <input :value="sonarrUrl" aria-label="Sonarr compatibility endpoint URL" readonly class="field flex-1 font-mono text-base sm:text-xs" />
             <button
               type="button"
               class="btn btn-sm shrink-0"

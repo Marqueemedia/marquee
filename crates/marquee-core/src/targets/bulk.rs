@@ -12,7 +12,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use marquee_db::entities::{root_folders, version_target_tags, version_targets};
 use marquee_db::rollups::{
-    load_domain_quality_profile_in_tx, recompute_target_rollups_with_options,
+    RollupPolicy, load_domain_quality_profile_in_tx, recompute_target_rollups_with_policy,
 };
 use marquee_domain::quality::QualityProfile;
 use marquee_domain::{MediaItemId, QualityProfileId, VersionTargetId};
@@ -78,14 +78,19 @@ impl TargetService {
 
         let clean_label = input.label.as_deref().map(validate_label).transpose()?;
         let ruleset = self.quality.compiled_ruleset().await?;
+        let _target_locks = self
+            .target_locks
+            .lock_targets(target_ids.iter().copied().map(VersionTargetId::new))
+            .await;
+
         let now = Utc::now().fixed_offset();
         let rescore_files = input.quality_profile_id.is_some();
 
-        // Phase 1: commit target metadata and tag updates in a single fast write_tx
+        // Phase 1: commit target metadata and tag updates in a single fast write_tx_retry
         // (without holding the SQLite writer lock across 500 rollup recomputations).
         let updated_targets_with_profiles: Vec<(i64, Option<i64>)> = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let target_ids = target_ids.clone();
                 let add_tags = add_tags.clone();
                 let remove_tags = remove_tags.clone();
@@ -124,10 +129,12 @@ impl TargetService {
                     for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
                         let mut batch = version_targets::Entity::find()
                             .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                            .order_by_asc(version_targets::Column::Id)
                             .all(tx)
                             .await?;
                         targets.append(&mut batch);
                     }
+                    targets.sort_by_key(|t| t.id);
                     if targets.len() != target_ids.len() {
                         return Err(CoreError::NotFound(
                             "One or more version targets do not exist".to_string(),
@@ -208,15 +215,24 @@ impl TargetService {
                             active.minimum_availability = Set(avail.as_str().to_string());
                         }
                         active.updated_at = Set(now);
-                        active.update(tx).await?;
+                        active.update(tx).await.map_err(|e| {
+                            if crate::error::is_unique_violation(&e) {
+                                CoreError::Conflict(
+                                    "A version target with that label already exists in this library"
+                                        .to_string(),
+                                )
+                            } else {
+                                e.into()
+                            }
+                        })?;
                         pairs.push((tid, effective_pid));
                     }
 
-                    // Batch tag removals across all selected targets instead of per-target DELETEs.
+                    // Batch tag removals across all selected targets (400+400 <= 800 bind params).
                     if !remove_tags.is_empty() {
                         let rm_raw: Vec<i64> = remove_tags.iter().map(|tg| tg.as_i64()).collect();
-                        for tid_chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                            for rm_chunk in rm_raw.chunks(SQL_IN_CHUNK_SIZE) {
+                        for tid_chunk in target_ids.chunks(400) {
+                            for rm_chunk in rm_raw.chunks(400) {
                                 version_target_tags::Entity::delete_many()
                                     .filter(
                                         version_target_tags::Column::VersionTargetId
@@ -243,7 +259,8 @@ impl TargetService {
                                 });
                             }
                         }
-                        for chunk in tag_models.chunks(MAX_BATCH_INPUT) {
+                        // 2 columns per row => 400 rows keeps SQLite bind params <= 800.
+                        for chunk in tag_models.chunks(400) {
                             match version_target_tags::Entity::insert_many(chunk.to_vec())
                                 .on_conflict(
                                     OnConflict::columns([
@@ -267,14 +284,17 @@ impl TargetService {
             })
             .await?;
 
-        // Phase 2: recompute target rollups in small chunked write_tx batches so other writers
+        // Phase 2: recompute target rollups in small chunked write_tx_retry batches so other writers
         // can interleave cleanly on SQLite.
         for chunk in updated_targets_with_profiles.chunks(BULK_ROLLUP_CHUNK_SIZE) {
             let chunk_vec = chunk.to_vec();
             let ruleset = Arc::clone(&ruleset);
             self.db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
+                    let chunk_vec = chunk_vec.clone();
+                    let ruleset = Arc::clone(&ruleset);
                     Box::pin(async move {
+                        let policy = RollupPolicy::load_from_tx(tx).await?;
                         let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> =
                             HashMap::new();
                         for (tid, effective_pid) in chunk_vec {
@@ -293,12 +313,13 @@ impl TargetService {
                             } else {
                                 None
                             };
-                            recompute_target_rollups_with_options(
+                            recompute_target_rollups_with_policy(
                                 tx,
                                 VersionTargetId::new(tid),
                                 profile_opt,
                                 Some(ruleset.as_ref()),
                                 rescore_files,
+                                Some(&policy),
                             )
                             .await?;
                         }
@@ -360,28 +381,33 @@ impl TargetService {
             let ruleset = Arc::clone(&ruleset);
             let chunk_updated = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
+                    let chunk_vec = chunk_vec.clone();
+                    let ruleset = Arc::clone(&ruleset);
                     Box::pin(async move {
                         let Some(profile) =
                             load_domain_quality_profile_in_tx(tx, profile_id).await?
                         else {
                             return Ok::<_, CoreError>(0);
                         };
+                        let policy = RollupPolicy::load_from_tx(tx).await?;
                         let targets = version_targets::Entity::find()
                             .filter(version_targets::Column::Id.is_in(chunk_vec))
                             .filter(
                                 version_targets::Column::QualityProfileId.eq(profile_id.as_i64()),
                             )
+                            .order_by_asc(version_targets::Column::Id)
                             .all(tx)
                             .await?;
                         let mut count = 0usize;
                         for t in targets {
-                            recompute_target_rollups_with_options(
+                            recompute_target_rollups_with_policy(
                                 tx,
                                 VersionTargetId::new(t.id),
                                 Some(&profile),
                                 Some(ruleset.as_ref()),
                                 true,
+                                Some(&policy),
                             )
                             .await?;
                             count += 1;
@@ -393,6 +419,66 @@ impl TargetService {
             updated += chunk_updated;
         }
 
+        Ok(updated)
+    }
+
+    /// Recompute rollups in chunks for targets detached from a deleted quality profile.
+    /// Re-checks `quality_profile_id IS NULL` inside each transaction so targets reassigned
+    /// before the background job runs are never clobbered.
+    pub async fn recompute_cutoffs_for_detached_targets(
+        &self,
+        target_ids: &[i64],
+    ) -> Result<usize, CoreError> {
+        let mut sorted_ids: Vec<i64> = target_ids.to_vec();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let mut updated = 0usize;
+        for chunk in sorted_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let chunk_updated = self
+                .db
+                .write_tx_retry(|tx| {
+                    let chunk_vec = chunk_vec.clone();
+                    Box::pin(async move {
+                        let still_detached: Vec<i64> = version_targets::Entity::find()
+                            .select_only()
+                            .column(version_targets::Column::Id)
+                            .filter(version_targets::Column::Id.is_in(chunk_vec))
+                            .filter(version_targets::Column::QualityProfileId.is_null())
+                            .order_by_asc(version_targets::Column::Id)
+                            .into_tuple()
+                            .all(tx)
+                            .await?;
+                        if !still_detached.is_empty() {
+                            marquee_db::entities::media_files::Entity::update_many()
+                                .col_expr(
+                                    marquee_db::entities::media_files::Column::CustomFormatScore,
+                                    sea_orm::sea_query::Expr::value(Option::<i32>::None),
+                                )
+                                .filter(
+                                    marquee_db::entities::media_files::Column::VersionTargetId
+                                        .is_in(still_detached.clone()),
+                                )
+                                .exec(tx)
+                                .await?;
+                        }
+                        let mut count = 0usize;
+                        for tid in still_detached {
+                            marquee_db::rollups::recompute_target_rollups(
+                                tx,
+                                VersionTargetId::new(tid),
+                                None,
+                                None,
+                            )
+                            .await?;
+                            count += 1;
+                        }
+                        Ok::<_, CoreError>(count)
+                    })
+                })
+                .await?;
+            updated += chunk_updated;
+        }
         Ok(updated)
     }
 }

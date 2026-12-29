@@ -4,9 +4,9 @@
  *
  * Uses `onClickOutside` and `Escape` dismissal and links to System Tasks for full job management.
  */
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import { RouterLink } from 'vue-router';
-import { onClickOutside, onKeyStroke } from '@vueuse/core';
+import { onClickOutside } from '@vueuse/core';
 import {
   Activity,
   AlertCircle,
@@ -14,6 +14,7 @@ import {
   Loader2,
   Trash2,
 } from 'lucide-vue-next';
+import { useOverlayStack } from '@/composables/useOverlayStack';
 import { useAuthStore } from '@/stores/auth';
 import { formatJobKind, useJobsStore, type TrackedJob } from '@/stores/jobs';
 
@@ -22,6 +23,7 @@ const jobs = useJobsStore();
 
 const open = ref(false);
 const menuRef = ref<HTMLElement | null>(null);
+const triggerRef = ref<HTMLButtonElement | null>(null);
 
 const runningCount = computed(() => jobs.runningJobs.length);
 const failedCount = computed(() => jobs.recentFinishedJobs.filter((j) => j.state === 'failed').length);
@@ -59,14 +61,19 @@ onClickOutside(menuRef, () => {
   open.value = false;
 });
 
-onKeyStroke('Escape', () => {
-  open.value = false;
+useOverlayStack(open, {
+  lockScroll: false,
+  onEscape: () => {
+    open.value = false;
+    void nextTick(() => triggerRef.value?.focus());
+  },
 });
 </script>
 
 <template>
   <div ref="menuRef" class="relative shrink-0" data-topbar-jobs>
     <button
+      ref="triggerRef"
       type="button"
       data-topbar-jobs-trigger
       class="relative flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border rounded-md shadow-xs cursor-pointer transition-colors"

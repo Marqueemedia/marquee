@@ -1,14 +1,14 @@
-//! Completed download import execution, unpack-wait handling, and post-import cleanup.
+//! Completed download import execution and unpack-wait handling.
 //!
 //! Owns `import_completed_tracked_download`: resolving video files inside completed download paths,
-//! verifying unpack/hygiene readiness, invoking `ImportService::import_file`, and handling seeding
-//! retention or client removal. Does *not* own manual-import path validation (`manual_import`).
+//! verifying unpack/hygiene readiness, invoking `ImportService::import_file`, and delegating
+//! post-import finalization, seeding retention, and client cleanup to `cdh::finalize`.
+//! Does *not* own manual-import path validation (`manual_import`).
 //! Invariant: file probing/copying runs outside DB write transactions; per-episode claims are
 //! heartbeated so long multi-file imports are never reaped as stuck.
 
 use std::path::PathBuf;
 
-use chrono::Utc;
 use marquee_db::entities::{download_clients, indexers, tracked_downloads};
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
@@ -16,21 +16,20 @@ use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
     EpisodeId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{QueueItem, supports_relocate};
+use marquee_integrations::downloads::{DownloadClient, QueueItem, supports_relocate};
 use marquee_integrations::http::redact_urls_in_text;
-use serde_json::json;
 
 use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 use crate::importer::{ImportFileRequest, ImportMode};
-use crate::media_fs::{OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, TransferOutcome};
-use crate::outbox::OutboxEventInput;
+use crate::media_fs::TransferOutcome;
 use crate::settings::AutomationSettings;
 
-use super::discovery::{discover_output_files, validate_output_path_safety};
+use super::discovery::{ImportPlanOutcome, discover_output_files, validate_output_path_safety};
+use super::finalize::FinalizeImportedRequest;
 use super::{
-    CdhCycleSummary, has_active_unpack_markers, is_seeding_finished, path_is_within,
-    resolve_relocate_target,
+    CdhCycleSummary, has_active_unpack_markers, path_is_within,
+    resolve_relocate_target_for_tracked,
 };
 
 pub(super) fn is_corrupt_media_import_error(err: &CoreError) -> bool {
@@ -61,6 +60,7 @@ impl AcquisitionService {
         cur_state: DownloadState,
         client_row: &download_clients::Model,
         client_type: Option<DownloadClientType>,
+        existing_adapter: Option<&dyn DownloadClient>,
         live: &QueueItem,
         protocol: DownloadProtocol,
         summary: &mut CdhCycleSummary,
@@ -81,7 +81,21 @@ impl AcquisitionService {
             return Ok(false);
         };
 
-        let reloc_path = resolve_relocate_target(raw_reloc_path, live.category.as_deref());
+        let reloc_path = resolve_relocate_target_for_tracked(
+            raw_reloc_path,
+            td.category.as_deref(),
+            live.category.as_deref(),
+            &live.labels,
+        );
+        if reloc_path.is_empty() {
+            tracing::warn!(
+                tracked_download_id = td.id,
+                client_name = %client_row.name,
+                template = %raw_reloc_path,
+                "CDH skipping relocation because resolved destination path is empty"
+            );
+            return Ok(false);
+        }
         let already_relocated = live
             .remote_output_path
             .as_deref()
@@ -90,45 +104,54 @@ impl AcquisitionService {
             return Ok(false);
         }
 
-        match self.build_client_adapter(client_row) {
-            Ok(adapter) => match adapter.relocate(&live.external_id, &reloc_path).await {
-                Ok(()) => {
-                    if let Ok(next_state) = cur_state.transition(DownloadEvent::RelocationStarted)
-                        && self
-                            .transition_simple(
-                                td.id,
-                                cur_state,
-                                next_state,
-                                Some(&format!("Relocating torrent to '{reloc_path}' before import")),
-                                None,
-                            )
-                            .await?
-                    {
-                        *any_changed = true;
-                    }
+        let owned_adapter;
+        let adapter: &dyn DownloadClient = match existing_adapter {
+            Some(a) => a,
+            None => match self.build_client_adapter(client_row) {
+                Ok(a) => {
+                    owned_adapter = a;
+                    owned_adapter.as_ref()
                 }
                 Err(err) => {
-                    let msg = format!(
-                        "Failed to relocate completed torrent to '{reloc_path}': {}",
-                        redact_urls_in_text(&err.to_string())
-                    );
                     tracing::warn!(
                         tracked_download_id = td.id,
-                        error = %msg,
-                        "CDH failed to relocate completed torrent"
+                        error = %redact_urls_in_text(&err.to_string()),
+                        "CDH failed to build client adapter for relocation"
                     );
-                    if self.record_import_retry(td, cur_state, &msg).await? {
-                        summary.needs_manual += 1;
-                    }
-                    *any_changed = true;
+                    return Ok(true);
                 }
             },
+        };
+        match adapter.relocate(&live.external_id, &reloc_path).await {
+            Ok(()) => {
+                if let Ok(next_state) = cur_state.transition(DownloadEvent::RelocationStarted)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            cur_state,
+                            next_state,
+                            Some(&format!("Relocating torrent to '{reloc_path}' before import")),
+                            None,
+                        )
+                        .await?
+                {
+                    *any_changed = true;
+                }
+            }
             Err(err) => {
+                let msg = format!(
+                    "Failed to relocate completed torrent to '{reloc_path}': {}",
+                    redact_urls_in_text(&err.to_string())
+                );
                 tracing::warn!(
                     tracked_download_id = td.id,
-                    error = %redact_urls_in_text(&err.to_string()),
-                    "CDH failed to build client adapter for relocation"
+                    error = %msg,
+                    "CDH failed to relocate completed torrent"
                 );
+                if self.record_import_retry(td, cur_state, &msg).await? {
+                    summary.needs_manual += 1;
+                }
+                *any_changed = true;
             }
         }
         Ok(true)
@@ -141,9 +164,9 @@ impl AcquisitionService {
         cur_state: DownloadState,
         client_row: &download_clients::Model,
         client_type: Option<DownloadClientType>,
+        existing_adapter: Option<&dyn DownloadClient>,
         ext_id: &str,
         live: &QueueItem,
-        status: &str,
         protocol: DownloadProtocol,
         td_eps: &[EpisodeId],
         indexer_opt: Option<&indexers::Model>,
@@ -168,6 +191,7 @@ impl AcquisitionService {
                 cur_state,
                 client_row,
                 client_type,
+                existing_adapter,
                 live,
                 protocol,
                 summary,
@@ -336,6 +360,7 @@ impl AcquisitionService {
                     td,
                     cur_state,
                     client_row,
+                    existing_adapter,
                     ext_id,
                     live,
                     td_eps,
@@ -351,6 +376,38 @@ impl AcquisitionService {
             }
             return Ok(());
         }
+
+        let preplanned = if !disc.video_files.is_empty()
+            && !matches!(disk_verdict, HygieneVerdict::Blocked { .. })
+        {
+            let outcome = self.plan_import_files(td, &disc, td_eps).await;
+            if matches!(outcome, ImportPlanOutcome::AwaitingArchiveExtraction) {
+                let wait_mins = i64::from(compiled_hygiene.packed_archive_wait_mins());
+                if self
+                    .handle_packed_archive_only(
+                        td,
+                        cur_state,
+                        client_row,
+                        existing_adapter,
+                        ext_id,
+                        live,
+                        td_eps,
+                        media_cfg,
+                        auto_cfg,
+                        compiled_hygiene.block_packed_archives(),
+                        wait_mins,
+                        summary,
+                    )
+                    .await?
+                {
+                    *any_changed = true;
+                }
+                return Ok(());
+            }
+            Some(outcome)
+        } else {
+            None
+        };
 
         let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
             return Ok(());
@@ -391,10 +448,10 @@ impl AcquisitionService {
                     ext_id,
                     &live.external_id,
                     media_cfg.read_only_mode,
-                    None,
+                    existing_adapter,
                 )
                 .await;
-                self.try_trigger_fallback_search(td, td_eps).await;
+                self.queue_fallback_search_if_eligible(td, td_eps, summary).await;
             }
             return Ok(());
         }
@@ -416,9 +473,21 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        let import_plan = match self.plan_import_files(td, &disc, td_eps).await {
-            Ok(p) => p,
-            Err(reason) => {
+        let import_plan = match preplanned.unwrap_or(ImportPlanOutcome::NeedsManual(
+            "No video files found in completed download".to_string(),
+        )) {
+            ImportPlanOutcome::Ready(p) => p,
+            ImportPlanOutcome::AwaitingArchiveExtraction => {
+                self.mark_needs_manual(
+                    td.id,
+                    importing_state,
+                    "Season pack contains unextracted archive files (.rar/.zip/.7z); waiting for extraction or manual import",
+                    summary,
+                )
+                .await?;
+                return Ok(());
+            }
+            ImportPlanOutcome::NeedsManual(reason) => {
                 let clean_reason = redact_urls_in_text(&reason);
                 tracing::warn!(
                     tracked_download_id = td.id,
@@ -432,6 +501,7 @@ impl AcquisitionService {
             }
         };
 
+        let is_multi_file = import_plan.len() > 1;
         let mut import_errors = Vec::new();
         let mut imported_count = 0usize;
         let mut all_corrupt_media_errors = true;
@@ -455,7 +525,11 @@ impl AcquisitionService {
                     mode,
                     replace_existing: true,
                     tracked_download_id: Some(TrackedDownloadId::new(td.id)),
-                    source_title: Some(td.release_title.clone()),
+                    source_title: if is_multi_file {
+                        None
+                    } else {
+                        Some(td.release_title.clone())
+                    },
                     protocol: Some(protocol),
                     indexer_name: td.indexer_name.clone(),
                     download_client_name: Some(client_row.name.clone()),
@@ -523,10 +597,10 @@ impl AcquisitionService {
                         ext_id,
                         &live.external_id,
                         media_cfg.read_only_mode,
-                        None,
+                        existing_adapter,
                     )
                     .await;
-                    self.try_trigger_fallback_search(td, td_eps).await;
+                    self.queue_fallback_search_if_eligible(td, td_eps, summary).await;
                 }
                 return Ok(());
             }
@@ -549,116 +623,25 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        let seeding_done = is_seeding_finished(live, td_eps, auto_cfg, indexer_opt);
-        let (event, msg, should_remove_now) = if any_already_in_place {
-            tracing::info!(
-                tracked_download_id = td.id,
-                client_id = client_row.id,
-                client_name = %client_row.name,
-                external_id = %ext_id,
-                "CDH imported file(s) already in place; skipping client deletion and ImportedSeeding to protect live library files"
-            );
-            (
-                DownloadEvent::ImportSucceededFinal,
-                "Imported (already in place; skipped client file deletion)",
-                false,
-            )
-        } else if protocol == DownloadProtocol::Torrent
-            && matches!(status, "seeding" | "completed")
-            && client_row.remove_completed
-            && !seeding_done
-        {
-            (
-                DownloadEvent::ImportSucceededSeeding,
-                "Imported; seeding in torrent client",
-                false,
-            )
-        } else if protocol == DownloadProtocol::Torrent
-            && client_row.remove_completed
-            && seeding_done
-        {
-            (
-                DownloadEvent::ImportSucceededFinal,
-                "Imported; seeding goal met",
-                true,
-            )
-        } else {
-            (
-                DownloadEvent::ImportSucceededFinal,
-                "Imported",
-                client_row.remove_completed && protocol != DownloadProtocol::Torrent,
-            )
-        };
-
-        let cross_seed_event = if protocol == DownloadProtocol::Torrent
-            && auto_cfg
-                .cross_seed_webhook_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|u| !u.is_empty())
-        {
-            Some(OutboxEventInput {
-                topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
-                dedup_key: Some(format!("cross_seed:{}:{ext_id}", td.id)),
-                payload: json!({
-                    "info_hash": ext_id,
-                    "path": output_path.to_string_lossy().to_string(),
-                }),
+        if self
+            .finalize_imported_tracked_download(FinalizeImportedRequest {
+                td,
+                importing_state,
+                client_row: Some(client_row),
+                live_item: Some(live),
+                existing_adapter,
+                seeding_eps: td_eps,
+                indexer_opt,
+                output_path: &output_path,
+                allow_local_cleanup: true,
+                any_already_in_place,
+                read_only_mode: media_cfg.read_only_mode,
+                auto_cfg,
+                status_prefix: "Imported",
             })
-        } else {
-            None
-        };
-
-        // Commit the CAS state transition and Cross-Seed outbox event atomically BEFORE removing
-        // from the download client, so a lost CAS race never deletes client data and Cross-Seed
-        // notification is never dropped silently.
-        if let Ok(final_state) = importing_state.transition(event)
-            && self
-                .transition_simple_with_outbox(
-                    td.id,
-                    importing_state,
-                    final_state,
-                    Some(msg),
-                    Some(Utc::now()),
-                    cross_seed_event,
-                )
-                .await?
+            .await?
         {
             summary.imported += 1;
-            if should_remove_now && !any_already_in_place {
-                if self
-                    .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
-                    .await?
-                {
-                    tracing::info!(
-                        tracked_download_id = td.id,
-                        client_id = client_row.id,
-                        client_name = %client_row.name,
-                        external_id = %ext_id,
-                        "CDH skipping post-import client removal because another non-terminal tracked download shares the same external_id"
-                    );
-                } else if let Ok(adapter) = self.build_client_adapter(client_row)
-                    && let Err(err) = adapter.remove(&live.external_id, true).await
-                {
-                    tracing::warn!(
-                        tracked_download_id = td.id,
-                        client_name = %client_row.name,
-                        error = %redact_urls_in_text(&err.to_string()),
-                        "CDH failed to remove completed download from client after DB commit"
-                    );
-                    if protocol == DownloadProtocol::Torrent {
-                        let _ = self
-                            .transition_simple(
-                                td.id,
-                                final_state,
-                                DownloadState::ImportedSeeding,
-                                Some("Imported; client cleanup pending retry"),
-                                None,
-                            )
-                            .await;
-                    }
-                }
-            }
         }
         Ok(())
     }

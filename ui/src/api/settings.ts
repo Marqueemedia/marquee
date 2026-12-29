@@ -1,5 +1,5 @@
 /**
- * Instance settings: general, auth, automation, metadata providers.
+ * Instance settings: general, auth, automation, outbound email (SMTP), and metadata providers.
  */
 import { api, type Schema } from '@/lib/http';
 
@@ -120,7 +120,7 @@ export function putEmailSettings(body: UpdateEmailSettingsBody): Promise<EmailSe
 }
 
 export function testEmailSettings(body: TestEmailSettingsBody): Promise<TestEmailSettingsResponse> {
-  return api.post('/api/v1/settings/email/test', { body });
+  return api.post('/api/v1/settings/email/test', { body, timeoutMs: 30_000 });
 }
 
 export function getMetadataSettings(): Promise<MetadataSettingsResponse> {
@@ -158,11 +158,6 @@ export function syncImdbRatings(): Promise<AsyncJobAcceptedResponse> {
 /** Tests MDBList API key; omit `body` to test the saved key. */
 export function testMdbList(body?: TestTmdbBody | null): Promise<MdbListTestOutcome> {
   return api.post('/api/v1/settings/metadata/mdblist/test', { body: body ?? null });
-}
-
-/** Enqueues a quota-safe sync of MDBList aggregated ratings. 202 → `{ job_id }`. */
-export function syncMdbListRatings(): Promise<AsyncJobAcceptedResponse> {
-  return api.post('/api/v1/settings/metadata/mdblist-ratings/sync');
 }
 
 /** Tests Trakt Client ID / Secret connectivity; omit `body` to test saved credentials. */

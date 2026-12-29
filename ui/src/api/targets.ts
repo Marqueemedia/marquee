@@ -11,6 +11,7 @@ export type CreateTargetBody = Schema<'CreateTargetBody'>;
 export type UpdateTargetBody = Schema<'UpdateTargetBody'>;
 export type ApplyMonitorPresetBody = Schema<'ApplyMonitorPresetBody'>;
 export type MonitorPreset = Schema<'MonitorPreset'>;
+export type MonitorNewItems = Schema<'MonitorNewItems'>;
 export type MinimumAvailability = Schema<'MinimumAvailability'>;
 export type SetSeasonMonitoringBody = Schema<'SetSeasonMonitoringBody'>;
 export type SetEpisodesMonitoringBody = Schema<'SetEpisodesMonitoringBody'>;

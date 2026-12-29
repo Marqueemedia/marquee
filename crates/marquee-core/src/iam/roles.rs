@@ -7,18 +7,17 @@
 //! `settings.auth` role references on custom role rename; blocks deleting roles referenced by
 //! active users, `settings.auth`, or registered sidecar `RoleDeleteGuard`s.
 
-use marquee_db::PgLockExt;
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
     EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
     sea_query::{Expr, ExprTrait, Func},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
-use marquee_db::entities::{role_permissions, roles, settings, user_roles};
+use marquee_db::entities::{role_permissions, roles, user_roles, users};
 use marquee_domain::{
     RoleId, UserId,
     permissions::{
@@ -26,11 +25,15 @@ use marquee_domain::{
     },
 };
 
-use crate::auth::{AuditContext, record_audit_tx};
+use crate::auth::{AuditContext, load_principal_conn, record_audit_tx};
 use crate::error::{CoreError, is_unique_violation};
 use crate::settings::CONFIG_KEY_AUTH;
 
-use super::users::{ensure_perms_subset, resolve_actor_permissions_tx};
+use super::anti_escalation::{
+    ensure_perms_subset, lock_admin_role_tx, lock_roles_sorted_tx, lock_settings_auth_tx,
+    lock_users_sorted_tx, resolve_actor_context_tx, resolve_actor_permissions_tx,
+};
+use super::roles_auth_refs::{auth_settings_references_any_tx, rewrite_auth_settings_role_name_tx};
 use super::{IamService, RoleView, SaveRoleInput};
 
 const MAX_ROLE_NAME_LEN: usize = 64;
@@ -80,82 +83,6 @@ fn validate_permissions(perms: &[String]) -> Result<Vec<String>, CoreError> {
     Ok(out.into_iter().collect())
 }
 
-/// Checks whether `settings.auth` references `role_name` in any provider `default_role` or
-/// `group_role_map` value (IAM-03).
-fn auth_settings_references_role(val: &Value, role_name: &str) -> bool {
-    for ptr in [
-        "/oidc/default_role",
-        "/plex/default_role",
-        "/jellyfin/default_role",
-        "/forward_auth/default_role",
-    ] {
-        if val
-            .pointer(ptr)
-            .and_then(Value::as_str)
-            .is_some_and(|r| r.eq_ignore_ascii_case(role_name))
-        {
-            return true;
-        }
-    }
-    for ptr in ["/oidc/group_role_map", "/forward_auth/group_role_map"] {
-        if let Some(map) = val.pointer(ptr).and_then(Value::as_object)
-            && map
-                .values()
-                .filter_map(Value::as_str)
-                .any(|r| r.eq_ignore_ascii_case(role_name))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Atomically rewrites any `settings.auth` role references from `old_name` to `new_name` inside
-/// the role rename transaction, returning `true` if `settings.auth` was modified (IAM-03).
-async fn rewrite_auth_settings_role_name_tx(
-    tx: &DatabaseTransaction,
-    old_name: &str,
-    new_name: &str,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Result<bool, CoreError> {
-    let Some(row) = settings::Entity::find_by_id(CONFIG_KEY_AUTH).one(tx).await? else {
-        return Ok(false);
-    };
-    let Ok(mut val) = serde_json::from_str::<Value>(&row.value_text) else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    for section in ["oidc", "plex", "jellyfin", "forward_auth"] {
-        if let Some(obj) = val.get_mut(section).and_then(Value::as_object_mut) {
-            if let Some(Value::String(dr)) = obj.get_mut("default_role")
-                && dr.eq_ignore_ascii_case(old_name)
-            {
-                *dr = new_name.to_string();
-                changed = true;
-            }
-            if let Some(Value::Object(map)) = obj.get_mut("group_role_map") {
-                for mapped in map.values_mut() {
-                    if let Value::String(r) = mapped
-                        && r.eq_ignore_ascii_case(old_name)
-                    {
-                        *r = new_name.to_string();
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-    if changed {
-        let encoded =
-            serde_json::to_string(&val).map_err(|e| CoreError::Internal(e.into()))?;
-        let mut am: settings::ActiveModel = row.into();
-        am.value_text = Set(encoded);
-        am.updated_at = Set(now);
-        am.update(tx).await?;
-    }
-    Ok(changed)
-}
-
 /// Case-insensitive Unicode-safe role collision check (SQLite `LOWER()` is ASCII-only).
 async fn role_name_exists_ci(
     tx: &DatabaseTransaction,
@@ -176,7 +103,7 @@ async fn role_name_exists_ci(
     {
         return Ok(true);
     }
-    if name.is_ascii() {
+    if name.is_ascii() || tx.get_database_backend() != DatabaseBackend::Sqlite {
         return Ok(false);
     }
     let mut scan_q = roles::Entity::find();
@@ -188,6 +115,24 @@ async fn role_name_exists_ci(
         .await?
         .into_iter()
         .any(|r| r.name.to_lowercase() == name_lower))
+}
+
+async fn load_expanded_role_permissions_tx(
+    tx: &DatabaseTransaction,
+    role: &roles::Model,
+) -> Result<BTreeSet<String>, CoreError> {
+    let rows: Vec<String> = role_permissions::Entity::find()
+        .filter(role_permissions::Column::RoleId.eq(role.id))
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|rp| rp.permission)
+        .collect();
+    Ok(expand_role_permissions(&RolePolicy {
+        name: role.name.clone(),
+        is_system: role.is_system,
+        permissions: rows,
+    }))
 }
 
 impl IamService {
@@ -242,11 +187,6 @@ impl IamService {
         audit: AuditContext,
     ) -> Result<RoleView, CoreError> {
         let name = validate_role_name(&input.name)?;
-        if is_builtin_role_case_insensitive(&name) {
-            return Err(CoreError::Conflict(format!(
-                "Role name '{name}' conflicts with a built-in role"
-            )));
-        }
         let description = normalize_role_description(input.description.as_deref())?;
         let perms = validate_permissions(&input.permissions)?;
         let now = Utc::now().fixed_offset();
@@ -263,8 +203,13 @@ impl IamService {
                 let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    if let Some(actor_perms) =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    if let Some(actor_perms) = resolve_actor_permissions_tx(
+                        tx,
+                        actor_id,
+                        actor_perms_cap.as_ref(),
+                        false,
+                    )
+                    .await?
                     {
                         if !actor_perms.contains("system.users") {
                             return Err(CoreError::Forbidden(
@@ -277,6 +222,11 @@ impl IamService {
                             &requested,
                             "Cannot create a role with permissions you do not hold",
                         )?;
+                    }
+                    if is_builtin_role_case_insensitive(&name) {
+                        return Err(CoreError::Conflict(format!(
+                            "Role name '{name}' conflicts with a built-in role"
+                        )));
                     }
                     // Unicode-safe case-insensitive collision check (SQLite LOWER is ASCII-only).
                     if role_name_exists_ci(tx, &name, None).await? {
@@ -364,6 +314,8 @@ impl IamService {
         let now = Utc::now().fixed_offset();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let privilege_guards = self.user_privilege_guards.clone();
+        let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
 
         let (saved, auth_settings_updated) = self
             .db
@@ -373,49 +325,116 @@ impl IamService {
                 let perms = perms.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let privilege_guards = privilege_guards.clone();
+                let lifecycle_hooks = lifecycle_hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: Admin role -> settings(auth) -> target role -> users sorted.
+                    let _ = lock_admin_role_tx(tx).await?;
+                    let _ = lock_settings_auth_tx(tx).await?;
+                    lock_roles_sorted_tx(tx, &[id.as_i64()]).await?;
+                    let assigned_user_ids: Vec<UserId> = user_roles::Entity::find()
+                        .filter(user_roles::Column::RoleId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .filter_map(|ur| ur.user_id.parse::<UserId>().ok())
+                        .collect();
+                    let mut lock_uids = assigned_user_ids.clone();
+                    if let Some(aid) = actor_id {
+                        lock_uids.push(aid);
+                    }
+                    if !lock_uids.is_empty() {
+                        lock_users_sorted_tx(tx, &lock_uids).await?;
+                    }
+
+                    // Authorize actor BEFORE returning target-state 409 conflicts.
+                    let actor_ctx =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref(), false)
+                            .await?;
+                    if let Some(ref ac) = actor_ctx
+                        && !ac.permissions.contains("system.users")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Missing required permission 'system.users'".to_string(),
+                        ));
+                    }
+
                     let existing = roles::Entity::find_by_id(id.as_i64())
-                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;
+                    if let Some(ref ac) = actor_ctx {
+                        let existing_expanded =
+                            load_expanded_role_permissions_tx(tx, &existing).await?;
+                        ensure_perms_subset(
+                            &ac.permissions,
+                            &existing_expanded,
+                            "Cannot modify a role that grants permissions you do not hold",
+                        )?;
+                        let requested_expanded = expand_role_permissions(&RolePolicy {
+                            name: name.clone(),
+                            is_system: existing.is_system,
+                            permissions: perms.clone(),
+                        });
+                        ensure_perms_subset(
+                            &ac.permissions,
+                            &requested_expanded,
+                            "Cannot assign permissions to a role that you do not hold",
+                        )?;
+                        if !ac.is_effective_admin {
+                            if marquee_domain::permissions::is_builtin_role(&existing.name) {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can modify built-in roles".to_string(),
+                                ));
+                            }
+                            if let Some(aid) = actor_id {
+                                let holds_role = user_roles::Entity::find()
+                                    .filter(user_roles::Column::UserId.eq(aid.to_string()))
+                                    .filter(user_roles::Column::RoleId.eq(existing.id))
+                                    .count(tx)
+                                    .await?
+                                    > 0;
+                                if holds_role {
+                                    return Err(CoreError::Forbidden(
+                                        "Cannot modify a role assigned to your own account"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            if auth_settings_references_any_tx(tx, &[&existing.name, &name]).await?
+                            {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can modify roles referenced in Auth Settings"
+                                        .to_string(),
+                                ));
+                            }
+                            if let Some(ref live_principal) = ac.principal {
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_manage_role_policy_tx(
+                                            tx,
+                                            live_principal,
+                                            existing.id,
+                                            &existing_expanded,
+                                        )
+                                        .await?;
+                                    guard
+                                        .ensure_actor_can_manage_role_policy_tx(
+                                            tx,
+                                            live_principal,
+                                            existing.id,
+                                            &requested_expanded,
+                                        )
+                                        .await?;
+                                }
+                            }
+                        }
+                    }
                     if existing.is_system {
                         return Err(CoreError::Conflict(
                             "System roles cannot be modified".to_string(),
                         ));
-                    }
-                    if let Some(actor_perms) =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
-                    {
-                        if !actor_perms.contains("system.users") {
-                            return Err(CoreError::Forbidden(
-                                "Missing required permission 'system.users'".to_string(),
-                            ));
-                        }
-                        let existing_perm_rows: Vec<String> = role_permissions::Entity::find()
-                            .filter(role_permissions::Column::RoleId.eq(existing.id))
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|rp| rp.permission)
-                            .collect();
-                        let existing_expanded = expand_role_permissions(&RolePolicy {
-                            name: existing.name.clone(),
-                            is_system: existing.is_system,
-                            permissions: existing_perm_rows,
-                        });
-                        ensure_perms_subset(
-                            &actor_perms,
-                            &existing_expanded,
-                            "Cannot modify a role that grants permissions you do not hold",
-                        )?;
-                        let requested: BTreeSet<String> = perms.iter().cloned().collect();
-                        ensure_perms_subset(
-                            &actor_perms,
-                            &requested,
-                            "Cannot assign permissions to a role that you do not hold",
-                        )?;
                     }
                     if marquee_domain::permissions::is_builtin_role(&existing.name) {
                         if existing.name != name {
@@ -466,6 +485,38 @@ impl IamService {
                         }
                         .insert(tx)
                         .await?;
+                    }
+                    // Re-verify every assigned user's post-update effective privileges so adding
+                    // `requests.auto_approve` or `requests.unlimited` cannot activate `auto_approve: None`
+                    // grants on another role or per-user override held by those users.
+                    if let Some(ref ac) = actor_ctx
+                        && !ac.is_effective_admin
+                        && let Some(ref live_principal) = ac.principal
+                        && !assigned_user_ids.is_empty()
+                    {
+                        let assigned_strs: Vec<String> =
+                            assigned_user_ids.iter().map(|u| u.to_string()).collect();
+                        for chunk in assigned_strs.chunks(500) {
+                            let assigned_users = users::Entity::find()
+                                .filter(users::Column::Id.is_in(chunk.to_vec()))
+                                .all(tx)
+                                .await?;
+                            for user in &assigned_users {
+                                let post_principal = load_principal_conn(tx, user).await?;
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_manage_target_user_tx(
+                                            tx,
+                                            live_principal,
+                                            &post_principal,
+                                        )
+                                        .await?;
+                                }
+                            }
+                        }
+                    }
+                    for hook in &lifecycle_hooks {
+                        hook.after_role_updated_tx(tx, row.id).await?;
                     }
                     record_audit_tx(
                         tx,
@@ -527,50 +578,68 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
         let guards = self.role_delete_guards.clone();
+        let privilege_guards = self.user_privilege_guards.clone();
         self.db
             .write_tx(|tx| {
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let guards = guards.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: Admin role -> settings(auth) -> target role -> actor.
+                    let _ = lock_admin_role_tx(tx).await?;
+                    let _ = lock_settings_auth_tx(tx).await?;
+                    lock_roles_sorted_tx(tx, &[id.as_i64()]).await?;
+                    if let Some(aid) = actor_id {
+                        lock_users_sorted_tx(tx, &[aid]).await?;
+                    }
+
+                    // Authorize actor BEFORE returning target-state 409 conflicts.
+                    let actor_ctx =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref(), false)
+                            .await?;
+                    if let Some(ref ac) = actor_ctx
+                        && !ac.permissions.contains("system.users")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Missing required permission 'system.users'".to_string(),
+                        ));
+                    }
+
                     let existing = roles::Entity::find_by_id(id.as_i64())
-                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;
+                    if let Some(ref ac) = actor_ctx {
+                        let existing_expanded =
+                            load_expanded_role_permissions_tx(tx, &existing).await?;
+                        ensure_perms_subset(
+                            &ac.permissions,
+                            &existing_expanded,
+                            "Cannot delete a role that grants permissions you do not hold",
+                        )?;
+                        if !ac.is_effective_admin
+                            && let Some(ref live_principal) = ac.principal
+                        {
+                            for guard in &privilege_guards {
+                                guard
+                                    .ensure_actor_can_manage_role_policy_tx(
+                                        tx,
+                                        live_principal,
+                                        existing.id,
+                                        &existing_expanded,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
                     if existing.is_system
                         || marquee_domain::permissions::is_builtin_role(&existing.name)
                     {
                         return Err(CoreError::Conflict(
                             "Built-in and system roles cannot be deleted".to_string(),
                         ));
-                    }
-                    if let Some(actor_perms) =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
-                    {
-                        if !actor_perms.contains("system.users") {
-                            return Err(CoreError::Forbidden(
-                                "Missing required permission 'system.users'".to_string(),
-                            ));
-                        }
-                        let existing_perm_rows: Vec<String> = role_permissions::Entity::find()
-                            .filter(role_permissions::Column::RoleId.eq(existing.id))
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|rp| rp.permission)
-                            .collect();
-                        let existing_expanded = expand_role_permissions(&RolePolicy {
-                            name: existing.name.clone(),
-                            is_system: existing.is_system,
-                            permissions: existing_perm_rows,
-                        });
-                        ensure_perms_subset(
-                            &actor_perms,
-                            &existing_expanded,
-                            "Cannot delete a role that grants permissions you do not hold",
-                        )?;
                     }
                     let role_name = existing.name.clone();
 
@@ -586,12 +655,7 @@ impl IamService {
                     }
 
                     // Block deletion while settings.auth references this role (IAM-03).
-                    if let Some(auth_row) = settings::Entity::find_by_id(CONFIG_KEY_AUTH)
-                        .one(tx)
-                        .await?
-                        && let Ok(val) = serde_json::from_str::<Value>(&auth_row.value_text)
-                        && auth_settings_references_role(&val, &role_name)
-                    {
+                    if auth_settings_references_any_tx(tx, &[&role_name]).await? {
                         return Err(CoreError::Conflict(format!(
                             "Cannot delete role '{role_name}' because it is referenced in Auth Settings (default_role or group_role_map). Update Auth Settings first."
                         )));
@@ -658,18 +722,5 @@ mod tests {
         .unwrap();
         assert_eq!(perms, vec!["library.view", "queue.view"]);
         assert!(validate_permissions(&["not.a.perm".to_string()]).is_err());
-    }
-
-    #[test]
-    fn auth_settings_references_role_detects_default_and_group_map() {
-        let val = json!({
-            "oidc": {
-                "default_role": "CustomOps",
-                "group_role_map": { "devs": "Engineer" }
-            }
-        });
-        assert!(auth_settings_references_role(&val, "customops"));
-        assert!(auth_settings_references_role(&val, "Engineer"));
-        assert!(!auth_settings_references_role(&val, "Viewer"));
     }
 }

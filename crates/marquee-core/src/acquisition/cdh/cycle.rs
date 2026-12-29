@@ -14,7 +14,7 @@ use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
 };
 use marquee_integrations::downloads::supports_relocate;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
 
@@ -25,13 +25,14 @@ use crate::media_fs::{load_hygiene_policy, load_media_management_config};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::hygiene::{
-    EarlyHygieneResult, SlowOrStalledReason, classify_slow_or_stalled, has_recovered_from_stall,
+    EarlyHygieneResult, SlowOrStalledReason, classify_slow_or_stalled_with_client_state,
+    has_recovered_from_stall_with_client_state,
 };
 use super::polling::{find_live_item, vanish_grace_seconds};
 use super::{
     CdhCycleSummary, is_ready_to_import, is_seeding_finished, load_tracked_episodes_map,
     path_is_within, relocation_moving_ceiling_minutes, relocation_timeout_minutes,
-    resolve_relocate_target,
+    resolve_relocate_target_for_tracked,
 };
 
 impl AcquisitionService {
@@ -85,6 +86,9 @@ impl AcquisitionService {
             clients.iter().map(|c| (c.id, c.clone())).collect();
         let mut claimed_ext_ids: HashSet<(i64, String)> = active_rows
             .iter()
+            // Exclude imported_seeding so Migration 0032 multi-version re-grabs can auto-bind
+            // the same torrent while an earlier copy continues seeding.
+            .filter(|r| r.state != DownloadState::ImportedSeeding.as_str())
             .filter_map(|r| {
                 let cid = r.client_id?;
                 r.external_id
@@ -97,6 +101,14 @@ impl AcquisitionService {
         let polled = self
             .poll_enabled_download_clients(&clients, &active_rows, &mappings, &cancel, &mut summary)
             .await?;
+        let usenet_clients_with_active_speed: HashSet<i64> = polled
+            .live_items
+            .iter()
+            .filter(|(_, item)| {
+                item.protocol == DownloadProtocol::Usenet && item.download_speed_bps > 0
+            })
+            .map(|((cid, _), _)| *cid)
+            .collect();
 
         let mut any_changed = false;
         for td in active_rows {
@@ -127,11 +139,13 @@ impl AcquisitionService {
                 continue;
             }
 
+            let td_eps = ep_map.get(&td.id).map(Vec::as_slice).unwrap_or(&[]);
             let Some(ext_id) = self
                 .resolve_tracked_external_id(
                     &td,
                     cur_state,
                     client_row,
+                    td_eps,
                     &polled.live_items,
                     &mut claimed_ext_ids,
                     auto_cfg.auto_blocklist_on_failure,
@@ -144,9 +158,16 @@ impl AcquisitionService {
             };
 
             let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
+            let adapter_opt = polled.adapters_by_client.get(&td_client_id).map(|b| b.as_ref());
 
             let Some(live) = find_live_item(&polled.live_items, td_client_id, &ext_id, client_type)
             else {
+                if polled
+                    .unverified_missing_ids
+                    .contains(&(td_client_id, ext_id.trim().to_ascii_lowercase()))
+                {
+                    continue;
+                }
                 let grace_secs = vanish_grace_seconds(client_type);
                 let vanish_grace_elapsed = cur_state == DownloadState::ImportedSeeding
                     || td.grabbed_at.with_timezone(&Utc)
@@ -178,7 +199,6 @@ impl AcquisitionService {
                 .protocol
                 .parse::<DownloadProtocol>()
                 .unwrap_or(DownloadProtocol::Torrent);
-            let td_eps = ep_map.get(&td.id).map(Vec::as_slice).unwrap_or(&[]);
             let indexer_opt = td.indexer_id.and_then(|id| indexers_by_id.get(&id));
 
             // Handle client-reported failure
@@ -201,7 +221,7 @@ impl AcquisitionService {
                         tracked_download_id = td.id,
                         external_id = %ext_id,
                         progress_pct = live.progress_pct,
-                        error = %redact_urls_in_text(&msg),
+                        error = %redact_secrets_in_text(&msg),
                         "Skipping auto-eviction for tracker error on skip_stalled_strikes indexer (>= 5% progress) to protect private-tracker H&R standing"
                     );
                     continue;
@@ -213,7 +233,7 @@ impl AcquisitionService {
                                 td.id,
                                 cur_state,
                                 next_state,
-                                Some(&redact_urls_in_text(&msg)),
+                                Some(&redact_secrets_in_text(&msg)),
                                 None,
                             )
                             .await?
@@ -227,7 +247,7 @@ impl AcquisitionService {
                             cur_state,
                             client_row,
                             next_state,
-                            &redact_urls_in_text(&msg),
+                            &redact_secrets_in_text(&msg),
                             ActivityEventType::Failed,
                             auto_cfg.auto_blocklist_on_failure,
                         )
@@ -241,10 +261,10 @@ impl AcquisitionService {
                         &ext_id,
                         &live.external_id,
                         media_cfg.read_only_mode,
-                        None,
+                        adapter_opt,
                     )
                     .await;
-                    self.try_trigger_fallback_search(&td, td_eps).await;
+                    self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                 }
                 continue;
             }
@@ -253,12 +273,13 @@ impl AcquisitionService {
             if protocol == DownloadProtocol::Torrent
                 && !td.files_checked
                 && !live.is_metadata_stalled
-                && cur_state.holds_active_claim()
+                && matches!(cur_state, DownloadState::Queued | DownloadState::Downloading)
                 && matches!(
                     self.screen_active_torrent_hygiene(
                         &td,
                         cur_state,
                         client_row,
+                        adapter_opt,
                         &ext_id,
                         &live.external_id,
                         media_cfg.read_only_mode,
@@ -271,13 +292,13 @@ impl AcquisitionService {
                     EarlyHygieneResult::BlockedAndRemoved
                 )
             {
-                self.try_trigger_fallback_search(&td, td_eps).await;
+                self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                 continue;
             }
 
             // ImportedSeeding -> completed when seeding goal is met
             if cur_state == DownloadState::ImportedSeeding {
-                if is_seeding_finished(live, td_eps, &auto_cfg, indexer_opt) {
+                if is_seeding_finished(live, &td.release_title, td_eps, &auto_cfg, indexer_opt) {
                     if client_row.remove_completed && media_cfg.read_only_mode {
                         tracing::warn!(
                             tracked_download_id = td.id,
@@ -285,6 +306,51 @@ impl AcquisitionService {
                             "CDH skipping removal of finished seeding torrent because Read-Only Safe Mode is active"
                         );
                         continue;
+                    }
+                    if client_row.remove_completed {
+                        if self
+                            .has_non_terminal_sibling_for_external_id(
+                                td.id,
+                                client_row.id,
+                                client_type,
+                                &ext_id,
+                            )
+                            .await?
+                        {
+                            tracing::info!(
+                                tracked_download_id = td.id,
+                                client_id = client_row.id,
+                                client_name = %client_row.name,
+                                external_id = %ext_id,
+                                "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
+                            );
+                        } else if let Some(adapter) = adapter_opt {
+                            if let Err(err) = adapter.remove(&live.external_id, true).await {
+                                tracing::warn!(
+                                    tracked_download_id = td.id,
+                                    client_name = %client_row.name,
+                                    error = %redact_secrets_in_text(&err.to_string()),
+                                    "CDH failed to remove finished seeding torrent; will retry next cycle"
+                                );
+                                continue;
+                            }
+                            if client_type.is_some_and(|ct| {
+                                !marquee_integrations::downloads::client_capabilities(ct)
+                                    .remove_deletes_completed_files
+                            }) && let Some(out_raw) = live
+                                .mapped_output_path
+                                .as_deref()
+                                .or(live.remote_output_path.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                self.cleanup_completed_files_best_effort(
+                                    td.id,
+                                    std::path::Path::new(out_raw),
+                                )
+                                .await;
+                            }
+                        }
                     }
                     if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
                         && self
@@ -297,48 +363,8 @@ impl AcquisitionService {
                             )
                             .await?
                     {
-                        let mut remove_failed = false;
-                        if client_row.remove_completed {
-                            if self
-                                .has_non_terminal_sibling_for_external_id(
-                                    td.id,
-                                    client_row.id,
-                                    &ext_id,
-                                )
-                                .await?
-                            {
-                                tracing::info!(
-                                    tracked_download_id = td.id,
-                                    client_id = client_row.id,
-                                    client_name = %client_row.name,
-                                    external_id = %ext_id,
-                                    "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
-                                );
-                            } else if let Ok(adapter) = self.build_client_adapter(client_row)
-                                && let Err(err) = adapter.remove(&live.external_id, true).await
-                            {
-                                tracing::warn!(
-                                    tracked_download_id = td.id,
-                                    client_name = %client_row.name,
-                                    error = %redact_urls_in_text(&err.to_string()),
-                                    "CDH failed to remove finished seeding torrent; will retry next cycle"
-                                );
-                                remove_failed = true;
-                                let _ = self
-                                    .transition_simple(
-                                        td.id,
-                                        next_state,
-                                        cur_state,
-                                        Some("Imported; client cleanup pending retry"),
-                                        None,
-                                    )
-                                    .await;
-                            }
-                        }
-                        if !remove_failed {
-                            any_changed = true;
-                            summary.seeding_completed += 1;
-                        }
+                        any_changed = true;
+                        summary.seeding_completed += 1;
                     }
                 }
                 continue;
@@ -355,7 +381,15 @@ impl AcquisitionService {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|tpl| resolve_relocate_target(tpl, live.category.as_deref()))
+                        .map(|tpl| {
+                            resolve_relocate_target_for_tracked(
+                                tpl,
+                                td.category.as_deref(),
+                                live.category.as_deref(),
+                                &live.labels,
+                            )
+                        })
+                        .filter(|s| !s.is_empty())
                 } else {
                     None
                 };
@@ -432,19 +466,24 @@ impl AcquisitionService {
 
                 let exempt = indexer_opt.is_some_and(|i| i.skip_stalled_strikes);
 
+                let recently_grabbed =
+                    td.grabbed_at.with_timezone(&Utc) > Utc::now() - Duration::seconds(60);
                 if protocol == DownloadProtocol::Torrent
                     && matches!(
                         effective_state,
                         DownloadState::Queued | DownloadState::Downloading
                     )
                     && live.progress_pct < 100.0
-                    && (live.is_metadata_stalled || live.is_stalled || live.download_speed_bps == 0)
+                    && (live.is_metadata_stalled
+                        || live.is_stalled
+                        || (live.download_speed_bps == 0 && !recently_grabbed))
                     && (!exempt || live.progress_pct < 5.0)
-                    && let Ok(adapter) = self.build_client_adapter(client_row)
+                    && let Some(adapter) = adapter_opt
                     && let Ok(Some(tracker_err)) = adapter.tracker_error(&live.external_id).await
                     && let Ok(next_state) = effective_state.transition(DownloadEvent::DownloadFailed)
                 {
-                    let msg = format!("Fatal tracker error: {tracker_err}");
+                    let safe_err = redact_secrets_in_text(&tracker_err);
+                    let msg = format!("Fatal tracker error: {safe_err}");
                     if self
                         .fail_and_blocklist_tracked(
                             &td,
@@ -465,14 +504,16 @@ impl AcquisitionService {
                             &ext_id,
                             &live.external_id,
                             media_cfg.read_only_mode,
-                            Some(adapter.as_ref()),
+                            Some(adapter),
                         )
                         .await;
-                        self.try_trigger_fallback_search(&td, td_eps).await;
+                        self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                     }
                     continue;
                 }
 
+                let client_has_active_usenet_speed =
+                    usenet_clients_with_active_speed.contains(&td_client_id);
                 if auto_cfg.stalled_cleanup_enabled
                     && matches!(
                         effective_state,
@@ -483,9 +524,12 @@ impl AcquisitionService {
                         if td.stalled_since.is_some() {
                             let _ = self.set_stalled_since(td.id, None).await;
                         }
-                    } else if let Some(reason) =
-                        classify_slow_or_stalled(&status, live, &auto_cfg)
-                    {
+                    } else if let Some(reason) = classify_slow_or_stalled_with_client_state(
+                        &status,
+                        live,
+                        &auto_cfg,
+                        client_has_active_usenet_speed,
+                    ) {
                         let now_utc = Utc::now();
                         if let Some(since) = td.stalled_since {
                             let elapsed_mins =
@@ -546,17 +590,22 @@ impl AcquisitionService {
                                         &ext_id,
                                         &live.external_id,
                                         media_cfg.read_only_mode,
-                                        None,
+                                        adapter_opt,
                                     )
                                     .await;
-                                    self.try_trigger_fallback_search(&td, td_eps).await;
+                                    self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                                 }
                             }
                         } else {
                             let _ = self.set_stalled_since(td.id, Some(now_utc)).await;
                         }
                     } else if td.stalled_since.is_some()
-                        && has_recovered_from_stall(&status, live, &auto_cfg)
+                        && has_recovered_from_stall_with_client_state(
+                            &status,
+                            live,
+                            &auto_cfg,
+                            client_has_active_usenet_speed,
+                        )
                     {
                         let _ = self.set_stalled_since(td.id, None).await;
                     }
@@ -578,9 +627,9 @@ impl AcquisitionService {
                     cur_state,
                     client_row,
                     client_type,
+                    adapter_opt,
                     &ext_id,
                     live,
-                    &status,
                     protocol,
                     td_eps,
                     indexer_opt,

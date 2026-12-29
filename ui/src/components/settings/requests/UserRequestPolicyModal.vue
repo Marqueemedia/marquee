@@ -78,19 +78,22 @@ async function saveUserPolicy(): Promise<void> {
   if (!props.user || saving.value) return;
   saving.value = true;
   modalError.value = '';
+  const movieLimit = parseOptionalInt(draft.movie_limit);
+  const tvLimit = parseOptionalInt(draft.tv_limit);
   try {
     await putUserRequestPolicy(String(props.user.user_id), {
       profile_overrides: draft.profileOverrides,
       quota_override: {
-        movie_limit: parseOptionalInt(draft.movie_limit),
-        movie_window_days: parseOptionalInt(draft.movie_window_days),
-        tv_limit: parseOptionalInt(draft.tv_limit),
-        tv_window_days: parseOptionalInt(draft.tv_window_days),
+        movie_limit: movieLimit,
+        movie_window_days: movieLimit === null ? null : parseOptionalInt(draft.movie_window_days),
+        tv_limit: tvLimit,
+        tv_window_days: tvLimit === null ? null : parseOptionalInt(draft.tv_window_days),
       },
       plex_auto_request_movies: draft.plex_auto_request_movies,
       plex_auto_request_tv: draft.plex_auto_request_tv,
     });
     emit('saved', props.user.username);
+    emit('close');
   } catch (err) {
     modalError.value = errorMessage(err, 'Failed to save user request access.');
   } finally {
@@ -129,10 +132,10 @@ async function saveUserPolicy(): Promise<void> {
           </span>
         </div>
         <RouterLink
-          to="/settings/iam"
+          to="/settings/users?tab=roles"
           class="text-[11px] text-accent hover:underline shrink-0"
         >
-          Manage roles in IAM →
+          Manage roles →
         </RouterLink>
       </div>
 

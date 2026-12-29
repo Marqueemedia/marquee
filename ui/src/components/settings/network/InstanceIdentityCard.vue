@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n';
+import { RouterLink } from 'vue-router';
 import { Loader2, Save, SlidersHorizontal } from 'lucide-vue-next';
 import type { InstanceFormState } from './types';
 
@@ -26,35 +27,33 @@ const emit = defineEmits<{
       <span class="text-xs text-muted hidden sm:inline">{{ t('settingsNetwork.instanceCardDesc') }}</span>
     </header>
 
-    <div class="p-4 grid grid-cols-1 sm:grid-cols-3 gap-4">
-      <label class="block space-y-1">
-        <span class="micro-label">{{ t('settingsNetwork.instanceName') }}</span>
-        <input
-          v-model="form.instance_name"
-          type="text"
-          class="field text-base sm:text-sm"
-          required
-        />
-      </label>
-      <label class="block space-y-1">
-        <span class="micro-label">{{ t('settingsNetwork.timezone') }}</span>
-        <input
-          v-model="form.timezone"
-          type="text"
-          class="field font-mono text-base sm:text-sm"
-        />
-        <span class="block text-[11px] text-muted">{{ t('settingsNetwork.timezoneHint') }}</span>
-      </label>
-      <label class="block space-y-1">
-        <span class="micro-label">{{ t('settingsNetwork.logLevel') }}</span>
-        <select v-model="form.log_level" class="field text-base sm:text-sm">
-          <option value="error">error</option>
-          <option value="warn">warn</option>
-          <option value="info">info</option>
-          <option value="debug">debug</option>
-          <option value="trace">trace</option>
-        </select>
-      </label>
+    <div class="p-4 space-y-3">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <label class="block space-y-1">
+          <span class="micro-label">{{ t('settingsNetwork.instanceName') }}</span>
+          <input
+            v-model="form.instance_name"
+            type="text"
+            class="field text-base sm:text-sm"
+            required
+          />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">{{ t('settingsNetwork.timezone') }}</span>
+          <input
+            v-model="form.timezone"
+            type="text"
+            class="field font-mono text-base sm:text-sm"
+          />
+          <span class="block text-[11px] text-muted">{{ t('settingsNetwork.timezoneHint') }}</span>
+        </label>
+      </div>
+      <p class="text-[11px] text-muted">
+        Live log verbosity is managed under
+        <RouterLink to="/settings/system?tab=logs" class="text-accent hover:underline font-medium">
+          System → Logs
+        </RouterLink>.
+      </p>
     </div>
 
     <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">

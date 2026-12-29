@@ -710,3 +710,652 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
         );
     }
 }
+
+#[tokio::test]
+async fn trakt_import_list_oauth_http_routes_to_unified_relay_pkce_flow() {
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let relay = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/trakt/device/code"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            "error": "provider_not_configured"
+        })))
+        .expect(0)
+        .mount(&relay)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/trakt/start"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": "pkce-state-1",
+            "poll_secret": "pkce-secret-1",
+            "authorize_url": "https://trakt.tv/oauth/authorize?client_id=relay-cid&state=pkce-state-1",
+            "expires_in": 300,
+            "interval": 3
+        })))
+        .expect(1)
+        .mount(&relay)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/trakt/poll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "authorized",
+            "access_token": "trakt-pkce-access",
+            "refresh_token": "trakt-pkce-refresh",
+            "expires_in": 86400,
+            "created_at": chrono::Utc::now().timestamp(),
+            "client_id": "relay-public-client-id"
+        })))
+        .expect(1)
+        .mount(&relay)
+        .await;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("trakt_pkce_http.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = marquee_core::connect_migrate_and_bootstrap(&url)
+        .await
+        .expect("connect");
+    let key = Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let rt = Arc::new(marquee_core::AppRuntime::with_options_and_relay(
+        db,
+        key.clone(),
+        key.source,
+        marquee_integrations::HttpClientFactory::new_default(),
+        data_dir,
+        Some(relay.uri()),
+    ));
+    let app = marquee_server::build_router(rt.clone(), marquee_server::ProxyConfig::default());
+
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Verify CSRF guard enforces X-Requested-With on all provider OAuth start routes, even if an API key header is sent.
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/providers/tmdb/oauth/start",
+        &[("Cookie", admin_cookie.as_str()), ("X-Api-Key", "mqk_forged")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // POST /api/v1/import-lists/providers/trakt/oauth/start must hit the unified PKCE handler (never legacy device/code).
+    let (st, _, raw, started) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/providers/trakt/oauth/start",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200 OK, got {st}: {raw}");
+    assert_eq!(started["flow_type"], "browser_redirect");
+    assert_eq!(
+        started["authorize_url"],
+        "https://trakt.tv/oauth/authorize?client_id=relay-cid&state=pkce-state-1"
+    );
+    let poll_id = started["poll_id"].as_str().expect("poll_id");
+
+    let (st, _, raw, polled) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/providers/trakt/oauth/poll",
+        &admin_hdrs,
+        Some(json!({ "poll_id": poll_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200 OK, got {st}: {raw}");
+    assert_eq!(polled["status"], "authorized");
+    assert!(polled["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn account_lists_and_multi_user_sharing_http_security_and_visibility() {
+    let (_dir, rt, app) = boot_test_env("account_lists_http.sqlite").await;
+
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let (admin_principal, _) = rt
+        .auth
+        .login_local("admin", "AdminPassword123!", None, None)
+        .await
+        .expect("admin login");
+    let (_, admin_api_key) = rt
+        .auth
+        .create_api_key(admin_principal.user_id, "Test Admin Key", None)
+        .await
+        .expect("create api key");
+    let api_hdrs = [("X-Api-Key", admin_api_key.as_str())];
+
+    // Fetch built-in Requester and Viewer role IDs.
+    let (st, _, _, policies) = send(
+        &app,
+        Method::GET,
+        "/api/v1/iam/roles/request-policies",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let role_list = policies.as_array().expect("roles array");
+    let requester_role_id = json_id(
+        &role_list
+            .iter()
+            .find(|r| r["role_name"] == ROLE_REQUESTER)
+            .expect("Requester role")["role_id"],
+    );
+    let viewer_role_id = json_id(
+        &role_list
+            .iter()
+            .find(|r| r["role_name"] == ROLE_VIEWER)
+            .expect("Viewer role")["role_id"],
+    );
+
+    // Create alice (Requester) and bob (Viewer).
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "alice",
+            "password": "AlicePassword123!",
+            "role_ids": [requester_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "bob",
+            "password": "BobPassword123!",
+            "role_ids": [viewer_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, alice_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "alice", "password": "AlicePassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_cookie = alice_cookie.unwrap();
+    let alice_hdrs = [
+        ("Cookie", alice_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let (st, bob_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "bob", "password": "BobPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_cookie = bob_cookie.unwrap();
+    let bob_hdrs = [
+        ("Cookie", bob_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Admin creates a global import list (private by default).
+    let (st, _, raw, global) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Server Picks",
+            "provider": "tmdb",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 777, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 5,
+            "shared_with_users": false,
+            "monitored": false,
+            "search_on_add": false,
+            "max_items_per_sync": 50,
+            "sync_interval_minutes": 60,
+            "tag_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create global failed: {raw}");
+    let global_id = json_id(&global["id"]);
+
+    // API key must be rejected on interactive-session-only endpoints.
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/account/lists".to_string(), None),
+        (
+            Method::POST,
+            "/api/v1/account/lists".to_string(),
+            Some(json!({
+                "name": "Key List",
+                "provider": "tmdb",
+                "enabled": true,
+                "action": "browse_only",
+                "media_filter": "all",
+                "config": { "list_kind": "list", "list_id": 111, "limit": 20 },
+                "show_on_discover": true,
+                "discover_sort_order": 1,
+                "max_items_per_sync": 20,
+                "sync_interval_minutes": 60
+            })),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/account/lists/shared/{global_id}/visibility"),
+            Some(json!({ "hidden": true })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/import-lists/multi-user-sharing".to_string(),
+            Some(json!({ "mode": "share_all" })),
+        ),
+    ] {
+        let (st, _, raw, _) = send(&app, method.clone(), &path, &api_hdrs, body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected API key 403 for {method} {path}, got {st}: {raw}"
+        );
+    }
+
+    // Admin shares global lists via interactive session.
+    let (st, _, raw, shared_status) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/multi-user-sharing",
+        &admin_hdrs,
+        Some(json!({ "mode": "share_all" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "share_all failed: {raw}");
+    assert_eq!(shared_status["show_banner"], false);
+
+    // Viewer (no lists.personal) can GET /account/lists and hide shared global list, but cannot POST /account/lists.
+    let (st, _, raw, overview) = send(
+        &app,
+        Method::GET,
+        "/api/v1/account/lists",
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer GET account lists failed: {raw}");
+    assert_eq!(overview["personal_lists_enabled"], false);
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/account/lists",
+        &bob_hdrs,
+        Some(json!({
+            "name": "Viewer List",
+            "provider": "tmdb",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 222, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 1,
+            "max_items_per_sync": 20,
+            "sync_interval_minutes": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/account/lists/shared/{global_id}/visibility"),
+        &bob_hdrs,
+        Some(json!({ "hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "viewer hide failed: {raw}");
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discover/shelves?shelf=list:{global_id}&page=1"),
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Requester (alice) creates, updates, views on Discover, and deletes a personal list; bob gets 404 on Discover.
+    let (st, _, raw, created) = send(
+        &app,
+        Method::POST,
+        "/api/v1/account/lists",
+        &alice_hdrs,
+        Some(json!({
+            "name": "Alice Shelf",
+            "provider": "tmdb",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 333, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 1,
+            "max_items_per_sync": 25,
+            "sync_interval_minutes": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "alice create failed: {raw}");
+    let alice_list_id = json_id(&created["id"]);
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/account/lists/{alice_list_id}"),
+        &alice_hdrs,
+        Some(json!({
+            "name": "Alice Shelf Updated",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 333, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 1,
+            "max_items_per_sync": 25,
+            "sync_interval_minutes": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "alice update failed: {raw}");
+
+    let (st, _, raw, alice_catalog) = send(
+        &app,
+        Method::GET,
+        "/api/v1/discover/shelves/catalog",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "alice catalog failed: {raw}");
+    assert!(
+        alice_catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                s.get("import_list_id")
+                    .filter(|v| !v.is_null())
+                    .map(json_id)
+                    == Some(alice_list_id)
+                    && s["owner_scope"] == "personal"
+            })
+    );
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discover/shelves?shelf=list:{alice_list_id}&page=1"),
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/account/lists/{alice_list_id}"),
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "alice delete failed: {raw}");
+
+    // [M-7] RequireSystemSettings runs before Path(id), so malformed IDs return 403 (not 400).
+    for method in [Method::GET, Method::DELETE] {
+        let (st, _, raw, _) = send(
+            &app,
+            method.clone(),
+            "/api/v1/import-lists/not-an-int",
+            &bob_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{method} malformed ID must return 403 before path parse: {raw}"
+        );
+    }
+    let (st, _, raw, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/not-an-int/sync",
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "POST sync malformed ID must return 403 before path parse: {raw}"
+    );
+
+    // [M-8] JsonObject rejects positional JSON arrays with structured 400 ErrorEnvelope.
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/account/lists/shared/{global_id}/visibility"),
+        &bob_hdrs,
+        Some(json!([true])),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "JsonObject must reject array body with 400: {raw}"
+    );
+
+    // [C-1] Personal list test/create rejects custom_json & custom_rss over HTTP.
+    let (st, _, raw, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/account/lists/test",
+        &alice_hdrs,
+        Some(json!({
+            "provider": "custom_json",
+            "config": { "url": "http://127.0.0.1:8080/internal", "limit": 10 }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "personal custom_json test must be rejected with 400: {raw}"
+    );
+
+    // [Wave 6B] PUT /api/v1/settings/requests rejects Admin API keys (interactive session only).
+    let (_, _, raw_key_res, key_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &admin_hdrs,
+        Some(json!({ "name": "wave6b-admin-key" })),
+    )
+    .await;
+    let admin_key = key_json["raw_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected api key in response: {raw_key_res}"));
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/requests",
+        &[("X-Api-Key", admin_key)],
+        Some(json!({ "movie_limit": 0 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected on PUT /api/v1/settings/requests: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn wave6c_invite_audit_redaction_and_email_status_public_url() {
+    let (_dir, _rt, app) = boot_test_env("wave6c_invite_http.sqlite").await;
+
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Trigger CSRF 403 on invite redemption path with a raw invite code.
+    let secret_code = "SUPER_SECRET_INVITE_CODE_W6C";
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/auth/invites/{secret_code}/accept-local"),
+        &[("Cookie", admin_cookie.as_str())],
+        Some(json!({ "username": "nope", "password": "Password123456!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let mut has_redacted = false;
+    let mut last_raw_logs = String::new();
+    for _ in 0..20 {
+        let (st, _, raw_logs, logs_json) = send(
+            &app,
+            Method::GET,
+            "/api/v1/security/audit-logs?page_size=50",
+            &admin_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "audit logs failed: {raw_logs}");
+        assert!(
+            !raw_logs.contains(secret_code),
+            "audit logs leaked raw invite code: {raw_logs}"
+        );
+        has_redacted = logs_json["items"].as_array().is_some_and(|items| {
+            items.iter().any(|it| {
+                it["details"]["path"].as_str()
+                    == Some("/api/v1/auth/invites/REDACTED/accept-local")
+            })
+        });
+        last_raw_logs = raw_logs;
+        if has_redacted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        has_redacted,
+        "expected redacted invite path in audit logs: {last_raw_logs}"
+    );
+
+    // Configure public_url and verify GET /api/v1/invites/email-status exposes it cleanly.
+    let (st, _, raw_get, mut general_body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/settings/general",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "get general failed: {raw_get}");
+    general_body["public_url"] = json!("https://marquee.example.test/");
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        &admin_hdrs,
+        Some(general_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "set public_url failed: {raw}");
+
+    let (st, _, raw_email_status, email_status) = send(
+        &app,
+        Method::GET,
+        "/api/v1/invites/email-status",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "email-status failed: {raw_email_status}");
+    assert_eq!(
+        email_status["public_url"].as_str(),
+        Some("https://marquee.example.test"),
+        "expected trimmed public_url in email-status: {raw_email_status}"
+    );
+}

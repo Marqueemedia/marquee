@@ -4,6 +4,7 @@
 
 mod config;
 mod exclusions;
+mod ops;
 mod tags_roots;
 
 pub use config::{
@@ -14,6 +15,10 @@ pub use config::{
 pub use exclusions::{
     create_import_exclusion, delete_import_exclusion, get_import_exclusion, list_import_exclusions,
     list_import_exclusions_paged,
+};
+pub use ops::{
+    browse_filesystem, filesystem_type, get_log_file, get_task, list_backups, list_log_files,
+    list_logs, list_tasks, list_updates,
 };
 pub use tags_roots::{
     create_root_folder, create_tag, delete_root_folder, delete_tag, get_root_folder, get_tag,
@@ -88,7 +93,8 @@ pub async fn system_status(
     let general = runtime.settings.get_general().await?;
     let is_admin = principal.has_permission("system.settings");
 
-    let (app_name, version, url_base) = match scope {
+    let base_path = crate::media::extract_public_base_path(&general.public_url);
+    let (app_name, version, scope_prefix) = match scope {
         ArrScope::Sonarr => ("Sonarr", "4.0.10.2544", "/sonarr".to_string()),
         ArrScope::Radarr => ("Radarr", "5.14.0.9383", "/radarr".to_string()),
         ArrScope::Unified => ("Radarr", "5.14.0.9383", String::new()),
@@ -101,6 +107,7 @@ pub async fn system_status(
             (name, ver, format!("/arr/library/{}", lib_id.as_i64()))
         }
     };
+    let url_base = format!("{base_path}{scope_prefix}");
 
     Ok(Json(json!({
         "appName": app_name,
@@ -161,7 +168,7 @@ pub async fn list_diskspace(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let disks = runtime.system.diskspace().await?;
-    let filtered = if principal.has_permission("system.settings") {
+    let filtered = if matches!(scope, ArrScope::Unified) && principal.has_permission("system.settings") {
         disks
     } else {
         let libs = runtime.libraries.list().await?;
@@ -206,10 +213,9 @@ pub async fn list_languages(
 }
 
 pub async fn get_language(
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let Ok(id32) = i32::try_from(id) else {
         return Err(ArrError::not_found(format!("Language {id} not found")));
     };
@@ -238,10 +244,9 @@ pub async fn list_language_profiles(
 }
 
 pub async fn get_language_profile(
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     if id != 1 {
         return Err(ArrError::not_found(format!(
             "Language profile {id} not found"
@@ -269,7 +274,7 @@ pub async fn parse_release(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let title = q
-        .get_str("title")
+        .get_non_empty_str("title")
         .ok_or_else(|| ArrError::bad_request("Query parameter 'title' is required"))?;
     if title.len() > MAX_PARSE_TITLE_LEN {
         return Err(ArrError::bad_request(format!(
@@ -287,6 +292,7 @@ pub async fn parse_release(
     };
     let abs_nums: Vec<i32> = parsed.absolute_episode.into_iter().collect();
     let full_season = parsed.season.is_some() && ep_nums.is_empty() && abs_nums.is_empty();
+    let langs = crate::media::arr_languages_from_parsed(&parsed);
     Ok(Json(json!({
         "title": title,
         "parsedMovieInfo": {
@@ -294,6 +300,7 @@ pub async fn parse_release(
             "year": parsed.year.unwrap_or(0),
             "edition": parsed.edition,
             "releaseGroup": parsed.release_group,
+            "languages": langs,
             "quality": {
                 "quality": {
                     "name": quality_name,
@@ -307,6 +314,7 @@ pub async fn parse_release(
             "absoluteEpisodeNumbers": abs_nums,
             "fullSeason": full_season || parsed.is_batch,
             "releaseGroup": parsed.release_group,
+            "languages": langs,
             "quality": {
                 "quality": {
                     "name": quality_name,

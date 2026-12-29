@@ -203,10 +203,15 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
         }
       }
       const fallbackText = await response.text().catch(() => response.statusText);
-      throw new ApiClientError(
-        response.status,
-        fallbackText || `Request failed with status ${response.status}`,
-      );
+      const trimmedFallback = (fallbackText || '').trim();
+      const looksHtml =
+        contentType.toLowerCase().includes('text/html') || trimmedFallback.startsWith('<');
+      const message = looksHtml || !trimmedFallback
+        ? response.statusText || `Request failed with status ${response.status}`
+        : trimmedFallback.length > 240
+          ? `${trimmedFallback.slice(0, 240)}…`
+          : trimmedFallback;
+      throw new ApiClientError(response.status, message);
     }
 
     if (!isJson) {

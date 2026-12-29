@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Single episode row displaying air date, status, file info, and search/monitor actions.
+ */
 import { computed } from 'vue';
 import {
   Bookmark,

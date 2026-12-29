@@ -17,6 +17,7 @@ use crate::error::CoreError;
 mod metadata;
 mod os_primitives;
 mod paths;
+mod permissions;
 mod recycle_bin;
 mod transfer;
 
@@ -27,32 +28,58 @@ pub use crate::outbox::{
     OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
 };
 
-pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
+pub use metadata::{
+    ExtractedFileMetadata, extract_file_metadata, extract_file_metadata_with_context,
+};
 pub use paths::{
-    DiskUsage, check_minimum_free_space, ensure_recycle_bin_disjoint_from_root,
-    ensure_recycle_bin_disjoint_from_root_async, ensure_within_root, is_forbidden_system_path,
-    is_ignored_dir_name, is_within_data_dir, is_within_recycle_bin, normalize_rel_path,
+    DiskUsage, canonicalize_best_effort, check_minimum_free_space,
+    ensure_recycle_bin_disjoint_from_root, ensure_recycle_bin_disjoint_from_root_async,
+    ensure_within_root, is_forbidden_system_path, is_forbidden_system_path_async,
+    is_ignored_dir_name, is_ignored_extra_subdir_name, is_ignored_system_dir_name,
+    is_ignored_video_extra_filename, is_probable_sample_filename, is_same_or_ancestor_path,
+    is_within_data_dir, is_within_recycle_bin, lexical_normalize_abs, normalize_rel_path,
     overlaps_data_dir, probe_disk_usage, reject_ancestor_symlinks,
-    reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_dir,
-    validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
+    reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_base_dir_async,
+    resolve_target_dir, resolve_target_dir_async, validate_non_root_non_system_path,
+    validate_recycle_bin_path, validate_recycle_bin_path_async,
     validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
+pub(crate) use os_primitives::{rename_noreplace_with_retry, rename_with_retry};
 pub use os_primitives::{open_regular_file_nofollow, rename_noreplace, sync_parent_dir};
 pub use recycle_bin::{
     RecycleBinCleanupSummary, cleanup_expired_recycle_bin,
-    cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
-    prune_empty_dirs_up_to,
+    cleanup_expired_recycle_bin_with_cancel, cleanup_expired_recycle_bin_with_data_dir,
+    move_to_recycle_bin, move_to_recycle_bin_as, prune_empty_dirs_up_to,
 };
-pub(crate) use transfer::create_dir_all_with_perms;
+pub(crate) use permissions::{
+    apply_file_permissions, apply_group_ownership, create_dir_all_with_perms,
+    create_dir_all_with_perms_and_group, parse_safe_unix_mode, resolve_chown_group,
+};
+#[cfg(unix)]
+pub(crate) use permissions::resolve_unix_gid;
 pub use transfer::{
-    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
+    TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback,
+    atomic_move_noreplace_with_group_fallback_cancel, atomic_transfer_file,
+    atomic_transfer_file_with_fallback, atomic_transfer_file_with_group_fallback,
     is_case_only_same_file,
 };
 
-use transfer::parse_safe_unix_mode;
+#[cfg(not(unix))]
+pub(crate) fn resolve_unix_gid(_raw: &str) -> Option<u32> {
+    None
+}
 
 pub(crate) fn is_valid_safe_unix_mode(raw: &str) -> bool {
     parse_safe_unix_mode(raw).is_some()
+}
+
+pub(crate) fn is_valid_chown_group(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Build a fixed-length outbox `dedup_key` (always well below `VARCHAR(255)`).
@@ -118,6 +145,15 @@ pub async fn save_media_management_config_with_data_dir(
             ));
         }
     }
+    if let Some(ref grp) = cfg.chown_group
+        && !grp.trim().is_empty()
+        && !is_valid_chown_group(grp)
+    {
+        return Err(CoreError::validation(
+            "Group ownership (chown_group) must be a valid numeric GID or group name (1-64 characters)",
+            Some("chown_group"),
+        ));
+    }
     cfg.normalize();
     if is_read_only_env_locked() {
         cfg.read_only_mode = true;
@@ -174,5 +210,18 @@ mod tests {
         let k = hash_dedup_key("refresh", "/media/movies/Some Very Long Path");
         assert!(k.starts_with("refresh:"));
         assert_eq!(k.len(), "refresh:".len() + 64);
+    }
+
+    #[tokio::test]
+    async fn save_media_management_validates_chown_group_even_without_set_permissions() {
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db, std::sync::Arc::new(crate::crypto::SecretKey::ephemeral_for_tests()));
+        let cfg = MediaManagementConfig {
+            set_permissions: false,
+            chown_group: Some("bad group;rm -rf /".to_string()),
+            ..MediaManagementConfig::default()
+        };
+        let err = save_media_management_config(&store, cfg).await.unwrap_err();
+        assert!(matches!(err, CoreError::Validation { field: Some(f), .. } if f == "chown_group"));
     }
 }

@@ -54,7 +54,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 name: "Primary Jellyfin".to_string(),
                 server_type: MediaServerType::Jellyfin,
                 base_url: mock.uri(),
-                api_token: Some("jf-super-secret-token".to_string()),
+                api_token: Some(secrecy::SecretString::from("jf-super-secret-token".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -63,6 +63,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![PathMapping {
                     local_prefix: "/data/movies".to_string(),
                     remote_prefix: "/media/movies".to_string(),
@@ -104,14 +105,12 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some(format!("{}/hook", mock.uri())),
                 ..Default::default()
             },
-            secrets: Some(ChannelSecretConfig {
-                signing_secret: Some("hmac-secret-123".to_string()),
-                ..Default::default()
-            }),
+            secrets: Some(ChannelSecretConfig::default().with_signing_secret("hmac-secret-123")),
         })
         .await
         .expect("create notification channel");
@@ -138,6 +137,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some(format!("{}/hook", mock.uri())),
                     ..Default::default()
@@ -235,8 +235,8 @@ async fn settings_and_system_backups_and_logs() {
         .settings
         .update_metadata(UpdateMetadataSettingsInput {
             settings: Default::default(),
-            tmdb_api_key: Some("tmdb-secret-key".to_string()),
-            tvdb_api_key: Some("tvdb-secret-key".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-secret-key".to_string())),
+            tvdb_api_key: Some(secrecy::SecretString::from("tvdb-secret-key".to_string())),
             tvdb_pin: None,
             mdblist_api_key: None,
             trakt_client_secret: None,
@@ -375,7 +375,7 @@ async fn system_and_settings_stage1c_hardening() {
         .settings
         .update_auth(UpdateAuthSettingsInput {
             settings: auth.clone(),
-            oidc_client_secret: Some("top-secret-oidc".to_string()),
+            oidc_client_secret: Some(secrecy::SecretString::from("top-secret-oidc".to_string())),
         })
         .await
         .expect("save auth");
@@ -540,7 +540,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 name: "Bad Creds".to_string(),
                 server_type: MediaServerType::Jellyfin,
                 base_url: "http://user:pass@127.0.0.1:8096".to_string(),
-                api_token: Some("tok".to_string()),
+                api_token: Some(secrecy::SecretString::from("tok".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -549,6 +549,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -567,7 +568,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 server_type: MediaServerType::Jellyfin,
                 base_url: "http://127.0.0.1:8096".to_string(),
                 api_token: None,
-                plex_discovery_token: Some("disc-tok".to_string()),
+                plex_discovery_token: Some(secrecy::SecretString::from("disc-tok".to_string())),
                 plex_machine_id: Some("machine-1".to_string()),
                 allow_insecure_tls: false,
                 enabled: true,
@@ -575,6 +576,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             Some("user-1"),
@@ -592,7 +594,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 name: "Local Jellyfin".to_string(),
                 server_type: MediaServerType::Jellyfin,
                 base_url: "http://127.0.0.1:18096".to_string(),
-                api_token: Some("jf-secret-token".to_string()),
+                api_token: Some(secrecy::SecretString::from("jf-secret-token".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -601,6 +603,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -626,6 +629,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -655,6 +659,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://user:pass@hooks.example.com/hook".to_string()),
                 ..Default::default()
@@ -685,14 +690,12 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("http://127.0.0.1:19001/hook".to_string()),
                 ..Default::default()
             },
-            secrets: Some(ChannelSecretConfig {
-                signing_secret: Some("hmac-secret-xyz".to_string()),
-                ..Default::default()
-            }),
+            secrets: Some(ChannelSecretConfig::default().with_signing_secret("hmac-secret-xyz")),
         })
         .await
         .unwrap();
@@ -718,6 +721,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
                     ..Default::default()
@@ -752,14 +756,12 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
                     ..Default::default()
                 },
-                secrets: Some(ChannelSecretConfig {
-                    signing_secret: Some(String::new()),
-                    ..Default::default()
-                }),
+                secrets: Some(ChannelSecretConfig::default().with_signing_secret("")),
             },
         )
         .await
@@ -1048,7 +1050,7 @@ async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
                 name: "Silo Primary".to_string(),
                 server_type: MediaServerType::Silo,
                 base_url: silo_mock.uri(),
-                api_token: Some("sa_admin_step3_secret".to_string()),
+                api_token: Some(secrecy::SecretString::from("sa_admin_step3_secret".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -1057,6 +1059,7 @@ async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![PathMapping {
                     local_prefix: "/data/movies".to_string(),
                     remote_prefix: "/silo/movies".to_string(),
@@ -1187,7 +1190,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             marquee_core::SetupRequest {
                 username: "rotadmin".to_string(),
                 email: Some("rot@example.test".to_string()),
-                password: "RotationPass123!".to_string(),
+                password: secrecy::SecretString::from("RotationPass123!".to_string()),
             },
             None,
             None,
@@ -1224,11 +1227,11 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 trakt_client_id: "trakt-backup-cid-1".to_string(),
                 ..Default::default()
             },
-            tmdb_api_key: Some("tmdb-backup-key-1".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-backup-key-1".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
-            mdblist_api_key: Some("mdblist-backup-key-1".to_string()),
-            trakt_client_secret: Some("trakt-backup-secret-1".to_string()),
+            mdblist_api_key: Some(secrecy::SecretString::from("mdblist-backup-key-1".to_string())),
+            trakt_client_secret: Some(secrecy::SecretString::from("trakt-backup-secret-1".to_string())),
         })
         .await
         .expect("metadata");
@@ -1278,6 +1281,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     let trakt_list = runtime
         .import_lists
         .create(marquee_core::CreateImportListInput {
+            sync_level: Default::default(),
             name: "Rotation Trakt List".to_string(),
             provider: marquee_domain::ImportListProviderType::Trakt,
             enabled: true,
@@ -1289,9 +1293,11 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 "media_scope": "all",
                 "limit": 25
             }),
-            secret_override: Some("trakt-list-secret-rot".to_string()),
+            secret_override: Some(secrecy::SecretString::from("trakt-list-secret-rot".to_string())),
             trakt_oauth_grant_id: None,
+            oauth_grant_id: None,
             show_on_discover: false,
+            shared_with_users: false,
             discover_sort_order: 0,
             target_library_id: None,
             quality_profile_id: None,
@@ -1336,7 +1342,9 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
         .expect("watchlist settings");
     runtime
         .quality
-        .set_quality_github_token(Some("ghp_backup_rotation_token"))
+        .set_quality_github_token(Some(&secrecy::SecretString::from(
+            "ghp_backup_rotation_token".to_string(),
+        )))
         .await
         .expect("quality github token");
 
@@ -1347,7 +1355,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 name: "Rotation Silo".to_string(),
                 server_type: MediaServerType::Silo,
                 base_url: "http://silo.local:8090".to_string(),
-                api_token: Some("sa_rotate_me_123".to_string()),
+                api_token: Some(secrecy::SecretString::from("sa_rotate_me_123".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -1356,6 +1364,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -1380,14 +1389,12 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://hooks.example.test/rotate".to_string()),
                 ..Default::default()
             },
-            secrets: Some(ChannelSecretConfig {
-                signing_secret: Some("hmac-rotate-secret".to_string()),
-                ..Default::default()
-            }),
+            secrets: Some(ChannelSecretConfig::default().with_signing_secret("hmac-rotate-secret")),
         })
         .await
         .expect("create notification");
@@ -1446,4 +1453,580 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert!(ms_view.has_api_token);
     let ch_view = rotated_runtime.notifications.get(ch.id).await.unwrap();
     assert!(ch_view.has_signing_secret);
+}
+
+#[tokio::test]
+async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
+    use marquee_core::{MetadataSettings, SecretKey, UpdateMetadataSettingsInput};
+    use marquee_db::entities::settings;
+    use sea_orm::{EntityTrait, Set};
+    use secrecy::ExposeSecret;
+
+    let (runtime, dir) = boot_runtime().await;
+    let data_dir = dir.path().join("data");
+    let old_key = runtime.secret_key.clone();
+
+    // 1. Finding #5: Seed `auth.plex.discovery_token_enc` using the LEGACY plural AAD
+    //    `settings:auth.plex.discovery_token_enc` plus machine/client IDs, and verify:
+    //    (a) JSON backup excludes all 3 ephemeral discovery keys and restores cleanly,
+    //    (b) `rotate_database_secret_key` migrates legacy AAD -> canonical `setting:` AAD under `new_key`.
+    let legacy_enc = old_key
+        .encrypt_with_aad("plex-disc-secret-123", b"settings:auth.plex.discovery_token_enc")
+        .unwrap();
+    let now = chrono::Utc::now();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let legacy_enc = legacy_enc.clone();
+            Box::pin(async move {
+                for (k, v, enc) in [
+                    ("auth.plex.discovery_token_enc", legacy_enc, true),
+                    ("auth.plex.discovery_machine_id", "machine-abc".to_string(), false),
+                    ("auth.plex.discovery_client_id", "client-xyz".to_string(), false),
+                ] {
+                    settings::Entity::insert(settings::ActiveModel {
+                        key: Set(k.to_string()),
+                        schema_version: Set(1),
+                        value_text: Set(v),
+                        encrypted: Set(enc),
+                        updated_at: Set(now.into()),
+                    })
+                    .exec(tx)
+                    .await?;
+                }
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Also persist a secret setting under `old_key` to test Finding #12 backup re-encryption.
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings::default(),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-key-before-rotation".to_string())),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let backup = runtime
+        .system
+        .create_backup(Some("plex-disc-and-prev-key"))
+        .await
+        .expect("backup must succeed with auth.plex.discovery_* present");
+
+    // Rotate DB secret key from old_key -> new_key; legacy Plex discovery AAD must rotate cleanly.
+    let new_key_raw = SecretKey::ephemeral_for_tests();
+    let new_key = std::sync::Arc::new(new_key_raw.clone());
+    let rot = marquee_core::rotate_database_secret_key(&runtime.db, &old_key, &new_key)
+        .await
+        .expect("rotate_database_secret_key must handle legacy Plex discovery AAD");
+    assert!(rot.settings >= 2);
+
+    let rotated_row = settings::Entity::find_by_id("auth.plex.discovery_token_enc")
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .expect("discovery token row still present");
+    let decrypted = new_key
+        .decrypt_with_aad(&rotated_row.value_text, b"setting:auth.plex.discovery_token_enc")
+        .expect("rotated discovery token must decrypt with new_key + canonical setting: AAD");
+    assert_eq!(decrypted.expose_secret(), "plex-disc-secret-123");
+
+    // 2. Finding #12: Restore the `old_key`-encrypted backup onto a runtime running with
+    //    `primary = new_key, previous = old_key`. Restore must re-encrypt restored secrets under
+    //    the active primary `new_key` so dropping `previous` later STILL decrypts them!
+    let dual_key = std::sync::Arc::new(new_key_raw.clone().with_previous((*old_key).clone()));
+    let dual_runtime = AppRuntime::with_options(
+        runtime.db.clone(),
+        dual_key.clone(),
+        dual_key.source,
+        runtime.http_factory.clone(),
+        data_dir.clone(),
+    );
+    let restored = dual_runtime
+        .system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore old_key backup with previous key configured");
+    assert!(restored.settings_restored >= 1);
+
+    // Now boot a runtime with ONLY `new_key` (NO `previous` key!) and verify metadata secrets decrypt.
+    let primary_only_runtime = AppRuntime::with_options(
+        runtime.db.clone(),
+        new_key.clone(),
+        new_key.source,
+        runtime.http_factory.clone(),
+        data_dir,
+    );
+    let meta = primary_only_runtime
+        .settings
+        .get_metadata()
+        .await
+        .expect("restored backup secrets must have been re-encrypted under primary new_key");
+    assert!(meta.has_tmdb_api_key);
+}
+
+#[tokio::test]
+async fn phase0_notification_and_media_server_tag_scoping_and_tag_usages() {
+    let (runtime, _dir) = boot_runtime().await;
+    let tag = runtime.tags.create("4k-alerts").await.unwrap();
+
+    let srv = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Tagged Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://jf-tag.local:8096".to_string(),
+                api_token: Some(secrecy::SecretString::from("tok".to_string())),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                tag_ids: vec![tag.id],
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(srv.tag_ids, vec![tag.id]);
+
+    let ch = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Tagged Hook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: false,
+            on_health_issue: false,
+            on_request_pending: false,
+            on_request_approved: false,
+            on_request_declined: false,
+            on_request_available: false,
+            tag_ids: vec![tag.id],
+            config: ChannelPublicConfig {
+                url: Some("https://hooks.example.test/tagged".to_string()),
+                ..Default::default()
+            },
+            secrets: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ch.tag_ids, vec![tag.id]);
+
+    let tags = runtime.tags.list().await.unwrap();
+    let t = tags.iter().find(|x| x.id == tag.id).unwrap();
+    assert_eq!(t.media_servers, 1);
+    assert_eq!(t.notification_channels, 1);
+    assert_eq!(t.total_usages, 2);
+    assert!(t.has_admin_usages());
+}
+
+#[tokio::test]
+async fn pg_concurrent_backup_restore_and_settings_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db, key));
+
+    let email_json = serde_json::to_string(&marquee_core::EmailSettings::default()).unwrap();
+    let auto_json = serde_json::to_string(&AutomationSettings::default()).unwrap();
+    let snap_ab = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "created_at": chrono::Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [
+            { "key": "settings.email", "schema_version": 1, "encrypted": false, "value_text": email_json },
+            { "key": "settings.automation", "schema_version": 1, "encrypted": false, "value_text": auto_json }
+        ]
+    }))
+    .unwrap();
+    let snap_ba = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "created_at": chrono::Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [
+            { "key": "settings.automation", "schema_version": 1, "encrypted": false, "value_text": auto_json },
+            { "key": "settings.email", "schema_version": 1, "encrypted": false, "value_text": email_json }
+        ]
+    }))
+    .unwrap();
+
+    for _ in 0..5 {
+        let rt1 = runtime.clone();
+        let bytes1 = snap_ab.clone();
+        let t1 = tokio::spawn(async move {
+            rt1.system
+                .restore_backup_bytes("ab.json", &bytes1)
+                .await
+        });
+        let rt2 = runtime.clone();
+        let bytes2 = snap_ba.clone();
+        let t2 = tokio::spawn(async move {
+            rt2.system
+                .restore_backup_bytes("ba.json", &bytes2)
+                .await
+        });
+        let rt3 = runtime.clone();
+        let t3 = tokio::spawn(async move {
+            rt3.settings
+                .update_email(marquee_core::UpdateEmailSettingsInput {
+                    settings: marquee_core::EmailSettings::default(),
+                    username: None,
+                    password: None,
+                })
+                .await
+        });
+        let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let r3 = r3.unwrap();
+        assert!(r1.is_ok(), "restore ab must not deadlock: {r1:?}");
+        assert!(r2.is_ok(), "restore ba must not deadlock: {r2:?}");
+        assert!(r3.is_ok(), "update_email must not deadlock: {r3:?}");
+    }
+}
+
+#[tokio::test]
+async fn pg_concurrent_series_refresh_and_merge_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db, key));
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let show_a = runtime
+        .catalog
+        .upsert_series(marquee_core::UpsertSeriesInput {
+            media_type: marquee_domain::MediaType::Series,
+            title: format!("PG Lock Show A {tag}"),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: Some(format!("https://img.example.com/a-{tag}.jpg")),
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: marquee_domain::SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: marquee_domain::EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(
+                marquee_domain::ExternalIdProvider::TmdbTv,
+                format!("810{}", &tag[..6]),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert show_a");
+    let show_b = runtime
+        .catalog
+        .upsert_series(marquee_core::UpsertSeriesInput {
+            media_type: marquee_domain::MediaType::Series,
+            title: format!("PG Lock Show B {tag}"),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: Some(format!("https://img.example.com/b-{tag}.jpg")),
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: marquee_domain::SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: marquee_domain::EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(
+                marquee_domain::ExternalIdProvider::TmdbTv,
+                format!("820{}", &tag[..6]),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert show_b");
+
+    let mk_seasons = |ep_count: i32, poster_suffix: &str| {
+        vec![marquee_core::UpsertSeasonInput {
+            season_number: 1,
+            name: Some("Season 1".to_string()),
+            overview: None,
+            poster_url: Some(format!("https://img.example.com/s1-{poster_suffix}.jpg")),
+            air_date: Some("2024-01-01".to_string()),
+            episodes: (1..=ep_count)
+                .map(|n| marquee_core::UpsertEpisodeInput {
+                    episode_number: n,
+                    tvdb_id: None,
+                    absolute_number: Some(n),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some(format!("Episode {n}")),
+                    overview: None,
+                    air_date: Some(format!("2024-01-{n:02}")),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                })
+                .collect(),
+        }]
+    };
+
+    for i in 0..4 {
+        let rt1 = runtime.clone();
+        let rt2 = runtime.clone();
+        let rt3 = runtime.clone();
+        let id_a = show_a.id;
+        let id_b = show_b.id;
+        let s1 = mk_seasons(3, &format!("{tag}-{i}-a"));
+        let s2 = mk_seasons(4, &format!("{tag}-{i}-b"));
+        let poster_upd = format!("https://img.example.com/upd-{tag}-{i}.jpg");
+
+        let t1 = tokio::spawn(async move {
+            rt1.catalog
+                .sync_seasons_and_episodes(id_a, s1, Some(&rt1.quality))
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            rt2.catalog
+                .update_media_item(
+                    id_a,
+                    marquee_core::UpdateMediaItemInput {
+                        poster_url: Some(Some(poster_upd)),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        let t3 = tokio::spawn(async move {
+            rt3.catalog
+                .sync_seasons_and_episodes(id_b, s2, Some(&rt3.quality))
+                .await
+        });
+        let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+        assert!(r1.unwrap().is_ok(), "sync_seasons_and_episodes(a) must not deadlock");
+        assert!(r2.unwrap().is_ok(), "update_media_item(a) must not deadlock");
+        assert!(r3.unwrap().is_ok(), "sync_seasons_and_episodes(b) must not deadlock");
+    }
+}
+
+#[tokio::test]
+async fn pg_concurrent_library_delete_and_target_relocate_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db, key));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let root_a = tmp.path().join(format!("lib_a_{tag}"));
+    let root_b = tmp.path().join(format!("lib_b_{tag}"));
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let lib_a = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: format!("PG Lock Lib A {tag}"),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_a.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create lib_a");
+    let lib_b = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: format!("PG Lock Lib B {tag}"),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_b.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create lib_b");
+
+    let movie = runtime
+        .catalog
+        .upsert_movie(marquee_core::UpsertMovieInput {
+            title: format!("PG Lock Movie {tag}"),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(120),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(
+                marquee_domain::ExternalIdProvider::TmdbMovie,
+                format!("830{}", &tag[..6]),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie");
+
+    let target = runtime
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib_a.id,
+            root_folder_id: lib_a.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: format!("PG Lock Movie {tag} (2024)"),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: marquee_domain::MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: marquee_domain::MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .expect("create target");
+
+    // Race library_a update + target relocation to lib_b + lib_a delete concurrently.
+    let rt1 = runtime.clone();
+    let rt2 = runtime.clone();
+    let rt3 = runtime.clone();
+    let lib_a_id = lib_a.id;
+    let lib_b_id = lib_b.id;
+    let rf_b_id = lib_b.root_folders[0].id;
+    let tid = target.summary.id;
+
+    let t1 = tokio::spawn(async move {
+        rt1.targets
+            .move_target(
+                marquee_core::MoveTargetRequest {
+                    version_target_id: tid,
+                    dest_library_id: lib_b_id,
+                    dest_root_folder_id: rf_b_id,
+                    dest_folder_path: None,
+                    new_label: None,
+                    new_edition: None,
+                    new_tag_ids: None,
+                    move_files: false,
+                    collision_action: marquee_core::MoveCollisionAction::Fail,
+                    routing_mode: None,
+                    routed_by_rule_id: None,
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+    });
+    let t2 = tokio::spawn(async move {
+        rt2.libraries
+            .update(
+                lib_a_id,
+                marquee_core::UpdateLibraryInput {
+                    name: Some(format!("PG Lock Lib A Updated {tag}")),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    let t3 = tokio::spawn(async move { rt3.libraries.delete(lib_a_id).await });
+
+    let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+    for (label, res_str) in [
+        ("move_target", format!("{:?}", r1.unwrap())),
+        ("update_library", format!("{:?}", r2.unwrap())),
+        ("delete_library", format!("{:?}", r3.unwrap())),
+    ] {
+        assert!(
+            !res_str.contains("deadlock") && !res_str.contains("40P01"),
+            "{label} must never fail with PG deadlock: {res_str}"
+        );
+    }
 }

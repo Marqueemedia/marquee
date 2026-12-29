@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use marquee_db::entities::{episodes, media_external_ids, media_items};
-use marquee_domain::{DownloadProtocol, FreeleechMode, MediaType};
+use marquee_domain::{DownloadProtocol, FreeleechMode, MediaType, PropersRepacksPolicy};
 use marquee_integrations::indexers::SearchQueryParams;
 
 use super::EvaluatedReleaseView;
@@ -58,7 +58,7 @@ pub(super) fn build_search_query_params(
             let scene_seasons: HashSet<i32> = item_episodes
                 .iter()
                 .filter(|ep| ep.season_number == s)
-                .filter_map(|ep| ep.scene_season_number)
+                .map(|ep| ep.scene_season_number.unwrap_or(ep.season_number))
                 .collect();
             if scene_seasons.len() == 1
                 && let Some(&only_scene_s) = scene_seasons.iter().next()
@@ -71,6 +71,7 @@ pub(super) fn build_search_query_params(
     let mut query_params = SearchQueryParams {
         query: Some(item.title.clone()),
         supplement_low_yield: interactive,
+        interactive,
         media_type: item.media_type.parse::<MediaType>().ok(),
         year: item.year,
         season: eff_season,
@@ -94,6 +95,16 @@ pub(super) fn build_search_query_params(
             "imdb" => {
                 query_params.imdb_id = Some(ext.external_id.clone());
             }
+            "anidb" => {
+                if let Ok(v) = ext.external_id.parse::<i32>() {
+                    query_params.anidb_id = Some(v);
+                }
+            }
+            "anilist" => {
+                if let Ok(v) = ext.external_id.parse::<i32>() {
+                    query_params.anilist_id = Some(v);
+                }
+            }
             _ => {}
         }
     }
@@ -114,9 +125,11 @@ pub(super) enum ProtocolRanking {
 pub(super) fn sort_evaluated_releases(
     evaluated: &mut [EvaluatedReleaseView],
     prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
+    indexer_priority_map: &HashMap<i64, i32>,
     _season: Option<i32>,
     episode: Option<i32>,
     protocol_ranking: ProtocolRanking,
+    propers_repacks_policy: PropersRepacksPolicy,
 ) {
     evaluated.sort_by(|a, b| {
         let pack_cmp = if episode.is_none() {
@@ -132,6 +145,11 @@ pub(super) fn sort_evaluated_releases(
             }
             _ => std::cmp::Ordering::Equal,
         };
+        let rev_cmp = if propers_repacks_policy != PropersRepacksPolicy::DoNotPrefer {
+            b.revision.cmp(&a.revision)
+        } else {
+            std::cmp::Ordering::Equal
+        };
         b.accepted
             .cmp(&a.accepted)
             .then(proto_override_cmp)
@@ -142,6 +160,12 @@ pub(super) fn sort_evaluated_releases(
                     .cmp(&b.quality_rank.unwrap_or(usize::MAX))
             })
             .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
+            .then(rev_cmp)
+            .then_with(|| {
+                a.preferred_size_delta_tenths
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.preferred_size_delta_tenths.unwrap_or(u32::MAX))
+            })
             .then_with(|| match protocol_ranking {
                 ProtocolRanking::Tiebreaker(pref) => {
                     let a_pref = a.protocol == pref;
@@ -164,6 +188,17 @@ pub(super) fn sort_evaluated_releases(
                     == FreeleechMode::Prefer
                     && b.is_freeleech;
                 b_fl.cmp(&a_fl)
+            })
+            .then_with(|| {
+                let a_prio = indexer_priority_map
+                    .get(&a.indexer_id.as_i64())
+                    .copied()
+                    .unwrap_or(i32::MAX);
+                let b_prio = indexer_priority_map
+                    .get(&b.indexer_id.as_i64())
+                    .copied()
+                    .unwrap_or(i32::MAX);
+                a_prio.cmp(&b_prio)
             })
             .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
     });
@@ -204,18 +239,21 @@ mod tests {
             quality_rank: Some(1),
             matched_formats: Vec::new(),
             custom_format_score: 100,
+            preferred_size_delta_tenths: None,
             accepted: true,
             rejection_reasons: Vec::new(),
             is_blocklisted: false,
             is_upgrade: false,
             matched_episode_ids: Vec::new(),
             is_season_pack: false,
+            revision: (0, 0),
         }
     }
 
     #[test]
     fn sort_evaluated_releases_honors_protocol_override_and_tiebreaker() {
         let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
 
         // Tiebreaker (Score Only -> Delay Profile preference): wins on equal score
         let mut usenet_tie = vec![
@@ -225,9 +263,11 @@ mod tests {
         sort_evaluated_releases(
             &mut usenet_tie,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet),
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert_eq!(usenet_tie[0].protocol, DownloadProtocol::Usenet);
 
@@ -238,9 +278,11 @@ mod tests {
         sort_evaluated_releases(
             &mut torrent_tie,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent),
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert_eq!(torrent_tie[0].protocol, DownloadProtocol::Torrent);
 
@@ -254,9 +296,11 @@ mod tests {
         sort_evaluated_releases(
             &mut quality_wins,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet),
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert_eq!(quality_wins[0].title, "Movie.Torrent.1080p");
 
@@ -272,9 +316,11 @@ mod tests {
         sort_evaluated_releases(
             &mut override_usenet,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Override(DownloadProtocol::Usenet),
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert_eq!(override_usenet[0].title, "Movie.Usenet.720p");
 
@@ -287,9 +333,11 @@ mod tests {
         sort_evaluated_releases(
             &mut fallback_to_torrent,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Override(DownloadProtocol::Usenet),
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert_eq!(fallback_to_torrent[0].title, "Movie.Torrent.Accepted");
     }
@@ -301,6 +349,7 @@ mod tests {
             id: 1,
             media_type: media_type.to_string(),
             title: title.to_string(),
+            original_title: None,
             sort_title: title.to_string(),
             year: Some(2024),
             overview: None,
@@ -330,6 +379,7 @@ mod tests {
             scene_season_number: Some(2),
             scene_episode_number: Some(1),
             scene_absolute_number: Some(14),
+            tvdb_id: None,
             title: None,
             overview: None,
             air_date: Some("2026-03-15".to_string()),
@@ -370,6 +420,7 @@ mod tests {
     #[test]
     fn sort_evaluated_releases_prefers_season_packs_for_full_series_and_full_season_only() {
         let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
         let make_pair = || {
             let mut single =
                 sample_release("Show.S01E01.1080p", DownloadProtocol::Torrent, Some(200));
@@ -387,9 +438,11 @@ mod tests {
         sort_evaluated_releases(
             &mut series_search,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::None,
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert!(series_search[0].is_season_pack);
 
@@ -398,9 +451,11 @@ mod tests {
         sort_evaluated_releases(
             &mut season_search,
             &fl_map,
+            &prio_map,
             Some(1),
             None,
             ProtocolRanking::None,
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert!(season_search[0].is_season_pack);
 
@@ -409,10 +464,159 @@ mod tests {
         sort_evaluated_releases(
             &mut episode_search,
             &fl_map,
+            &prio_map,
             Some(1),
             Some(1),
             ProtocolRanking::None,
+            PropersRepacksPolicy::DoNotPrefer,
         );
         assert!(!episode_search[0].is_season_pack);
+    }
+
+    #[test]
+    fn sort_evaluated_releases_breaks_ties_using_preferred_size_delta() {
+        let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
+        let mut far = sample_release("Movie.Far.1080p", DownloadProtocol::Torrent, Some(100));
+        far.preferred_size_delta_tenths = Some(80);
+        let mut close = sample_release("Movie.Close.1080p", DownloadProtocol::Torrent, Some(1));
+        close.preferred_size_delta_tenths = Some(5);
+
+        let mut list = vec![far, close];
+        sort_evaluated_releases(
+            &mut list,
+            &fl_map,
+            &prio_map,
+            None,
+            None,
+            ProtocolRanking::None,
+            PropersRepacksPolicy::DoNotPrefer,
+        );
+        assert_eq!(list[0].title, "Movie.Close.1080p");
+    }
+
+    #[test]
+    fn sort_evaluated_releases_breaks_ties_using_indexer_priority() {
+        let fl_map = HashMap::new();
+        let prio_map = HashMap::from([(1i64, 5i32), (2i64, 25i32)]);
+        let mut low_prio =
+            sample_release("Movie.LowPrio.1080p", DownloadProtocol::Torrent, Some(500));
+        low_prio.indexer_id = IndexerId::new(2);
+        let mut high_prio =
+            sample_release("Movie.HighPrio.1080p", DownloadProtocol::Torrent, Some(10));
+        high_prio.indexer_id = IndexerId::new(1);
+
+        let mut list = vec![low_prio, high_prio];
+        sort_evaluated_releases(
+            &mut list,
+            &fl_map,
+            &prio_map,
+            None,
+            None,
+            ProtocolRanking::None,
+            PropersRepacksPolicy::DoNotPrefer,
+        );
+        assert_eq!(list[0].title, "Movie.HighPrio.1080p");
+    }
+
+    #[test]
+    fn sort_evaluated_releases_honors_propers_repacks_policy() {
+        let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
+        let mut initial =
+            sample_release("Movie.2024.1080p.WEB-DL-GRP", DownloadProtocol::Torrent, Some(100));
+        initial.revision = (0, 1);
+        let mut repack = sample_release(
+            "Movie.2024.1080p.WEB-DL.REPACK-GRP",
+            DownloadProtocol::Torrent,
+            Some(10),
+        );
+        repack.revision = (0, 2);
+
+        let mut prefer = vec![initial.clone(), repack.clone()];
+        sort_evaluated_releases(
+            &mut prefer,
+            &fl_map,
+            &prio_map,
+            None,
+            None,
+            ProtocolRanking::None,
+            PropersRepacksPolicy::PreferAndUpgrade,
+        );
+        assert_eq!(prefer[0].title, "Movie.2024.1080p.WEB-DL.REPACK-GRP");
+
+        let mut do_not_prefer = vec![initial, repack];
+        sort_evaluated_releases(
+            &mut do_not_prefer,
+            &fl_map,
+            &prio_map,
+            None,
+            None,
+            ProtocolRanking::None,
+            PropersRepacksPolicy::DoNotPrefer,
+        );
+        assert_eq!(do_not_prefer[0].title, "Movie.2024.1080p.WEB-DL-GRP");
+    }
+
+    #[test]
+    fn partial_xem_mapping_does_not_rewrite_full_season_query() {
+        let now = Utc::now().fixed_offset();
+        let item = media_items::Model {
+            id: 1,
+            media_type: "series".to_string(),
+            title: "Split Cour Show".to_string(),
+            original_title: None,
+            sort_title: "Split Cour Show".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: "continuing".to_string(),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            tmdb_rating: None,
+            tmdb_votes: None,
+            imdb_rating: None,
+            imdb_votes: None,
+            original_language: Some("ja".to_string()),
+            collection_id: None,
+            last_metadata_sync_at: None,
+            metadata_refresh_failed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let ep1 = episodes::Model {
+            id: 1,
+            media_item_id: 1,
+            season_id: 1,
+            season_number: 1,
+            episode_number: 1,
+            absolute_number: Some(1),
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            tvdb_id: None,
+            title: None,
+            overview: None,
+            air_date: None,
+            air_timestamp: None,
+            runtime_mins: None,
+        };
+        let mut ep13 = ep1.clone();
+        ep13.id = 2;
+        ep13.episode_number = 13;
+        ep13.scene_season_number = Some(2);
+        ep13.scene_episode_number = Some(1);
+
+        let q = build_search_query_params(
+            &item,
+            &[],
+            Some("anime"),
+            &[ep1, ep13],
+            Some(1),
+            None,
+            false,
+        );
+        assert_eq!(q.season, Some(1), "partial XEM mapping must not rewrite full season query");
     }
 }

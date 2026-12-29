@@ -19,6 +19,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
 
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -50,6 +51,9 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 0,
                 torrent_delay_mins: 60,
@@ -170,6 +174,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             quality_profile_id: Some(prof_id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -177,6 +182,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -267,6 +273,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             quality_profile_id: Some(prof_id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -274,6 +281,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -357,6 +365,9 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::None,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -420,6 +431,7 @@ async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
     let live_dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Pipeline".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -450,6 +462,9 @@ async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -530,6 +545,8 @@ async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
             custom_format_score: Some(0),
             edition: None,
             original_filename: Some("Inception.2010.2160p.UHD.BluRay.REMUX.mkv".to_string()),
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })
@@ -662,6 +679,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV Profile".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -672,6 +690,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Remux-2160p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -679,6 +698,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -686,6 +706,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -758,6 +779,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -770,6 +792,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: Some(2),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -802,6 +825,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             quality_profile_id: Some(prof.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -809,6 +833,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -823,6 +848,9 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 0,
                 torrent_delay_mins: 60,
@@ -1020,6 +1048,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
             quality_profile_id: Some(prof.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1027,6 +1056,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1052,6 +1082,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Failing qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -1089,6 +1120,9 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -1261,6 +1295,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
         .update_download_client(
             dc.id,
             SaveDownloadClientInput {
+                options: Default::default(),
                 name: "Healthy qBit".to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 base_url: ok_server.uri(),
@@ -1308,6 +1343,7 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Delayed Guards".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -1344,6 +1380,9 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -1387,6 +1426,7 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
     rt.acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: Some(item.id),
+            episode_ids: Vec::new(),
             release_title: "Inception.2010.1080p.BluRay.x264-BLOCKME".to_string(),
             protocol: DownloadProtocol::Torrent,
             indexer_name: None,
@@ -1541,4 +1581,924 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
         matches!(dup_hold, Err(CoreError::Conflict(_))),
         "hold_or_grab_release must reject delayed hold when active download claim already exists"
     );
+}
+
+#[tokio::test]
+async fn phase0_delay_profile_per_media_type_and_disabled_protocol_rejected() {
+    let (_dir, rt) = test_runtime().await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Phase0".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/tmp/movies-p0".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Phase Zero".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Phase Zero (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Disabling both protocols must fail validation.
+    assert!(matches!(
+        rt.quality
+            .create_delay_profile(SaveDelayProfileInput {
+                name: "Neither".to_string(),
+                priority: 1,
+                enabled: true,
+                is_default: false,
+                media_type: marquee_domain::RuleMediaScope::Movie,
+                enable_usenet: false,
+                enable_torrent: false,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 0,
+                fallback_protocol_delay_mins: 0,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            })
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // Movie-scoped default disabling torrent wins over global 'any' default.
+    let movie_dp = rt
+        .quality
+        .create_delay_profile(SaveDelayProfileInput {
+            name: "Movie Usenet Only".to_string(),
+            priority: 1,
+            enabled: true,
+            is_default: true,
+            media_type: marquee_domain::RuleMediaScope::Movie,
+            enable_usenet: true,
+            enable_torrent: false,
+            preferred_protocol: PreferredProtocol::Usenet,
+            usenet_delay_mins: 0,
+            torrent_delay_mins: 0,
+            fallback_protocol_delay_mins: 0,
+            min_usenet_age_mins: 0,
+            bypass_if_highest_quality: true,
+            bypass_if_above_cf_score: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(movie_dp.is_default);
+    assert_eq!(movie_dp.media_type, marquee_domain::RuleMediaScope::Movie);
+
+    let err = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Phase.Zero.2025.1080p.WEB-DL-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:2222333344445555666677778888999900001111".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("disables torrent"), "unexpected err: {err}");
+}
+
+#[tokio::test]
+async fn grab_and_delayed_hold_validate_indexer_and_client_foreign_keys() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    // Configure an active delay profile so bypass_delay=false exercises the delayed validation path.
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 120,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let disabled_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "DisabledQbit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:1".to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: false,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let usenet_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "UsenetSAB".to_string(),
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: "http://127.0.0.1:1".to_string(),
+            username: None,
+            secret: Some("key".to_string()),
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 2,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let make_req = |bypass_delay: bool,
+                    indexer_id: Option<i64>,
+                    download_client_id: Option<i64>| GrabReleaseRequest {
+        version_target_id: target.summary.id,
+        episode_ids: vec![],
+        release_title: "Inception.2010.1080p.WEB-DL.H264-GRP".to_string(),
+        download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".to_string(),
+        protocol: DownloadProtocol::Torrent,
+        indexer_id: indexer_id.map(marquee_domain::IndexerId::new),
+        indexer_name: None,
+        download_client_id: download_client_id.map(marquee_domain::DownloadClientId::new),
+        quality: Some("WEBDL-1080p".to_string()),
+        custom_format_score: Some(0),
+        size_bytes: None,
+        published_at: Some(Utc::now()),
+        info_hash: None,
+        is_season_pack: false,
+        bypass_delay,
+        fallback_triggered: false,
+    };
+
+    // 1. Immediate path (bypass_delay = true) + nonexistent indexer_id -> NotFound
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(true, Some(999_999_999), None))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    // 2. Delayed path + nonexistent indexer_id -> NotFound
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, Some(999_999_999), None))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    // 3. Delayed path + nonexistent download_client_id -> NotFound
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, None, Some(999_999_999)))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    // 4. Delayed path + disabled download_client_id -> Validation (400)
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, None, Some(disabled_client.id.as_i64())))
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    // 5. Delayed path + wrong-protocol download_client_id -> Validation (400)
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, None, Some(usenet_client.id.as_i64())))
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+}
+
+#[tokio::test]
+async fn wave2b_cancel_delayed_grab_blocked_while_submitting_and_cannot_clobber_grabbed() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use wiremock::{Request, Respond};
+
+    struct CancelDuringSubmitResponder {
+        rt: Arc<AppRuntime>,
+        pending_grab_id: marquee_domain::PendingDelayedGrabId,
+        cancelled_result: Arc<tokio::sync::Mutex<Option<String>>>,
+    }
+    impl Respond for CancelDuringSubmitResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let rt = self.rt.clone();
+            let pid = self.pending_grab_id;
+            let slot = self.cancelled_result.clone();
+            let handle = tokio::runtime::Handle::current();
+            let _ = std::thread::spawn(move || {
+                handle.block_on(async move {
+                    let res = rt.acquisition.cancel_delayed_grab(pid).await;
+                    let summary = match res {
+                        Err(CoreError::Conflict(msg)) => format!("conflict:{msg}"),
+                        other => format!("unexpected:{other:?}"),
+                    };
+                    *slot.lock().await = Some(summary);
+                });
+            })
+            .join();
+            ResponseTemplate::new(200).set_body_string("Ok.")
+        }
+    }
+
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2b_cancel");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 120,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let hold = match rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "CancelRace.2025.1080p.WEB-DL-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:1212121212121212121212121212121212121212".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap()
+    {
+        GrabOutcome::Delayed(d) => d,
+        GrabOutcome::Grabbed(_) => panic!("expected delayed hold"),
+    };
+
+    let cancel_result = Arc::new(tokio::sync::Mutex::new(None));
+    let qbit = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(CancelDuringSubmitResponder {
+            rt: rt.clone(),
+            pending_grab_id: hold.id,
+            cancelled_result: cancel_result.clone(),
+        })
+        .mount(&qbit)
+        .await;
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitCancelRace".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Mark hold due (no wait) and trigger grab_delayed_now.
+    rt.db
+        .write_tx(|tx| {
+            let hid = hold.id.as_i64();
+            let past = (Utc::now() - chrono::Duration::minutes(5)).fixed_offset();
+            Box::pin(async move {
+                if let Some(row) = marquee_db::entities::pending_delayed_grabs::Entity::find_by_id(hid)
+                    .one(tx)
+                    .await?
+                {
+                    let mut active: marquee_db::entities::pending_delayed_grabs::ActiveModel =
+                        row.into();
+                    active.grab_after_at = Set(past);
+                    active.update(tx).await?;
+                }
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let td = rt.acquisition.grab_delayed_now(hold.id).await.unwrap();
+    assert_eq!(td.state, DownloadState::Queued);
+    let recorded_cancel = cancel_result.lock().await.clone().unwrap();
+    assert!(
+        recorded_cancel.starts_with("conflict:"),
+        "expected cancel during submitting to return Conflict, got {recorded_cancel}"
+    );
+    let reloaded = rt
+        .acquisition
+        .get_pending_delayed_grab(hold.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.state, DelayedGrabState::Grabbed);
+
+    // Cancelling after Grabbed returns Validation and never clobbers Grabbed.
+    let err = rt.acquisition.cancel_delayed_grab(hold.id).await.unwrap_err();
+    assert!(matches!(err, CoreError::Validation { .. }), "got {err:?}");
+    let after = rt
+        .acquisition
+        .get_pending_delayed_grab(hold.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, DelayedGrabState::Grabbed);
+}
+
+#[tokio::test]
+async fn wave2b_immediate_grab_after_at_yields_to_existing_superior_hold() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2b_imm");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 120,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Insert a superior pending torrent hold (Bluray-1080p, still delayed).
+    let superior = match rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Superior.2025.1080p.BluRay.x264-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:2323232323232323232323232323232323232323".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("Bluray-1080p".into()),
+            custom_format_score: Some(100),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap()
+    {
+        GrabOutcome::Delayed(d) => d,
+        GrabOutcome::Grabbed(_) => panic!("expected delayed hold"),
+    };
+
+    // An inferior Usenet release (0 min delay -> grab_after_at <= now) MUST yield to `superior`.
+    let out = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inferior.2025.720p.WEB-DL-GRP".into(),
+            download_url: "https://example.com/inferior.nzb".into(),
+            protocol: DownloadProtocol::Usenet,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-720p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now() - chrono::Duration::hours(2)),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    match out {
+        GrabOutcome::Delayed(d) => assert_eq!(d.id, superior.id),
+        GrabOutcome::Grabbed(_) => panic!("inferior immediate release must yield to superior hold"),
+    }
+}
+
+#[tokio::test]
+async fn pg_concurrent_grab_and_delayed_lock_ordering() {
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let rt = Arc::new(AppRuntime::new(
+        db.clone(),
+        Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    ));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let movies_root = dir.path().join("pg_grab_movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: format!("PgGrabLock-{suffix}"),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let mut target_ids = Vec::new();
+    let mut movie_ids = Vec::new();
+    for idx in 0..3u32 {
+        let movie = rt
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title: format!("PgGrabMovie-{suffix}-{idx}"),
+                year: Some(2025),
+                overview: None,
+                status: Some("released".into()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(100),
+                content_rating: None,
+                original_language: Some("en".into()),
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![(
+                    ExternalIdProvider::TmdbMovie,
+                    format!("88{}{idx}", u32::from_str_radix(&suffix[..5], 16).unwrap_or(10000)),
+                )],
+                aliases: vec![],
+                genres: vec![],
+                synced_now: true,
+            })
+            .await
+            .unwrap();
+        let vt = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: movie.id,
+                library_id: lib.id,
+                root_folder_id: lib.root_folders[0].id,
+                label: "Default".into(),
+                folder_path: format!("PgGrabMovie-{suffix}-{idx} (2025)"),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
+                edition: None,
+                preferred_language: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+                inherit_library_default_tags: None,
+            })
+            .await
+            .unwrap();
+        movie_ids.push(movie.id);
+        target_ids.push(vt.summary.id);
+    }
+
+    let qbit = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    let client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: format!("PgGrabQbit-{suffix}"),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Save & set max_concurrent_downloads to baseline + 1 to verify advisory lock cap
+    // enforcement on PG even if prior tests left active rows in a shared database.
+    let baseline_active = marquee_db::entities::tracked_downloads::Entity::find()
+        .filter(marquee_db::entities::tracked_downloads::Column::State.is_in([
+            DownloadState::Submitting.as_str(),
+            DownloadState::Queued.as_str(),
+            DownloadState::Downloading.as_str(),
+        ]))
+        .count(rt.db.read().conn())
+        .await
+        .expect("count baseline active tracked_downloads");
+    assert!(
+        baseline_active < 100,
+        "unexpectedly high baseline active tracked_downloads: {baseline_active}"
+    );
+    let orig_auto = rt.settings.get_automation().await.unwrap();
+    let mut next_auto = orig_auto.clone();
+    next_auto.max_concurrent_downloads =
+        i32::try_from(baseline_active + 1).expect("baseline_active + 1 fits i32");
+    rt.settings.update_automation(next_auto).await.unwrap();
+
+    // Concurrent grabs across 3 distinct targets with cap = 1 MUST allow at most 1 active grab!
+    let mut handles = Vec::new();
+    for (idx, tid) in target_ids.iter().copied().enumerate() {
+        let rt_c = rt.clone();
+        let cid = client.id;
+        let suffix_s = suffix.to_string();
+        handles.push(tokio::spawn(async move {
+            rt_c.acquisition
+                .grab_release(GrabReleaseRequest {
+                    version_target_id: tid,
+                    episode_ids: vec![],
+                    release_title: format!("PgCap-{suffix_s}-{idx}.2025.1080p.WEB-DL-GRP"),
+                    download_url: format!(
+                        "magnet:?xt=urn:btih:000000000000000000000000000000000000000{idx}"
+                    ),
+                    protocol: DownloadProtocol::Torrent,
+                    indexer_id: None,
+                    indexer_name: None,
+                    download_client_id: Some(cid),
+                    quality: Some("WEBDL-1080p".into()),
+                    custom_format_score: Some(0),
+                    size_bytes: None,
+                    published_at: Some(Utc::now()),
+                    info_hash: None,
+                    is_season_pack: false,
+                    bypass_delay: false,
+                    fallback_triggered: false,
+                })
+                .await
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut winning_tid = None;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(td) => {
+                ok_count += 1;
+                winning_tid = td.version_target_id;
+            }
+            Err(CoreError::Conflict(_)) => {}
+            Err(other) => panic!("unexpected PG concurrent grab error: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "PG max_concurrent_downloads=1 must allow exactly 1 concurrent grab");
+    let hold_tid = target_ids
+        .iter()
+        .copied()
+        .find(|t| Some(*t) != winning_tid)
+        .expect("unused target for phase 2");
+
+    // Concurrent hold_or_grab_release + update_download_client rounds MUST not deadlock (40P01).
+    let orig_dp = rt
+        .quality
+        .list_delay_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.is_default)
+        .unwrap();
+    let _ = rt
+        .quality
+        .update_delay_profile(
+            orig_dp.id,
+            SaveDelayProfileInput {
+                name: orig_dp.name.clone(),
+                priority: orig_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: orig_dp.media_type,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 120,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: orig_dp.tag_ids.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    for round in 0..6u32 {
+        let rt_h = rt.clone();
+        let rt_u = rt.clone();
+        let tid = hold_tid;
+        let cid = client.id;
+        let name = if round % 2 == 0 {
+            format!("PgGrabQbit-{suffix}-A")
+        } else {
+            format!("PgGrabQbit-{suffix}-B")
+        };
+        let uri = qbit.uri();
+        let (r_hold, r_upd) = tokio::join!(
+            rt_h.acquisition.hold_or_grab_release(GrabReleaseRequest {
+                version_target_id: tid,
+                episode_ids: vec![],
+                release_title: format!("PgHold-{suffix}-{round}.2025.1080p.WEB-DL-GRP"),
+                download_url: format!(
+                    "magnet:?xt=urn:btih:111111111111111111111111111111111111111{round}"
+                ),
+                protocol: DownloadProtocol::Torrent,
+                indexer_id: None,
+                indexer_name: None,
+                download_client_id: Some(cid),
+                quality: Some("WEBDL-1080p".into()),
+                custom_format_score: Some(i32::try_from(round).unwrap_or(0)),
+                size_bytes: None,
+                published_at: Some(Utc::now()),
+                info_hash: None,
+                is_season_pack: false,
+                bypass_delay: false,
+                fallback_triggered: false,
+            }),
+            rt_u.acquisition.update_download_client(
+                cid,
+                SaveDownloadClientInput {
+                    options: Default::default(),
+                    name,
+                    client_type: DownloadClientType::Qbittorrent,
+                    base_url: uri,
+                    username: None,
+                    secret: Some("tok".into()),
+                    category_movies: Some("movies".into()),
+                    category_tv: None,
+                    category_anime: None,
+                    priority: 1,
+                    enabled: true,
+                    remove_completed: false,
+                    remove_failed: false,
+                    add_paused: false,
+                    ignore_tls_errors: false,
+                    seed_relocate_path: None,
+                    tag_ids: vec![],
+                },
+            ),
+        );
+        assert!(r_hold.is_ok(), "round {round} hold_or_grab_release failed: {r_hold:?}");
+        assert!(r_upd.is_ok(), "round {round} update_download_client failed: {r_upd:?}");
+    }
+
+    // Cleanup temp PG rows & restore global settings.
+    let _ = db
+        .write_tx(|tx| {
+            let cid = client.id.as_i64();
+            let tids: Vec<i64> = target_ids.iter().map(|t| t.as_i64()).collect();
+            let mids: Vec<i64> = movie_ids.iter().map(|m| m.as_i64()).collect();
+            Box::pin(async move {
+                marquee_db::entities::pending_delayed_grabs::Entity::delete_many()
+                    .filter(marquee_db::entities::pending_delayed_grabs::Column::VersionTargetId.is_in(tids.clone()))
+                    .exec(tx)
+                    .await?;
+                let td_ids: Vec<i64> = marquee_db::entities::tracked_downloads::Entity::find()
+                    .filter(marquee_db::entities::tracked_downloads::Column::ClientId.eq(cid))
+                    .all(tx)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                if !td_ids.is_empty() {
+                    marquee_db::entities::active_download_claims::Entity::delete_many()
+                        .filter(
+                            marquee_db::entities::active_download_claims::Column::TrackedDownloadId
+                                .is_in(td_ids.clone()),
+                        )
+                        .exec(tx)
+                        .await?;
+                    marquee_db::entities::tracked_downloads::Entity::delete_many()
+                        .filter(marquee_db::entities::tracked_downloads::Column::Id.is_in(td_ids))
+                        .exec(tx)
+                        .await?;
+                }
+                marquee_db::entities::version_targets::Entity::delete_many()
+                    .filter(marquee_db::entities::version_targets::Column::Id.is_in(tids))
+                    .exec(tx)
+                    .await?;
+                marquee_db::entities::media_items::Entity::delete_many()
+                    .filter(marquee_db::entities::media_items::Column::Id.is_in(mids))
+                    .exec(tx)
+                    .await?;
+                marquee_db::entities::download_clients::Entity::delete_by_id(cid)
+                    .exec(tx)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await;
+    let _ = rt.libraries.delete(lib.id).await;
+    let _ = rt
+        .quality
+        .update_delay_profile(
+            orig_dp.id,
+            SaveDelayProfileInput {
+                name: orig_dp.name,
+                priority: orig_dp.priority,
+                enabled: orig_dp.enabled,
+                is_default: orig_dp.is_default,
+                media_type: orig_dp.media_type,
+                enable_usenet: orig_dp.enable_usenet,
+                enable_torrent: orig_dp.enable_torrent,
+                preferred_protocol: orig_dp.preferred_protocol,
+                usenet_delay_mins: orig_dp.usenet_delay_mins,
+                torrent_delay_mins: orig_dp.torrent_delay_mins,
+                fallback_protocol_delay_mins: orig_dp.fallback_protocol_delay_mins,
+                min_usenet_age_mins: orig_dp.min_usenet_age_mins,
+                bypass_if_highest_quality: orig_dp.bypass_if_highest_quality,
+                bypass_if_above_cf_score: orig_dp.bypass_if_above_cf_score,
+                tag_ids: orig_dp.tag_ids,
+            },
+        )
+        .await;
+    let _ = rt.settings.update_automation(orig_auto).await;
 }

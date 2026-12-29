@@ -1,4 +1,8 @@
-//! Library browse query, facet, and scrubber HTTP handler and DTOs.
+//! Library browse HTTP endpoint (`GET /libraries/browse`) and response DTOs.
+//!
+//! Owns query-param validation and projection from `ReadModelService::browse`. Does *not* own
+//! filter SQL compilation (`marquee-core::read_models::browse`) or virtual library CRUD.
+//! Invariants: requires `library.view` before `Query` parsing; read-only (`ReadDb`) and rate-limited.
 
 use super::*;
 
@@ -52,6 +56,8 @@ pub struct BrowseTargetCardResponse {
     pub imdb_votes: Option<i32>,
     pub status: String,
     pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
     pub label: String,
     pub monitored: bool,
     pub quality_profile_id: Option<QualityProfileId>,
@@ -83,6 +89,7 @@ impl From<BrowseTargetCard> for BrowseTargetCardResponse {
             imdb_votes: c.imdb_votes,
             status: c.status,
             poster_url: c.poster_url,
+            poster_rev: c.poster_rev,
             label: c.label,
             monitored: c.monitored,
             quality_profile_id: c.quality_profile_id,
@@ -200,15 +207,21 @@ impl From<LibraryBrowseResponse> for LibraryBrowsePageResponse {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Paginated library browse cards with optional facets and scrubber", body = LibraryBrowsePageResponse),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 400, description = "Invalid filter or pagination parameter", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Virtual library not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn browse_libraries(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Query(params): Query<BrowseQueryParams>,
 ) -> Result<Json<LibraryBrowsePageResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("libraries.browse", principal.user_id)
+        .await?;
     validate_opt_filter_text("search", params.search.as_deref())?;
     validate_opt_filter_text("status", params.status.as_deref())?;
     validate_opt_filter_text("resolution", params.resolution.as_deref())?;

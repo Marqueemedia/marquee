@@ -37,6 +37,7 @@ const copiedLogs = ref(false);
 
 let logRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let copiedLogsTimer: ReturnType<typeof setTimeout> | null = null;
+let logLoadSeq = 0;
 
 const filteredLogLines = computed(() => {
   const q = logSearch.value.trim().toLowerCase();
@@ -54,6 +55,7 @@ const logDownloadFilename = computed(() => {
 });
 
 async function loadLogTail(silent = false): Promise<void> {
+  const seq = ++logLoadSeq;
   if (!silent) emit('error', '');
   try {
     const res = await tailLogs({
@@ -61,9 +63,11 @@ async function loadLogTail(silent = false): Promise<void> {
       lines: logLineCount.value,
       level: logLevelFilter.value || undefined,
     });
+    if (seq !== logLoadSeq) return;
     logLines.value = res.lines;
     logTotalMatched.value = res.total_matched;
   } catch (err) {
+    if (seq !== logLoadSeq) return;
     if (!silent) {
       emit('error', err instanceof ApiClientError ? err.message : 'Failed to load log lines.');
     }
@@ -107,7 +111,13 @@ async function updateLiveLogLevel(): Promise<void> {
   const previousLevel = savedLogLevel.value;
   try {
     const current = await getGeneralSettings();
-    await putGeneralSettings({ ...current, log_level: liveLogLevel.value });
+    await putGeneralSettings({
+      instance_name: current.instance_name,
+      timezone: current.timezone,
+      language: current.language,
+      log_level: liveLogLevel.value,
+      analytics_enabled: current.analytics_enabled,
+    });
     savedLogLevel.value = liveLogLevel.value;
     emit('feedback', `Live log level updated to "${liveLogLevel.value}".`);
   } catch (err) {
@@ -239,7 +249,7 @@ onUnmounted(() => {
       <div class="relative max-w-sm flex-1 min-w-[200px]">
         <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
         <input
-          v-model="logSearch"
+          v-model="logSearch" aria-label="Search log lines"
           type="search"
           class="field pl-8 text-base sm:text-sm"
           placeholder="Search log lines…"

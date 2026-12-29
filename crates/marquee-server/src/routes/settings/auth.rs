@@ -2,15 +2,16 @@
 //!
 //! Delegates auth settings persistence, OIDC discovery tests, and Jellyfin login tests to
 //! `marquee-core::settings`, `marquee-core::auth`, and `marquee-core::external_auth`.
-//! Invariants: reads require `system.settings`; mutations and provider tests require an interactive
-//! `SessionUser` with both `system.settings` and `system.users` and never return plaintext secrets.
+//! Invariants: reads require an interactive `SessionUser` with `system.settings`; provider
+//! mutations require an interactive effective-Admin session (`AdminSessionSystemSettingsAndUsers`)
+//! and never return plaintext secrets.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -22,7 +23,11 @@ use marquee_core::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState, SessionSystemSettingsAndUsers};
+use crate::extractors::JsonObject;
+use crate::middleware::{
+    AdminSessionSystemSettingsAndUsers, ServerState, SessionSystemSettings,
+    SessionSystemSettingsAndUsers,
+};
 use crate::proxy::RequestContext;
 
 const MAX_ALLOWED_MACHINE_IDS: usize = 128;
@@ -362,14 +367,16 @@ impl fmt::Debug for UpdateAuthSettingsBody {
     get,
     path = "/settings/auth",
     tag = "Settings",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Authentication settings (secrets redacted)", body = AuthSettingsResponse))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Authentication settings (secrets redacted)", body = AuthSettingsResponse),
+        (status = 403, description = "Requires interactive session with system.settings", body = ErrorEnvelope)
+    )
 )]
 async fn get_auth(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionSystemSettings(_principal): SessionSystemSettings,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_auth().await?;
     let trusted_proxies_configured = !state.proxy.snapshot().trusted_proxies.is_empty();
     Ok(Json(AuthSettingsResponse::from_view(
@@ -386,17 +393,15 @@ async fn get_auth(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Authentication settings updated", body = AuthSettingsResponse),
-        (status = 403, description = "Requires interactive session with system.settings and system.users", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive Admin session with system.settings and system.users", body = ErrorEnvelope)
     )
 )]
 async fn update_auth(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
-    Json(body): Json<UpdateAuthSettingsBody>,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    JsonObject(body): JsonObject<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
     if body.plex.allowed_machine_ids.len() > MAX_ALLOWED_MACHINE_IDS {
         return Err(ApiError::validation(
             "plex.allowed_machine_ids",
@@ -421,18 +426,12 @@ async fn update_auth(
             ),
         ));
     }
-    let prev_fa = state
-        .runtime
-        .settings
-        .get_auth()
-        .await
-        .ok()
-        .map(|a| a.settings.forward_auth);
     let oidc_secret_updated = body.oidc_client_secret.is_some();
-    let updated = state
+    let env_trusted_proxies = state.proxy.snapshot().has_env_trusted_proxies();
+    let (updated, sessions_revoked) = state
         .runtime
         .settings
-        .update_auth_for_actor_context(
+        .update_auth_for_actor_context_with_proxy(
             UpdateAuthSettingsInput {
                 settings: AuthSettings {
                     local_auth_enabled: body.local_auth_enabled,
@@ -442,26 +441,18 @@ async fn update_auth(
                     jellyfin: body.jellyfin.into(),
                     forward_auth: body.forward_auth.into(),
                 },
-                oidc_client_secret: body
-                    .oidc_client_secret
-                    .map(|s| s.expose_secret().to_string()),
+                oidc_client_secret: body.oidc_client_secret,
             },
             Some(principal.user_id),
             Some(&principal.permissions),
+            env_trusted_proxies,
         )
         .await?;
     // Flush cached OIDC discovery & JWKS immediately so issuer/client edits take effect right away (FED-06).
     state.runtime.external_auth.clear_oidc_caches().await;
-    // If Forward-Auth was disabled or its identity/group headers changed, broadcast session
-    // invalidation so open Forward-Auth SSE streams close immediately (`FED-04`).
-    if let Some(prev) = prev_fa {
-        let next_fa = &updated.settings.forward_auth;
-        let fa_security_changed = (prev.enabled && !next_fa.enabled)
-            || prev.effective_headers() != next_fa.effective_headers()
-            || prev.group_role_map != next_fa.group_role_map;
-        if fa_security_changed {
-            state.runtime.auth.sessions().invalidate_all().await;
-        }
+    // Revoked provider sessions / role-reconciled user sessions were deleted inside `write_tx`; invalidate cache & SSE post-commit.
+    if sessions_revoked {
+        state.runtime.auth.sessions().invalidate_all().await;
     }
     state
         .record_audit(
@@ -510,16 +501,30 @@ async fn update_auth(
 )]
 async fn test_oidc_discovery(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
-    Json(body): Json<TestOidcDiscoveryBody>,
+    JsonObject(body): JsonObject<TestOidcDiscoveryBody>,
 ) -> Result<Json<TestOidcDiscoveryResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
+    state
+        .check_ops_rate_limit("settings.auth_test", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .external_auth
         .test_oidc_discovery(&body.issuer_url, body.allow_insecure_tls)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.auth_tested",
+            Some("oidc"),
+            &ctx,
+            json!({
+                "ok": true,
+                "allow_insecure_tls": body.allow_insecure_tls,
+            }),
+        )
+        .await;
     Ok(Json(TestOidcDiscoveryResponse {
         issuer: res.issuer,
         authorization_endpoint: res.authorization_endpoint,
@@ -541,16 +546,30 @@ async fn test_oidc_discovery(
 )]
 async fn test_jellyfin_auth(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
-    Json(body): Json<TestJellyfinAuthBody>,
+    JsonObject(body): JsonObject<TestJellyfinAuthBody>,
 ) -> Result<Json<TestJellyfinAuthResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
+    state
+        .check_ops_rate_limit("settings.auth_test", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .external_auth
         .test_jellyfin_connection(&body.server_url, body.allow_insecure_tls)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.auth_tested",
+            Some("jellyfin"),
+            &ctx,
+            json!({
+                "ok": true,
+                "allow_insecure_tls": body.allow_insecure_tls,
+            }),
+        )
+        .await;
     Ok(Json(TestJellyfinAuthResponse {
         server_name: res.server_name,
         version: res.version,

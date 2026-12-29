@@ -29,6 +29,7 @@ import { formatBytes } from '@/lib/format';
 import { targetHasUpgradeableEpisode } from '@/lib/targetPresentation';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { useShellStore } from '@/stores/shell';
 
 const props = withDefaults(
@@ -363,8 +364,8 @@ onUnmounted(() => {
       <!-- Header Summary -->
       <div class="flex items-start gap-3">
         <img
-          v-if="card.poster_url"
-          :src="card.poster_url"
+          v-if="mediaPosterUrl(card, 250)"
+          :src="mediaPosterUrl(card, 250)!"
           :alt="card.title"
           loading="lazy"
           decoding="async"

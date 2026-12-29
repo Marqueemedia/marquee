@@ -242,6 +242,38 @@ impl MigrationTrait for Migration {
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let conn = manager.get_connection();
 
+        // Deduplicate multi-issuer `(provider, provider_subject)` collisions BEFORE restoring the
+        // legacy unique index and before dropping other m0018 schema objects.
+        conn.execute_unprepared(
+            "DELETE FROM user_identities \
+             WHERE id NOT IN ( \
+               SELECT MAX(id) FROM user_identities GROUP BY provider, provider_subject \
+             )",
+        )
+        .await?;
+        conn.execute_unprepared("DROP INDEX IF EXISTS uq_user_identities_user_provider_issuer")
+            .await?;
+        conn.execute_unprepared("DROP INDEX IF EXISTS uq_user_identities_provider_issuer_subject")
+            .await?;
+        conn.execute_unprepared(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_identities_provider_subject \
+             ON user_identities (provider, provider_subject)",
+        )
+        .await?;
+        if manager
+            .has_column("user_identities", "provider_issuer")
+            .await?
+        {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(UserIdentities::Table)
+                        .drop_column(UserIdentities::ProviderIssuer)
+                        .to_owned(),
+                )
+                .await?;
+        }
+
         conn.execute_unprepared("DROP INDEX IF EXISTS uq_user_calendar_tokens_hash")
             .await?;
         manager
@@ -269,29 +301,6 @@ impl MigrationTrait for Migration {
                     Table::alter()
                         .table(Sessions::Table)
                         .drop_column(Sessions::AuthProvider)
-                        .to_owned(),
-                )
-                .await?;
-        }
-
-        conn.execute_unprepared("DROP INDEX IF EXISTS uq_user_identities_user_provider_issuer")
-            .await?;
-        conn.execute_unprepared("DROP INDEX IF EXISTS uq_user_identities_provider_issuer_subject")
-            .await?;
-        conn.execute_unprepared(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_identities_provider_subject \
-             ON user_identities (provider, provider_subject)",
-        )
-        .await?;
-        if manager
-            .has_column("user_identities", "provider_issuer")
-            .await?
-        {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(UserIdentities::Table)
-                        .drop_column(UserIdentities::ProviderIssuer)
                         .to_owned(),
                 )
                 .await?;

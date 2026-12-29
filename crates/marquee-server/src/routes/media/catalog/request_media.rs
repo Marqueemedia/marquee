@@ -4,6 +4,7 @@
 //! audit logging, and DTO mapping. Delegates catalog upsert, routing evaluation, target creation,
 //! and optional search enqueueing to `AppRuntime::quick_add_media`.
 
+use std::path::{Component, Path as FsPath};
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State, http::StatusCode};
@@ -11,9 +12,13 @@ use serde_json::json;
 
 use marquee_core::QuickAddMediaInput;
 
-use super::super::{validate_image_url_opt, validate_overview_opt};
+use super::super::{
+    MAX_TAG_IDS, validate_image_url_opt, validate_overview_opt, validate_positive_id_opt,
+    validate_query_text_opt, validate_vec_bound,
+};
 use super::dto::{RequestMediaBody, RequestMediaResponse};
 use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
 use crate::middleware::{RequireLibraryManage, ServerState};
 use crate::proxy::RequestContext;
 
@@ -25,18 +30,41 @@ use crate::proxy::RequestContext;
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Media item and version target created atomically", body = RequestMediaResponse),
-        (status = 400, description = "Validation error", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn request_media(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<RequestMediaBody>,
+    JsonObject(body): JsonObject<RequestMediaBody>,
 ) -> Result<(StatusCode, Json<RequestMediaResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
     if body.search_on_add {
         principal.require_permission("queue.manage")?;
+    }
+    state
+        .check_interactive_rate_limit("media.request", principal.user_id)
+        .await?;
+    validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
+    validate_positive_id_opt("tmdb_id", body.tmdb_id)?;
+    validate_positive_id_opt("tvdb_id", body.tvdb_id)?;
+    validate_query_text_opt("imdb_id", body.imdb_id.as_deref(), 64)?;
+    if let Some(ref folder_path) = body.folder_path
+        && (folder_path.chars().any(char::is_control)
+            || folder_path.chars().count() > 512
+            || folder_path.split(['/', '\\']).any(|seg| seg == "..")
+            || FsPath::new(folder_path)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)))
+    {
+        return Err(ApiError::validation(
+            "folder_path",
+            "folder_path must be at most 512 characters and contain no control characters or '..' traversal segments",
+        ));
     }
     validate_overview_opt("overview", body.overview.as_deref())?;
     validate_image_url_opt("poster_url", body.poster_url.as_deref())?;
@@ -62,6 +90,9 @@ pub(super) async fn request_media(
             quality_profile_id: body.quality_profile_id,
             monitored: body.monitored,
             monitor_preset: body.monitor_preset,
+            monitor_new_items: body.monitor_new_items,
+            series_type: body.series_type,
+            episode_ordering: body.episode_ordering,
             minimum_availability: body.minimum_availability,
             use_season_folders: body.use_season_folders,
             tag_ids: body.tag_ids,

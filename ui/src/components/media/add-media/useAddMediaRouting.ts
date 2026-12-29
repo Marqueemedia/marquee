@@ -5,7 +5,7 @@
  * sequence-number cancellation, and draft mutation handlers. Pure label/folder-path/validation
  * calculations live in `addMediaRoutingHelpers.ts`.
  */
-import { computed, ref, type Ref } from 'vue';
+import { computed, onScopeDispose, ref, type Ref } from 'vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import type { MediaLookupResult, MediaType } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
@@ -18,6 +18,7 @@ import { listTags, type TagResponse } from '@/api/tags';
 import {
   listTargets,
   type MinimumAvailability,
+  type MonitorNewItems,
   type MonitorPreset,
   type RoutingMode,
   type VersionTargetSummaryResponse,
@@ -64,6 +65,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
   const routingEvalSeqs = new Map<string, number>();
   const editionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let existingTargetsSeq = 0;
+  let optionsSeq = 0;
 
   const matchingLibraries = computed(() =>
     libraries.value.filter((l) => l.media_type === opts.activeType.value && l.enabled),
@@ -133,6 +135,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       preferredLanguage: '',
       monitored: true,
       monitorPreset: (lib.default_monitor_preset ?? 'all') as MonitorPreset,
+      monitorNewItems: 'all',
       minimumAvailability: (lib.default_minimum_availability ?? 'released') as MinimumAvailability,
       useSeasonFolders: lib.default_use_season_folders ?? opts.activeType.value !== 'movie',
       tagIds: defaultTagIdsFor(lib),
@@ -418,6 +421,12 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     draft.monitorPreset = preset;
   }
 
+  function updateDraftMonitorNewItems(draftKey: string, mode: MonitorNewItems): void {
+    const draft = drafts.value.find((d) => d.key === draftKey);
+    if (!draft || draft.created) return;
+    draft.monitorNewItems = mode;
+  }
+
   function toggleDraftTag(draftKey: string, tagId: string): void {
     const draft = drafts.value.find((d) => d.key === draftKey);
     if (!draft || draft.created) return;
@@ -510,6 +519,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
   }
 
   async function loadOptions(): Promise<void> {
+    const seq = ++optionsSeq;
     loadingMeta.value = true;
     try {
       const [libs, profs, loadedTags, versionSettings] = await Promise.all([
@@ -518,6 +528,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
         listTags().catch(() => [] as TagResponse[]),
         getVersionsSettings().catch(() => null),
       ]);
+      if (seq !== optionsSeq) return;
       libraries.value = libs;
       profiles.value = profs;
       tags.value = loadedTags;
@@ -533,13 +544,20 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       }
       syncDraftsForCurrentType();
     } catch (err) {
+      if (seq !== optionsSeq) return;
       opts.onError(
         err instanceof ApiClientError ? err.message : 'Unable to load libraries and profiles.',
       );
     } finally {
-      loadingMeta.value = false;
+      if (seq === optionsSeq) {
+        loadingMeta.value = false;
+      }
     }
   }
+
+  onScopeDispose(() => {
+    clearDraftTimers();
+  });
 
   function resetRoutingState(): void {
     clearDraftTimers();
@@ -585,6 +603,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     updateDraftPreferredLanguage,
     updateDraftMonitored,
     updateDraftMonitorPreset,
+    updateDraftMonitorNewItems,
     toggleDraftTag,
     updateDraftFolderPath,
     updateDraftRoutingMode,

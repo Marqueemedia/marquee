@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use marquee_db::entities::jobs;
 use marquee_domain::{JobId, JobState, QueueClass, UserId};
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
@@ -24,6 +25,72 @@ use crate::events::DomainEvent;
 use crate::runtime::AppRuntime;
 
 const PROGRESS_MIN_INTERVAL: StdDuration = StdDuration::from_millis(250);
+const MAX_PROGRESS_MESSAGE_BYTES: usize = 2048;
+const MAX_JOB_ERROR_BYTES: usize = 4096;
+
+/// Truncates `s` to at most `max_bytes` on a UTF-8 character boundary.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Redacts secrets from a job error or summary string and caps its byte length.
+pub(crate) fn redact_job_error(raw: &str) -> String {
+    let clean = redact_secrets_in_text(raw);
+    if clean.len() <= MAX_JOB_ERROR_BYTES {
+        clean
+    } else {
+        let mut out = truncate_utf8_bytes(&clean, MAX_JOB_ERROR_BYTES).to_string();
+        out.push_str("...[truncated]");
+        out
+    }
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "cookie",
+        "passphrase",
+        "private_key",
+        "webhook_url",
+        "dsn",
+    ];
+    NEEDLES.iter().any(|n| lower.contains(n))
+}
+
+/// Recursively redacts secrets from JSON values (`result_json`, dead-outbox payload previews).
+/// Masks object values under sensitive key names to `"[REDACTED]"` and runs
+/// `redact_secrets_in_text` on every string leaf.
+pub(crate) fn redact_json_value(value: Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_secrets_in_text(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    if is_sensitive_json_key(&k) && !v.is_null() {
+                        (k, Value::String("[REDACTED]".to_string()))
+                    } else {
+                        (k, redact_json_value(v))
+                    }
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EnqueueJobRequest {
@@ -120,12 +187,16 @@ impl JobContext {
             return Ok(());
         }
 
+        let message = message.map(|raw| {
+            let redacted = redact_secrets_in_text(&raw);
+            truncate_utf8_bytes(&redacted, MAX_PROGRESS_MESSAGE_BYTES).to_string()
+        });
         let msg_clone = message.clone();
         let attempt = self.attempt;
         let rows_affected = self
             .runtime
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let msg = msg_clone.clone();
                 let job_id = self.job_id.as_i64();
                 Box::pin(async move {

@@ -14,11 +14,12 @@ pub(crate) mod reconcile;
 mod service;
 mod types;
 
-pub use policy::CONFIG_KEY_REQUESTS_SETTINGS;
+pub use policy::{CONFIG_KEY_REQUESTS_SETTINGS, RequestUserPrivilegeGuard};
 pub use reconcile::RequestTargetLifecycleHook;
 pub(crate) use policy::{
-    ensure_actor_can_grant_policy_privileges, resolve_principal_profile_grants_conn,
-    validate_and_dedup_user_overrides, validate_quota_override,
+    ensure_actor_can_grant_policy_privileges, ensure_actor_can_grant_request_policy_conn,
+    resolve_principal_profile_grants_conn, validate_and_dedup_user_overrides,
+    validate_quota_override,
 };
 pub use types::{
     ApproveRequestInput, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,

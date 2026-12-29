@@ -45,10 +45,20 @@ impl From<OidcStartResponse> for OidcStartDto {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct OidcCallbackBody {
     pub state: String,
-    pub code: String,
+    #[schema(value_type = String)]
+    pub code: SecretString,
+}
+
+impl std::fmt::Debug for OidcCallbackBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcCallbackBody")
+            .field("state", &"[REDACTED]")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -205,7 +215,7 @@ pub(super) async fn oidc_callback(
     jar: CookieJar,
     Json(body): Json<OidcCallbackBody>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
-    if body.state.trim().is_empty() || body.code.trim().is_empty() {
+    if body.state.trim().is_empty() || body.code.expose_secret().trim().is_empty() {
         return Err(ApiError::BadRequest(
             "OIDC callback requires non-empty state and code".to_string(),
         ));
@@ -213,7 +223,13 @@ pub(super) async fn oidc_callback(
     let cookie_state = jar
         .get(OIDC_STATE_COOKIE_NAME)
         .map(|c| c.value().to_string());
-    if cookie_state.as_deref() != Some(body.state.as_str()) {
+    let state_matches = {
+        use subtle::ConstantTimeEq;
+        cookie_state
+            .as_deref()
+            .is_some_and(|cs| bool::from(cs.as_bytes().ct_eq(body.state.as_bytes())))
+    };
+    if !state_matches {
         state
             .record_security_audit(
                 None,
@@ -236,7 +252,7 @@ pub(super) async fn oidc_callback(
         .external_auth
         .oidc_callback_with_prev(
             &body.state,
-            &body.code,
+            body.code.expose_secret(),
             ctx.audit_context(),
             prev_session.as_deref(),
         )
@@ -244,9 +260,9 @@ pub(super) async fn oidc_callback(
     let lifetime_days = state
         .runtime
         .settings
-        .get_auth()
+        .get_auth_public()
         .await
-        .map(|a| a.settings.session_lifetime_days)
+        .map(|a| a.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
     let secure = cookie_is_secure(&ctx, &proxy);
@@ -275,8 +291,10 @@ pub(super) async fn plex_start(
     let pin = state.runtime.external_auth.plex_start().await?;
     let proxy = state.proxy.snapshot();
     let secure = cookie_is_secure(&ctx, &proxy);
+    let poll_nonce = pin.poll_nonce.as_deref().unwrap_or_default();
     let jar = jar.add(build_plex_pin_cookie(
         pin.pin_id,
+        poll_nonce,
         proxy.cookie_path(),
         secure,
     ));
@@ -302,11 +320,13 @@ pub(super) async fn plex_poll(
     if body.pin_id <= 0 {
         return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
     }
-    let expected_pin = body.pin_id.to_string();
-    let cookie_pin = jar
+    let cookie_raw = jar
         .get(PLEX_PIN_COOKIE_NAME)
         .map(|c| c.value().to_string());
-    if cookie_pin.as_deref() != Some(expected_pin.as_str()) {
+    let Some(poll_nonce) = cookie_raw
+        .as_deref()
+        .and_then(|v| parse_plex_pin_cookie(v, body.pin_id))
+    else {
         state
             .record_security_audit(
                 None,
@@ -322,13 +342,14 @@ pub(super) async fn plex_poll(
         return Err(ApiError::Unauthorized(
             "Missing or mismatched Plex PIN cookie".to_string(),
         ));
-    }
+    };
     let prev_session = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
     let (res, token_opt) = state
         .runtime
         .external_auth
         .plex_poll_with_prev(
             body.pin_id,
+            poll_nonce,
             ctx.audit_context(),
             prev_session.as_deref(),
         )
@@ -337,9 +358,9 @@ pub(super) async fn plex_poll(
         let lifetime_days = state
             .runtime
             .settings
-            .get_auth()
+            .get_auth_public()
             .await
-            .map(|a| a.settings.session_lifetime_days)
+            .map(|a| a.session_lifetime_days)
             .unwrap_or(30);
         let proxy = state.proxy.snapshot();
         let secure = cookie_is_secure(&ctx, &proxy);
@@ -378,7 +399,7 @@ pub(super) async fn jellyfin_login(
         .external_auth
         .jellyfin_login_with_prev(
             &body.username,
-            body.password.expose_secret(),
+            &body.password,
             ctx.audit_context(),
             prev_session.as_deref(),
         )
@@ -386,9 +407,9 @@ pub(super) async fn jellyfin_login(
     let lifetime_days = state
         .runtime
         .settings
-        .get_auth()
+        .get_auth_public()
         .await
-        .map(|a| a.settings.session_lifetime_days)
+        .map(|a| a.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
     let secure = cookie_is_secure(&ctx, &proxy);
@@ -423,7 +444,7 @@ pub(super) async fn forward_auth_login(
             "Forward-Auth headers are only accepted from trusted proxies".to_string(),
         ));
     }
-    let auth_cfg = state.runtime.settings.get_auth().await?.settings;
+    let auth_cfg = state.runtime.settings.get_auth_public().await?;
     let cfg = auth_cfg.forward_auth;
     if !cfg.enabled {
         return Err(ApiError::Forbidden(
@@ -454,5 +475,70 @@ pub(super) async fn forward_auth_login(
         auth_cfg.session_lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+    use crate::routes::dashboard::CalendarIcsQueryParams;
+    use crate::routes::requests::{InviteStatusDto, UserInviteResponse};
+    use chrono::Utc;
+    use marquee_domain::{QuotaOverrideSpec, RoleId, UserInviteId};
+
+    #[test]
+    fn server_secret_dtos_redact_secrets_in_debug() {
+        let oidc = format!(
+            "{:?}",
+            OidcCallbackBody {
+                state: "st-1".to_string(),
+                code: SecretString::from("SUPER_SECRET_OIDC_CODE".to_string()),
+            }
+        );
+        assert!(!oidc.contains("st-1"));
+        assert!(!oidc.contains("SUPER_SECRET_OIDC_CODE"));
+        assert!(oidc.contains("[REDACTED]"));
+
+        let cal = format!(
+            "{:?}",
+            CalendarIcsQueryParams {
+                start: None,
+                end: None,
+                include_unmonitored: false,
+                token: Some("SUPER_SECRET_ICS_TOKEN".to_string()),
+            }
+        );
+        assert!(!cal.contains("SUPER_SECRET_ICS_TOKEN"));
+        assert!(cal.contains("[REDACTED]"));
+
+        let invite = format!(
+            "{:?}",
+            UserInviteResponse {
+                id: UserInviteId::new(1),
+                code: Some("SUPER_SECRET_INVITE_CODE".to_string()),
+                label: Some("VIP".to_string()),
+                role_id: RoleId::new(2),
+                role_name: "Requester".to_string(),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                uses_count: 0,
+                expires_at: None,
+                revoked_at: None,
+                status: InviteStatusDto::Active,
+                created_by_user_id: None,
+                created_by_username: None,
+                created_at: Utc::now(),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+            }
+        );
+        assert!(!invite.contains("SUPER_SECRET_INVITE_CODE"));
+        assert!(invite.contains("[REDACTED]"));
+    }
 }
 

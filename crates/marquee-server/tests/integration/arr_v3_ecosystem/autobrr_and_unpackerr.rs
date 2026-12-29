@@ -43,6 +43,16 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
 
     let profiles = runtime.quality.list_profiles().await.unwrap();
     let default_profile_id = profiles[0].id;
+    let default_tv_profile_id = profiles
+        .iter()
+        .find(|p| {
+            matches!(
+                p.media_type,
+                marquee_domain::VirtualMediaType::Series | marquee_domain::VirtualMediaType::Any
+            )
+        })
+        .unwrap()
+        .id;
 
     let _movie_lib_a = runtime
         .libraries
@@ -93,7 +103,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
         .create(CreateLibraryInput {
             name: "TV".to_string(),
             media_type: MediaType::Series,
-            default_quality_profile_id: Some(default_profile_id),
+            default_quality_profile_id: Some(default_tv_profile_id),
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -128,6 +138,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
             remove_failed: false,
             add_paused: false,
             ignore_tls_errors: false,
+            options: Default::default(),
             seed_relocate_path: None,
             tag_ids: vec![],
         })
@@ -188,7 +199,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
             "title": "Severance",
             "year": 2022,
             "tvdbId": 371980,
-            "qualityProfileId": default_profile_id.as_i64(),
+            "qualityProfileId": default_tv_profile_id.as_i64(),
             "rootFolderPath": tv_root.to_string_lossy(),
             "monitored": true,
             "addOptions": { "searchForMissingEpisodes": false }
@@ -214,6 +225,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
                 air_date: Some("2022-02-18".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -358,6 +370,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: None,
+            episode_ids: Vec::new(),
             indexer_name: Some("AutobrrTest".to_string()),
             protocol: DownloadProtocol::Torrent,
             release_title: block_title.to_string(),
@@ -554,6 +567,9 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
             priority: 1,
             enabled: true,
             is_default: false,
+            media_type: marquee_domain::RuleMediaScope::Any,
+            enable_usenet: true,
+            enable_torrent: true,
             preferred_protocol: PreferredProtocol::Torrent,
             usenet_delay_mins: 0,
             torrent_delay_mins: 60,
@@ -619,6 +635,114 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
 }
 
 #[tokio::test]
+async fn wave5c_push_release_fails_closed_on_invalid_or_disabled_client_id() {
+    let (_dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("arr_v3_push_pin_5c.sqlite", ProxyConfig::default()).await;
+
+    let disabled_dc = runtime
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Disabled Torrent 5C".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:18080".to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: false,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let usenet_dc = runtime
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Usenet 5C".to_string(),
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: "http://127.0.0.1:18081".to_string(),
+            username: None,
+            secret: Some("sabkey".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let magnet = "magnet:?xt=urn:btih:6666666666666666666666666666666666666666";
+    for (body, expected) in [
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": -1 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": "abc" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "indexerId": -5 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": 999_999_999 }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": disabled_dc.id.as_i64() }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": usenet_dc.id.as_i64() }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/radarr/api/v3/release/push",
+            Some(&admin_key),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(st, expected, "unexpected status for {body}");
+    }
+
+    // Autobrr Go zero-value (0) stays allowed as None (no client pinned -> 200 rejected unknown target).
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/release/push",
+        Some(&admin_key),
+        Some(json!({
+            "title": "UnknownMovie.2024.1080p.WEB-DL",
+            "downloadUrl": magnet,
+            "protocol": "torrent",
+            "downloadClientId": 0,
+            "indexerId": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
     let (dir, runtime, app, admin, admin_key) =
         boot_admin_env("arr_v3_unpackerr_scan.sqlite", ProxyConfig::default()).await;
@@ -646,6 +770,16 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
 
     let profiles = runtime.quality.list_profiles().await.unwrap();
     let default_profile_id = profiles[0].id;
+    let default_tv_profile_id = profiles
+        .iter()
+        .find(|p| {
+            matches!(
+                p.media_type,
+                marquee_domain::VirtualMediaType::Series | marquee_domain::VirtualMediaType::Any
+            )
+        })
+        .unwrap()
+        .id;
 
     let _movie_lib = runtime
         .libraries
@@ -674,7 +808,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         .create(CreateLibraryInput {
             name: "TV Unpackerr".to_string(),
             media_type: MediaType::Series,
-            default_quality_profile_id: Some(default_profile_id),
+            default_quality_profile_id: Some(default_tv_profile_id),
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -720,7 +854,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
             "title": "Andor",
             "year": 2022,
             "tvdbId": 393189,
-            "qualityProfileId": default_profile_id.as_i64(),
+            "qualityProfileId": default_tv_profile_id.as_i64(),
             "rootFolderPath": tv_root.to_string_lossy(),
             "monitored": true,
             "addOptions": { "searchForMissingEpisodes": false }
@@ -742,6 +876,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
                 air_date: Some("2022-09-21".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -760,7 +895,38 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
     let series_detail = runtime.targets.get_target(series_target_id).await.unwrap();
     let ep1_id = series_detail.episodes[0].episode_id;
 
-    // Scoped key with `queue.manage` + `queue.view` + `library.view` (NO `system.settings`).
+    // Scoped keys:
+    // - `queue_only_key`: `queue.manage` + `queue.view` + `library.view` (can run parameterless
+    //   CDH polling, MUST be rejected with 403 for path-scoped scans that import/move files).
+    // - `no_delete_key`: adds `library.manage` without `library.delete` (still rejected with 403).
+    // - `unpackerr_key`: `queue.manage` + `library.manage` + `library.delete` (NO `system.settings`).
+    let (_, queue_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "QueueOnlyKey",
+            Some(vec![
+                "queue.manage".to_string(),
+                "queue.view".to_string(),
+                "library.view".to_string(),
+            ]),
+        )
+        .await
+        .unwrap();
+    let (_, no_delete_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "QueueLibManageNoDeleteKey",
+            Some(vec![
+                "queue.manage".to_string(),
+                "queue.view".to_string(),
+                "library.view".to_string(),
+                "library.manage".to_string(),
+            ]),
+        )
+        .await
+        .unwrap();
     let (_, unpackerr_key) = runtime
         .auth
         .create_api_key(
@@ -770,6 +936,8 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
                 "queue.manage".to_string(),
                 "queue.view".to_string(),
                 "library.view".to_string(),
+                "library.manage".to_string(),
+                "library.delete".to_string(),
             ]),
         )
         .await
@@ -829,7 +997,31 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 
-    // 4. Reject path outside configured roots / remote path mappings without `system.settings` -> 403.
+    // 4a. Reject path-scoped scan without `library.manage` + `library.delete` -> 403.
+    for (label, key) in [
+        ("queue.manage-only", &queue_only_key),
+        ("missing library.delete", &no_delete_key),
+    ] {
+        let (st, resp) = arr_req(
+            &app,
+            Method::POST,
+            "/radarr/api/v3/command",
+            Some(key),
+            Some(json!({
+                "name": "DownloadedMoviesScan",
+                "path": unpack_root.to_string_lossy(),
+                "importMode": "Move"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "path-scoped DownloadedMoviesScan must require library.manage + library.delete ({label}): {resp}"
+        );
+    }
+
+    // 4b. Reject path outside configured roots / remote path mappings without `system.settings` -> 403.
     let (st, _) = arr_req(
         &app,
         Method::POST,
@@ -978,6 +1170,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
             remove_failed: false,
             add_paused: false,
             ignore_tls_errors: false,
+            options: Default::default(),
             seed_relocate_path: None,
             tag_ids: vec![],
         })
@@ -1079,12 +1272,13 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         "imported tracked download must leave active queue"
     );
 
-    // 9. Unscoped DownloadedMoviesScan (no `path`) still uses standard DEDUP_CDH behavior.
+    // 9. Unscoped DownloadedMoviesScan (no `path`) still uses standard DEDUP_CDH behavior
+    //    and works with a `queue.manage`-only key (without `library.manage` / `library.delete`).
     let (st, unscoped_cmd) = arr_req(
         &app,
         Method::POST,
         "/radarr/api/v3/command",
-        Some(&unpackerr_key),
+        Some(&queue_only_key),
         Some(json!({ "name": "DownloadedMoviesScan" })),
     )
     .await;
@@ -1099,4 +1293,112 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         Some(marquee_core::jobs::DEDUP_CDH)
     );
     assert!(unscoped_job.payload.get("scan_path").is_none());
+}
+
+#[tokio::test]
+async fn arr_v3_phase0_delay_exclusions_notifications_and_monitor_new_items_roundtrip() {
+    let (dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("arr_v3_phase0.sqlite", ProxyConfig::default()).await;
+    let tag = runtime.tags.create("arr-p0").await.unwrap();
+
+    // 1. Delay profile enableUsenet/enableTorrent roundtrip with Radarr media_type scope.
+    let (st, dp_created) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/delayprofile",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Radarr Usenet Only",
+            "enableUsenet": true,
+            "enableTorrent": false,
+            "preferredProtocol": "usenet",
+            "usenetDelay": 10,
+            "torrentDelay": 0,
+            "order": 5,
+            "tags": [tag.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "delay profile create failed: {dp_created}");
+    assert_eq!(dp_created["enableUsenet"], true);
+    assert_eq!(dp_created["enableTorrent"], false);
+
+    // 2. Sonarr TVDB-only exclusion persists real tvdb_id without fabricating tmdb_id.
+    let (st, ex_created) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/importlistexclusion",
+        Some(&admin_key),
+        Some(json!({
+            "tvdbId": 991122,
+            "title": "Only On TVDB"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "exclusion create failed: {ex_created}");
+    assert_eq!(ex_created["tvdbId"], 991122);
+    assert_eq!(ex_created["tmdbId"], 0);
+
+    // 3. Notification channel tags roundtrip.
+    let (st, notif_created) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/notification",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Tagged Arr Hook",
+            "implementation": "Webhook",
+            "fields": [{ "name": "url", "value": "https://hooks.example.test/arr" }],
+            "tags": [tag.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "notification create failed: {notif_created}");
+    assert_eq!(notif_created["tags"], json!([tag.id.as_i64()]));
+
+    // 4. Sonarr monitorNewItems roundtrip on /series.
+    let tv_root = dir.path().join("tv_p0");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Phase0".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let _ = tv_lib;
+    let (st, series_created) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&admin_key),
+        Some(json!({
+            "title": "Monitor New Test",
+            "year": 2025,
+            "tvdbId": 445566,
+            "rootFolderPath": tv_root.to_string_lossy(),
+            "path": tv_root.join("Monitor New Test").to_string_lossy(),
+            "monitored": true,
+            "monitorNewItems": "none",
+            "seasonFolder": true,
+            "seasons": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "series create failed: {series_created}");
+    assert_eq!(series_created["monitorNewItems"], "none");
 }

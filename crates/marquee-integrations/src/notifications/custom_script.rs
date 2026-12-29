@@ -1,18 +1,11 @@
 //! Local executable Custom Script notification channel adapter (Sonarr/Radarr Connect parity).
 //!
 //! Owns [`CustomScriptChannel`] implementing [`NotificationChannel`] by executing an admin-configured
-//! local executable directly via `tokio::process::Command::new` (never via a shell) with a cleared
-//! environment (`env_clear()`), structured `MARQUEE_*` event variables, and JSON payload on `stdin`.
-//! Does *not* own RBAC enforcement (`marquee-server`), DB persistence, or outbox scheduling (`marquee-core`).
-//!
-//! # Security Invariants
-//! - Never spawns through `sh -c`, `bash -c`, or `cmd /C`.
-//! - Calls `.env_clear()` so `MARQUEE_SECRET_KEY`, `DATABASE_URL`, `OIDC_*`, and host credentials
-//!   are never inherited by child processes.
-//! - Rejects relative paths, control chars, `..` traversal, symlinks, non-regular/non-executable
-//!   files, and any path inside Marquee's `data_dir`.
-//! - Enforces bounded arguments (<= 32 args, <= 512 chars each), clamped timeouts (1–120s) with
-//!   `kill_on_drop(true)`, and 64 KiB stdout/stderr capture limits with secret/URL redaction.
+//! local executable directly via `tokio::process::Command::new` (never a shell) with `env_clear()`,
+//! structured `MARQUEE_*` event vars, JSON on `stdin`, and Unix process-group isolation.
+//! Does *not* own RBAC (`marquee-server`), DB persistence, or outbox scheduling (`marquee-core`).
+//! Invariants: rejects symlinks, traversal, control chars, non-exec files, `data_dir` paths, and
+//! enforces optional `MARQUEE_SCRIPTS_DIR` allowlist, bounded pipes, and 1–120s timeouts.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -24,10 +17,11 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::http::{redact_secrets_in_text, redact_urls_in_text};
 use crate::resilience::ClassifiedHttpError;
 
-use super::{ChannelPublicConfig, NotificationChannel, NotificationPayload};
+use super::{
+    ChannelPublicConfig, NotificationChannel, NotificationPayload, scrub_secrets_in_error_text,
+};
 
 pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 30;
 pub const MIN_SCRIPT_TIMEOUT_SECS: u64 = 1;
@@ -100,11 +94,24 @@ fn path_is_inside_dir(candidate: &Path, dir: &Path) -> bool {
     false
 }
 
-/// Validates a Custom Script executable path against traversal, symlink, permission, and
-/// `data_dir` confinement invariants.
+/// Validates a Custom Script executable path against traversal, symlink, permission,
+/// `data_dir` confinement, and optional `MARQUEE_SCRIPTS_DIR` allowlist invariants.
 pub fn validate_custom_script_path(
     raw: &str,
     excluded_data_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let allowed_dir = std::env::var_os("MARQUEE_SCRIPTS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    validate_custom_script_path_with_allowlist(raw, excluded_data_dir, allowed_dir.as_deref())
+}
+
+/// Validates a Custom Script executable path using an explicit optional allowlist directory,
+/// returning the canonicalized executable path.
+pub fn validate_custom_script_path_with_allowlist(
+    raw: &str,
+    excluded_data_dir: Option<&Path>,
+    allowed_scripts_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     let char_len = trimmed.chars().count();
@@ -150,14 +157,31 @@ pub fn validate_custom_script_path(
         }
     }
 
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("Script path cannot be canonicalized: {e}"))?;
+
     // Re-check canonicalized target against data_dir (catches symlinked parent directories).
     if let Some(data_dir) = excluded_data_dir
-        && path_is_inside_dir(path, data_dir)
+        && path_is_inside_dir(&canonical, data_dir)
     {
         return Err("Script path must not reside inside Marquee's data directory".to_string());
     }
 
-    Ok(path.to_path_buf())
+    if let Some(allow_dir) = allowed_scripts_dir {
+        if !allow_dir.is_absolute() {
+            return Err("MARQUEE_SCRIPTS_DIR must be an absolute path".to_string());
+        }
+        let allow_canon = std::fs::canonicalize(allow_dir)
+            .map_err(|e| format!("Configured scripts directory cannot be inspected: {e}"))?;
+        if !canonical.starts_with(&allow_canon) {
+            return Err(
+                "Script path must reside inside the configured MARQUEE_SCRIPTS_DIR directory"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(canonical)
 }
 
 /// Validates optional Custom Script positional arguments.
@@ -168,8 +192,8 @@ pub fn validate_script_args(args: &[String]) -> Result<(), String> {
         ));
     }
     for arg in args {
-        if arg.contains('\0') {
-            return Err("Script arguments must not contain NUL bytes".to_string());
+        if arg.contains('\0') || arg.chars().any(char::is_control) {
+            return Err("Script arguments must not contain NUL or control characters".to_string());
         }
         if arg.chars().count() > MAX_SCRIPT_ARG_LEN {
             return Err(format!(
@@ -279,6 +303,53 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
     captured
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<rustix::process::Pid>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(child_pid: Option<u32>) -> Self {
+        let pgid = child_pid
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        Self { pgid }
+    }
+
+    fn kill_group(&self) {
+        if let Some(pgid) = self.pgid {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+fn is_permanent_spawn_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    // `ENOEXEC` (exec format error) is always permanent.
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(8) {
+        return true;
+    }
+    false
+}
+
 #[async_trait]
 impl NotificationChannel for CustomScriptChannel {
     async fn send(&self, payload: &NotificationPayload) -> Result<()> {
@@ -324,6 +395,14 @@ impl NotificationChannel for CustomScriptChannel {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(parent) = script_path.parent().filter(|p| p.is_dir()) {
+            cmd.current_dir(parent);
+        } else {
+            #[cfg(unix)]
+            cmd.current_dir("/");
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
         if !SAFE_PATH_ENV.is_empty() {
             cmd.env("PATH", SAFE_PATH_ENV);
         }
@@ -331,50 +410,80 @@ impl NotificationChannel for CustomScriptChannel {
             cmd.env(k, v);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to spawn custom script: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            let msg = format!("Failed to spawn custom script: {e}");
+            if is_permanent_spawn_error(&e) {
+                anyhow::Error::new(ClassifiedHttpError::permanent(msg))
+            } else {
+                anyhow::anyhow!(msg)
+            }
+        })?;
+
+        #[cfg(unix)]
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
 
         let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let run_fut = async {
-            let stdin_task = async move {
-                if let Some(mut stdin) = stdin_pipe {
-                    let _ = stdin.write_all(&payload_json).await;
-                    let _ = stdin.shutdown().await;
-                }
-            };
-            let stdout_task = async move {
-                match stdout_pipe {
-                    Some(r) => read_bounded_stream(r).await,
-                    None => Vec::new(),
-                }
-            };
-            let stderr_task = async move {
-                match stderr_pipe {
-                    Some(r) => read_bounded_stream(r).await,
-                    None => Vec::new(),
-                }
-            };
+        let stdout_handle = tokio::spawn(async move {
+            match stdout_pipe {
+                Some(r) => read_bounded_stream(r).await,
+                None => Vec::new(),
+            }
+        });
+        let stderr_handle = tokio::spawn(async move {
+            match stderr_pipe {
+                Some(r) => read_bounded_stream(r).await,
+                None => Vec::new(),
+            }
+        });
+        let stdin_handle = tokio::spawn(async move {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&payload_json).await;
+                let _ = stdin.shutdown().await;
+            }
+        });
 
-            let ((), stdout_bytes, stderr_bytes, status) =
-                tokio::join!(stdin_task, stdout_task, stderr_task, child.wait());
-            (stdout_bytes, stderr_bytes, status)
+        let status_res = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait())
+            .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(unix)]
+                pg_guard.kill_group();
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                stdin_handle.abort();
+                stdout_handle.abort();
+                stderr_handle.abort();
+                #[cfg(unix)]
+                pg_guard.disarm();
+                return Err(anyhow::anyhow!(
+                    "Custom script timed out after {timeout_secs}s"
+                ));
+            }
         };
 
-        let (stdout_bytes, stderr_bytes, status_res) =
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(anyhow::anyhow!(
-                        "Custom script timed out after {timeout_secs}s"
-                    ));
-                }
-            };
+        // Kill any surviving background descendants in the process group so pipes cannot hang forever.
+        #[cfg(unix)]
+        {
+            pg_guard.kill_group();
+            pg_guard.disarm();
+        }
+        stdin_handle.abort();
+
+        let drain_timeout = Duration::from_secs(2);
+        let stdout_bytes = tokio::time::timeout(drain_timeout, stdout_handle)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let stderr_bytes = tokio::time::timeout(drain_timeout, stderr_handle)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
 
         let status =
             status_res.map_err(|e| anyhow::anyhow!("Failed waiting for custom script: {e}"))?;
@@ -392,9 +501,8 @@ impl NotificationChannel for CustomScriptChannel {
             if raw_output.is_empty() {
                 return Err(anyhow::anyhow!("Custom script failed ({code_desc})"));
             }
-            let scrubbed = redact_secrets_in_text(&redact_urls_in_text(
-                &raw_output.replace(['\r', '\n'], " "),
-            ));
+            let scrubbed =
+                scrub_secrets_in_error_text(&raw_output.replace(['\r', '\n'], " "), &[]);
             let snippet: String = scrubbed.chars().take(240).collect();
             return Err(anyhow::anyhow!(
                 "Custom script failed ({code_desc}): {snippet}"
@@ -553,5 +661,49 @@ mod tests {
         assert!(validate_custom_script_path(&real.to_string_lossy(), Some(dir.path())).is_err());
         // Valid executable outside data_dir accepted
         assert!(validate_custom_script_path(&real.to_string_lossy(), None).is_ok());
+
+        // Allowlist accepts script inside allowed dir and rejects script outside it.
+        let other_dir = TempDir::new().unwrap();
+        assert!(
+            validate_custom_script_path_with_allowlist(
+                &real.to_string_lossy(),
+                None,
+                Some(dir.path())
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_custom_script_path_with_allowlist(
+                &real.to_string_lossy(),
+                None,
+                Some(other_dir.path())
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_script_timeout_kills_background_descendant_holding_stdout() {
+        let dir = TempDir::new().unwrap();
+        let script = write_exec_script(
+            dir.path(),
+            "descendant.sh",
+            "#!/bin/sh\nsleep 30 &\nsleep 30\n",
+        );
+        let ch = CustomScriptChannel::new(ChannelPublicConfig {
+            script_path: Some(script.to_string_lossy().to_string()),
+            timeout_secs: Some(1),
+            ..Default::default()
+        });
+        let started = std::time::Instant::now();
+        let err = ch
+            .send(&NotificationPayload::new(NotificationEvent::Test, "T", "M", None))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out after 1s"), "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "timeout must not block waiting on descendant stdout pipe"
+        );
     }
 }

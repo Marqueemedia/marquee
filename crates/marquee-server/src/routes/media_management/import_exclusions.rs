@@ -1,7 +1,17 @@
 //! File import, manual import scan, release parsing, recycle bin cleanup, and import exclusion routes.
+//!
+//! Owns HTTP extraction, path-traversal and root-folder boundary checks, rate limiting, audit
+//! logging, and delegation to `ImporterService`, `TargetService`, `AcquisitionService`, and `JobEngine`.
+//! Does *not* query SeaORM directly or perform disk I/O inline.
+//! Invariants: `trigger_recycle_bin_cleanup` requires interactive `SessionSystemSettings`;
+//! `import_file` enforces `library.delete` on destructive modes and `queue.manage` on tracked downloads.
 
 use super::*;
-use crate::middleware::{RequireLibraryManage, RequireLibraryView};
+use crate::extractors::JsonObject;
+use crate::middleware::{
+    RequireLibraryManage, RequireLibraryManageOrSystemSettings, RequireLibraryView,
+    SessionSystemSettings,
+};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -85,7 +95,8 @@ impl From<ImportFileResult> for ImportFileResultResponse {
 pub struct ImportExclusionResponse {
     pub id: ImportExclusionId,
     pub media_type: MediaType,
-    pub tmdb_id: i32,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
     pub created_at: DateTime<Utc>,
@@ -97,6 +108,7 @@ impl From<ImportExclusionView> for ImportExclusionResponse {
             id: v.id,
             media_type: v.media_type,
             tmdb_id: v.tmdb_id,
+            tvdb_id: v.tvdb_id,
             title: v.title,
             year: v.year,
             created_at: v.created_at,
@@ -107,7 +119,10 @@ impl From<ImportExclusionView> for ImportExclusionResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AddImportExclusionBody {
     pub media_type: MediaType,
-    pub tmdb_id: i32,
+    #[serde(default)]
+    pub tmdb_id: Option<i32>,
+    #[serde(default)]
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
 }
@@ -119,20 +134,33 @@ pub struct AddImportExclusionBody {
     tag = "MediaManagement",
     request_body = ImportFileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "File imported into target", body = ImportFileResultResponse))
+    responses(
+        (status = 200, description = "File imported into target", body = ImportFileResultResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn import_file(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<ImportFileBody>,
+    JsonObject(body): JsonObject<ImportFileBody>,
 ) -> Result<Json<ImportFileResultResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
     if body.replace_existing
         || matches!(body.mode, ImportModeDto::Move | ImportModeDto::Auto)
     {
         principal.require_permission("library.delete")?;
     }
+    if body.tracked_download_id.is_some() {
+        principal.require_permission("queue.manage")?;
+    }
+    state
+        .check_ops_rate_limit("media_management.import", principal.user_id)
+        .await?;
     if body.episode_ids.len() > 500 {
         return Err(ApiError::BadRequest(
             "episode_ids cannot exceed 500 entries".to_string(),
@@ -166,36 +194,81 @@ pub(super) async fn import_file(
         "Importing files outside configured library root folders or download path mappings requires system.settings permission",
     )
     .await?;
+    if let Some(td_id) = body.tracked_download_id {
+        let exists = state
+            .runtime
+            .acquisition
+            .tracked_download_exists(td_id)
+            .await?;
+        if !exists {
+            return Err(marquee_core::CoreError::NotFound(format!(
+                "Tracked download {} not found",
+                td_id.as_i64()
+            ))
+            .into());
+        }
+    }
     let target_id = body.version_target_id;
-    let res = state
-        .runtime
-        .importer
-        .import_file(ImportFileRequest {
-            source_path,
-            version_target_id: target_id,
-            episode_ids: body.episode_ids,
-            mode: body.mode.into(),
-            replace_existing: body.replace_existing,
-            tracked_download_id: body.tracked_download_id,
-            source_title: body.source_title,
-            protocol: body.protocol,
-            indexer_name: body.indexer_name,
-            download_client_name: body.download_client_name,
-        })
-        .await?;
-    state
-        .record_audit(
-            Some(principal.user_id),
-            "media_management.file_imported",
-            None,
-            &ctx,
-            json!({
-                "version_target_id": target_id.as_i64(),
-                "relative_path": res.relative_path,
-                "replace_existing": body.replace_existing,
-            }),
-        )
-        .await;
+    let mode_label = match body.mode {
+        ImportModeDto::Auto => "auto",
+        ImportModeDto::HardlinkOrCopy => "hardlink_or_copy",
+        ImportModeDto::Copy => "copy",
+        ImportModeDto::Move => "move",
+    };
+    let tracked_download_id_audit = body.tracked_download_id.map(TrackedDownloadId::as_i64);
+    let replace_existing = body.replace_existing;
+    let req = ImportFileRequest {
+        source_path,
+        version_target_id: target_id,
+        episode_ids: body.episode_ids,
+        mode: body.mode.into(),
+        replace_existing,
+        tracked_download_id: body.tracked_download_id,
+        source_title: body.source_title,
+        protocol: body.protocol,
+        indexer_name: body.indexer_name,
+        download_client_name: body.download_client_name,
+    };
+    // Detach execution onto `state.runtime.tasks` so Axum's 120s HTTP timeout or a client
+    // disconnect cannot drop `import_file` mid-transfer without committing or rolling back disk.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let state_task = Arc::clone(&state);
+    let principal_user_id = principal.user_id;
+    let ctx_task = ctx.clone();
+    state.runtime.tasks.spawn(async move {
+        let result = state_task.runtime.importer.import_file(req).await;
+        if let Ok(ref res) = result {
+            let outcome_label = match res.transfer_outcome {
+                TransferOutcome::Hardlinked => "hardlinked",
+                TransferOutcome::Reflinked => "reflinked",
+                TransferOutcome::Copied => "copied",
+                TransferOutcome::Moved => "moved",
+                TransferOutcome::AlreadyInPlace => "already_in_place",
+            };
+            state_task
+                .record_audit(
+                    Some(principal_user_id),
+                    "media_management.file_imported",
+                    None,
+                    &ctx_task,
+                    json!({
+                        "version_target_id": target_id.as_i64(),
+                        "relative_path": res.relative_path,
+                        "replace_existing": replace_existing,
+                        "mode": mode_label,
+                        "tracked_download_id": tracked_download_id_audit,
+                        "transfer_outcome": outcome_label,
+                        "replaced_count": res.replaced_files.len(),
+                        "is_upgrade": res.is_upgrade,
+                    }),
+                )
+                .await;
+        }
+        let _ = tx.send(result);
+    });
+    let res = rx
+        .await
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("Import task terminated unexpectedly")))??;
     Ok(Json(res.into()))
 }
 
@@ -203,15 +276,22 @@ pub(super) async fn import_file(
     post,
     path = "/media-management/recycle-bin/cleanup",
     tag = "MediaManagement",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "Recycle bin cleanup job queued", body = AsyncJobAcceptedResponse))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 202, description = "Recycle bin cleanup job queued", body = AsyncJobAcceptedResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn trigger_recycle_bin_cleanup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionSystemSettings(principal): SessionSystemSettings,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("media_management.recycle_bin_cleanup", principal.user_id)
+        .await?;
     let mm_cfg = state
         .runtime
         .importer
@@ -253,16 +333,18 @@ pub(super) async fn trigger_recycle_bin_cleanup(
     tag = "MediaManagement",
     params(PageRequest),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Paginated import exclusions", body = Paginated<ImportExclusionResponse>))
+    responses(
+        (status = 200, description = "Paginated import exclusions", body = Paginated<ImportExclusionResponse>),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn list_exclusions(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManageOrSystemSettings(_principal): RequireLibraryManageOrSystemSettings,
     Query(page): Query<PageRequest>,
 ) -> Result<Json<Paginated<ImportExclusionResponse>>, ApiError> {
-    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
-        principal.require_permission("library.manage")?;
-    }
     let rows = state.runtime.targets.list_import_exclusions(page).await?;
     Ok(Json(Paginated {
         items: rows.items.into_iter().map(Into::into).collect(),
@@ -280,24 +362,50 @@ pub(super) async fn list_exclusions(
     tag = "MediaManagement",
     request_body = AddImportExclusionBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Import exclusion added", body = ImportExclusionResponse))
+    responses(
+        (status = 201, description = "Import exclusion added", body = ImportExclusionResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn add_exclusion(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<AddImportExclusionBody>,
+    JsonObject(body): JsonObject<AddImportExclusionBody>,
 ) -> Result<(StatusCode, Json<ImportExclusionResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media_management.exclusion_write", principal.user_id)
+        .await?;
     let saved = state
         .runtime
         .targets
         .add_import_exclusion(AddImportExclusionInput {
             media_type: body.media_type,
             tmdb_id: body.tmdb_id,
+            tvdb_id: body.tvdb_id,
             title: body.title,
             year: body.year,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.exclusion_added",
+            None,
+            &ctx,
+            json!({
+                "exclusion_id": saved.id.as_i64(),
+                "media_type": saved.media_type,
+                "tmdb_id": saved.tmdb_id,
+                "tvdb_id": saved.tvdb_id,
+                "title": saved.title,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -307,19 +415,38 @@ pub(super) async fn add_exclusion(
     tag = "MediaManagement",
     params(("id" = ImportExclusionId, Path, description = "Import exclusion ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Import exclusion removed"))
+    responses(
+        (status = 204, description = "Import exclusion removed"),
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn delete_exclusion(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media_management.exclusion_write", principal.user_id)
+        .await?;
     state
         .runtime
         .targets
         .remove_import_exclusion(ImportExclusionId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.exclusion_deleted",
+            None,
+            &ctx,
+            json!({ "exclusion_id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -395,14 +522,23 @@ impl From<marquee_core::ManualImportCandidateView> for ManualImportCandidateResp
     tag = "MediaManagement",
     request_body = ManualImportScanBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Read-only scan of folder for manual import candidates", body = [ManualImportCandidateResponse]))
+    responses(
+        (status = 200, description = "Read-only scan of folder for manual import candidates", body = [ManualImportCandidateResponse]),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Path or version target not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn scan_manual_import(
     State(state): State<Arc<ServerState>>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<ManualImportScanBody>,
+    JsonObject(body): JsonObject<ManualImportScanBody>,
 ) -> Result<Json<Vec<ManualImportCandidateResponse>>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media_management.import_scan", principal.user_id)
+        .await?;
     let trimmed = body.folder.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
         return Err(ApiError::validation("folder", "Invalid folder path"));
@@ -479,13 +615,22 @@ pub struct ParseReleaseResponse {
     tag = "MediaManagement",
     request_body = ParseReleaseBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Parsed release metadata and resolved quality tier", body = ParseReleaseResponse))
+    responses(
+        (status = 200, description = "Parsed release metadata and resolved quality tier", body = ParseReleaseResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn parse_release_title(
+    State(state): State<Arc<ServerState>>,
     RequireLibraryView(principal): RequireLibraryView,
-    Json(body): Json<ParseReleaseBody>,
+    JsonObject(body): JsonObject<ParseReleaseBody>,
 ) -> Result<Json<ParseReleaseResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("releases.parse", principal.user_id)
+        .await?;
     let raw = body.title.trim();
     if raw.is_empty() || raw.chars().count() > 1024 {
         return Err(ApiError::validation(

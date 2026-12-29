@@ -13,13 +13,15 @@ use marquee_domain::quality::{
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, JobId, ProfileMode, ProfileSyncSourceId,
-    QualityDefinitionId, QualityProfileId, ReleaseProfileId, TagId, VirtualMediaType,
+    QualityDefinitionId, QualityProfileId, ReleaseProfileId, RuleMediaScope, TagId,
+    VirtualMediaType,
 };
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QualityDefinitionView {
     pub id: QualityDefinitionId,
+    pub media_type: String,
     pub quality_name: String,
     pub title: String,
     pub min_mb_per_min: f64,
@@ -40,6 +42,7 @@ pub struct QualityProfileView {
     pub id: QualityProfileId,
     pub name: String,
     pub media_type: VirtualMediaType,
+    pub language: String,
     pub mode: ProfileMode,
     pub upgrade_allowed: bool,
     pub cutoff_quality: String,
@@ -60,6 +63,7 @@ pub struct QualityProfileView {
 pub struct SaveQualityProfileInput {
     pub name: String,
     pub media_type: VirtualMediaType,
+    pub language: String,
     pub mode: ProfileMode,
     pub upgrade_allowed: bool,
     pub cutoff_quality: String,
@@ -102,6 +106,7 @@ pub struct ReleaseProfileView {
     pub required: Vec<String>,
     pub ignored: Vec<String>,
     pub indexer_id: Option<IndexerId>,
+    pub media_type: RuleMediaScope,
     pub tag_ids: Vec<TagId>,
     pub compile_warnings: Vec<CompileWarning>,
     pub created_at: DateTime<Utc>,
@@ -115,6 +120,7 @@ pub struct SaveReleaseProfileInput {
     pub required: Vec<String>,
     pub ignored: Vec<String>,
     pub indexer_id: Option<IndexerId>,
+    pub media_type: RuleMediaScope,
     pub tag_ids: Vec<TagId>,
 }
 
@@ -127,6 +133,9 @@ pub struct DelayProfileView {
     pub priority: i32,
     pub enabled: bool,
     pub is_default: bool,
+    pub enable_usenet: bool,
+    pub enable_torrent: bool,
+    pub media_type: RuleMediaScope,
     pub preferred_protocol: PreferredProtocol,
     pub usenet_delay_mins: i32,
     pub torrent_delay_mins: i32,
@@ -145,6 +154,9 @@ pub struct SaveDelayProfileInput {
     pub priority: i32,
     pub enabled: bool,
     pub is_default: bool,
+    pub enable_usenet: bool,
+    pub enable_torrent: bool,
+    pub media_type: RuleMediaScope,
     pub preferred_protocol: PreferredProtocol,
     pub usenet_delay_mins: i32,
     pub torrent_delay_mins: i32,

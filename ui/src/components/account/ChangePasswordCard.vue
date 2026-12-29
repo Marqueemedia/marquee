@@ -21,7 +21,7 @@ const saving = ref(false);
 const pwMismatch = computed(() => pwForm.confirm.length > 0 && pwForm.next !== pwForm.confirm);
 
 async function handleSubmit(): Promise<void> {
-  if (!pwForm.next || pwMismatch.value) return;
+  if (saving.value || !pwForm.next || pwMismatch.value) return;
   saving.value = true;
   emit('error', '');
   try {

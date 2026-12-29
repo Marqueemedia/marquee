@@ -9,16 +9,17 @@
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients, episodes,
-    pending_delayed_grabs, tracked_downloads,
+    tracked_downloads, version_targets,
 };
 use marquee_domain::{
-    ActivityEventType, DownloadEvent, DownloadState, EpisodeId, MediaItemId, TrackedDownloadId,
-    VersionTargetId,
+    ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId, MediaItemId,
+    TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::DownloadClient;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 use serde_json::json;
 
@@ -28,23 +29,71 @@ use crate::events::DomainEvent;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
-use super::CdhCycleSummary;
+use super::{CdhCycleSummary, CdhFallbackSearchSpec, external_ids_match, load_tracked_episodes_map};
 
 const UNPACK_WAIT_WINDOW_MINS: i64 = 45;
+const MAX_FALLBACK_RETRIES_PER_WINDOW: usize = 3;
+const FALLBACK_RETRY_WINDOW_HOURS: i64 = 2;
 pub(super) const UNPACK_WAIT_STATUS_PREFIX: &str =
     "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_ / .tmp / .!ut)";
 
+/// Resolves `(season_number, episode_number)` scope for follow-up searches over a set of episode IDs.
+/// Single episode -> `(Some(s), Some(e))`; multiple episodes in one season -> `(Some(s), None)`; else `(None, None)`.
+pub(in crate::acquisition) async fn resolve_search_scope_for_episodes(
+    conn: &sea_orm::DatabaseConnection,
+    ep_ids: &[EpisodeId],
+) -> (Option<i32>, Option<i32>) {
+    if ep_ids.len() == 1 {
+        match episodes::Entity::find_by_id(ep_ids[0].as_i64())
+            .one(conn)
+            .await
+        {
+            Ok(Some(ep)) => (Some(ep.season_number), Some(ep.episode_number)),
+            _ => (None, None),
+        }
+    } else if ep_ids.len() > 1 {
+        let raw_ids: Vec<i64> = ep_ids.iter().map(|e| e.as_i64()).collect();
+        let mut seasons: HashSet<i32> = HashSet::new();
+        let mut query_ok = true;
+        for chunk in raw_ids.chunks(500) {
+            match episodes::Entity::find()
+                .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+                .all(conn)
+                .await
+            {
+                Ok(rows) => {
+                    for ep in rows {
+                        seasons.insert(ep.season_number);
+                    }
+                }
+                Err(_) => {
+                    query_ok = false;
+                    break;
+                }
+            }
+        }
+        if query_ok && seasons.len() == 1 {
+            (seasons.into_iter().next(), None)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    }
+}
+
 impl AcquisitionService {
-    /// Checks whether any other non-terminal tracked download on `client_id` shares `ext_id`.
-    /// Selects only `external_id` to avoid hydrating full `tracked_downloads` rows.
+    /// Checks whether any other non-terminal tracked download on `client_id` shares `ext_id`,
+    /// using client-aware matching (BitTorrent v2 64/40-char hashes and Blackhole stems).
     pub(super) async fn has_non_terminal_sibling_for_external_id(
         &self,
         td_id: i64,
         client_id: i64,
+        client_type: Option<DownloadClientType>,
         ext_id: &str,
     ) -> Result<bool, CoreError> {
-        let ext_lower = ext_id.trim().to_ascii_lowercase();
-        if ext_lower.is_empty() {
+        let ext_trimmed = ext_id.trim();
+        if ext_trimmed.is_empty() {
             return Ok(false);
         }
         let conn = self.db.read().conn();
@@ -65,13 +114,13 @@ impl AcquisitionService {
             .await?;
         Ok(sibling_ext_ids.iter().any(|opt| {
             opt.as_deref()
-                .is_some_and(|e| e.trim().to_ascii_lowercase() == ext_lower)
+                .is_some_and(|e| external_ids_match(client_type, ext_trimmed, e))
         }))
     }
 
     /// Removes a failed download from the download client when `remove_failed` is enabled,
     /// Read-Only Safe Mode is off, and no other non-terminal tracked download shares `ext_id`.
-    pub(super) async fn try_remove_failed_from_client(
+    pub(in crate::acquisition) async fn try_remove_failed_from_client(
         &self,
         td_id: i64,
         client_row: &download_clients::Model,
@@ -83,8 +132,9 @@ impl AcquisitionService {
         if read_only_mode || !client_row.remove_failed {
             return;
         }
+        let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
         if self
-            .has_non_terminal_sibling_for_external_id(td_id, client_row.id, ext_id)
+            .has_non_terminal_sibling_for_external_id(td_id, client_row.id, client_type, ext_id)
             .await
             .unwrap_or(true)
         {
@@ -108,16 +158,11 @@ impl AcquisitionService {
         let heartbeat_now = Utc::now().fixed_offset();
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let claim_keys = claim_keys.clone();
                 Box::pin(async move {
-                    for chunk in claim_keys.chunks(500) {
-                        active_download_claims::Entity::delete_many()
-                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
-                            .filter(active_download_claims::Column::ClaimKey.is_in(chunk.to_vec()))
-                            .exec(tx)
-                            .await?;
-                    }
+                    // Canonical PG lock order: update `tracked_downloads` BEFORE deleting
+                    // `active_download_claims` (matches `catalog::merge` to avoid AB/BA deadlocks).
                     tracked_downloads::Entity::update_many()
                         .col_expr(
                             tracked_downloads::Column::UpdatedAt,
@@ -127,6 +172,13 @@ impl AcquisitionService {
                         .filter(tracked_downloads::Column::State.eq(importing_state.as_str()))
                         .exec(tx)
                         .await?;
+                    for chunk in claim_keys.chunks(500) {
+                        active_download_claims::Entity::delete_many()
+                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+                            .filter(active_download_claims::Column::ClaimKey.is_in(chunk.to_vec()))
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(())
                 })
             })
@@ -242,43 +294,66 @@ impl AcquisitionService {
         auto_blocklist: bool,
     ) -> Result<bool, CoreError> {
         let td_id = td.id;
+        let peek_target_id = td.version_target_id;
         let now = Utc::now().fixed_offset();
-        let reason_owned = reason.to_string();
+        let reason_owned = redact_secrets_in_text(reason);
         let client_name = client_row.name.clone();
         let updated = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let reason_owned = reason_owned.clone();
                 let client_name = client_name.clone();
                 Box::pin(async move {
-                    let res = tracked_downloads::Entity::update_many()
-                        .col_expr(
-                            tracked_downloads::Column::State,
-                            sea_orm::sea_query::Expr::value(next_state.as_str()),
-                        )
-                        .col_expr(
-                            tracked_downloads::Column::StatusMessage,
-                            sea_orm::sea_query::Expr::value(reason_owned.clone()),
-                        )
-                        .col_expr(
-                            tracked_downloads::Column::UpdatedAt,
-                            sea_orm::sea_query::Expr::value(now),
-                        )
-                        .filter(tracked_downloads::Column::Id.eq(td_id))
-                        .filter(tracked_downloads::Column::State.eq(expected_state.as_str()))
-                        .exec(tx)
-                        .await?;
-                    if res.rows_affected == 0 {
+                    // Canonical PG lock order: version_targets (SHARE) -> tracked_downloads (UPDATE).
+                    if let Some(vt_id) = peek_target_id {
+                        let _ = version_targets::Entity::find_by_id(vt_id)
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?;
+                    }
+                    let Some(live_td) = tracked_downloads::Entity::find_by_id(td_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Ok::<_, CoreError>(false);
+                    };
+                    if live_td.state != expected_state.as_str() {
                         return Ok::<_, CoreError>(false);
                     }
-                    if let Some(row) = tracked_downloads::Entity::find_by_id(td_id).one(tx).await? {
-                        active_download_claims::Entity::delete_many()
-                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
-                            .exec(tx)
-                            .await?;
+                    let mut active: tracked_downloads::ActiveModel = live_td.into();
+                    active.state = Set(next_state.as_str().to_string());
+                    active.status_message = Set(Some(reason_owned.clone()));
+                    active.updated_at = Set(now);
+                    let row = active.update(tx).await?;
+                    active_download_claims::Entity::delete_many()
+                        .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+                        .exec(tx)
+                        .await?;
 
-                        if auto_blocklist {
-                            download_blocklist::ActiveModel {
+                    let ep_ids =
+                        crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                            tx, td_id,
+                        )
+                        .await?;
+                    if auto_blocklist {
+                        if let Some(existing_id) =
+                            crate::acquisition::history::find_existing_blocklist_id_tx(
+                                tx,
+                                row.media_item_id,
+                                &row.release_title,
+                                row.external_id.as_deref(),
+                            )
+                            .await?
+                        {
+                            crate::acquisition::history::episodes::record_blocklist_episodes_tx(
+                                tx,
+                                existing_id.as_i64(),
+                                &ep_ids,
+                            )
+                            .await?;
+                        } else {
+                            let bl = download_blocklist::ActiveModel {
                                 media_item_id: Set(row.media_item_id),
                                 indexer_name: Set(row.indexer_name.clone()),
                                 protocol: Set(row.protocol.clone()),
@@ -290,51 +365,59 @@ impl AcquisitionService {
                             }
                             .insert(tx)
                             .await?;
-                        }
-
-                        activity_history::ActiveModel {
-                            event_type: Set(history_event.as_str().to_string()),
-                            media_item_id: Set(row.media_item_id),
-                            version_target_id: Set(row.version_target_id),
-                            episode_id: Set(None),
-                            tracked_download_id: Set(Some(td_id)),
-                            source_title: Set(row.release_title.clone()),
-                            quality: Set(row.quality.clone()),
-                            custom_format_score: Set(row.custom_format_score),
-                            protocol: Set(Some(row.protocol.clone())),
-                            indexer_name: Set(row.indexer_name.clone()),
-                            download_client_name: Set(Some(client_name.clone())),
-                            details_json: Set(json!({ "reason": reason_owned }).to_string()),
-                            created_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
-
-                        if next_state == DownloadState::Failed {
-                            OutboxDispatcher::enqueue_in_tx(
-                                tx,
-                                OutboxEventInput {
-                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                                    dedup_key: Some(format!("download_failed:{td_id}")),
-                                    payload: json!({
-                                        "event": "download_failed",
-                                        "media_item_id": row.media_item_id.map(MediaItemId::new),
-                                        "version_target_id": row.version_target_id.map(VersionTargetId::new),
-                                        "tracked_download_id": TrackedDownloadId::new(td_id),
-                                        "title": row.release_title,
-                                        "release_title": row.release_title,
-                                        "quality": row.quality,
-                                        "protocol": row.protocol,
-                                        "indexer": row.indexer_name,
-                                        "client": client_name,
-                                        "message": format!("Download failed ({}): {}", row.release_title, reason_owned),
-                                        "reason": reason_owned,
-                                    }),
-                                },
+                            crate::acquisition::history::episodes::record_blocklist_episodes_tx(
+                                tx, bl.id, &ep_ids,
                             )
                             .await?;
                         }
+                    }
+
+                    let hist = activity_history::ActiveModel {
+                        event_type: Set(history_event.as_str().to_string()),
+                        media_item_id: Set(row.media_item_id),
+                        version_target_id: Set(row.version_target_id),
+                        episode_id: Set(ep_ids.first().copied()),
+                        tracked_download_id: Set(Some(td_id)),
+                        source_title: Set(row.release_title.clone()),
+                        quality: Set(row.quality.clone()),
+                        custom_format_score: Set(row.custom_format_score),
+                        protocol: Set(Some(row.protocol.clone())),
+                        indexer_name: Set(row.indexer_name.clone()),
+                        download_client_name: Set(Some(client_name.clone())),
+                        details_json: Set(json!({ "reason": reason_owned }).to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx, hist.id, &ep_ids,
+                    )
+                    .await?;
+
+                    if next_state == DownloadState::Failed {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                dedup_key: Some(format!("download_failed:{td_id}")),
+                                payload: json!({
+                                    "event": "download_failed",
+                                    "media_item_id": row.media_item_id.map(MediaItemId::new),
+                                    "version_target_id": row.version_target_id.map(VersionTargetId::new),
+                                    "tracked_download_id": TrackedDownloadId::new(td_id),
+                                    "title": row.release_title,
+                                    "release_title": row.release_title,
+                                    "quality": row.quality,
+                                    "protocol": row.protocol,
+                                    "indexer": row.indexer_name,
+                                    "client": client_name,
+                                    "message": format!("Download failed ({}): {}", row.release_title, reason_owned),
+                                    "reason": reason_owned,
+                                }),
+                            },
+                        )
+                        .await?;
                     }
                     Ok::<_, CoreError>(true)
                 })
@@ -346,7 +429,7 @@ impl AcquisitionService {
                 tracked_download_id: TrackedDownloadId::new(td_id),
                 media_item_id: td.media_item_id.map(MediaItemId::new),
                 title: td.release_title.clone(),
-                reason: reason.to_string(),
+                reason: reason_owned,
             });
         }
         Ok(updated)
@@ -518,19 +601,77 @@ impl AcquisitionService {
             .await
     }
 
-    pub(super) async fn try_trigger_fallback_search(
+    /// Atomically claims `fallback_triggered` on `td`, enforces a rolling cap of 3 automatic
+    /// fallback retries per `(version_target_id, episode_set)` within 2 hours, and appends a
+    /// scoped search spec to `summary.fallback_searches` for `CdhJobHandler` to enqueue on
+    /// `QueueClass::ExternalApi`.
+    pub(super) async fn queue_fallback_search_if_eligible(
         &self,
         td: &tracked_downloads::Model,
         td_eps: &[EpisodeId],
-    ) {
+        summary: &mut CdhCycleSummary,
+    ) -> bool {
         if td.fallback_triggered {
-            return;
+            return false;
         }
         let Some(target_id) = td.version_target_id else {
-            return;
+            return false;
         };
         let td_id = td.id;
-        let now = Utc::now().fixed_offset();
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
+        let cutoff = (now_utc - Duration::hours(FALLBACK_RETRY_WINDOW_HOURS)).fixed_offset();
+
+        let prior_failed_rows = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::VersionTargetId.eq(target_id))
+            .filter(tracked_downloads::Column::Id.ne(td_id))
+            .filter(tracked_downloads::Column::State.eq(DownloadState::Failed.as_str()))
+            .filter(tracked_downloads::Column::FallbackTriggered.eq(true))
+            .filter(tracked_downloads::Column::UpdatedAt.gte(cutoff))
+            .all(self.db.read().conn())
+            .await
+            .unwrap_or_default();
+
+        let recent_count = if td_eps.is_empty() {
+            prior_failed_rows.len()
+        } else {
+            let want_eps: HashSet<i64> = td_eps.iter().map(|e| e.as_i64()).collect();
+            let ep_map = load_tracked_episodes_map(self.db.read().conn(), &prior_failed_rows)
+                .await
+                .unwrap_or_default();
+            prior_failed_rows
+                .iter()
+                .filter(|row| match ep_map.get(&row.id) {
+                    Some(eps) if !eps.is_empty() => {
+                        eps.iter().any(|e| want_eps.contains(&e.as_i64()))
+                    }
+                    _ => true,
+                })
+                .count()
+        };
+
+        if recent_count >= MAX_FALLBACK_RETRIES_PER_WINDOW {
+            tracing::warn!(
+                tracked_download_id = td_id,
+                target_id,
+                recent_count,
+                window_hours = FALLBACK_RETRY_WINDOW_HOURS,
+                "CDH suppressing automatic fallback search after reaching rolling retry cap"
+            );
+            return false;
+        }
+
+        let (season, episode) =
+            resolve_search_scope_for_episodes(self.db.read().conn(), td_eps).await;
+        let spec = CdhFallbackSearchSpec {
+            version_target_id: VersionTargetId::new(target_id),
+            season,
+            episode,
+        };
+        if summary.fallback_searches.contains(&spec) {
+            return false;
+        }
+
         let claimed = self
             .db
             .write_tx(|tx| {
@@ -554,119 +695,10 @@ impl AcquisitionService {
             .await
             .unwrap_or(false);
         if !claimed {
-            return;
+            return false;
         }
 
-        let (season, episode) = if td_eps.len() == 1 {
-            match episodes::Entity::find_by_id(td_eps[0].as_i64())
-                .one(self.db.read().conn())
-                .await
-            {
-                Ok(Some(ep)) => (Some(ep.season_number), Some(ep.episode_number)),
-                _ => (None, None),
-            }
-        } else if td_eps.len() > 1 {
-            let ep_ids: Vec<i64> = td_eps.iter().map(|e| e.as_i64()).collect();
-            let mut seasons: HashSet<i32> = HashSet::new();
-            let mut query_ok = true;
-            for chunk in ep_ids.chunks(500) {
-                match episodes::Entity::find()
-                    .filter(episodes::Column::Id.is_in(chunk.to_vec()))
-                    .all(self.db.read().conn())
-                    .await
-                {
-                    Ok(rows) => {
-                        for ep in rows {
-                            seasons.insert(ep.season_number);
-                        }
-                    }
-                    Err(_) => {
-                        query_ok = false;
-                        break;
-                    }
-                }
-            }
-            if query_ok && seasons.len() == 1 {
-                (seasons.into_iter().next(), None)
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
-        let fallback_started_at = Utc::now().fixed_offset();
-        match self
-            .auto_search_and_grab_detailed(VersionTargetId::new(target_id), season, episode)
-            .await
-        {
-            Ok(outcome) if outcome.grabbed > 0 || outcome.delayed > 0 => {
-                let mark_now = Utc::now().fixed_offset();
-                let grabbed = outcome.grabbed;
-                let delayed = outcome.delayed;
-                let _ = self
-                    .db
-                    .write_tx(|tx| {
-                        Box::pin(async move {
-                            if grabbed > 0 {
-                                tracked_downloads::Entity::update_many()
-                                    .col_expr(
-                                        tracked_downloads::Column::FallbackTriggered,
-                                        sea_orm::sea_query::Expr::value(true),
-                                    )
-                                    .col_expr(
-                                        tracked_downloads::Column::UpdatedAt,
-                                        sea_orm::sea_query::Expr::value(mark_now),
-                                    )
-                                    .filter(
-                                        tracked_downloads::Column::VersionTargetId.eq(target_id),
-                                    )
-                                    .filter(tracked_downloads::Column::Id.gt(td_id))
-                                    .filter(
-                                        tracked_downloads::Column::State
-                                            .is_not_in(["imported", "failed", "removed"]),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                            if delayed > 0 {
-                                pending_delayed_grabs::Entity::update_many()
-                                    .col_expr(
-                                        pending_delayed_grabs::Column::FallbackTriggered,
-                                        sea_orm::sea_query::Expr::value(true),
-                                    )
-                                    .col_expr(
-                                        pending_delayed_grabs::Column::UpdatedAt,
-                                        sea_orm::sea_query::Expr::value(mark_now),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::VersionTargetId
-                                            .eq(target_id),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::CreatedAt
-                                            .gte(fallback_started_at),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::FallbackTriggered.eq(false),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                            Ok::<_, CoreError>(())
-                        })
-                    })
-                    .await;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(
-                    tracked_download_id = td_id,
-                    target_id,
-                    error = %redact_urls_in_text(&err.to_string()),
-                    "CDH automatic fallback search failed"
-                );
-            }
-        }
+        summary.fallback_searches.push(spec);
+        true
     }
 }

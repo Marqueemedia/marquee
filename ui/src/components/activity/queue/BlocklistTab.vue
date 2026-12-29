@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Blocklisted releases management tab inside QueueView.
+ */
 import { Trash2 } from 'lucide-vue-next';
 import type { BlocklistEntryResponse } from '@/api/acquisition';
 import { formatRelative } from '@/lib/format';
@@ -49,7 +52,7 @@ const emit = defineEmits<{
           <div class="flex flex-wrap items-center gap-x-3 font-mono text-[11px] text-muted">
             <span class="uppercase">{{ b.protocol }}</span>
             <span v-if="b.indexer_name">{{ b.indexer_name }}</span>
-            <span>{{ b.reason }}</span>
+            <span class="break-words">{{ b.reason }}</span>
             <span>{{ formatRelative(b.created_at) }}</span>
           </div>
         </div>

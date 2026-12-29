@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use zeroize::Zeroize;
 
-use crate::http::{SsrfBlockedError, is_blocked_metadata_ip, redact_secrets_in_text};
+use crate::http::{
+    SsrfBlockedError, is_blocked_metadata_hostname, is_blocked_metadata_ip,
+    redact_secrets_in_text,
+};
 
 pub use templates::{
     InviteEmailParams, RenderedEmail, escape_html, render_invite_email, render_notification_email,
@@ -139,6 +142,11 @@ pub fn validate_email_address(raw: &str) -> Result<String, SmtpError> {
             "Email address must not be empty".to_string(),
         ));
     }
+    if trimmed.len() > 254 {
+        return Err(SmtpError::InvalidConfig(
+            "Email address must be at most 254 characters".to_string(),
+        ));
+    }
     if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
         return Err(SmtpError::InvalidConfig(
             "Email address contains invalid control characters".to_string(),
@@ -150,8 +158,30 @@ pub fn validate_email_address(raw: &str) -> Result<String, SmtpError> {
     Ok(parsed.to_string())
 }
 
+fn is_alternate_ipv4_literal(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() {
+        return false;
+    }
+    // Any single-label numeric/hex literal or all-numeric last label (e.g. `2852039166`,
+    // `0xa9fea9fe`, `169.254.43518`, `0251.0376.0251.0376`) is an alternate IPv4 form.
+    let last = labels[labels.len() - 1];
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex_body) = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        && !hex_body.is_empty()
+        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    false
+}
+
 /// Validates an SMTP host string (hostname or IP literal, no scheme/path/control chars)
-/// and blocks literal cloud-metadata IPs immediately.
+/// and blocks known cloud-metadata hostnames and literal metadata/link-local IPs immediately.
 pub fn validate_smtp_host(raw: &str) -> Result<String, SmtpError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -172,45 +202,91 @@ pub fn validate_smtp_host(raw: &str) -> Result<String, SmtpError> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>()
-        && is_blocked_metadata_ip(ip)
-    {
+    if is_blocked_metadata_hostname(unbracketed) {
         return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
-            "Blocked metadata/link-local SMTP IP '{ip}'"
+            "Blocked cloud metadata SMTP host '{unbracketed}'"
         ))));
+    }
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
+                "Blocked metadata/link-local SMTP IP '{ip}'"
+            ))));
+        }
+        return Ok(unbracketed.to_string());
+    }
+    if unbracketed.len() > 253 {
+        return Err(SmtpError::InvalidConfig(
+            "SMTP host must be at most 253 characters".to_string(),
+        ));
+    }
+    let valid_hostname = !unbracketed.starts_with('.')
+        && !unbracketed.ends_with('.')
+        && unbracketed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !valid_hostname || is_alternate_ipv4_literal(unbracketed) {
+        return Err(SmtpError::InvalidConfig(
+            "SMTP host must be a valid hostname or IP address".to_string(),
+        ));
     }
     Ok(unbracketed.to_string())
 }
 
-async fn resolve_and_check_ssrf(host: &str, port: u16) -> Result<(), SmtpError> {
+/// Resolves `host` and verifies EVERY returned address is outside blocked cloud-metadata/link-local
+/// ranges, returning all validated [`IpAddr`]s so dual-stack callers can fall back if the first
+/// address family is unreachable (preventing DNS-rebinding TOCTOU).
+async fn resolve_and_check_ssrf(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, SmtpError> {
+    if is_blocked_metadata_hostname(host) {
+        return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
+            "Blocked cloud metadata SMTP host '{host}'"
+        ))));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_metadata_ip(ip) {
             return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
                 "Blocked metadata/link-local SMTP IP '{ip}'"
             ))));
         }
-        return Ok(());
+        return Ok(vec![ip]);
     }
 
-    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-        SmtpError::Transient(format!("DNS lookup failed for SMTP host '{host}': {e}"))
-    })?;
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
+    let lookup_res = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| {
+            SmtpError::Transient(format!("DNS lookup timed out for SMTP host '{host}'"))
+        })?
+        .map_err(|e| {
+            SmtpError::Transient(format!("DNS lookup failed for SMTP host '{host}': {e}"))
+        })?;
+    let mut validated = Vec::new();
+    for addr in lookup_res {
         if is_blocked_metadata_ip(addr.ip()) {
             return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
                 "SMTP host '{host}' resolved to blocked metadata/link-local IP '{}'",
                 addr.ip()
             ))));
         }
+        if !validated.contains(&addr.ip()) {
+            validated.push(addr.ip());
+        }
     }
-    if !saw_any {
+    if validated.is_empty() {
         return Err(SmtpError::Transient(format!(
             "DNS lookup returned no addresses for SMTP host '{host}'"
         )));
     }
-    Ok(())
+    Ok(validated)
 }
 
 /// Stateless outbound SMTP client built per config/secret pair.
@@ -235,20 +311,27 @@ impl SmtpClient {
         self
     }
 
-    fn build_transport(&self, host: &str) -> Result<AsyncSmtpTransport<Tokio1Executor>, SmtpError> {
+    fn build_transport(
+        &self,
+        tls_domain: &str,
+        connect_ip: IpAddr,
+    ) -> Result<AsyncSmtpTransport<Tokio1Executor>, SmtpError> {
         if self.config.port == 0 {
             return Err(SmtpError::InvalidConfig(
                 "SMTP port must be between 1 and 65535".to_string(),
             ));
         }
 
-        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-            .port(self.config.port)
-            .timeout(Some(self.timeout));
+        // Connect directly to the pre-validated IP to prevent DNS-rebinding TOCTOU while keeping
+        // the original hostname as `TlsParameters` domain for TLS SNI and certificate verification.
+        let mut builder =
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(connect_ip.to_string())
+                .port(self.config.port)
+                .timeout(Some(self.timeout));
 
         match self.config.encryption {
             SmtpEncryption::StartTls => {
-                let tls_params = TlsParameters::builder(host.to_string())
+                let tls_params = TlsParameters::builder(tls_domain.to_string())
                     .dangerous_accept_invalid_certs(self.config.allow_insecure_tls)
                     .build_rustls()
                     .map_err(|e| {
@@ -257,7 +340,7 @@ impl SmtpClient {
                 builder = builder.tls(Tls::Required(tls_params));
             }
             SmtpEncryption::ImplicitTls => {
-                let tls_params = TlsParameters::builder(host.to_string())
+                let tls_params = TlsParameters::builder(tls_domain.to_string())
                     .dangerous_accept_invalid_certs(self.config.allow_insecure_tls)
                     .build_rustls()
                     .map_err(|e| {
@@ -356,18 +439,39 @@ impl SmtpClient {
     }
 
     fn classify_smtp_error(&self, err: lettre::transport::smtp::Error) -> SmtpError {
+        use base64::Engine as _;
         let mut msg = redact_secrets_in_text(&err.to_string());
-        if let Some(user) = self
+        let user_opt = self
             .secrets
             .username
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            msg = msg.replace(user, "[REDACTED]");
+            .filter(|s| !s.is_empty());
+        let pw_opt = self.secrets.password.as_deref().filter(|s| !s.is_empty());
+
+        let mut secrets_to_scrub: Vec<String> = Vec::new();
+        if let Some(user) = user_opt {
+            secrets_to_scrub.push(user.to_string());
+            secrets_to_scrub.push(base64::engine::general_purpose::STANDARD.encode(user.as_bytes()));
         }
-        if let Some(pw) = self.secrets.password.as_deref().filter(|s| !s.is_empty()) {
-            msg = msg.replace(pw, "[REDACTED]");
+        if let Some(pw) = pw_opt {
+            secrets_to_scrub.push(pw.to_string());
+            secrets_to_scrub.push(base64::engine::general_purpose::STANDARD.encode(pw.as_bytes()));
+        }
+        if let (Some(user), Some(pw)) = (user_opt, pw_opt) {
+            let plain_auth = format!("\0{user}\0{pw}");
+            secrets_to_scrub
+                .push(base64::engine::general_purpose::STANDARD.encode(plain_auth.as_bytes()));
+            let colon_auth = format!("{user}:{pw}");
+            secrets_to_scrub
+                .push(base64::engine::general_purpose::STANDARD.encode(colon_auth.as_bytes()));
+        }
+        secrets_to_scrub.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets_to_scrub.dedup();
+        for secret in secrets_to_scrub {
+            if !secret.is_empty() {
+                msg = msg.replace(&secret, "[REDACTED]");
+            }
         }
         if err.is_permanent() {
             SmtpError::Permanent(msg)
@@ -376,34 +480,97 @@ impl SmtpClient {
         }
     }
 
+    fn session_timeout(&self) -> Duration {
+        self.timeout.saturating_mul(2)
+    }
+
+    fn is_retryable_connect_error(err: &lettre::transport::smtp::Error) -> bool {
+        if err.is_response() || err.is_permanent() || err.is_client() {
+            return false;
+        }
+        if err.is_timeout() {
+            return true;
+        }
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower.contains("certificate") || lower.contains("tls") {
+            return false;
+        }
+        let mut cur: Option<&(dyn std::error::Error + 'static)> =
+            std::error::Error::source(err);
+        while let Some(source) = cur {
+            if source.is::<std::io::Error>() {
+                return true;
+            }
+            cur = source.source();
+        }
+        false
+    }
+
     /// Verifies TCP/TLS connectivity and SMTP authentication against the configured server.
     pub async fn test_connection(&self) -> Result<(), SmtpError> {
         let host = validate_smtp_host(&self.config.host)?;
-        resolve_and_check_ssrf(&host, self.config.port).await?;
-        let transport = self.build_transport(&host)?;
-        let ok = transport
-            .test_connection()
-            .await
-            .map_err(|e| self.classify_smtp_error(e))?;
-        if !ok {
-            return Err(SmtpError::Transient(
-                "SMTP server rejected NOOP connectivity check".to_string(),
-            ));
+        let connect_ips = resolve_and_check_ssrf(&host, self.config.port, self.timeout).await?;
+        let mut last_err: Option<SmtpError> = None;
+        for connect_ip in connect_ips {
+            let transport = self.build_transport(&host, connect_ip)?;
+            match tokio::time::timeout(self.session_timeout(), transport.test_connection()).await {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) => {
+                    return Err(SmtpError::Transient(
+                        "SMTP server rejected NOOP connectivity check".to_string(),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    let retryable = Self::is_retryable_connect_error(&e);
+                    let classified = self.classify_smtp_error(e);
+                    if !retryable || classified.is_permanent() {
+                        return Err(classified);
+                    }
+                    last_err = Some(classified);
+                }
+                Err(_) => {
+                    last_err = Some(SmtpError::Transient(format!(
+                        "SMTP connection timed out after {}s",
+                        self.session_timeout().as_secs()
+                    )));
+                }
+            }
         }
-        Ok(())
+        Err(last_err.unwrap_or_else(|| {
+            SmtpError::Transient(format!("Failed connecting to SMTP host '{host}'"))
+        }))
     }
 
     /// Sends an email message through the configured SMTP server.
     pub async fn send_email(&self, msg: &EmailMessage) -> Result<(), SmtpError> {
         let host = validate_smtp_host(&self.config.host)?;
         let built = self.build_message(msg)?;
-        resolve_and_check_ssrf(&host, self.config.port).await?;
-        let transport = self.build_transport(&host)?;
-        transport
-            .send(built)
-            .await
-            .map_err(|e| self.classify_smtp_error(e))?;
-        Ok(())
+        let connect_ips = resolve_and_check_ssrf(&host, self.config.port, self.timeout).await?;
+        let mut last_err: Option<SmtpError> = None;
+        for connect_ip in connect_ips {
+            let transport = self.build_transport(&host, connect_ip)?;
+            match tokio::time::timeout(self.session_timeout(), transport.send(built.clone())).await
+            {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => {
+                    let retryable = Self::is_retryable_connect_error(&e);
+                    let classified = self.classify_smtp_error(e);
+                    if !retryable || classified.is_permanent() {
+                        return Err(classified);
+                    }
+                    last_err = Some(classified);
+                }
+                Err(_) => {
+                    last_err = Some(SmtpError::Transient(format!(
+                        "SMTP delivery timed out after {}s",
+                        self.session_timeout().as_secs()
+                    )));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            SmtpError::Transient(format!("Failed sending email via SMTP host '{host}'"))
+        }))
     }
 }
 
@@ -429,11 +596,43 @@ mod tests {
         assert!(validate_smtp_host("127.0.0.1").is_ok());
         assert!(validate_smtp_host("192.168.1.10").is_ok());
         assert!(matches!(
+            validate_smtp_host("metadata.google.internal"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("metadata.goog."),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("instance-data.ec2.internal"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("metadata"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("[fd00:ec2::254]"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
             validate_smtp_host("169.254.169.254"),
             Err(SmtpError::SsrfBlocked(_))
         ));
         assert!(matches!(
             validate_smtp_host("https://smtp.example.com"),
+            Err(SmtpError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("smtp.example.com:587"),
+            Err(SmtpError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("-bad.example.com"),
+            Err(SmtpError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host(&"a".repeat(254)),
             Err(SmtpError::InvalidConfig(_))
         ));
     }
@@ -471,7 +670,7 @@ mod tests {
             })
             .unwrap();
         let formatted = String::from_utf8(msg.formatted()).unwrap();
-        assert!(formatted.contains("Subject: HelloWorld"));
+        assert!(formatted.contains("Subject: Hello World"));
         assert!(formatted.contains("Reply-To: admin@example.com"));
         assert!(formatted.contains("Plain text"));
         assert!(formatted.contains("<p>HTML</p>"));

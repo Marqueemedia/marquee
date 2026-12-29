@@ -2,7 +2,9 @@
 //!
 //! Exposes `AsyncJobAcceptedResponse` for `202 Accepted` handlers across the server and delegates
 //! job listing, cancellation, and manual schedule runs to `marquee-core::jobs`.
-//! Invariants: all endpoints require `AuthUser` with `system.settings` and audit cancellations/triggers.
+//! Invariants: `GET /jobs*` allows `library.view` for library job kinds (or `system.settings` for
+//! all jobs); `POST /jobs/{id}/cancel` requires `library.manage` (library) or `system.settings`
+//! (system); schedule routes require `system.settings`. Mutations audit only effective transitions.
 
 use std::sync::Arc;
 
@@ -128,6 +130,10 @@ pub(crate) fn is_library_job_kind(kind: &str) -> bool {
     marquee_core::jobs::is_library_job_kind(kind)
 }
 
+pub(crate) fn is_queue_job_kind(kind: &str) -> bool {
+    marquee_core::jobs::is_queue_job_kind(kind)
+}
+
 #[utoipa::path(
     get,
     path = "/jobs",
@@ -147,16 +153,21 @@ async fn list_jobs(
 ) -> Result<Json<Paginated<JobResponse>>, ApiError> {
     let has_system = principal.has_permission("system.settings");
     let has_lib = principal.has_permission("library.view");
-    if !has_lib && !has_system {
+    let has_queue = principal.has_permission("queue.view");
+    if !has_lib && !has_queue && !has_system {
         return Err(ApiError::Forbidden(
-            "Requires library.view or system.settings permission".to_string(),
+            "Requires library.view, queue.view, or system.settings permission".to_string(),
         ));
     }
     if !has_system {
         let requested_kind = query.kind.as_deref().map(str::trim).unwrap_or("");
-        if requested_kind.is_empty() || !is_library_job_kind(requested_kind) {
+        let allowed = !requested_kind.is_empty()
+            && ((has_lib && is_library_job_kind(requested_kind))
+                || (has_queue && is_queue_job_kind(requested_kind)));
+        if !allowed {
             return Err(ApiError::Forbidden(
-                "Viewing non-library system jobs requires system.settings permission".to_string(),
+                "Viewing this job kind requires the matching view or system.settings permission"
+                    .to_string(),
             ));
         }
     }
@@ -201,15 +212,20 @@ async fn get_job(
     Path(id): Path<i64>,
 ) -> Result<Json<JobResponse>, ApiError> {
     let has_system = principal.has_permission("system.settings");
-    if !principal.has_permission("library.view") && !has_system {
+    let has_lib = principal.has_permission("library.view");
+    let has_queue = principal.has_permission("queue.view");
+    if !has_lib && !has_queue && !has_system {
         return Err(ApiError::Forbidden(
-            "Requires library.view or system.settings permission".to_string(),
+            "Requires library.view, queue.view, or system.settings permission".to_string(),
         ));
     }
     let job = state.runtime.jobs.get(JobId::new(id)).await?;
-    if !has_system && !is_library_job_kind(&job.kind) {
+    let visible = has_system
+        || (has_lib && is_library_job_kind(&job.kind))
+        || (has_queue && is_queue_job_kind(&job.kind));
+    if !visible {
         return Err(ApiError::Forbidden(
-            "Viewing non-library system jobs requires system.settings permission".to_string(),
+            "Viewing this job requires the matching view or system.settings permission".to_string(),
         ));
     }
     Ok(Json(job.into()))
@@ -235,9 +251,10 @@ async fn cancel_job(
 ) -> Result<Json<JobResponse>, ApiError> {
     let has_system = principal.has_permission("system.settings");
     let has_lib_manage = principal.has_permission("library.manage");
-    if !has_lib_manage && !has_system {
+    let has_queue_manage = principal.has_permission("queue.manage");
+    if !has_lib_manage && !has_queue_manage && !has_system {
         return Err(ApiError::Forbidden(
-            "Requires library.manage or system.settings permission".to_string(),
+            "Requires library.manage, queue.manage, or system.settings permission".to_string(),
         ));
     }
     let existing = state.runtime.jobs.get(JobId::new(id)).await?;
@@ -247,21 +264,33 @@ async fn cancel_job(
                 "Cancelling library jobs requires library.manage permission".to_string(),
             ));
         }
+    } else if is_queue_job_kind(&existing.kind) {
+        if !has_queue_manage {
+            return Err(ApiError::Forbidden(
+                "Cancelling queue jobs requires queue.manage permission".to_string(),
+            ));
+        }
     } else if !has_system {
         return Err(ApiError::Forbidden(
             "Cancelling non-library system jobs requires system.settings permission".to_string(),
         ));
     }
-    let job = state.runtime.jobs.cancel(JobId::new(id)).await?;
-    state
-        .record_audit(
-            Some(principal.user_id),
-            "jobs.cancelled",
-            None,
-            &ctx,
-            json!({ "job_id": id, "kind": job.kind }),
-        )
-        .await;
+    let (job, cancelled_now) = state
+        .runtime
+        .jobs
+        .cancel_with_outcome(JobId::new(id))
+        .await?;
+    if cancelled_now {
+        state
+            .record_audit(
+                Some(principal.user_id),
+                "jobs.cancelled",
+                None,
+                &ctx,
+                json!({ "job_id": id, "kind": job.kind }),
+            )
+            .await;
+    }
     Ok(Json(job.into()))
 }
 
@@ -301,10 +330,18 @@ async fn run_schedule_now(
     Path(task_key): Path<String>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    let clean_task_key = task_key.trim();
+    if clean_task_key == marquee_core::JOB_CONFIG_BACKUP {
+        // Scheduled `config_backup` creates full `.sqlite` DB snapshots and prunes retention
+        // buckets, so it must enforce the same interactive Admin + `system.users` gate as
+        // `POST /api/v1/system/backups` for SQLite backups.
+        principal.require_admin_session()?;
+        principal.require_permission("system.users")?;
+    }
     let res = state
         .runtime
         .jobs
-        .trigger_schedule_now(&task_key, Some(principal.user_id))
+        .trigger_schedule_now(clean_task_key, Some(principal.user_id))
         .await?;
     state
         .record_audit(
@@ -312,7 +349,7 @@ async fn run_schedule_now(
             "schedules.triggered",
             None,
             &ctx,
-            json!({ "task_key": task_key, "job_id": res.job_id.as_i64() }),
+            json!({ "task_key": res.kind, "job_id": res.job_id.as_i64() }),
         )
         .await;
     Ok((StatusCode::ACCEPTED, Json(res.into())))

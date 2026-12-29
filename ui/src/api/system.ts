@@ -27,6 +27,8 @@ export type RestoreBackupUploadBody = Schema<'RestoreBackupUploadBody'>;
 export type StagedDbRestoreResponse = Schema<'StagedDbRestoreResponse'>;
 export type LogFileResponse = Schema<'LogFileResponse'>;
 export type LogTailResponse = Schema<'LogTailResponse'>;
+export type ArtworkCacheStatsResponse = Schema<'ArtworkCacheStatsResponse'>;
+export type ArtworkCacheClearResponse = Schema<'ArtworkCacheClearResponse'>;
 export type JobResponse = Schema<'JobResponse'>;
 export type JobPage = Schema<'Paginated_JobResponse'>;
 export type JobState = Schema<'JobState'>;
@@ -290,4 +292,20 @@ export async function getUnmatchedCount(): Promise<{ count: number; supported: b
     }
     return { count: 0, supported: true };
   }
+}
+
+// ── Local Artwork Cache (MediaCover) ─────────────────────────────────────
+
+export function getArtworkCacheStats(): Promise<ArtworkCacheStatsResponse> {
+  return api.get('/api/v1/system/artwork/stats');
+}
+
+/** Enqueues `artwork_sync` background job. 202 → `{ job_id }`. */
+export function triggerArtworkSync(): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/system/artwork/sync');
+}
+
+/** Clears local `media_cover/` files and queues re-sync (interactive Admin session only). */
+export function clearArtworkCache(): Promise<ArtworkCacheClearResponse> {
+  return api.delete('/api/v1/system/artwork/cache');
 }

@@ -1,4 +1,4 @@
-//! Shared SQLite fixture helpers and canonical 82-table inventory for `schema_and_pools`.
+//! Shared SQLite fixture helpers and canonical 87-table inventory for `schema_and_pools`.
 
 use marquee_db::pools::DbPools;
 use sea_orm::{ConnectionTrait, Statement};
@@ -37,6 +37,7 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "series_details",
     "media_external_ids",
     "media_aliases",
+    "media_artwork",
     "media_ratings",
     "genres",
     "media_item_genres",
@@ -67,9 +68,13 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "pending_delayed_grabs",
     "pending_delayed_grab_episodes",
     "download_blocklist",
+    "download_blocklist_episodes",
     "activity_history",
+    "activity_history_episodes",
     "media_servers",
+    "media_server_tags",
     "notification_channels",
+    "notification_channel_tags",
     "job_schedules",
     "jobs",
     "outbox_events",
@@ -86,7 +91,9 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "user_invites",
     "import_lists",
     "import_list_items",
+    "import_list_managed_targets",
     "import_list_tags",
+    "user_import_list_preferences",
 ];
 
 
@@ -114,5 +121,68 @@ pub(crate) async fn assert_rejected_sql(pools: &DbPools, sql: &str, label: &str)
         "CHECK constraint must reject {label} on {:?}",
         pools.engine()
     );
+}
+
+/// Opens a single-connection SQLite handle with `foreign_keys = ON`, runs `Migrator::down(steps)`
+/// followed by `Migrator::up(None)`, asserts `PRAGMA foreign_key_check` is empty, and verifies
+/// every table in `preserved_tables` retained its exact expected row count (preventing silent
+/// `ON DELETE CASCADE` wipes during SQLite table rebuilds).
+pub(crate) async fn assert_sqlite_migration_down_up_preserves_tables(
+    url: &str,
+    steps: u32,
+    preserved_tables: &[(&str, i64)],
+) {
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let opts = SqliteConnectOptions::from_str(url)
+        .expect("parse sqlite url")
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .expect("open single sqlite writer");
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(steps))
+        .await
+        .expect("Migrator::down must succeed cleanly with populated FK children");
+    Migrator::up(&conn, None)
+        .await
+        .expect("Migrator::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .expect("run PRAGMA foreign_key_check");
+    assert!(
+        fk_rows.is_empty(),
+        "expected zero FK violations after down({steps})/up roundtrip, found {fk_rows:?}"
+    );
+
+    for (table, expected_count) in preserved_tables {
+        let rows = conn
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!("SELECT COUNT(*) AS cnt FROM {table};"),
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("count rows in {table}: {e}"));
+        let actual: i64 = rows[0]
+            .try_get("", "cnt")
+            .unwrap_or_else(|e| panic!("read cnt for {table}: {e}"));
+        assert_eq!(
+            actual, *expected_count,
+            "table '{table}' row count drifted across down({steps})/up roundtrip (expected {expected_count}, got {actual})"
+        );
+    }
 }
 

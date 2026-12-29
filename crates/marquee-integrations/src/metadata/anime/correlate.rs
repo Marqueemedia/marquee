@@ -90,12 +90,26 @@ pub fn correlate_anime_episodes_detailed(
         }
         let existing_abs = ep.existing_absolute.filter(|&n| n > 0);
         let lookup_abs = if ep.season_number > 0 {
-            existing_abs.or(Some(running_abs))
+            if ordering == EpisodeOrdering::Absolute {
+                existing_abs
+                    .or((ep.episode_number > 0).then_some(ep.episode_number))
+                    .or(Some(running_abs))
+            } else {
+                existing_abs.or(Some(running_abs))
+            }
         } else {
             None
         };
 
-        let xem = if ordering == EpisodeOrdering::TvdbAired {
+        let xem = if ep.season_number <= 0 {
+            if ordering == EpisodeOrdering::TvdbAired {
+                xem_by_tvdb
+                    .get(&(ep.season_number, ep.episode_number))
+                    .copied()
+            } else {
+                None
+            }
+        } else if ordering == EpisodeOrdering::TvdbAired {
             xem_by_tvdb
                 .get(&(ep.season_number, ep.episode_number))
                 .copied()
@@ -109,18 +123,23 @@ pub fn correlate_anime_episodes_detailed(
             lookup_abs
                 .and_then(|a| xem_by_abs.get(&a).copied())
                 .or_else(|| {
-                    xem_by_anidb_only
-                        .get(&(ep.season_number, ep.episode_number))
-                        .copied()
+                    (ep.season_number == 1)
+                        .then(|| xem_by_anidb_only.get(&(1, ep.episode_number)).copied())
+                        .flatten()
                 })
         };
 
-        let xem_abs = xem
-            .and_then(|x| x.tvdb_absolute.or(x.anidb_absolute))
-            .filter(|&n| n > 0);
-        let absolute_number = xem_abs
-            .or(existing_abs)
-            .or((ep.season_number > 0).then_some(running_abs));
+        let xem_abs = (ep.season_number > 0)
+            .then(|| {
+                xem.and_then(|x| x.tvdb_absolute.or(x.anidb_absolute))
+                    .filter(|&n| n > 0)
+            })
+            .flatten();
+        let absolute_number = if ep.season_number > 0 {
+            xem_abs.or(existing_abs).or(Some(running_abs))
+        } else {
+            None
+        };
 
         if ep.season_number > 0
             && let Some(abs) = absolute_number
@@ -134,8 +153,11 @@ pub fn correlate_anime_episodes_detailed(
     }
 
     // Pass 2: Compute cumulative episode offsets per season across ordered AniList cours.
+    // Track seasons where a prior cour had an unknown episode count so later cours require a
+    // strict air-date match instead of blindly assuming offset = 0.
     let mut season_offsets: HashMap<i32, i32> = HashMap::new();
-    let mut cour_targets: Vec<(Option<i32>, i32)> = Vec::with_capacity(cours.len());
+    let mut season_offset_unknown: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    let mut cour_targets: Vec<(Option<i32>, i32, bool)> = Vec::with_capacity(cours.len());
     for cour in cours {
         let target_season = match ordering {
             EpisodeOrdering::TvdbAired => cour.season_tvdb.or(cour.season_tmdb),
@@ -145,11 +167,15 @@ pub fn correlate_anime_episodes_detailed(
         let offset = effective_offset_season
             .map(|s| *season_offsets.get(&s).unwrap_or(&0))
             .unwrap_or(0);
-        cour_targets.push((target_season, offset));
-        if let Some(s) = effective_offset_season
-            && let Some(cnt) = cour.episode_count.filter(|&n| n > 0)
-        {
-            *season_offsets.entry(s).or_insert(0) += cnt;
+        let offset_unknown = effective_offset_season
+            .is_some_and(|s| season_offset_unknown.contains(&s));
+        cour_targets.push((target_season, offset, offset_unknown));
+        if let Some(s) = effective_offset_season {
+            if let Some(cnt) = cour.episode_count.filter(|&n| n > 0) {
+                *season_offsets.entry(s).or_insert(0) += cnt;
+            } else {
+                season_offset_unknown.insert(s);
+            }
         }
     }
 
@@ -166,25 +192,29 @@ pub fn correlate_anime_episodes_detailed(
         let Some(na_dt) = Utc.timestamp_opt(na.airing_at, 0).single() else {
             continue;
         };
-        let (target_season, offset) = cour_targets[cour_idx];
+        let (target_season, offset, offset_unknown) = cour_targets[cour_idx];
 
         let chosen_idx: Option<usize> = match target_season {
             Some(s) => {
                 let expected_ep = offset.saturating_add(na.episode);
                 // Exact (season, offset + na.episode) match with ±2-day air_date sanity check.
-                let exact = episodes.iter().enumerate().find_map(|(idx, ep)| {
-                    if assigned_air_ts.contains_key(&idx) {
-                        return None;
-                    }
-                    if ep.season_number == s
-                        && ep.episode_number == expected_ep
-                        && air_date_within_window(parsed_dates[idx], na_dt)
-                    {
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                });
+                let exact = if offset_unknown {
+                    None
+                } else {
+                    episodes.iter().enumerate().find_map(|(idx, ep)| {
+                        if assigned_air_ts.contains_key(&idx) {
+                            return None;
+                        }
+                        if ep.season_number == s
+                            && ep.episode_number == expected_ep
+                            && air_date_within_window(parsed_dates[idx], na_dt)
+                        {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                };
 
                 // Fallback when prior cour's episode_count was unknown: find the closest air_date
                 // match within ±2 days inside the target season.
