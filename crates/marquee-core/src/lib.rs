@@ -180,13 +180,16 @@ pub use read_models::{
     WantedFilter, WantedItemView, WantedPageResponse,
 };
 pub use requests::{
-    ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateRequestInput, DeclineRequestInput,
-    GrantedProfileOption, MediaRequestView, QuotaBucketUsage, RequestFilter, RequestOptionsView,
-    RequestSeasonView, RequestService, RequestSettings, RequestSummaryView, RoleRequestPolicyView,
-    SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
-    UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput,
-    UpdateUserRequestPreferencesInput, UserQuotaStatus, UserRequestPolicyView,
-    UserRequestPreferencesView,
+    ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateMediaIssueInput, CreateRequestInput,
+    DeclineRequestInput, GrantedProfileOption, MediaIssueCategory, MediaIssueCommentView,
+    MediaIssueCreateResult, MediaIssueListFilter, MediaIssueReplaceResult, MediaIssueStatus,
+    MediaIssueSummaryView, MediaIssueView, MediaRequestView, QuotaBucketUsage,
+    ReplaceIssueReleaseInput, RequestFileLifecycleHook, RequestFilter, RequestOptionsView,
+    RequestSeasonView, RequestService, RequestSettings, RequestSummaryView,
+    ResolveMediaIssueInput, RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption,
+    SeasonRequestOptionStatus, UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput,
+    UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput, UserQuotaStatus,
+    UserRequestPolicyView, UserRequestPreferencesView,
 };
 pub use routing::{
     CONFIG_KEY_VERSIONS_SETTINGS, CreateRoutingRuleInput, EvaluateRoutingInput,

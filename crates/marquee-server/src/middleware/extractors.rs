@@ -484,6 +484,13 @@ define_perm_extractor!(
     pub struct RequireManualImportPerms(AuthUser, ["queue.manage", "library.manage", "library.delete"]);
 );
 define_perm_extractor!(
+    /// Interactive session principal with `requests.manage` + `library.delete` + `queue.manage`.
+    pub struct SessionRequestsManageLibraryDeleteQueueManage(
+        SessionUser,
+        ["requests.manage", "library.delete", "queue.manage"]
+    );
+);
+define_perm_extractor!(
     /// Interactive session principal with `system.users`, enforced before JSON body extraction.
     pub struct SessionSystemUsers(SessionUser, ["system.users"]);
 );

@@ -2004,6 +2004,118 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_issues"];
+        put?: never;
+        post: operations["report_issue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/issues/media/{media_item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_active_issues_for_media"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/issues/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_issue_summary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/issues/{id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["add_issue_comment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/issues/{id}/replace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["replace_issue_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/issues/{id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["resolve_issue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/issues/{id}/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["set_issue_watch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/jobs": {
         parameters: {
             query?: never;
@@ -4702,6 +4814,10 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        AddIssueCommentBody: {
+            body: string;
+            is_staff_only?: boolean;
+        };
         AddRootFolderBody: {
             is_default?: boolean;
             path: string;
@@ -5390,6 +5506,16 @@ export interface components {
             scan_label_mode?: components["schemas"]["ScanLabelMode"] | null;
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
+        };
+        CreateMediaIssueBody: {
+            category: components["schemas"]["MediaIssueCategory"];
+            description?: string;
+            episode_id?: components["schemas"]["EpisodeId"] | null;
+            media_file_id?: components["schemas"]["MediaFileId"] | null;
+            media_item_id: components["schemas"]["MediaItemId"];
+            /** Format: int32 */
+            season_number?: number | null;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
         };
         CreateRequestBody: {
             all_seasons?: boolean;
@@ -6712,6 +6838,78 @@ export interface components {
             version_target_id: components["schemas"]["VersionTargetId"];
             video_codec?: string | null;
         };
+        /** @enum {string} */
+        MediaIssueCategory: "video" | "audio" | "subtitle" | "wrong_content" | "other";
+        MediaIssueCommentResponse: {
+            author_user_id?: components["schemas"]["UserId"] | null;
+            author_username?: string | null;
+            body: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int64 */
+            id: number;
+            is_staff_only: boolean;
+            is_system: boolean;
+        };
+        MediaIssueCreateResponse: {
+            coalesced: boolean;
+            issue: components["schemas"]["MediaIssueResponse"];
+        };
+        MediaIssueReplaceResponse: {
+            blocklisted_title?: string | null;
+            issue: components["schemas"]["MediaIssueResponse"];
+            recycled_file: boolean;
+            search_job_id?: components["schemas"]["JobId"] | null;
+        };
+        MediaIssueResponse: {
+            category: components["schemas"]["MediaIssueCategory"];
+            comments: components["schemas"]["MediaIssueCommentResponse"][];
+            /** Format: date-time */
+            created_at: string;
+            description: string;
+            episode_id?: components["schemas"]["EpisodeId"] | null;
+            /** Format: int32 */
+            episode_number?: number | null;
+            /** Format: int64 */
+            id: number;
+            is_reporter: boolean;
+            is_watching: boolean;
+            media_file_id?: components["schemas"]["MediaFileId"] | null;
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_title: string;
+            media_type: string;
+            /** Format: int32 */
+            media_year?: number | null;
+            poster_url?: string | null;
+            remediation_kind?: string | null;
+            reported_by_user_id?: components["schemas"]["UserId"] | null;
+            reported_by_username?: string | null;
+            resolution_note?: string | null;
+            /** Format: date-time */
+            resolved_at?: string | null;
+            resolved_by_username?: string | null;
+            /** Format: int32 */
+            season_number?: number | null;
+            status: components["schemas"]["MediaIssueStatus"];
+            target_label?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
+            /** Format: int64 */
+            watcher_count: number;
+        };
+        /** @enum {string} */
+        MediaIssueStatus: "open" | "remediating" | "resolved" | "dismissed";
+        MediaIssueSummaryResponse: {
+            /** Format: int64 */
+            dismissed: number;
+            /** Format: int64 */
+            open: number;
+            /** Format: int64 */
+            remediating: number;
+            /** Format: int64 */
+            resolved: number;
+        };
         MediaItemDetailResponse: {
             aliases: components["schemas"]["MediaAliasDto"][];
             backdrop_rev?: string | null;
@@ -7144,6 +7342,8 @@ export interface components {
             on_grab: boolean;
             on_health_issue: boolean;
             on_import: boolean;
+            on_issue_created: boolean;
+            on_issue_resolved: boolean;
             on_rename: boolean;
             on_request_approved: boolean;
             on_request_available: boolean;
@@ -8323,6 +8523,10 @@ export interface components {
         ReorderRoutingRulesBody: {
             rule_ids: components["schemas"]["RoutingRuleId"][];
         };
+        ReplaceIssueReleaseBody: {
+            recycle_immediately?: boolean;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
+        };
         RequestMediaBody: {
             backdrop_url?: string | null;
             episode_ordering?: components["schemas"]["EpisodeOrdering"] | null;
@@ -8419,6 +8623,10 @@ export interface components {
             processing: number;
             /** Format: int64 */
             total: number;
+        };
+        ResolveMediaIssueBody: {
+            resolution_note?: string | null;
+            status: components["schemas"]["MediaIssueStatus"];
         };
         RestoreBackupUploadBody: {
             content: string;
@@ -8657,6 +8865,8 @@ export interface components {
             on_grab?: boolean;
             on_health_issue?: boolean;
             on_import?: boolean;
+            on_issue_created?: boolean;
+            on_issue_resolved?: boolean;
             on_rename?: boolean;
             on_request_approved?: boolean;
             on_request_available?: boolean;
@@ -10013,6 +10223,9 @@ export interface components {
             page_size: number;
             /** Format: int64 */
             total: number;
+        };
+        WatchMediaIssueBody: {
+            watching: boolean;
         };
         WatchlistItemResponse: {
             /** Format: date-time */
@@ -18177,6 +18390,215 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_issues: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["MediaIssueStatus"] | null;
+                category?: components["schemas"]["MediaIssueCategory"] | null;
+                media_item_id?: components["schemas"]["MediaItemId"] | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Media issues visible to the caller */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueResponse"][];
+                };
+            };
+        };
+    };
+    report_issue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMediaIssueBody"];
+            };
+        };
+        responses: {
+            /** @description Existing active issue coalesced as watcher */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueCreateResponse"];
+                };
+            };
+            /** @description Issue created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueCreateResponse"];
+                };
+            };
+        };
+    };
+    list_active_issues_for_media: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                media_item_id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active media issues for this item */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueResponse"][];
+                };
+            };
+        };
+    };
+    get_issue_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Media issue counts by status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueSummaryResponse"];
+                };
+            };
+        };
+    };
+    add_issue_comment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddIssueCommentBody"];
+            };
+        };
+        responses: {
+            /** @description Comment appended */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueCommentResponse"];
+                };
+            };
+        };
+    };
+    replace_issue_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplaceIssueReleaseBody"];
+            };
+        };
+        responses: {
+            /** @description 1-click release replacement started */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueReplaceResponse"];
+                };
+            };
+        };
+    };
+    resolve_issue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveMediaIssueBody"];
+            };
+        };
+        responses: {
+            /** @description Issue resolved or dismissed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueResponse"];
+                };
+            };
+        };
+    };
+    set_issue_watch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchMediaIssueBody"];
+            };
+        };
+        responses: {
+            /** @description Updated issue watch state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaIssueResponse"];
                 };
             };
         };

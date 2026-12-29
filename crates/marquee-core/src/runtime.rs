@@ -68,7 +68,9 @@ use crate::quality::{
     RecomputeProfileCutoffsHandler,
 };
 use crate::read_models::ReadModelService;
-use crate::requests::{RequestService, RequestTargetLifecycleHook, RequestUserPrivilegeGuard};
+use crate::requests::{
+    RequestFileLifecycleHook, RequestService, RequestTargetLifecycleHook, RequestUserPrivilegeGuard,
+};
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
@@ -279,7 +281,8 @@ impl AppRuntime {
         .with_data_dir(data_dir.clone())
         .with_target_locks(target_locks)
         .with_target_hook(request_target_hook)
-        .with_target_hook(import_list_target_hook);
+        .with_target_hook(import_list_target_hook)
+        .with_file_hook(Arc::new(RequestFileLifecycleHook));
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),

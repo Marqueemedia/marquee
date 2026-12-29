@@ -138,6 +138,7 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/invites"),
     ("POST", "/api/v1/invites"),
     ("DELETE", "/api/v1/invites/{id}"),
+    ("POST", "/api/v1/issues/{id}/replace"),
     ("POST", "/api/v1/downloads/orphans/delete"),
     ("PUT", "/api/v1/downloads/orphans/config"),
     ("POST", "/api/v1/media-servers/plex/pin"),
@@ -198,6 +199,7 @@ fn materialize_path(template: &str) -> String {
         .replace("{pin_id}", "999999")
         .replace("{client_id}", "1")
         .replace("{target_id}", "999999")
+        .replace("{media_item_id}", "999999")
         .replace("{season_number}", "1")
         .replace("{kind}", "poster");
     assert!(
@@ -2096,6 +2098,8 @@ async fn email_notifications_reject_api_keys_and_media_server_refresh_checks_pat
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                on_issue_created: false,
+                on_issue_resolved: false,
                 tag_ids: vec![],
                 config: marquee_integrations::notifications::ChannelPublicConfig {
                     script_path: Some(script_file.to_string_lossy().into_owned()),
@@ -2848,4 +2852,260 @@ async fn orphan_downloads_hygiene_rbac_and_session_admin_root_guards() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "Admin session must succeed: {body}");
+}
+
+#[tokio::test]
+async fn media_issues_rbac_coalescing_and_replace_session_guards() {
+    use chrono::Utc;
+    use marquee_db::entities::{libraries, media_files, media_items, root_folders, version_targets};
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, Set};
+
+    let (dir, rt, app, admin_principal, admin_key) =
+        boot_admin_env("issues_rbac.sqlite", ProxyConfig::default()).await;
+    let (_, admin_cookie) = rt
+        .auth
+        .issue_session_for_user(admin_principal.user_id, "local", None, None, None)
+        .await
+        .unwrap();
+    let admin_session_headers = [
+        ("Cookie", format!("marquee_v2_session={admin_cookie}")),
+        ("X-Requested-With", "Marquee".to_string()),
+    ];
+    let admin_session_hdr_refs: Vec<(&str, &str)> = admin_session_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let admin_key_headers = [("X-Api-Key", admin_key.as_str())];
+
+    let now = Utc::now().fixed_offset();
+    let rf_path = dir.path().join("media").to_string_lossy().to_string();
+    std::fs::create_dir_all(&rf_path).unwrap();
+    let (media_item_id, target_id) = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(rf_path),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Broken Audio Movie".to_string()),
+                    sort_title: Set("broken audio movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let tgt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set("Broken Audio Movie".to_string()),
+                    file_count: Set(1),
+                    total_size_bytes: Set(1024),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_files::ActiveModel {
+                    version_target_id: Set(tgt.id),
+                    relative_path: Set("movie.mkv".to_string()),
+                    size_bytes: Set(1024),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>((item.id, tgt.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Create Viewer (`library.view`) and RequestsMod (`library.view` + `requests.manage` only).
+    let v_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "IssueViewer".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let mod_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "IssueMod".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.manage".to_string()],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let viewer = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "viewer_issue".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!".to_string())),
+                disabled: false,
+                role_ids: vec![v_role.id],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let mod_user = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "mod_issue".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!".to_string())),
+                disabled: false,
+                role_ids: vec![mod_role.id],
+            },
+            Some(admin_principal.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    let (_, viewer_cookie) = rt
+        .auth
+        .issue_session_for_user(viewer.id, "local", None, None, None)
+        .await
+        .unwrap();
+    let viewer_headers = [
+        ("Cookie", format!("marquee_v2_session={viewer_cookie}")),
+        ("X-Requested-With", "Marquee".to_string()),
+    ];
+    let viewer_hdr_refs: Vec<(&str, &str)> = viewer_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+
+    let (_, mod_cookie) = rt
+        .auth
+        .issue_session_for_user(mod_user.id, "local", None, None, None)
+        .await
+        .unwrap();
+    let mod_headers = [
+        ("Cookie", format!("marquee_v2_session={mod_cookie}")),
+        ("X-Requested-With", "Marquee".to_string()),
+    ];
+    let mod_hdr_refs: Vec<(&str, &str)> =
+        mod_headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // 1. Viewer reports an audio issue -> 201 Created.
+    let (st, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        &viewer_hdr_refs,
+        Some(json!({
+            "media_item_id": media_item_id,
+            "version_target_id": target_id,
+            "category": "audio",
+            "description": "Audio out of sync"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "viewer report failed: {body}");
+    let issue_id = body["issue"]["id"].as_i64().unwrap();
+    assert_eq!(body["coalesced"], false);
+
+    // 2. Duplicate report by Admin coalesces as watcher -> 200 OK.
+    let (st, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        &admin_session_hdr_refs,
+        Some(json!({
+            "media_item_id": media_item_id,
+            "version_target_id": target_id,
+            "category": "audio",
+            "description": "Same issue"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "coalesce failed: {body}");
+    assert_eq!(body["coalesced"], true);
+    assert_eq!(body["issue"]["id"].as_i64().unwrap(), issue_id);
+    assert_eq!(body["issue"]["watcher_count"].as_u64().unwrap(), 2);
+
+    // 3. Staff-only comment is stripped from Viewer reads.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/comments"),
+        &admin_session_hdr_refs,
+        Some(json!({ "body": "Internal triage note", "is_staff_only": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, list_body) = send(&app, Method::GET, "/api/v1/issues", &viewer_hdr_refs, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(list_body[0]["comments"].as_array().unwrap().is_empty());
+
+    // 4. 1-click replace rejects API keys and callers missing library.delete + queue.manage.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/replace"),
+        &admin_key_headers,
+        Some(json!({ "recycle_immediately": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/replace"),
+        &mod_hdr_refs,
+        Some(json!({ "recycle_immediately": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Interactive Admin session starts zero-gap replace -> status becomes remediating.
+    let (st, _, rep_body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{issue_id}/replace"),
+        &admin_session_hdr_refs,
+        Some(json!({ "recycle_immediately": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin replace failed: {rep_body}");
+    assert_eq!(rep_body["issue"]["status"], "remediating");
 }

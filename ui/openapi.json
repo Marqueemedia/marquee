@@ -11226,6 +11226,434 @@
         ]
       }
     },
+    "/api/v1/issues": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "list_issues",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaIssueStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaIssueCategory"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "media_item_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Media issues visible to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MediaIssueResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "report_issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMediaIssueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Existing active issue coalesced as watcher",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueCreateResponse"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Issue created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueCreateResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/issues/media/{media_item_id}": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "list_active_issues_for_media",
+        "parameters": [
+          {
+            "name": "media_item_id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active media issues for this item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MediaIssueResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/issues/summary": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "get_issue_summary",
+        "responses": {
+          "200": {
+            "description": "Media issue counts by status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueSummaryResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/issues/{id}/comments": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "add_issue_comment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Issue ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddIssueCommentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Comment appended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueCommentResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/issues/{id}/replace": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "replace_issue_release",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Issue ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceIssueReleaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "1-click release replacement started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueReplaceResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/issues/{id}/resolve": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "resolve_issue",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Issue ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveMediaIssueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Issue resolved or dismissed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/issues/{id}/watch": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "operationId": "set_issue_watch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Issue ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchMediaIssueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated issue watch state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaIssueResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/jobs": {
       "get": {
         "tags": [
@@ -27270,6 +27698,20 @@
           }
         }
       },
+      "AddIssueCommentBody": {
+        "type": "object",
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "is_staff_only": {
+            "type": "boolean"
+          }
+        }
+      },
       "AddRootFolderBody": {
         "type": "object",
         "required": [
@@ -30035,6 +30477,61 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ScanProfileMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "CreateMediaIssueBody": {
+        "type": "object",
+        "required": [
+          "media_item_id",
+          "category"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/MediaIssueCategory"
+          },
+          "description": {
+            "type": "string"
+          },
+          "episode_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_file_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaFileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "season_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "version_target_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VersionTargetId"
               },
               {
                 "type": "null"
@@ -35188,6 +35685,318 @@
           }
         }
       },
+      "MediaIssueCategory": {
+        "type": "string",
+        "enum": [
+          "video",
+          "audio",
+          "subtitle",
+          "wrong_content",
+          "other"
+        ]
+      },
+      "MediaIssueCommentResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "is_system",
+          "is_staff_only",
+          "body",
+          "created_at"
+        ],
+        "properties": {
+          "author_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "author_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_staff_only": {
+            "type": "boolean"
+          },
+          "is_system": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MediaIssueCreateResponse": {
+        "type": "object",
+        "required": [
+          "issue",
+          "coalesced"
+        ],
+        "properties": {
+          "coalesced": {
+            "type": "boolean"
+          },
+          "issue": {
+            "$ref": "#/components/schemas/MediaIssueResponse"
+          }
+        }
+      },
+      "MediaIssueReplaceResponse": {
+        "type": "object",
+        "required": [
+          "issue",
+          "recycled_file"
+        ],
+        "properties": {
+          "blocklisted_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue": {
+            "$ref": "#/components/schemas/MediaIssueResponse"
+          },
+          "recycled_file": {
+            "type": "boolean"
+          },
+          "search_job_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "MediaIssueResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "media_item_id",
+          "media_title",
+          "media_type",
+          "category",
+          "status",
+          "description",
+          "watcher_count",
+          "is_watching",
+          "is_reporter",
+          "comments",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/MediaIssueCategory"
+          },
+          "comments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaIssueCommentResponse"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "description": {
+            "type": "string"
+          },
+          "episode_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "episode_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_reporter": {
+            "type": "boolean"
+          },
+          "is_watching": {
+            "type": "boolean"
+          },
+          "media_file_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaFileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_title": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "media_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remediation_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reported_by_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reported_by_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolution_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "resolved_by_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "season_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "status": {
+            "$ref": "#/components/schemas/MediaIssueStatus"
+          },
+          "target_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version_target_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VersionTargetId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "watcher_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MediaIssueStatus": {
+        "type": "string",
+        "enum": [
+          "open",
+          "remediating",
+          "resolved",
+          "dismissed"
+        ]
+      },
+      "MediaIssueSummaryResponse": {
+        "type": "object",
+        "required": [
+          "open",
+          "remediating",
+          "resolved",
+          "dismissed"
+        ],
+        "properties": {
+          "dismissed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "open": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remediating": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "resolved": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "MediaItemDetailResponse": {
         "type": "object",
         "required": [
@@ -36704,6 +37513,8 @@
           "on_request_approved",
           "on_request_declined",
           "on_request_available",
+          "on_issue_created",
+          "on_issue_resolved",
           "config",
           "has_webhook_url",
           "has_token",
@@ -36787,6 +37598,12 @@
             "type": "boolean"
           },
           "on_import": {
+            "type": "boolean"
+          },
+          "on_issue_created": {
+            "type": "boolean"
+          },
+          "on_issue_resolved": {
             "type": "boolean"
           },
           "on_rename": {
@@ -41479,6 +42296,24 @@
           }
         }
       },
+      "ReplaceIssueReleaseBody": {
+        "type": "object",
+        "properties": {
+          "recycle_immediately": {
+            "type": "boolean"
+          },
+          "version_target_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VersionTargetId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "RequestMediaBody": {
         "type": "object",
         "required": [
@@ -41896,6 +42731,23 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "ResolveMediaIssueBody": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "resolution_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/MediaIssueStatus"
           }
         }
       },
@@ -42829,6 +43681,12 @@
             "type": "boolean"
           },
           "on_import": {
+            "type": "boolean"
+          },
+          "on_issue_created": {
+            "type": "boolean"
+          },
+          "on_issue_resolved": {
             "type": "boolean"
           },
           "on_rename": {
@@ -48408,6 +49266,17 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "WatchMediaIssueBody": {
+        "type": "object",
+        "required": [
+          "watching"
+        ],
+        "properties": {
+          "watching": {
+            "type": "boolean"
           }
         }
       },

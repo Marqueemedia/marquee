@@ -8,12 +8,18 @@
 
 mod fulfill;
 mod fulfill_catalog;
+pub mod issues;
 mod options;
 pub(crate) mod policy;
 pub(crate) mod reconcile;
 mod service;
 mod types;
 
+pub use issues::{
+    CreateMediaIssueInput, MediaIssueCategory, MediaIssueCommentView, MediaIssueCreateResult,
+    MediaIssueListFilter, MediaIssueReplaceResult, MediaIssueStatus, MediaIssueSummaryView,
+    MediaIssueView, ReplaceIssueReleaseInput, RequestFileLifecycleHook, ResolveMediaIssueInput,
+};
 pub use policy::{CONFIG_KEY_REQUESTS_SETTINGS, RequestUserPrivilegeGuard};
 pub use reconcile::RequestTargetLifecycleHook;
 pub(crate) use policy::{

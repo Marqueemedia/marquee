@@ -8,6 +8,7 @@ mod account_links;
 mod dto;
 mod handlers;
 mod invites;
+mod issues;
 mod policies;
 mod watchlist;
 
@@ -228,4 +229,5 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(invites::get_invite_email_status))
         .routes(routes!(invites::list_invites, invites::create_invite))
         .routes(routes!(invites::revoke_invite))
+        .merge(issues::router_routes())
 }

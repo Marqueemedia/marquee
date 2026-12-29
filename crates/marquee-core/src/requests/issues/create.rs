@@ -1,0 +1,412 @@
+//! Media issue reporting, duplicate-ticket watcher coalescing, watch toggling, and comments.
+//!
+//! Owns `RequestService::{report_issue, set_issue_watch, add_issue_comment}`.
+//! Invariants: requires available files on the reported media/episode; coalesces duplicates by
+//! `(media_item_id, episode_id, category)` into `media_issue_watchers`; caps non-staff callers at
+//! `MAX_OPEN_ISSUES_PER_NON_STAFF_USER` active reports; forces `is_staff_only = false` for non-staff.
+
+use chrono::Utc;
+use marquee_db::entities::{
+    episodes, media_file_episodes, media_files, media_issue_comments, media_issue_watchers,
+    media_issues, media_items, version_targets,
+};
+use marquee_domain::MediaItemId;
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
+use serde_json::json;
+
+use crate::auth::AuthPrincipal;
+use crate::error::CoreError;
+use crate::events::DomainEvent;
+use crate::outbox::{OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher, OutboxEventInput};
+use crate::requests::RequestService;
+
+use super::queries::hydrate_issue_views_conn;
+use super::{
+    CreateMediaIssueInput, MAX_ISSUE_COMMENT_CHARS, MAX_ISSUE_DESCRIPTION_CHARS,
+    MAX_OPEN_ISSUES_PER_NON_STAFF_USER, MediaIssueCommentView, MediaIssueCreateResult,
+    MediaIssueView,
+};
+
+impl RequestService {
+    /// Opens a media issue against an available movie/version or episode, or coalesces onto an
+    /// existing active issue matching `(media_item_id, episode_id, category)` as a watcher.
+    pub async fn report_issue(
+        &self,
+        actor: &AuthPrincipal,
+        input: CreateMediaIssueInput,
+    ) -> Result<MediaIssueCreateResult, CoreError> {
+        let description = input.description.trim().to_string();
+        if description.chars().count() > MAX_ISSUE_DESCRIPTION_CHARS {
+            return Err(CoreError::validation(
+                format!("description must be {MAX_ISSUE_DESCRIPTION_CHARS} characters or fewer"),
+                Some("description"),
+            ));
+        }
+        if description.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+            return Err(CoreError::validation(
+                "description contains invalid control characters",
+                Some("description"),
+            ));
+        }
+
+        let is_staff = actor.has_permission("requests.manage");
+        let actor_uid_str = actor.user_id.to_string();
+        let actor_username = actor.username.clone();
+        let category_str = input.category.as_str().to_string();
+        let now = Utc::now().fixed_offset();
+
+        let (issue_row, coalesced) = self
+            .db
+            .write_tx_retry(|tx| {
+                let description = description.clone();
+                let actor_uid_str = actor_uid_str.clone();
+                let actor_username = actor_username.clone();
+                let category_str = category_str.clone();
+                Box::pin(async move {
+                    let item = media_items::Entity::find_by_id(input.media_item_id.as_i64())
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "Media item {} not found",
+                                input.media_item_id.as_i64()
+                            ))
+                        })?;
+
+                    let targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::MediaItemId.eq(item.id))
+                        .order_by_asc(version_targets::Column::Id)
+                        .all(tx)
+                        .await?;
+                    if !targets.iter().any(|t| t.file_count > 0) {
+                        return Err(CoreError::validation(
+                            "Issues can only be reported on available media with downloaded files",
+                            Some("media_item_id"),
+                        ));
+                    }
+
+                    let resolved_target_id: Option<i64> =
+                        if let Some(vt) = input.version_target_id {
+                            let found = targets.iter().find(|t| t.id == vt.as_i64()).ok_or_else(
+                                || {
+                                    CoreError::validation(
+                                        "version_target_id does not belong to this media item",
+                                        Some("version_target_id"),
+                                    )
+                                },
+                            )?;
+                            Some(found.id)
+                        } else if targets.len() == 1 {
+                            Some(targets[0].id)
+                        } else {
+                            None
+                        };
+
+                    let mut resolved_season = input.season_number;
+                    let resolved_episode_id = if let Some(eid) = input.episode_id {
+                        let ep = episodes::Entity::find_by_id(eid.as_i64())
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::validation(
+                                    "episode_id not found",
+                                    Some("episode_id"),
+                                )
+                            })?;
+                        if ep.media_item_id != item.id {
+                            return Err(CoreError::validation(
+                                "episode_id does not belong to this media item",
+                                Some("episode_id"),
+                            ));
+                        }
+                        resolved_season = Some(ep.season_number);
+                        Some(ep.id)
+                    } else {
+                        None
+                    };
+
+                    let resolved_file_id: Option<i64> = if let Some(fid) = input.media_file_id {
+                        let mf = media_files::Entity::find_by_id(fid.as_i64())
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::validation(
+                                    "media_file_id not found",
+                                    Some("media_file_id"),
+                                )
+                            })?;
+                        if !targets.iter().any(|t| t.id == mf.version_target_id) {
+                            return Err(CoreError::validation(
+                                "media_file_id does not belong to this media item",
+                                Some("media_file_id"),
+                            ));
+                        }
+                        Some(mf.id)
+                    } else if let Some(ep_id) = resolved_episode_id {
+                        let join = media_file_episodes::Entity::find()
+                            .filter(media_file_episodes::Column::EpisodeId.eq(ep_id))
+                            .one(tx)
+                            .await?;
+                        join.map(|j| j.media_file_id)
+                    } else if let Some(tid) = resolved_target_id {
+                        media_files::Entity::find()
+                            .filter(media_files::Column::VersionTargetId.eq(tid))
+                            .order_by_asc(media_files::Column::Id)
+                            .one(tx)
+                            .await?
+                            .map(|f| f.id)
+                    } else {
+                        None
+                    };
+
+                    // Duplicate coalescing: attach reporter as watcher if active ticket matches.
+                    let mut dup_query = media_issues::Entity::find()
+                        .filter(media_issues::Column::MediaItemId.eq(item.id))
+                        .filter(media_issues::Column::Category.eq(&category_str))
+                        .filter(media_issues::Column::Status.is_in(["open", "remediating"]));
+                    dup_query = match resolved_episode_id {
+                        Some(eid) => dup_query.filter(media_issues::Column::EpisodeId.eq(eid)),
+                        None => dup_query.filter(media_issues::Column::EpisodeId.is_null()),
+                    };
+                    if let Some(existing) = dup_query.one(tx).await? {
+                        let _ = media_issue_watchers::Entity::insert(
+                            media_issue_watchers::ActiveModel {
+                                issue_id: Set(existing.id),
+                                user_id: Set(actor_uid_str),
+                                created_at: Set(now),
+                            },
+                        )
+                        .on_conflict(
+                            OnConflict::columns([
+                                media_issue_watchers::Column::IssueId,
+                                media_issue_watchers::Column::UserId,
+                            ])
+                            .do_nothing()
+                            .to_owned(),
+                        )
+                        .exec_without_returning(tx)
+                        .await;
+                        return Ok::<_, CoreError>((existing, true));
+                    }
+
+                    if !is_staff {
+                        let active_count = media_issues::Entity::find()
+                            .filter(media_issues::Column::ReportedByUserId.eq(&actor_uid_str))
+                            .filter(media_issues::Column::Status.is_in(["open", "remediating"]))
+                            .count(tx)
+                            .await?;
+                        if active_count >= MAX_OPEN_ISSUES_PER_NON_STAFF_USER {
+                            return Err(CoreError::TooManyRequests(format!(
+                                "You already have {MAX_OPEN_ISSUES_PER_NON_STAFF_USER} open issues; wait for staff triage before opening more"
+                            )));
+                        }
+                    }
+
+                    let created = media_issues::ActiveModel {
+                        media_item_id: Set(item.id),
+                        version_target_id: Set(resolved_target_id),
+                        season_number: Set(resolved_season),
+                        episode_id: Set(resolved_episode_id),
+                        media_file_id: Set(resolved_file_id),
+                        reported_by_user_id: Set(Some(actor_uid_str.clone())),
+                        category: Set(category_str.clone()),
+                        status: Set("open".to_string()),
+                        remediation_kind: Set(None),
+                        description: Set(description.clone()),
+                        resolution_note: Set(None),
+                        resolved_by_user_id: Set(None),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        resolved_at: Set(None),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    media_issue_watchers::ActiveModel {
+                        issue_id: Set(created.id),
+                        user_id: Set(actor_uid_str),
+                        created_at: Set(now),
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let summary_msg = if description.is_empty() {
+                        format!("{actor_username} reported a {category_str} issue on '{}'", item.title)
+                    } else {
+                        format!(
+                            "{actor_username} reported a {category_str} issue on '{}': {description}",
+                            item.title
+                        )
+                    };
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                            dedup_key: Some(format!("issue_created:{}", created.id)),
+                            payload: json!({
+                                "event": "issue_created",
+                                "title": format!("Issue Reported: {}", item.title),
+                                "message": summary_msg,
+                                "issue_id": created.id,
+                                "media_item_id": MediaItemId::new(item.id),
+                                "category": category_str,
+                            }),
+                        },
+                    )
+                    .await?;
+
+                    Ok::<_, CoreError>((created, false))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::IssueUpdated {
+            issue_id: issue_row.id,
+            media_item_id: MediaItemId::new(issue_row.media_item_id),
+        });
+
+        let conn = self.db.read().conn();
+        let views = hydrate_issue_views_conn(conn, actor, vec![issue_row]).await?;
+        let issue = views
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Internal(anyhow::anyhow!("Created issue vanished")))?;
+        Ok(MediaIssueCreateResult { issue, coalesced })
+    }
+
+    /// Subscribes or unsubscribes `actor` as a watcher on an existing media issue.
+    pub async fn set_issue_watch(
+        &self,
+        actor: &AuthPrincipal,
+        issue_id: i64,
+        watching: bool,
+    ) -> Result<MediaIssueView, CoreError> {
+        let uid_str = actor.user_id.to_string();
+        let now = Utc::now().fixed_offset();
+        let issue = self
+            .db
+            .write_tx_retry(|tx| {
+                let uid_str = uid_str.clone();
+                Box::pin(async move {
+                    let row = media_issues::Entity::find_by_id(issue_id)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))?;
+                    if watching {
+                        let _ = media_issue_watchers::Entity::insert(
+                            media_issue_watchers::ActiveModel {
+                                issue_id: Set(issue_id),
+                                user_id: Set(uid_str),
+                                created_at: Set(now),
+                            },
+                        )
+                        .on_conflict(
+                            OnConflict::columns([
+                                media_issue_watchers::Column::IssueId,
+                                media_issue_watchers::Column::UserId,
+                            ])
+                            .do_nothing()
+                            .to_owned(),
+                        )
+                        .exec_without_returning(tx)
+                        .await;
+                    } else {
+                        media_issue_watchers::Entity::delete_many()
+                            .filter(media_issue_watchers::Column::IssueId.eq(issue_id))
+                            .filter(media_issue_watchers::Column::UserId.eq(&uid_str))
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok::<_, CoreError>(row)
+                })
+            })
+            .await?;
+
+        let conn = self.db.read().conn();
+        let views = hydrate_issue_views_conn(conn, actor, vec![issue]).await?;
+        views
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))
+    }
+
+    /// Appends a comment to an issue. Non-staff callers may only comment on issues they reported
+    /// or watch, and `is_staff_only` is forced to `false`.
+    pub async fn add_issue_comment(
+        &self,
+        actor: &AuthPrincipal,
+        issue_id: i64,
+        raw_body: &str,
+        requested_staff_only: bool,
+    ) -> Result<MediaIssueCommentView, CoreError> {
+        let body = raw_body.trim().to_string();
+        if body.is_empty() || body.chars().count() > MAX_ISSUE_COMMENT_CHARS {
+            return Err(CoreError::validation(
+                format!("comment body must be between 1 and {MAX_ISSUE_COMMENT_CHARS} characters"),
+                Some("body"),
+            ));
+        }
+        let is_staff = actor.has_permission("requests.manage");
+        let is_staff_only = is_staff && requested_staff_only;
+        let uid_str = actor.user_id.to_string();
+        let now = Utc::now().fixed_offset();
+
+        let (comment, media_item_id) = self
+            .db
+            .write_tx_retry(|tx| {
+                let body = body.clone();
+                let uid_str = uid_str.clone();
+                Box::pin(async move {
+                    let row = media_issues::Entity::find_by_id(issue_id)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))?;
+                    if !is_staff {
+                        let is_reporter = row.reported_by_user_id.as_deref() == Some(&uid_str);
+                        let is_watcher = media_issue_watchers::Entity::find()
+                            .filter(media_issue_watchers::Column::IssueId.eq(issue_id))
+                            .filter(media_issue_watchers::Column::UserId.eq(&uid_str))
+                            .one(tx)
+                            .await?
+                            .is_some();
+                        if !is_reporter && !is_watcher {
+                            return Err(CoreError::Forbidden(
+                                "You can only comment on issues you reported or watch".into(),
+                            ));
+                        }
+                    }
+                    let saved = media_issue_comments::ActiveModel {
+                        issue_id: Set(issue_id),
+                        author_user_id: Set(Some(uid_str)),
+                        is_staff_only: Set(is_staff_only),
+                        body: Set(body),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>((saved, row.media_item_id))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::IssueUpdated {
+            issue_id,
+            media_item_id: MediaItemId::new(media_item_id),
+        });
+
+        Ok(MediaIssueCommentView {
+            id: comment.id,
+            author_user_id: Some(actor.user_id),
+            author_username: Some(actor.username.clone()),
+            is_system: false,
+            is_staff_only: comment.is_staff_only,
+            body: comment.body,
+            created_at: comment.created_at.to_utc(),
+        })
+    }
+}

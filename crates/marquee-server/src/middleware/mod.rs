@@ -29,7 +29,8 @@ pub use self::extractors::{
     RequireLibraryView, RequireManualImportPerms, RequireQueueManage,
     RequireQueueManageAndSystemSettings, RequireQueueView, RequireRequestsManage,
     RequireSystemSettings, SessionCalendarView, SessionPersonalLists,
-    SessionQueueManageAndLibraryDelete, SessionSystemSettings, SessionSystemSettingsAndUsers,
+    SessionQueueManageAndLibraryDelete, SessionRequestsManageLibraryDeleteQueueManage,
+    SessionSystemSettings, SessionSystemSettingsAndUsers,
     SessionSystemUsers, SessionUser,
     check_failed_credential_rate_limit, reject_if_credential_rate_limited,
 };
