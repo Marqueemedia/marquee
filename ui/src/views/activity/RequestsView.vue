@@ -25,11 +25,13 @@ import {
   XCircle,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import IssuesTabPanel from '@/components/activity/IssuesTabPanel.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import UiSelect from '@/components/primitives/UiSelect.vue';
 import type { PageTabItem } from '@/components/primitives/types';
+import { getIssueSummary, type MediaIssueSummaryResponse } from '@/api/issues';
 import {
   approveRequest,
   cancelOrDeleteRequest,
@@ -49,7 +51,13 @@ import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 import { useToastStore } from '@/stores/toasts';
 
-type RequestTabId = 'pending' | 'all' | 'mine';
+type RequestTabId = 'pending' | 'all' | 'mine' | 'issues';
+
+interface LiveProgressState {
+  stage: string;
+  progress_pct: number;
+  eta_secs: number | null;
+}
 
 const auth = useAuthStore();
 const shell = useShellStore();
@@ -89,7 +97,9 @@ const total = ref(0);
 const page = ref(1);
 const hasMore = ref(false);
 const summary = ref<RequestSummaryResponse | null>(null);
+const issueSummary = ref<MediaIssueSummaryResponse | null>(null);
 const quota = ref<UserQuotaStatusResponse | null>(null);
+const liveProgress = ref<Record<string, LiveProgressState>>({});
 
 // Decline modal state
 const declineTarget = ref<MediaRequestResponse | null>(null);
@@ -100,6 +110,10 @@ const declining = ref(false);
 const deleteTarget = ref<MediaRequestResponse | null>(null);
 const deleting = ref(false);
 
+const activeIssueCount = computed(
+  () => (issueSummary.value?.open ?? 0) + (issueSummary.value?.remediating ?? 0),
+);
+
 const tabs = computed<PageTabItem[]>(() => {
   if (!auth.hasPermission('requests.manage')) {
     return [
@@ -107,6 +121,11 @@ const tabs = computed<PageTabItem[]>(() => {
         id: 'mine',
         label: 'My Requests',
         count: summary.value?.my_total ?? undefined,
+      },
+      {
+        id: 'issues',
+        label: 'Issues',
+        count: activeIssueCount.value || undefined,
       },
     ];
   }
@@ -126,13 +145,28 @@ const tabs = computed<PageTabItem[]>(() => {
       label: 'My Requests',
       count: summary.value?.my_total ?? undefined,
     },
+    {
+      id: 'issues',
+      label: 'Issues',
+      count: activeIssueCount.value || undefined,
+    },
   ];
 });
+
+async function refreshIssueSummary(): Promise<void> {
+  if (!canViewLibrary.value) return;
+  try {
+    issueSummary.value = await getIssueSummary();
+  } catch {
+    // Non-blocking: badge simply stays hidden on error.
+  }
+}
 
 let loadSeq = 0;
 let sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function loadData(resetPage = false): Promise<void> {
+  if (activeTab.value === 'issues') return;
   if (resetPage) page.value = 1;
   const seq = ++loadSeq;
   loading.value = true;
@@ -182,6 +216,7 @@ watch([activeTab, statusFilter, mediaTypeFilter], () => {
 
 onMounted(() => {
   void loadData(true);
+  void refreshIssueSummary();
 });
 
 function scheduleSseReload(): void {
@@ -194,6 +229,50 @@ function scheduleSseReload(): void {
 
 useSseEvent('request.created', scheduleSseReload);
 useSseEvent('request.updated', scheduleSseReload);
+useSseEvent('issue.updated', () => {
+  void refreshIssueSummary();
+});
+useSseEvent('request.progress', (payload) => {
+  liveProgress.value = {
+    ...liveProgress.value,
+    [String(payload.version_target_id)]: {
+      stage: payload.stage,
+      progress_pct: payload.progress_pct,
+      eta_secs: payload.eta_secs,
+    },
+  };
+});
+
+function progressForRequest(req: MediaRequestResponse): LiveProgressState | null {
+  if (!req.version_target_id) return null;
+  if (req.status === 'available' || req.status === 'declined' || req.status === 'cancelled') {
+    return null;
+  }
+  return liveProgress.value[String(req.version_target_id)] ?? null;
+}
+
+function formatEta(secs: number | null): string {
+  if (secs == null || !Number.isFinite(secs) || secs <= 0) return '';
+  if (secs < 60) return `${Math.round(secs)}s`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+function formatStage(stage: string): string {
+  switch (stage) {
+    case 'searching':
+      return 'Searching';
+    case 'downloading':
+      return 'Downloading';
+    case 'importing':
+      return 'Importing';
+    default:
+      return stage;
+  }
+}
 
 onUnmounted(() => {
   if (sseReloadTimer !== null) {
@@ -377,7 +456,7 @@ function formatDate(iso: string): string {
       </template>
 
       <template #actions>
-        <div class="flex flex-wrap items-center gap-2">
+        <div v-if="activeTab !== 'issues'" class="flex flex-wrap items-center gap-2">
           <UiSelect
             v-if="activeTab !== 'pending'"
             v-model="statusFilter"
@@ -407,6 +486,12 @@ function formatDate(iso: string): string {
       </template>
     </CommandBar>
 
+    <IssuesTabPanel
+      v-if="activeTab === 'issues'"
+      @summary-changed="refreshIssueSummary"
+    />
+
+    <template v-else>
     <!-- Quota summary strip -->
     <div
       v-if="quota"
@@ -544,6 +629,22 @@ function formatDate(iso: string): string {
                 <XCircle v-else-if="req.status === 'declined' || req.status === 'failed'" class="h-3 w-3" />
                 {{ statusLabel(req.status) }}
               </span>
+              <span
+                v-if="progressForRequest(req)"
+                data-time-to-couch-pill
+                class="inline-flex items-center gap-1 rounded-full border border-info/40 bg-info-soft px-2 py-0.5 font-mono text-[10px] font-semibold text-info tabular-nums"
+              >
+                <Loader2 class="h-3 w-3 animate-spin" />
+                <span>
+                  {{ formatStage(progressForRequest(req)!.stage) }}
+                  <template v-if="progressForRequest(req)!.stage === 'downloading'">
+                    {{ Math.round(progressForRequest(req)!.progress_pct) }}%
+                    <template v-if="formatEta(progressForRequest(req)!.eta_secs)">
+                      · {{ formatEta(progressForRequest(req)!.eta_secs) }}
+                    </template>
+                  </template>
+                </span>
+              </span>
             </div>
 
             <div class="flex flex-wrap items-center gap-2 text-xs text-muted">
@@ -671,6 +772,8 @@ function formatDate(iso: string): string {
         </div>
       </div>
     </div>
+
+    </template>
 
     <!-- Decline Reason Modal -->
     <ArchitecturalModal

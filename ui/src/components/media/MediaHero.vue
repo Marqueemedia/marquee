@@ -13,6 +13,7 @@ import {
   BookmarkCheck,
   DownloadCloud,
   Film,
+  Flag,
   FolderSync,
   Inbox,
   Layers,
@@ -50,6 +51,7 @@ const props = withDefaults(
     watchlistBusy?: boolean;
     canRequest?: boolean;
     requestLabel?: string | null;
+    canReportIssue?: boolean;
   }>(),
   {
     libraryId: null,
@@ -63,6 +65,7 @@ const props = withDefaults(
     watchlistBusy: false,
     canRequest: false,
     requestLabel: null,
+    canReportIssue: false,
   },
 );
 
@@ -74,6 +77,7 @@ const emit = defineEmits<{
   edit: [];
   delete: [];
   request: [];
+  reportIssue: [];
   toggleWatchlist: [];
 }>();
 
@@ -317,11 +321,22 @@ function triggerMenuAction(action: () => void): void {
           </span>
         </div>
 
-        <!-- Title-Level Utility Actions (Watchlist + Request + library.manage gated) -->
+        <!-- Title-Level Utility Actions (Watchlist + Report Issue + Request + library.manage gated) -->
         <div
-          v-if="showWatchlist || canRequest || canManage"
+          v-if="showWatchlist || canReportIssue || canRequest || canManage"
           class="flex flex-wrap items-center gap-1.5 shrink-0"
         >
+          <button
+            v-if="canReportIssue"
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 bg-bg/60 px-2.5 text-xs font-medium text-fg backdrop-blur-xs hover:bg-bg/85 transition-colors cursor-pointer"
+            aria-label="Report an Issue"
+            title="Report a playback issue"
+            @click="emit('reportIssue')"
+          >
+            <Flag class="h-3.5 w-3.5 text-warn" />
+            <span class="hidden sm:inline">Report Issue</span>
+          </button>
           <button
             v-if="showWatchlist"
             type="button"

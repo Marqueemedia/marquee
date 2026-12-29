@@ -6,7 +6,7 @@
  * Delegates data loading to `useMediaDetail.ts`, actions to `useMediaActions.ts`, watchlist
  * membership/toggle to `useMediaWatchlist.ts`, and status banners to `MediaDetailStatusBanners.vue`.
  */
-import { computed, ref, toRef } from 'vue';
+import { computed, ref, toRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { AlertCircle, CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
@@ -14,10 +14,12 @@ import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
 import MediaCreditsStrip from '@/components/media/MediaCreditsStrip.vue';
 import MediaHero from '@/components/media/MediaHero.vue';
+import MediaIssuesBanner from '@/components/media/MediaIssuesBanner.vue';
 import MediaMetadataRail from '@/components/media/MediaMetadataRail.vue';
 import MoveTargetModal from '@/components/media/MoveTargetModal.vue';
 import OrganizeRenameDrawer from '@/components/media/OrganizeRenameDrawer.vue';
 import OwnedFilesLedger from '@/components/media/OwnedFilesLedger.vue';
+import ReportIssueModal from '@/components/media/ReportIssueModal.vue';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import SeasonEpisodeAccordion from '@/components/media/SeasonEpisodeAccordion.vue';
 import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
@@ -26,12 +28,20 @@ import FixMatchModal from '@/components/media/detail/FixMatchModal.vue';
 import MediaActivityHistory from '@/components/media/detail/MediaActivityHistory.vue';
 import MediaDetailStatusBanners from '@/components/media/detail/MediaDetailStatusBanners.vue';
 import MediaManualImportModal from '@/components/media/detail/MediaManualImportModal.vue';
+import {
+  listActiveIssuesForMedia,
+  setIssueWatch,
+  type MediaIssueCreateResponse,
+  type MediaIssueResponse,
+} from '@/api/issues';
 import type { MediaItemDetailResponse } from '@/api/media';
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import type { VersionTargetDetailResponse } from '@/api/targets';
 import { useMediaActions } from '@/composables/useMediaActions';
 import { useMediaDetail } from '@/composables/useMediaDetail';
 import { useMediaWatchlist } from '@/composables/useMediaWatchlist';
+import { useSseEvent } from '@/composables/useSseEvent';
+import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
 const props = defineProps<{
@@ -44,6 +54,9 @@ const idRef = toRef(props, 'id');
 
 const requestModalOpen = ref(false);
 const requestPreselectedSeason = ref<number | null>(null);
+const reportIssueOpen = ref(false);
+const activeIssues = ref<MediaIssueResponse[]>([]);
+const issueWatchBusyIds = ref<Set<number>>(new Set());
 
 // Drawers & Modals
 const releasePickerOpen = ref(false);
@@ -117,6 +130,8 @@ const {
     deleteMediaOpen.value = false;
     removeTargetId.value = null;
     manualImportOpen.value = false;
+    reportIssueOpen.value = false;
+    activeIssues.value = [];
     resetActionsFn?.();
   },
 });
@@ -302,6 +317,70 @@ const availableVersionLabels = computed(() => {
   return [...new Set(labels)];
 });
 
+const hasAvailableFiles = computed(() =>
+  targets.value.some((t) => t.summary.file_count > 0 || t.summary.available_episode_count > 0),
+);
+
+const canReportIssue = computed(
+  () => auth.hasPermission('library.view') && hasAvailableFiles.value,
+);
+
+let issuesLoadSeq = 0;
+async function loadActiveIssues(): Promise<void> {
+  if (!auth.hasPermission('library.view') || !props.id) return;
+  const seq = ++issuesLoadSeq;
+  try {
+    const rows = await listActiveIssuesForMedia(props.id);
+    if (seq === issuesLoadSeq) activeIssues.value = rows;
+  } catch {
+    // Non-blocking: banner simply stays hidden on transient fetch errors.
+  }
+}
+
+watch(
+  () => [props.id, media.value?.id] as const,
+  ([routeId, loadedId]) => {
+    if (routeId && loadedId && String(loadedId) === String(routeId)) {
+      void loadActiveIssues();
+    }
+  },
+  { immediate: true },
+);
+
+useSseEvent('issue.updated', (payload) => {
+  if (String(payload.media_item_id) === String(props.id)) {
+    void loadActiveIssues();
+  }
+});
+
+async function handleToggleIssueWatch(issue: MediaIssueResponse): Promise<void> {
+  if (issueWatchBusyIds.value.has(issue.id)) return;
+  const next = new Set(issueWatchBusyIds.value);
+  next.add(issue.id);
+  issueWatchBusyIds.value = next;
+  try {
+    const updated = await setIssueWatch(issue.id, { watching: !issue.is_watching });
+    const idx = activeIssues.value.findIndex((i) => i.id === issue.id);
+    if (idx !== -1) activeIssues.value[idx] = updated;
+  } catch (err) {
+    banner.value = { tone: 'err', text: errorMessage(err, 'Failed to update issue watch state.') };
+  } finally {
+    const done = new Set(issueWatchBusyIds.value);
+    done.delete(issue.id);
+    issueWatchBusyIds.value = done;
+  }
+}
+
+function handleIssueReported(res: MediaIssueCreateResponse): void {
+  banner.value = {
+    tone: 'ok',
+    text: res.coalesced
+      ? 'Added you to the existing issue report — you will be notified when it is fixed.'
+      : 'Issue report submitted.',
+  };
+  void loadActiveIssues();
+}
+
 function openRequestModal(seasonNumber: number | null = null): void {
   if (!canRequestHere.value) return;
   requestPreselectedSeason.value = seasonNumber;
@@ -396,6 +475,7 @@ function openRequestModal(seasonNumber: number | null = null): void {
         :in-watchlist="inWatchlist"
         :watchlist-busy="watchlistBusy"
         :can-request="canRequestHere && !canManage"
+        :can-report-issue="canReportIssue"
         @rescan="handleRescan()"
         @refresh-metadata="handleRefreshMetadata()"
         @fix-match="canManage && (fixMatchOpen = true)"
@@ -403,7 +483,15 @@ function openRequestModal(seasonNumber: number | null = null): void {
         @edit="editDrawerOpen = true"
         @delete="requestDeleteMedia()"
         @request="openRequestModal(null)"
+        @report-issue="reportIssueOpen = true"
         @toggle-watchlist="handleToggleWatchlist()"
+      />
+
+      <MediaIssuesBanner
+        v-if="activeIssues.length > 0"
+        :issues="activeIssues"
+        :busy-ids="issueWatchBusyIds"
+        @toggle-watch="handleToggleIssueWatch"
       />
 
       <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -653,6 +741,19 @@ function openRequestModal(seasonNumber: number | null = null): void {
         @close="requestModalOpen = false"
         @requested="() => { banner = { tone: 'ok', text: `Request submitted for '${media?.title}'.` }; }"
         @watchlist-changed="(v) => { inWatchlist = v; }"
+      />
+
+      <ReportIssueModal
+        v-if="canReportIssue"
+        :open="reportIssueOpen"
+        :media-item-id="String(media.id)"
+        :media-title="media.title"
+        :media-type="media.media_type"
+        :targets="targets"
+        :seasons="media.seasons"
+        :default-target-id="activeTargetId"
+        @close="reportIssueOpen = false"
+        @reported="handleIssueReported"
       />
 
       <ConfirmModal
