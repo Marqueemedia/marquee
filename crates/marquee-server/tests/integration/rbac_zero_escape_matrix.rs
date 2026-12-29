@@ -138,6 +138,8 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/invites"),
     ("POST", "/api/v1/invites"),
     ("DELETE", "/api/v1/invites/{id}"),
+    ("POST", "/api/v1/downloads/orphans/delete"),
+    ("PUT", "/api/v1/downloads/orphans/config"),
     ("POST", "/api/v1/media-servers/plex/pin"),
     ("POST", "/api/v1/media-servers/plex/pin/{pin_id}"),
     ("GET", "/api/v1/security/api-keys"),
@@ -2679,4 +2681,171 @@ async fn artwork_and_quality_audit_hardening() {
         StatusCode::BAD_REQUEST,
         "malformed JSON on clone-advanced must return 400"
     );
+}
+
+#[tokio::test]
+async fn orphan_downloads_hygiene_rbac_and_session_admin_root_guards() {
+    let (dir, runtime, app, admin_principal, admin_key) =
+        boot_admin_env("orphan_rbac.sqlite", ProxyConfig::default()).await;
+    let (_, admin_token) = runtime
+        .auth
+        .issue_session_for_user(admin_principal.user_id, "local", None, None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_token}");
+
+    let admin_session_headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("x-requested-with", "Marquee"),
+    ];
+    let admin_key_headers = [("x-api-key", admin_key.as_str())];
+
+    // Create a non-Admin user with `queue.manage` + `system.settings` (no `library.delete`, not Admin).
+    let role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "QueueOps".to_string(),
+                description: Some("Queue & settings without delete".to_string()),
+                permissions: vec!["queue.manage".to_string(), "system.settings".to_string()],
+            },
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let ops_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "queue_ops".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("OpsPass123456!".to_string())),
+                role_ids: vec![role.id],
+                disabled: false,
+            },
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, ops_token) = runtime
+        .auth
+        .issue_session_for_user(ops_user.id, "local", None, None, None)
+        .await
+        .unwrap();
+    let ops_cookie = format!("marquee_v2_session={ops_token}");
+    let ops_headers = [
+        ("cookie", ops_cookie.as_str()),
+        ("x-requested-with", "Marquee"),
+    ];
+
+    // 1. QueueOps can read the orphan report (`queue.manage` + `system.settings`).
+    let (st, _, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/downloads/orphans/report",
+        &ops_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. QueueOps cannot delete orphans (missing `library.delete`) and Admin API key cannot delete (session-only).
+    for (label, hdrs) in [
+        ("QueueOps session", &ops_headers[..]),
+        ("Admin API key", &admin_key_headers[..]),
+    ] {
+        let (st, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/downloads/orphans/delete",
+            hdrs,
+            Some(json!({ "paths": ["/tmp/fake"] })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} must get 403 on POST /downloads/orphans/delete: {body}"
+        );
+    }
+
+    // 3. Admin session gets 400 on empty paths array (4-case validation).
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/orphans/delete",
+        &admin_session_headers,
+        Some(json!({ "paths": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Configuring `orphan_scan_roots` via PUT /downloads/orphans/config OR PUT /settings/automation
+    //    must reject both non-Admin sessions and Admin API keys with 403.
+    let tmp_root = dir.path().join("orphan_dl_root");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let tmp_root_str = tmp_root.to_string_lossy().to_string();
+
+    for (label, hdrs) in [
+        ("QueueOps session", &ops_headers[..]),
+        ("Admin API key", &admin_key_headers[..]),
+    ] {
+        let (st, _, body) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/downloads/orphans/config",
+            hdrs,
+            Some(json!({
+                "orphan_scan_roots": [&tmp_root_str],
+                "min_orphan_age_hours": 48,
+                "orphan_health_threshold_gb": 50
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} must get 403 on PUT /downloads/orphans/config: {body}"
+        );
+
+        let (_, mut auto) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/settings/automation",
+            Some(admin_key.as_str()),
+            None,
+        )
+        .await;
+        auto["orphan_scan_roots"] = json!([&tmp_root_str]);
+        let (st, _, body) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/settings/automation",
+            hdrs,
+            Some(auto),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} must get 403 when mutating orphan_scan_roots via PUT /settings/automation: {body}"
+        );
+    }
+
+    // 5. Interactive Admin session succeeds configuring a valid disjoint root.
+    let (st, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/downloads/orphans/config",
+        &admin_session_headers,
+        Some(json!({
+            "orphan_scan_roots": [&tmp_root_str],
+            "min_orphan_age_hours": 24,
+            "orphan_health_threshold_gb": 10
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "Admin session must succeed: {body}");
 }

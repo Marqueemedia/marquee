@@ -10,8 +10,8 @@
 mod cycle;
 #[cfg(test)]
 mod cycle_tests;
-mod discovery;
-mod finalize;
+pub(in crate::acquisition) mod discovery;
+pub(in crate::acquisition) mod finalize;
 mod hygiene;
 mod import_exec;
 mod jobs;
@@ -393,7 +393,7 @@ pub(super) fn has_active_unpack_markers(path: &Path) -> bool {
     false
 }
 
-pub(super) fn normalize_match_title(input: &str) -> String {
+pub(in crate::acquisition) fn normalize_match_title(input: &str) -> String {
     let trimmed = input.trim();
     let lower = trimmed.to_lowercase();
     let stripped = lower

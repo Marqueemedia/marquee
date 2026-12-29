@@ -14,6 +14,7 @@ import PageTabs from '@/components/primitives/PageTabs.vue';
 import DownloadClientFormModal from '@/components/settings/DownloadClientFormModal.vue';
 import DownloadHandlingTab, { type DownloadHandlingForm } from '@/components/settings/downloads/DownloadHandlingTab.vue';
 import FileHygieneTab from '@/components/settings/downloads/FileHygieneTab.vue';
+import StorageHygieneTab from '@/components/settings/downloads/StorageHygieneTab.vue';
 import {
   createRemotePathMapping,
   deleteDownloadClient,
@@ -40,8 +41,8 @@ import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt } from '@/lib/formUtils';
 
-const DOWNLOAD_TAB_IDS = ['clients', 'mappings', 'handling', 'hygiene'] as const;
-const activeTab = useSettingsTab<'clients' | 'mappings' | 'handling' | 'hygiene'>(
+const DOWNLOAD_TAB_IDS = ['clients', 'mappings', 'handling', 'hygiene', 'storage'] as const;
+const activeTab = useSettingsTab<'clients' | 'mappings' | 'handling' | 'hygiene' | 'storage'>(
   () => DOWNLOAD_TAB_IDS,
   'clients',
 );
@@ -110,6 +111,7 @@ const tabs = computed(() => [
   { id: 'mappings', label: 'Remote Path Mappings', count: mappings.value.length },
   { id: 'handling', label: 'Download Handling' },
   { id: 'hygiene', label: 'File Hygiene' },
+  { id: 'storage', label: 'Storage Hygiene' },
 ]);
 
 async function loadAll(): Promise<void> {
@@ -581,6 +583,12 @@ onMounted(() => void loadAll());
       :automation="automationBase"
       @save-handling="saveHandling"
       @update:automation="automationBase = $event"
+      @feedback="error = ''; feedback = $event"
+      @error="feedback = ''; error = $event"
+    />
+
+    <StorageHygieneTab
+      v-else-if="activeTab === 'storage'"
       @feedback="error = ''; feedback = $event"
       @error="feedback = ''; error = $event"
     />

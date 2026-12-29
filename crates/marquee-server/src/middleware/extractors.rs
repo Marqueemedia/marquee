@@ -503,3 +503,11 @@ define_perm_extractor!(
     /// Interactive effective-Admin session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
     pub struct AdminSessionSystemSettingsAndUsers(AdminSessionUser, ["system.settings", "system.users"]);
 );
+define_perm_extractor!(
+    /// Authenticated principal with `queue.manage` + `system.settings`, enforced before JSON body extraction.
+    pub struct RequireQueueManageAndSystemSettings(AuthUser, ["queue.manage", "system.settings"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `queue.manage` + `library.delete`, enforced before JSON body extraction.
+    pub struct SessionQueueManageAndLibraryDelete(SessionUser, ["queue.manage", "library.delete"]);
+);

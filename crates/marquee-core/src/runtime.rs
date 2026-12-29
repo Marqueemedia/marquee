@@ -26,7 +26,8 @@ use crate::acquisition::cdh::{
 };
 use crate::acquisition::{
     AcquisitionService, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
+    JOB_ORPHAN_DOWNLOADS_AUDIT, JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
+    JOB_TARGET_SEARCH, OrphanDownloadsAuditJobHandler,
 };
 use crate::artwork::{ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC};
 use crate::auth::AuthService;
@@ -308,6 +309,7 @@ impl AppRuntime {
         .with_http_factory(http_factory.clone())
         .with_events(events.clone())
         .with_sessions(auth.sessions().clone())
+        .with_orphan_report_cache(acquisition.orphan_report_cache())
         .with_iam_lifecycle_hook(invite_iam_hook.clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
 
@@ -401,6 +403,10 @@ impl AppRuntime {
         );
         jobs.register_handler_sync(JOB_TARGET_SEARCH, Arc::new(TargetSearchJobHandler));
         jobs.register_handler_sync(JOB_COMPLETED_DOWNLOAD_HANDLING, Arc::new(CdhJobHandler));
+        jobs.register_handler_sync(
+            JOB_ORPHAN_DOWNLOADS_AUDIT,
+            Arc::new(OrphanDownloadsAuditJobHandler),
+        );
         jobs.register_handler_sync(
             JOB_PROCESS_DELAYED_GRABS,
             Arc::new(ProcessDelayedGrabsJobHandler),

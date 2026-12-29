@@ -148,6 +148,7 @@ pub struct SystemService {
     pub(super) last_health_fingerprint: Arc<Mutex<Option<String>>>,
     pub(super) events: Option<EventBus>,
     pub(super) sessions: Option<SessionStore>,
+    pub(super) orphan_report_cache: Option<crate::acquisition::OrphanReportCache>,
     pub(super) iam_lifecycle_hooks: Vec<Arc<dyn crate::hooks::IamLifecycleHook>>,
 }
 
@@ -180,6 +181,7 @@ impl SystemService {
             last_health_fingerprint: Arc::new(Mutex::new(None)),
             events: None,
             sessions: None,
+            orphan_report_cache: None,
             iam_lifecycle_hooks: Vec::new(),
         }
     }
@@ -199,6 +201,14 @@ impl SystemService {
 
     pub fn with_sessions(mut self, sessions: SessionStore) -> Self {
         self.sessions = Some(sessions);
+        self
+    }
+
+    pub fn with_orphan_report_cache(
+        mut self,
+        cache: crate::acquisition::OrphanReportCache,
+    ) -> Self {
+        self.orphan_report_cache = Some(cache);
         self
     }
 

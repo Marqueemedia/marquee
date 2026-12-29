@@ -46,6 +46,13 @@ export type BlocklistEntryResponse = Schema<'BlocklistEntryResponse'>;
 export type BlocklistPage = Schema<'Paginated_BlocklistEntryResponse'>;
 export type AddBlocklistBody = Schema<'AddBlocklistBody'>;
 export type DeletedCountResponse = Schema<'DeletedCountResponse'>;
+export type OrphanEntryResponse = Schema<'OrphanEntryResponse'>;
+export type OrphanScanRootCandidateResponse = Schema<'OrphanScanRootCandidateResponse'>;
+export type OrphanScanReportResponse = Schema<'OrphanScanReportResponse'>;
+export type OrphanReportSnapshotResponse = Schema<'OrphanReportSnapshotResponse'>;
+export type OrphanScanAcceptedResponse = Schema<'OrphanScanAcceptedResponse'>;
+export type OrphanDeleteOutcomeResponse = Schema<'OrphanDeleteOutcomeResponse'>;
+export type UpdateOrphanConfigBody = Schema<'UpdateOrphanConfigBody'>;
 export type TestDownloadClientConfigBody = Schema<'TestDownloadClientConfigBody'>;
 export type TestIndexerConfigBody = Schema<'TestIndexerConfigBody'>;
 export type ProwlarrConfigResponse = Schema<'ProwlarrConfigResponse'>;
@@ -288,4 +295,28 @@ export async function removeBlocklistEntry(id: string): Promise<void> {
 /** Clears the entire blocklist; returns the number of removed entries. */
 export function clearBlocklist(): Promise<DeletedCountResponse> {
   return api.delete('/api/v1/downloads/blocklist');
+}
+
+// ── Orphan /downloads storage hygiene ────────────────────────────────────
+
+/** Fetches the latest cached orphan downloads report, root candidates, and config. */
+export function getOrphanDownloadsReport(): Promise<OrphanReportSnapshotResponse> {
+  return api.get('/api/v1/downloads/orphans/report');
+}
+
+/** Enqueues a fail-closed DiskIo orphan scan across opted-in download roots. 202 → `{ job_id }`. */
+export function triggerOrphanDownloadsScan(): Promise<OrphanScanAcceptedResponse> {
+  return api.post('/api/v1/downloads/orphans/scan');
+}
+
+/** Manually deletes selected verified orphan paths (requires interactive session with queue.manage + library.delete). */
+export function deleteOrphanDownloads(paths: string[]): Promise<OrphanDeleteOutcomeResponse> {
+  return api.post('/api/v1/downloads/orphans/delete', { body: { paths }, timeoutMs: 120_000 });
+}
+
+/** Updates opted-in orphan scan roots and thresholds (requires interactive Admin session). */
+export function updateOrphanHygieneConfig(
+  body: UpdateOrphanConfigBody,
+): Promise<OrphanReportSnapshotResponse> {
+  return api.put('/api/v1/downloads/orphans/config', { body });
 }

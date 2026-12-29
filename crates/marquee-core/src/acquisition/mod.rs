@@ -10,6 +10,7 @@ mod clients;
 pub mod grab;
 pub(crate) mod history;
 mod indexers;
+pub mod orphans;
 mod prowlarr;
 pub mod search;
 mod types;
@@ -28,6 +29,11 @@ pub use grab::{
 pub use search::{
     AutoSearchOutcome, EvaluatedReleaseView, IndexerSearchTelemetry, PushReleaseOutcome,
     PushReleaseRequest, RssSyncSummary, SweepMode, SweepScope, SweepSummary, TargetSearchResult,
+};
+pub use orphans::{
+    JOB_ORPHAN_DOWNLOADS_AUDIT, OrphanDeleteFailure, OrphanDeleteOutcome,
+    OrphanDownloadsAuditJobHandler, OrphanEntryKind, OrphanEntryView, OrphanReportCache,
+    OrphanReportSnapshot, OrphanScanReport, OrphanScanRootCandidate,
 };
 pub use prowlarr::check_prowlarr_secret_origin_binding;
 pub use types::{
@@ -139,6 +145,7 @@ pub struct AcquisitionService {
     pub(crate) grab_url_cache: moka::future::Cache<String, SecretString>,
     pub(crate) release_guid_cache: moka::future::Cache<String, CachedSearchRelease>,
     pub(crate) indexer_caps_cache: moka::future::Cache<(i64, i64), Option<IndexerCapabilities>>,
+    pub(crate) orphan_report_cache: OrphanReportCache,
     pub(crate) data_dir: Option<PathBuf>,
 }
 
@@ -182,8 +189,13 @@ impl AcquisitionService {
             grab_url_cache,
             release_guid_cache,
             indexer_caps_cache,
+            orphan_report_cache: Arc::new(tokio::sync::RwLock::new(None)),
             data_dir: None,
         }
+    }
+
+    pub fn orphan_report_cache(&self) -> OrphanReportCache {
+        Arc::clone(&self.orphan_report_cache)
     }
 
     pub fn with_seadex_client(mut self, seadex: SeaDexClient) -> Self {

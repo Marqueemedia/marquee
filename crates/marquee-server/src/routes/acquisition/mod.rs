@@ -13,6 +13,7 @@ use crate::middleware::ServerState;
 mod clients;
 mod history;
 mod indexers;
+mod orphans;
 mod prowlarr;
 mod queue;
 
@@ -80,6 +81,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .merge(indexers::router())
         .merge(prowlarr::router())
         .merge(clients::router())
+        .merge(orphans::router())
         .merge(queue::router())
         .merge(history::router())
 }

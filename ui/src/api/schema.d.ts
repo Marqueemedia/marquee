@@ -1092,6 +1092,70 @@ export interface paths {
         patch: operations["update_mapping"];
         trace?: never;
     };
+    "/api/v1/downloads/orphans/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_orphan_config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/downloads/orphans/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["delete_orphans"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/downloads/orphans/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_orphan_report"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/downloads/orphans/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_orphan_scan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads/queue": {
         parameters: {
             query?: never;
@@ -4800,7 +4864,12 @@ export interface components {
             /** Format: int32 */
             min_download_speed_kbps?: number;
             /** Format: int32 */
+            min_orphan_age_hours: number;
+            /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
+            /** Format: int32 */
+            orphan_health_threshold_gb: number;
+            orphan_scan_roots?: string[];
             propers_repacks_policy?: components["schemas"]["PropersRepacksPolicy"];
             protocol_preference?: string;
             reap_dead_tracker_seeds?: boolean;
@@ -5452,6 +5521,9 @@ export interface components {
         };
         /** @enum {string} */
         DelayedGrabState: "pending" | "grabbed" | "superseded" | "cancelled";
+        DeleteOrphansBody: {
+            paths: string[];
+        };
         DeletedCountResponse: {
             /** Format: int64 */
             deleted: number;
@@ -7038,6 +7110,73 @@ export interface components {
             current_relative_path: string;
             media_file_id: components["schemas"]["MediaFileId"];
             proposed_relative_path: string;
+        };
+        OrphanDeleteFailureResponse: {
+            path: string;
+            reason: string;
+        };
+        OrphanDeleteOutcomeResponse: {
+            deleted_paths: string[];
+            failed: components["schemas"]["OrphanDeleteFailureResponse"][];
+            /** Format: int64 */
+            freed_bytes: number;
+            /** Format: int64 */
+            unlinked_bytes: number;
+        };
+        /** @enum {string} */
+        OrphanEntryKindDto: "file" | "directory";
+        OrphanEntryResponse: {
+            /** Format: int64 */
+            age_hours: number;
+            /** Format: int64 */
+            file_count: number;
+            /** Format: int64 */
+            hardlinked_file_count: number;
+            is_hardlinked: boolean;
+            kind: components["schemas"]["OrphanEntryKindDto"];
+            /** Format: date-time */
+            modified_at: string;
+            name: string;
+            path: string;
+            /** Format: int64 */
+            reclaimable_bytes: number;
+            scan_root: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        OrphanReportSnapshotResponse: {
+            candidates: components["schemas"]["OrphanScanRootCandidateResponse"][];
+            /** Format: int32 */
+            min_orphan_age_hours: number;
+            /** Format: int32 */
+            orphan_health_threshold_gb: number;
+            orphan_scan_roots: string[];
+            read_only_mode: boolean;
+            report?: components["schemas"]["OrphanScanReportResponse"] | null;
+        };
+        OrphanScanAcceptedResponse: {
+            job_id: components["schemas"]["JobId"];
+        };
+        OrphanScanReportResponse: {
+            clients_checked: number;
+            entries: components["schemas"]["OrphanEntryResponse"][];
+            /** Format: int32 */
+            min_orphan_age_hours: number;
+            scan_roots: string[];
+            /** Format: date-time */
+            scanned_at: string;
+            total_hardlinked_entries: number;
+            /** Format: int64 */
+            total_reclaimable_bytes: number;
+            /** Format: int64 */
+            total_size_bytes: number;
+        };
+        OrphanScanRootCandidateResponse: {
+            eligible: boolean;
+            ineligible_reason?: string | null;
+            opted_in: boolean;
+            path: string;
+            source: string;
         };
         /** @example 1 */
         OutboxEventId: string;
@@ -9195,7 +9334,13 @@ export interface components {
             /** Format: int32 */
             min_download_speed_kbps?: number;
             /** Format: int32 */
+            min_orphan_age_hours?: number | null;
+            /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
+            /** Format: int32 */
+            orphan_health_threshold_gb?: number | null;
+            /** @description Optional explicit download roots (`None` preserves existing; changing requires interactive Admin session). */
+            orphan_scan_roots?: string[] | null;
             propers_repacks_policy?: components["schemas"]["PropersRepacksPolicy"];
             protocol_preference?: string;
             reap_dead_tracker_seeds?: boolean;
@@ -9385,6 +9530,13 @@ export interface components {
             tvdb_pin?: string | null;
             tvmaze_enabled?: boolean;
             use_marquee_relay?: boolean;
+        };
+        UpdateOrphanConfigBody: {
+            /** Format: int32 */
+            min_orphan_age_hours: number;
+            /** Format: int32 */
+            orphan_health_threshold_gb: number;
+            orphan_scan_roots: string[];
         };
         UpdateQualityDefinitionBody: {
             /** Format: double */
@@ -14356,6 +14508,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_orphan_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateOrphanConfigBody"];
+            };
+        };
+        responses: {
+            /** @description Orphan hygiene configuration updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrphanReportSnapshotResponse"];
+                };
+            };
+        };
+    };
+    delete_orphans: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteOrphansBody"];
+            };
+        };
+        responses: {
+            /** @description Selected orphan downloads deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrphanDeleteOutcomeResponse"];
+                };
+            };
+        };
+    };
+    get_orphan_report: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Latest orphan downloads report and root candidates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrphanReportSnapshotResponse"];
+                };
+            };
+        };
+    };
+    trigger_orphan_scan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Orphan downloads scan job enqueued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrphanScanAcceptedResponse"];
                 };
             };
         };

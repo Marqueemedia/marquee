@@ -10,6 +10,7 @@ use marquee_domain::QueueClass;
 pub const JOB_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
 
 pub const DEDUP_CDH: &str = "completed_download_handling";
+pub const DEDUP_ORPHAN_DOWNLOADS_AUDIT: &str = "orphan_downloads_audit";
 pub const DEDUP_PROCESS_DELAYED_GRABS: &str = "process_delayed_grabs";
 pub const DEDUP_RSS_SYNC: &str = "rss_sync";
 pub const DEDUP_MISSING_UPGRADE_SWEEP: &str = "missing_upgrade_sweep";
@@ -104,6 +105,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         schedule_dedup_key: Some(DEDUP_CDH),
         default_interval_secs: Some(60),
         visibility: JobVisibility::Queue,
+    },
+    JobSpec {
+        kind: "orphan_downloads_audit",
+        queue_class: QueueClass::DiskIo,
+        default_priority: -5,
+        schedule_dedup_key: Some(DEDUP_ORPHAN_DOWNLOADS_AUDIT),
+        default_interval_secs: Some(604_800),
+        visibility: JobVisibility::System,
     },
     JobSpec {
         kind: "process_delayed_grabs",

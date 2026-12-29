@@ -130,6 +130,67 @@ pub fn validate_and_normalize_automation(input: &mut AutomationSettings) -> Resu
             Some("dead_tracker_grace_mins"),
         ));
     }
+    if !(6..=720).contains(&input.min_orphan_age_hours) {
+        return Err(CoreError::validation(
+            "min_orphan_age_hours must be between 6 and 720",
+            Some("min_orphan_age_hours"),
+        ));
+    }
+    if !(0..=100_000).contains(&input.orphan_health_threshold_gb) {
+        return Err(CoreError::validation(
+            "orphan_health_threshold_gb must be between 0 and 100000",
+            Some("orphan_health_threshold_gb"),
+        ));
+    }
+    if input.orphan_scan_roots.len() > 32 {
+        return Err(CoreError::validation(
+            "orphan_scan_roots must contain at most 32 directories",
+            Some("orphan_scan_roots"),
+        ));
+    }
+    let mut normalized_roots: Vec<String> = Vec::with_capacity(input.orphan_scan_roots.len());
+    for raw in &input.orphan_scan_roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "orphan_scan_roots entries must be <= 4096 characters without control characters",
+                Some("orphan_scan_roots"),
+            ));
+        }
+        let p = std::path::Path::new(trimmed);
+        if !p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(CoreError::validation(
+                format!("orphan_scan_roots entry '{trimmed}' must be a clean absolute path without '..'"),
+                Some("orphan_scan_roots"),
+            ));
+        }
+        let clean = trimmed.trim_end_matches(['/', '\\']);
+        let canonical_str = if clean.is_empty() {
+            return Err(CoreError::validation(
+                "orphan_scan_roots cannot contain the filesystem root directory",
+                Some("orphan_scan_roots"),
+            ));
+        } else {
+            clean.to_string()
+        };
+        let dup = normalized_roots.iter().any(|existing| {
+            if cfg!(windows) {
+                existing.eq_ignore_ascii_case(&canonical_str)
+            } else {
+                existing == &canonical_str
+            }
+        });
+        if !dup {
+            normalized_roots.push(canonical_str);
+        }
+    }
+    input.orphan_scan_roots = normalized_roots;
     let normalized_proto = input.protocol_preference.trim().to_ascii_lowercase();
     input.protocol_preference = match normalized_proto.as_str() {
         "" | "none" => "none".to_string(),

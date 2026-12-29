@@ -196,6 +196,31 @@ impl SystemService {
             .await?;
         checks.extend(topology_checks);
 
+        // 8. Orphan /downloads storage hygiene threshold notice (non-destructive, cache-only)
+        if let Some(ref cache) = self.orphan_report_cache {
+            let auto_cfg = self.settings.get_automation().await?;
+            if auto_cfg.orphan_health_threshold_gb > 0 {
+                let threshold_bytes =
+                    u64::try_from(auto_cfg.orphan_health_threshold_gb)
+                        .unwrap_or(0)
+                        .saturating_mul(1024 * 1024 * 1024);
+                let report_opt = cache.read().await.clone();
+                if let Some(report) = report_opt
+                    && report.total_reclaimable_bytes >= threshold_bytes
+                {
+                    let gb = (report.total_reclaimable_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                    checks.push(HealthCheckItem {
+                        source: "OrphanDownloadsCheck".to_string(),
+                        severity: HealthSeverity::Warning,
+                        message: format!(
+                            "{gb:.1} GB of orphaned files detected in /downloads ({} item(s)) — review and clean under Settings → Downloads → Storage Hygiene.",
+                            report.entries.len()
+                        ),
+                    });
+                }
+            }
+        }
+
         Ok(checks)
     }
 

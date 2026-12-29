@@ -66,6 +66,12 @@ pub struct AutomationSettings {
     #[serde(default = "default_dead_tracker_grace_mins")]
     pub dead_tracker_grace_mins: i32,
     #[serde(default)]
+    pub orphan_scan_roots: Vec<String>,
+    #[serde(default = "default_min_orphan_age_hours")]
+    pub min_orphan_age_hours: i32,
+    #[serde(default = "default_orphan_health_threshold_gb")]
+    pub orphan_health_threshold_gb: i32,
+    #[serde(default)]
     pub propers_repacks_policy: PropersRepacksPolicy,
     #[serde(default = "default_protocol_preference")]
     pub protocol_preference: String,
@@ -118,6 +124,12 @@ fn default_max_auto_grabs_per_hour() -> i32 {
 fn default_dead_tracker_grace_mins() -> i32 {
     30
 }
+fn default_min_orphan_age_hours() -> i32 {
+    48
+}
+fn default_orphan_health_threshold_gb() -> i32 {
+    50
+}
 fn default_protocol_preference() -> String {
     "none".to_string()
 }
@@ -148,6 +160,9 @@ impl Default for AutomationSettings {
             default_seed_time_limit_mins: None,
             reap_dead_tracker_seeds: true,
             dead_tracker_grace_mins: default_dead_tracker_grace_mins(),
+            orphan_scan_roots: Vec::new(),
+            min_orphan_age_hours: default_min_orphan_age_hours(),
+            orphan_health_threshold_gb: default_orphan_health_threshold_gb(),
             protocol_preference: default_protocol_preference(),
             propers_repacks_policy: PropersRepacksPolicy::default(),
             broadcast_pre_air_guard_enabled: true,

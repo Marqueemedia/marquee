@@ -313,7 +313,7 @@ impl AcquisitionService {
     }
 }
 
-pub(super) fn validate_output_path_safety(
+pub(in crate::acquisition) fn validate_output_path_safety(
     output_path: &Path,
     data_dir: Option<&Path>,
 ) -> Result<(), CoreError> {

@@ -92,6 +92,10 @@ pub struct AutomationSettingsDto {
     pub reap_dead_tracker_seeds: bool,
     #[serde(default = "default_dead_tracker_grace_mins_dto")]
     pub dead_tracker_grace_mins: i32,
+    #[serde(default)]
+    pub orphan_scan_roots: Vec<String>,
+    pub min_orphan_age_hours: i32,
+    pub orphan_health_threshold_gb: i32,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
     #[serde(default)]
@@ -146,6 +150,13 @@ pub struct UpdateAutomationSettingsBody {
     pub reap_dead_tracker_seeds: bool,
     #[serde(default = "default_dead_tracker_grace_mins_dto")]
     pub dead_tracker_grace_mins: i32,
+    /// Optional explicit download roots (`None` preserves existing; changing requires interactive Admin session).
+    #[serde(default)]
+    pub orphan_scan_roots: Option<Vec<String>>,
+    #[serde(default)]
+    pub min_orphan_age_hours: Option<i32>,
+    #[serde(default)]
+    pub orphan_health_threshold_gb: Option<i32>,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
     #[serde(default)]
@@ -205,6 +216,9 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             default_seed_time_limit_mins: s.default_seed_time_limit_mins,
             reap_dead_tracker_seeds: s.reap_dead_tracker_seeds,
             dead_tracker_grace_mins: s.dead_tracker_grace_mins,
+            orphan_scan_roots: s.orphan_scan_roots,
+            min_orphan_age_hours: s.min_orphan_age_hours,
+            orphan_health_threshold_gb: s.orphan_health_threshold_gb,
             protocol_preference: s.protocol_preference,
             propers_repacks_policy: s.propers_repacks_policy,
             broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
@@ -216,41 +230,50 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
     }
 }
 
-impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
-    fn from(s: UpdateAutomationSettingsBody) -> Self {
-        Self {
+impl UpdateAutomationSettingsBody {
+    fn into_input_with_existing(self, existing: &AutomationSettings) -> UpdateAutomationSettingsInput {
+        UpdateAutomationSettingsInput {
             settings: AutomationSettings {
-                rss_sync_interval_minutes: s.rss_sync_interval_minutes,
-                missing_upgrade_sweep_interval_minutes: s.missing_upgrade_sweep_interval_minutes,
-                cdh_interval_seconds: s.cdh_interval_seconds,
-                max_concurrent_downloads: s.max_concurrent_downloads,
-                auto_search_on_add: s.auto_search_on_add,
-                auto_blocklist_on_failure: s.auto_blocklist_on_failure,
-                seadex_enabled: s.seadex_enabled,
-                seadex_preferred_bonus: s.seadex_preferred_bonus,
-                seadex_best_bonus: s.seadex_best_bonus,
-                bad_groups_enabled: s.bad_groups_enabled,
-                stalled_cleanup_enabled: s.stalled_cleanup_enabled,
-                max_stalled_mins: s.max_stalled_mins,
-                max_metadata_mins: s.max_metadata_mins,
-                min_download_speed_kbps: s.min_download_speed_kbps,
-                max_download_eta_hours: s.max_download_eta_hours,
-                stalled_max_progress_pct: s.stalled_max_progress_pct,
-                sweep_batch_size: s.sweep_batch_size,
-                sweep_cooldown_hours: s.sweep_cooldown_hours,
-                max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
-                default_seed_ratio_limit: s.default_seed_ratio_limit,
-                default_seed_time_limit_mins: s.default_seed_time_limit_mins,
-                reap_dead_tracker_seeds: s.reap_dead_tracker_seeds,
-                dead_tracker_grace_mins: s.dead_tracker_grace_mins,
-                protocol_preference: s.protocol_preference,
-                propers_repacks_policy: s.propers_repacks_policy,
-                broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
-                warn_on_copy_fallback: s.warn_on_copy_fallback,
-                cross_seed_webhook_url: s.cross_seed_webhook_url,
-                cross_seed_allow_insecure_tls: s.cross_seed_allow_insecure_tls,
+                rss_sync_interval_minutes: self.rss_sync_interval_minutes,
+                missing_upgrade_sweep_interval_minutes: self.missing_upgrade_sweep_interval_minutes,
+                cdh_interval_seconds: self.cdh_interval_seconds,
+                max_concurrent_downloads: self.max_concurrent_downloads,
+                auto_search_on_add: self.auto_search_on_add,
+                auto_blocklist_on_failure: self.auto_blocklist_on_failure,
+                seadex_enabled: self.seadex_enabled,
+                seadex_preferred_bonus: self.seadex_preferred_bonus,
+                seadex_best_bonus: self.seadex_best_bonus,
+                bad_groups_enabled: self.bad_groups_enabled,
+                stalled_cleanup_enabled: self.stalled_cleanup_enabled,
+                max_stalled_mins: self.max_stalled_mins,
+                max_metadata_mins: self.max_metadata_mins,
+                min_download_speed_kbps: self.min_download_speed_kbps,
+                max_download_eta_hours: self.max_download_eta_hours,
+                stalled_max_progress_pct: self.stalled_max_progress_pct,
+                sweep_batch_size: self.sweep_batch_size,
+                sweep_cooldown_hours: self.sweep_cooldown_hours,
+                max_auto_grabs_per_hour: self.max_auto_grabs_per_hour,
+                default_seed_ratio_limit: self.default_seed_ratio_limit,
+                default_seed_time_limit_mins: self.default_seed_time_limit_mins,
+                reap_dead_tracker_seeds: self.reap_dead_tracker_seeds,
+                dead_tracker_grace_mins: self.dead_tracker_grace_mins,
+                orphan_scan_roots: self
+                    .orphan_scan_roots
+                    .unwrap_or_else(|| existing.orphan_scan_roots.clone()),
+                min_orphan_age_hours: self
+                    .min_orphan_age_hours
+                    .unwrap_or(existing.min_orphan_age_hours),
+                orphan_health_threshold_gb: self
+                    .orphan_health_threshold_gb
+                    .unwrap_or(existing.orphan_health_threshold_gb),
+                protocol_preference: self.protocol_preference,
+                propers_repacks_policy: self.propers_repacks_policy,
+                broadcast_pre_air_guard_enabled: self.broadcast_pre_air_guard_enabled,
+                warn_on_copy_fallback: self.warn_on_copy_fallback,
+                cross_seed_webhook_url: self.cross_seed_webhook_url,
+                cross_seed_allow_insecure_tls: self.cross_seed_allow_insecure_tls,
             },
-            cross_seed_api_key: s.cross_seed_api_key,
+            cross_seed_api_key: self.cross_seed_api_key,
         }
     }
 }
@@ -284,11 +307,22 @@ async fn update_automation(
     RequireSystemSettings(principal): RequireSystemSettings,
     JsonObject(body): JsonObject<UpdateAutomationSettingsBody>,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
+    let existing = state.runtime.settings.get_automation().await?;
+    if let Some(ref incoming_roots) = body.orphan_scan_roots
+        && incoming_roots != &existing.orphan_scan_roots
+    {
+        principal.require_admin_session()?;
+        state
+            .runtime
+            .acquisition
+            .validate_orphan_scan_roots(incoming_roots)
+            .await?;
+    }
     let cross_seed_key_updated = body.cross_seed_api_key.is_some();
     let updated = state
         .runtime
         .settings
-        .update_automation_with_secrets(body.into())
+        .update_automation_with_secrets(body.into_input_with_existing(&existing))
         .await?;
     state
         .record_audit(

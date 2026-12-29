@@ -45,7 +45,7 @@ pub(super) struct FinalizeImportedRequest<'a> {
     pub(super) status_prefix: &'a str,
 }
 
-pub(super) fn is_equal_or_ancestor_norm(candidate: &Path, target: &Path) -> bool {
+pub(in crate::acquisition) fn is_equal_or_ancestor_norm(candidate: &Path, target: &Path) -> bool {
     let c_s = candidate.to_string_lossy().replace('\\', "/");
     let t_s = target.to_string_lossy().replace('\\', "/");
     let c_trim = c_s.trim_end_matches('/');

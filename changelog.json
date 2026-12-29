@@ -4,7 +4,8 @@
     "date": "2026-12-29",
     "title": "Seeding Reaper, Cross-Seed Payload Safety & Storage Hygiene",
     "new": [
-      "Added cross-client dead-tracker reaping for ImportedSeeding torrents across qBittorrent, Transmission, Deluge, and rTorrent with configurable grace period (dead_tracker_grace_mins)"
+      "Added cross-client dead-tracker reaping for ImportedSeeding torrents across qBittorrent, Transmission, Deluge, and rTorrent with configurable grace period (dead_tracker_grace_mins)",
+      "Added fail-closed orphan /downloads scanner, Unix hardlink (nlink) true-reclaimable byte accounting, weekly non-destructive health alerting, and manual 1-click reclaimer under Settings → Downloads → Storage Hygiene"
     ],
     "improved": [
       "Protected untracked cross-seed sibling torrents by comparing leaf payload paths (and file lists on shared NoSubfolder roots) before removing torrent data, passing delete_files = false and skipping local cleanup when shared",
