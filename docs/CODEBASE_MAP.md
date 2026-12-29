@@ -112,13 +112,13 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 All 12 initial full-repo cold sweeps (`rc.13`–`rc.30+`, Slices `1`–`12B`) are complete. **Hard-Stop Rule on Cold Sweeps:** Never run proactive cold directory sweeps on untouched slices. Instead, [`scripts/audit-slices.tsv`](../scripts/audit-slices.tsv) partitions 100% of non-generated source and `crates/*/data/*` files across **19 canonical slices** (enforced by `sidecar_boundaries.rs`), and [`scripts/audit-risk-tier.sh`](../scripts/audit-risk-tier.sh) tracks **per-slice dirty deltas** via `Audit-Slices:` commit trailers while packing zero-token briefs so subagents finish in **2–4 turns**.
 
-### Quota-Disciplined Model Routing (`NEVER` Pass `Model: "inherit"` to `research` Subagents)
+### Frontier-First, Quota-Disciplined Model Routing (`NEVER` Pass `"inherit"` or Generic `"pro"`/`"flash"` to `research` Auditors)
 
-| Activity | Human Top-Level Session | `research` Subagent `Model` & Fan-Out Cap |
+| Activity | Human Top-Level Session | `research` Subagent `Model` & Fan-Out Cap (Explicit Gemini 4 Names) |
 | :--- | :--- | :--- |
-| **Daily Wave Coding, UI & Tests** | `Orchestrator (Neon)` *(Med/High planner + Helium/Hydrogen executor)* or `Gemini Neon (Med/High)` | Intermediate feature waves (`1..N-1`): `0` `"pro"` subagents (local CI/nextest + optional `"flash"` on migrations/FS). Standalone 1-commit waves (`--wave-brief`): `0` (`<200L` T2 / `<500L` T3), `1 × "flash_lite"` (`>=500L` T3), `1 × "flash"` (T2 or `<80L` T1), `1 × "pro"` (`>=80L` standalone T1) |
-| **Post-Feature / Tripped-Slice Delta Audit** | `Gemini Neon (High)` | `--feature-brief` / `--slice-brief`: `1 × "flash"` (T2 delta), `1 × "pro"` (`<400L` T1 delta), **max `2 × "pro"`** (`>=400L` T1, Hub+Spoke feature, or `REWRITE`) |
-| **Cold Architecture Spec / Elusive Deadlock** | `Gemini Neon (Extra)` or `Gemini Carbon (High)` *(single pass only; never leave pinned for routine coding)* | Explicit `"pro"` only when delegating (**never** `"inherit"`, preventing nested `Orchestrator`/`XHigh` loops) |
+| **Daily Wave Coding, UI & Tests** | `Orchestrator (Neon)` *(Med/High planner + Helium/Hydrogen executor)* or `Gemini Neon (Med/High)` | Intermediate feature waves (`1..N-1`): local CI/nextest + optional `1 × "Gemini Neon (High)"` only on migrations/destructive FS. Standalone 1-commit waves (`--wave-brief`): `0` (`<200L` T2 / `<500L` T3), `1 × "Gemini Helium (Medium)"` (`>=500L` T3), `1 × "Gemini Helium (High)"` (T2 UI), `1 × "Gemini Neon (Medium)"` (T2 Rust or `<80L` T1), `1 × "Gemini Neon (High)"` (`>=80L` standalone T1), `1 × "Gemini Carbon (High)"` (zero-threshold seams or `>=80L` auth/IAM/DB/backups/crypto) |
+| **Post-Feature / Tripped-Slice Delta Audit** | `Gemini Neon (High)` or `Gemini Carbon (High)` | `--feature-brief` / `--slice-brief`: `1 × "Gemini Helium (High)"` (T2 UI delta), `1 × "Gemini Neon (Medium)"` (T2 Rust delta), `1 × "Gemini Neon (High)"` (`<400L` T1 delta, or `"Gemini Carbon (High)"` on auth/IAM/DB/backups/crypto), **max `2` cross-model frontier subagents (`"Gemini Carbon (High)"` + `"Gemini Neon (High)"` / `"Gemini Neon (XHigh)"`)** (`>=400L` T1, Hub+Spoke feature, or `REWRITE`) |
+| **Cold Architecture Spec / Elusive Deadlock** | `Gemini Carbon (High)` or `Gemini Neon (XHigh)` | Explicit `"Gemini Carbon (High)"` or `"Gemini Neon (XHigh)"` when delegating (**never** `"inherit"` or `Orchestrator (...)`, avoiding nested planner+executor loops) |
 
 ### Canonical 19-Slice Manifest Summary (Live Baselines via `./scripts/audit-risk-tier.sh --status`)
 

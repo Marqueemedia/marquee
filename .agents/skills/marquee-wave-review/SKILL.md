@@ -9,7 +9,7 @@ description: >-
 # Marquee v2 — Pre-Commit Wave Review (Audit System v2)
 
 Use this runbook **before committing standalone multi-file bugfix/tweak waves** (`>= 3` non-test source files, `>= 200` non-test insertions, or any standalone Tier 1 fix).
-- **Two-Speed Multi-Wave Rule:** On **intermediate waves (`1..N-1`) of a planned multi-wave feature/rewrite**, do **not** burn `Model: "pro"` subagents per wave (use local `clippy` + targeted `nextest` + static guards, or at most `Model: "flash"` on migration/destructive-FS waves, and spend `1–2 × Model: "pro"` **once** after final Wave `N` via `marquee-code-audit` `--feature-brief`).
+- **Two-Speed Multi-Wave Rule:** On **intermediate waves (`1..N-1`) of a planned multi-wave feature/rewrite**, do **not** run full multi-auditor passes per wave (use local `clippy` + targeted `nextest` + static guards, or at most 1 **`Model: "Gemini Neon (High)"`** pass on migration/destructive-FS waves, and spend the dual-frontier **`"Gemini Carbon (High)"` + `"Gemini Neon (High)"`** audit **once** after final Wave `N` via `marquee-code-audit` `--feature-brief`).
 
 ---
 
@@ -26,17 +26,19 @@ Never spawn a cold subagent to run `git diff` or `grep` loops on its own. Pack t
 
 ---
 
-## 2. Quota-Safe Subagent Routing (`NEVER` Use `Model: "inherit"`)
+## 2. Explicit Frontier Subagent Routing (`NEVER` Use `"inherit"` or Generic `"pro"`/`"flash"`)
 
-> **Hard Quota Rule:** **NEVER** pass `Model: "inherit"` (or omit `Model`) when invoking `research` subagents. If the parent session is running `Orchestrator (Neon)`, `Gemini Neon (Extra / XHigh)`, or `Gemini Carbon (High)`, `"inherit"` forces every read-only subagent into nested orchestration or `XHigh` thinking across every tool turn. Always pass the explicit `Model` prescribed by `--wave-brief`:
+> **Hard Model Rule:** **NEVER** pass `Model: "inherit"` (which clones nested `Orchestrator` loops) and **NEVER** rely on generic `"pro"` / `"flash"` aliases (`"pro"` maps to `Helium` and `"flash"` maps to `Hydrogen`, bypassing `Carbon` and `Neon`). Always pass the explicit Gemini 4 `Model` prescribed by `--wave-brief`:
 
 | Wave Classification (`--wave-brief`) | `invoke_subagent` `Model` & Turn Cap |
 | :--- | :--- |
-| **Tier 1 Substantive** (`>= 80` changed T1 lines, or any touch in `migration/*`, `system/backups/*`, `crypto.rs`) | **1** `research` subagent with **`Model: "pro"`** (`<= 3` turns; reads `/tmp/marquee-wave-brief.md` first) |
-| **Tier 1 Surgical Spoke** (`< 80` changed T1 lines, 0 zero-threshold seams) | **1** `research` subagent with **`Model: "flash"`** (`<= 2` turns; save `"pro"` for end-of-feature `--feature-brief`) |
-| **Tier 2 Standard** (`>= 200` insertions or `>= 3` source files, 0 Tier 1 files) | **1** `research` subagent with **`Model: "flash"`** (`<= 3` turns); escalate to `"pro"` **only** if `"flash"` flags an ambiguous Critical/High race or auth seam |
+| **Critical Seam / Security & DB Tier 1** (any touch in `migration/*`, `system/backups/*`, `crypto.rs`, or `>= 80` T1 lines in `auth`/`iam`/`db`/`backups`) | **1** `research` subagent with **`Model: "Gemini Carbon (High)"`** (or **`"Gemini Neon (XHigh)"`**, `<= 3–4` turns; reads `/tmp/marquee-wave-brief.md` first) |
+| **Tier 1 Substantive** (`>= 80` changed T1 lines in other Tier 1 slices) | **1** `research` subagent with **`Model: "Gemini Neon (High)"`** (`<= 3` turns; reads `/tmp/marquee-wave-brief.md` first) |
+| **Tier 1 Surgical Spoke** (`< 80` changed T1 lines, 0 zero-threshold seams) | **1** `research` subagent with **`Model: "Gemini Neon (Medium)"`** (`<= 2–3` turns; save `Carbon (High)` + `Neon (High)` for end-of-feature `--feature-brief`) |
+| **Tier 2 Rust Backend** (`>= 200` insertions or `>= 3` source files touching `crates/`, 0 T1 files) | **1** `research` subagent with **`Model: "Gemini Neon (Medium)"`** (`<= 3` turns; escalate to **`"Gemini Neon (High)"`** on flagged Critical/High race or auth seam) |
+| **Tier 2 Frontend UI** (`>= 200` insertions or `>= 3` source files in `ui/` only, 0 T1 files) | **1** `research` subagent with **`Model: "Gemini Helium (High)"`** (`<= 3` turns; escalate to **`"Gemini Neon (High)"`** on flagged auth/security seam) |
 | **Tier 2 Small** (`< 200` insertions & `< 3` files) or **Tier 3 `< 500` insertions** | **0 subagents** — rely on `pre-commit`, fast `nextest`, `typecheck`, `i18n:check`, and Vitest |
-| **Tier 3 Large UI** (`>= 500` insertions, 0 Tier 1/2 files) | **1** `research` subagent with **`Model: "flash_lite"`** (`<= 2` turns) |
+| **Tier 3 Large UI** (`>= 500` insertions, 0 Tier 1/2 files) | **1** `research` subagent with **`Model: "Gemini Helium (Medium)"`** (`<= 2` turns) |
 
 ### Subagent Prompt Template (Copy-Paste Pattern)
 Pass this exact bounded instruction to the `research` subagent:

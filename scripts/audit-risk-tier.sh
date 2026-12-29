@@ -753,12 +753,25 @@ run_wave_brief_mode() {
   local t1_cnt=0 t2_cnt=0 t3_cnt=0 src_cnt=0 touched_prod=0
   local slice_list=()
   declare -A seen_slice=()
+  local t2_rust_cnt=0 high_sec_db_hits=0
   local path sid eff_tier stier
   while IFS=$'\t' read -r path sid eff_tier stier; do
     [ -z "${path:-}" ] && continue
     case "$eff_tier" in
-      1) t1_cnt=$((t1_cnt + 1)) ;;
-      2) t2_cnt=$((t2_cnt + 1)) ;;
+      1)
+        t1_cnt=$((t1_cnt + 1))
+        case "$sid" in
+          iam:*|auth:*|system:backups-and-crypto|db:migrations-pools-and-rollups)
+            high_sec_db_hits=$((high_sec_db_hits + 1))
+            ;;
+        esac
+        ;;
+      2)
+        t2_cnt=$((t2_cnt + 1))
+        case "$path" in
+          crates/*) t2_rust_cnt=$((t2_rust_cnt + 1)) ;;
+        esac
+        ;;
       *) t3_cnt=$((t3_cnt + 1)) ;;
     esac
     if is_handwritten_audit_diff_path "$path" && ! is_test_only_path "$path"; then
@@ -778,28 +791,34 @@ run_wave_brief_mode() {
   local subagent_plan=""
   local subagent_model="none"
   if [ "$t1_cnt" -gt 0 ]; then
-    if [ "$crit_hits" -eq 0 ] && [ "$t1_chg" -lt 80 ]; then
-      subagent_model="flash"
-      subagent_plan="1 research subagent with Model=\"flash\" (NEVER \"inherit\"; surgical <80L Tier 1 touch — save Model=\"pro\" for end-of-feature --feature-brief)"
+    if [ "$crit_hits" -gt 0 ] || { [ "$high_sec_db_hits" -gt 0 ] && [ "$t1_chg" -ge 80 ]; }; then
+      subagent_model="Gemini Carbon (High)"
+      subagent_plan="1 research subagent with Model=\"Gemini Carbon (High)\" (or \"Gemini Neon (XHigh)\"; NEVER \"inherit\" or generic \"pro\"/\"flash\" — target <= 3-4 turns)"
+    elif [ "$t1_chg" -lt 80 ]; then
+      subagent_model="Gemini Neon (Medium)"
+      subagent_plan="1 research subagent with Model=\"Gemini Neon (Medium)\" (NEVER \"inherit\"; surgical <80L Tier 1 touch — save Carbon/Neon High for end-of-feature --feature-brief)"
     else
-      subagent_model="pro"
-      subagent_plan="1 research subagent with Model=\"pro\" (NEVER \"inherit\" — prevents nested Orchestrator/XHigh quota burn; target <= 3 turns)"
+      subagent_model="Gemini Neon (High)"
+      subagent_plan="1 research subagent with Model=\"Gemini Neon (High)\" (NEVER \"inherit\" or generic \"pro\"; target <= 3 turns)"
     fi
   elif [ "$t2_cnt" -gt 0 ]; then
     if [ "$add" -lt 200 ] && [ "$src_cnt" -lt 3 ]; then
       subagent_model="none"
       subagent_plan="0 subagents (small <200L/<3-file Tier 2 wave — rely on pre-commit + fast nextest)"
+    elif [ "$t2_rust_cnt" -gt 0 ]; then
+      subagent_model="Gemini Neon (Medium)"
+      subagent_plan="1 research subagent with Model=\"Gemini Neon (Medium)\" (NEVER \"inherit\"; escalate to \"Gemini Neon (High)\" on flagged Critical/High race or auth seam)"
     else
-      subagent_model="flash"
-      subagent_plan="1 research subagent with Model=\"flash\" (NEVER \"inherit\"; escalate to \"pro\" ONLY on flagged Critical/High race or auth seam)"
+      subagent_model="Gemini Helium (High)"
+      subagent_plan="1 research subagent with Model=\"Gemini Helium (High)\" (NEVER \"inherit\"; UI wave — escalate to \"Gemini Neon (High)\" on flagged auth/security seam)"
     fi
   else
     if [ "$src_cnt" -eq 0 ] || [ "$add" -lt 500 ]; then
       subagent_model="none"
       subagent_plan="0 subagents (Tier 3 <500L or test/script/doc-only wave — rely on CI static guards + nextest/Vitest)"
     else
-      subagent_model="flash_lite"
-      subagent_plan="1 research subagent with Model=\"flash_lite\" (NEVER \"inherit\"; UI/read-model sanity check)"
+      subagent_model="Gemini Helium (Medium)"
+      subagent_plan="1 research subagent with Model=\"Gemini Helium (Medium)\" (NEVER \"inherit\"; UI/read-model sanity check)"
     fi
   fi
 
@@ -932,19 +951,33 @@ run_slice_brief_mode() {
   fi
 
   local model_plan=""
+  local is_sec_db_slice=0
+  case "$sid" in
+    iam:*|auth:*|system:backups-and-crypto|db:migrations-pools-and-rollups)
+      is_sec_db_slice=1
+      ;;
+  esac
   if [ "$touched_cnt" -eq 0 ]; then
     model_plan="0 subagents — slice has 0 dirty changes since $(git rev-parse --short=7 "$base_sha"). Do NOT cold-audit untouched slices."
   elif [ "$stier" -eq 1 ]; then
     if [ "${#batch_b[@]}" -gt 0 ] || [ "$add_sum" -ge 400 ] || [ "$audit_mode" = "REWRITE" ]; then
-      model_plan="Max 2 research subagents with Model=\"pro\" (NEVER \"inherit\"), split by seam or Batch A/B (target <= 4 turns each)"
+      if [ "$is_sec_db_slice" -eq 1 ] || [ "$crit_cnt" -gt 0 ]; then
+        model_plan="Max 2 research subagents (NEVER \"inherit\" or generic \"pro\"): Auditor A = Model=\"Gemini Carbon (High)\", Auditor B = Model=\"Gemini Neon (XHigh)\" (or \"Gemini Neon (High)\"), split by seam or Batch A/B (target <= 4 turns each)"
+      else
+        model_plan="Max 2 research subagents (NEVER \"inherit\" or generic \"pro\"): Auditor A = Model=\"Gemini Carbon (High)\" (State/Locks/Rollback), Auditor B = Model=\"Gemini Neon (High)\" (Callsites/RBAC/Parity), split by seam or Batch A/B (target <= 4 turns each)"
+      fi
+    elif [ "$is_sec_db_slice" -eq 1 ] || [ "$crit_cnt" -gt 0 ]; then
+      model_plan="1 research subagent with Model=\"Gemini Carbon (High)\" (or \"Gemini Neon (XHigh)\"; NEVER \"inherit\" or generic \"pro\"; micro-delta <400L, target <= 3-4 turns)"
     else
-      model_plan="1 research subagent with Model=\"pro\" (NEVER \"inherit\"; micro-delta <400L, target <= 3 turns)"
+      model_plan="1 research subagent with Model=\"Gemini Neon (High)\" (NEVER \"inherit\" or generic \"pro\"; micro-delta <400L, target <= 3 turns)"
     fi
   elif [ "$stier" -eq 2 ]; then
     if [ "$audit_mode" = "REWRITE" ]; then
-      model_plan="1 research subagent with Model=\"pro\" (NEVER \"inherit\"; REWRITE mode checks dropped invariants + upgrade safety)"
+      model_plan="1 research subagent with Model=\"Gemini Neon (High)\" (NEVER \"inherit\" or generic \"pro\"; REWRITE mode checks dropped invariants + upgrade safety)"
+    elif [ "$sid" = "ui:stateful-and-settings" ]; then
+      model_plan="1 research subagent with Model=\"Gemini Helium (High)\" (NEVER \"inherit\"; escalate to \"Gemini Neon (High)\" on flagged Critical/High auth or state bug)"
     else
-      model_plan="1 research subagent with Model=\"flash\" (NEVER \"inherit\"; escalate to \"pro\" only on flagged Critical/High bug)"
+      model_plan="1 research subagent with Model=\"Gemini Neon (Medium)\" (NEVER \"inherit\"; escalate to \"Gemini Neon (High)\" on flagged Critical/High bug)"
     fi
   else
     model_plan="0 subagents (Tier 3 slice — rely on CI static guards + Vitest)"
@@ -1099,13 +1132,13 @@ run_feature_brief_mode() {
 
   local model_plan=""
   if [ "$t1_spokes" -gt 0 ] || [ "$has_rewrite" -eq 1 ]; then
-    if [ "$tot_add" -ge 500 ] && [ "$t1_spokes" -ge 1 ]; then
-      model_plan="2 research subagents with Model=\"pro\" (NEVER \"inherit\"): Subagent A = DB/Migration/Locks/Rollups/Backups/Serde Upgrade; Subagent B = Core Callsites/RBAC/Arr-v3/UI Parity (target <= 4 turns each)"
+    if { [ "$tot_add" -ge 500 ] && [ "$t1_spokes" -ge 1 ]; } || [ "$has_rewrite" -eq 1 ]; then
+      model_plan="2 research subagents (NEVER \"inherit\" or generic \"pro\"): Auditor A = Model=\"Gemini Carbon (High)\" (DB/Migration/Locks/Rollups/Backups/Serde Upgrade); Auditor B = Model=\"Gemini Neon (High)\" (Core Callsites/RBAC/Arr-v3/UI & Tech-Spec Parity) — target <= 4 turns each"
     else
-      model_plan="1 research subagent with Model=\"pro\" (NEVER \"inherit\"; covers Hub + all touched Tier 1 spokes in <= 4 turns)"
+      model_plan="1 research subagent with Model=\"Gemini Carbon (High)\" (or \"Gemini Neon (High)\"; NEVER \"inherit\" or generic \"pro\" — covers Hub + all touched Tier 1 spokes in <= 4 turns)"
     fi
   else
-    model_plan="1 research subagent with Model=\"flash\" (NEVER \"inherit\"; pure Tier 2/3 feature with 0 Tier 1 spokes)"
+    model_plan="1 research subagent with Model=\"Gemini Neon (Medium)\" (or \"Gemini Helium (High)\" if UI-only; NEVER \"inherit\" — pure Tier 2/3 feature with 0 Tier 1 spokes)"
   fi
 
   {
@@ -1257,6 +1290,8 @@ esac
 T1_FILES=()
 T2_FILES=()
 T3_FILES=()
+T2_RUST_COUNT=0
+HIGH_SEC_DB_COUNT=0
 PROD_LINES=0
 INLINE_TEST_LINES=0
 TOUCHED_SLICES=()
@@ -1267,8 +1302,20 @@ if [ -n "$RAW_PATHS" ]; then
   while IFS=$'\t' read -r path sid eff_tier stier; do
     [ -z "${path:-}" ] && continue
     case "$eff_tier" in
-      1) T1_FILES+=("$path") ;;
-      2) T2_FILES+=("$path") ;;
+      1)
+        T1_FILES+=("$path")
+        case "$sid" in
+          iam:*|auth:*|system:backups-and-crypto|db:migrations-pools-and-rollups)
+            HIGH_SEC_DB_COUNT=$((HIGH_SEC_DB_COUNT + 1))
+            ;;
+        esac
+        ;;
+      2)
+        T2_FILES+=("$path")
+        case "$path" in
+          crates/*) T2_RUST_COUNT=$((T2_RUST_COUNT + 1)) ;;
+        esac
+        ;;
       *) T3_FILES+=("$path") ;;
     esac
     if [ "$eff_tier" -le 2 ] && [ -z "${SEEN_SLICES[$sid]:-}" ]; then
@@ -1307,27 +1354,33 @@ fi
 
 if [ "$T1_COUNT" -gt 0 ]; then
   OVERALL="Tier 1 (High Risk)"
-  if [ "$DIFF_CRIT" -eq 0 ] && [ "$DIFF_T1_CHG" -lt 80 ]; then
-    SUBAGENT_BRIEF="flash (surgical <80L T1; NEVER inherit)"
-    GUIDANCE="Surgical <80L Tier 1 touch: use 1 research subagent with Model='flash' (NEVER 'inherit') via --wave-brief; reserve Model='pro' for end-of-feature --feature-brief."
+  if [ "$DIFF_CRIT" -gt 0 ] || { [ "$HIGH_SEC_DB_COUNT" -gt 0 ] && [ "$DIFF_T1_CHG" -ge 80 ]; }; then
+    SUBAGENT_BRIEF="Gemini Carbon (High) / Neon (XHigh) (1 auditor, <=3-4 turns; NEVER inherit/pro)"
+    GUIDANCE="Run --wave-brief (or --slice-brief) first, then spawn 1 research subagent with Model='Gemini Carbon (High)' or 'Gemini Neon (XHigh)' (NEVER 'inherit' or generic 'pro')."
+  elif [ "$DIFF_T1_CHG" -lt 80 ]; then
+    SUBAGENT_BRIEF="Gemini Neon (Medium) (surgical <80L T1; NEVER inherit)"
+    GUIDANCE="Surgical <80L Tier 1 touch: use 1 research subagent with Model='Gemini Neon (Medium)' via --wave-brief; save Carbon (High) + Neon (High) for end-of-feature --feature-brief."
   else
-    SUBAGENT_BRIEF="pro (1 auditor, <=3-4 turns; NEVER inherit)"
-    GUIDANCE="Run --wave-brief (or --slice-brief) first, then spawn 1 research subagent with Model='pro' (NEVER 'inherit' — avoids nested Orchestrator/XHigh burn)."
+    SUBAGENT_BRIEF="Gemini Neon (High) (1 auditor, <=3 turns; NEVER inherit/pro)"
+    GUIDANCE="Run --wave-brief (or --slice-brief) first, then spawn 1 research subagent with Model='Gemini Neon (High)' (NEVER 'inherit' or generic 'pro')."
   fi
 elif [ "$T2_COUNT" -gt 0 ]; then
   OVERALL="Tier 2 (Standard)"
   if { [ "$MODE" = "staged" ] || [ "$MODE" = "working" ] || [ "$MODE" = "range" ]; } && [ "$DIFF_ADD" -lt 200 ] && [ "$T2_COUNT" -lt 3 ]; then
     SUBAGENT_BRIEF="none (<200L/<3f; CI + guards)"
     GUIDANCE="Small Tier 2 diff (<200 insertions, <3 source files): skip subagent review and rely on pre-commit + fast nextest."
+  elif [ "$T2_RUST_COUNT" -gt 0 ]; then
+    SUBAGENT_BRIEF="Gemini Neon (Medium) (1 auditor; NEVER inherit)"
+    GUIDANCE="Run --wave-brief first, then use 1 research subagent with Model='Gemini Neon (Medium)' (NEVER 'inherit'); escalate to 'Gemini Neon (High)' on flagged Critical/High race or auth seam."
   else
-    SUBAGENT_BRIEF="flash (1 auditor; NEVER inherit)"
-    GUIDANCE="Run --wave-brief first, then use 1 research subagent with Model='flash' (NEVER 'inherit'); escalate to Model='pro' ONLY on flagged Critical/High race or auth seam."
+    SUBAGENT_BRIEF="Gemini Helium (High) (1 UI auditor; NEVER inherit)"
+    GUIDANCE="Run --wave-brief first, then use 1 research subagent with Model='Gemini Helium (High)' (NEVER 'inherit'); escalate to 'Gemini Neon (High)' on flagged auth/security seam."
   fi
 else
   OVERALL="Tier 3 (Lightweight)"
   if [ "$PROD_LINES" -gt 0 ] && { [ "$MODE" = "staged" ] || [ "$MODE" = "working" ] || [ "$MODE" = "range" ]; } && [ "$DIFF_ADD" -ge 500 ]; then
-    SUBAGENT_BRIEF="flash_lite (>500L T3; NEVER inherit)"
-    GUIDANCE="Large Tier 3 wave (>=500 insertions): use 1 Model='flash_lite' sanity pass (NEVER 'inherit'), plus Vitest + typecheck + i18n:check."
+    SUBAGENT_BRIEF="Gemini Helium (Medium) (>500L T3; NEVER inherit)"
+    GUIDANCE="Large Tier 3 wave (>=500 insertions): use 1 Model='Gemini Helium (Medium)' sanity pass (NEVER 'inherit'), plus Vitest + typecheck + i18n:check."
   else
     SUBAGENT_BRIEF="none (CI + static guards + Vitest)"
     GUIDANCE="0 subagents needed — rely on CI static guards, nextest, typecheck, i18n:check, and Vitest."

@@ -17,9 +17,10 @@ All 12 initial full-repo cold sweeps (`v2.0.0-rc.13..rc.31`) are complete. **Nev
 - **Human Top-Level Session Selection:**
   - *Routine multi-wave coding, UI, & tests:* Use **`Orchestrator (Neon)`** (with `Medium`/`High` planner + `Helium`/`Hydrogen` executor) or **`Gemini Neon (Medium / High)`**. Avoid leaving `Neon (Extra / XHigh)` or `Carbon (High)` pinned across routine edit/compile loops.
   - *End-of-feature audits & subtle concurrency design:* Use **`Gemini Neon (High)`** (reserve `Neon Extra` or `Carbon High` strictly for cold architectural specs or elusive race/deadlock root-causing).
-- **Hard Subagent Rule (`NEVER` Use `Model: "inherit"`):**
-  - **NEVER** pass `Model: "inherit"` (or omit `Model`) on `invoke_subagent` for `research` auditors — inheriting `Orchestrator` or `XHigh` multiplies token burn 5–10× across file-read turns.
-  - Always pass explicit bounded models (`"pro"`, `"flash"`, or `"flash_lite"`), hand each subagent a pre-packed `/tmp/marquee-*-brief*.md` file, and enforce a **`<= 4` turn budget**.
+- **Hard Subagent Rule (Explicit Frontier Gemini 4 Models — `NEVER` Use `"inherit"`, `Orchestrator (...)`, or Generic `"pro"`/`"flash"`):**
+  - **NEVER** pass `Model: "inherit"` (or omit `Model`) on `invoke_subagent` for `research` auditors — inheriting `Orchestrator` multiplies token burn across file-read turns.
+  - **NEVER** rely on generic `"pro"` / `"flash"` aliases for Tier 1 or Rust audits (`"pro"` routes to `Helium` and `"flash"` routes to `Hydrogen`, which can miss multi-step Slice 7–8 auth/DB/lock bugs).
+  - Always pass the explicit Gemini 4 model prescribed by `audit-risk-tier.sh` (`"Gemini Carbon (High)"`, `"Gemini Neon (XHigh)"`, `"Gemini Neon (High)"`, `"Gemini Neon (Medium)"`, or `"Gemini Helium (High)"`), hand each subagent a pre-packed `/tmp/marquee-*-brief*.md` file, and enforce a **`<= 4` turn budget**.
 
 ---
 
@@ -43,7 +44,7 @@ Before starting any **new feature** (or after completing the final wave of a mul
 
 1. **Pre-Wave-1 Clean Check:** Run `./scripts/audit-risk-tier.sh --status` before Wave 1; if unrelated slices are tripped, clear them first and note `<pre_wave_1_sha>`.
 2. **During Intermediate Waves `1..N-1` (`<= 1,500` non-test prod lines/wave, tests excluded):**
-   - **Spend `0` `"pro"` subagents on intermediate waves** of a planned multi-wave feature so you never pay frontier tokens twice on the same diff. Rely on `clippy`, targeted `nextest`, static guards, and at most a fast `Model: "flash"` check if an intermediate wave contains a migration `down()` or destructive FS move.
+   - **Skip multi-auditor passes on intermediate waves** of a planned multi-wave feature so you never pay frontier tokens twice on the same diff. Rely on `clippy`, targeted `nextest`, static guards, and at most a single **`Model: "Gemini Neon (High)"`** check if an intermediate wave contains a migration `down()` or destructive FS move.
 3. **Post-Wave-`N` Cohesive Audit (Pack Context First — 0 Tokens):**
    - **For a multi-wave feature or rewrite (Hub + Spokes):**
      ```bash
@@ -56,12 +57,13 @@ Before starting any **new feature** (or after completing the final wave of a mul
      ```
      Auto-detects **`DELTA`**, **`REWRITE`** (`>= 150` deleted lines or `>= 40%` churn), or **`COLD`** (new slice), and packs diff hunks, cross-crate `pub` callers, and existing slice test names into `/tmp/marquee-slice-brief-<id>.md`.
 
-### Right-Sized Subagent Caps
-- **Tier 1 Micro-Delta (`< 400` added L, non-rewrite):** **1** `research` subagent with **`Model: "pro"`** (`<= 3` turns).
-- **Tier 1 Standard Delta / Hub+Spoke Feature / Any `REWRITE`:** **Max 2** `research` subagents with **`Model: "pro"`** (`<= 4` turns each), split cleanly by orthogonal seam:
-  - *Auditor A (Data, State & Upgrade Safety):* Migrations, `sqlite_rebuild.rs`, PG lock ordering, offline rollups, legacy RC serde + `bootstrap` non-clobber, backup/restore round-trip.
-  - *Auditor B (Callsites, Security & Parity):* Destructive FS rollback, RBAC/`SessionUser`/anti-escalation, 4-case ID arrays, 6-pipeline behavioral parity, Arr v3, UI deep-links/legacy entities.
-- **Tier 2 Non-Rewrite Delta:** **1** `research` subagent with **`Model: "flash"`** (`<= 3` turns; escalate to `"pro"` only if it flags an ambiguous Critical/High bug).
+### Right-Sized Frontier Subagent Ladder
+- **Tier 1 Standard Delta (`>= 400` added L), Hub+Spoke Feature, or Any Tier 1 `REWRITE`:** **Max 2** cross-model frontier `research` subagents (`<= 4` turns each), split cleanly by orthogonal seam:
+  - *Auditor A — **`Model: "Gemini Carbon (High)"`** (Data, State & Upgrade Safety):* Migrations, `sqlite_rebuild.rs`, PG lock ordering, offline rollups, legacy RC serde + `bootstrap` non-clobber, crypto/backup/restore round-trip.
+  - *Auditor B — **`Model: "Gemini Neon (High)"`** (or **`"Gemini Neon (XHigh)"`** on `auth`/`iam`/`db`/`backups`/`crypto`; Callsites, Security & Parity):* Destructive FS rollback, RBAC/`SessionUser`/anti-escalation, 4-case ID arrays, 6-pipeline behavioral parity, Arr v3, UI deep-links/legacy entities, and `--spec` parity.
+- **Tier 1 Micro-Delta (`< 400` added L, non-rewrite):** **1** `research` subagent with **`Model: "Gemini Carbon (High)"`** on zero-threshold / `auth` / `iam` / `db` / `backups` / `crypto` slices, or **`Model: "Gemini Neon (High)"`** on other Tier 1 slices (`<= 3–4` turns).
+- **Tier 2 `REWRITE`:** **1** `research` subagent with **`Model: "Gemini Neon (High)"`** (`<= 3–4` turns).
+- **Tier 2 Non-Rewrite Delta:** **1** `research` subagent with **`Model: "Gemini Neon (Medium)"`** on Rust slices (or **`Model: "Gemini Helium (High)"`** on `ui:stateful-and-settings`, `<= 3` turns; escalate to **`"Gemini Neon (High)"`** if it flags an ambiguous Critical/High bug).
 - **Tier 3 / Clean Slices (`0` dirty files):** **0 subagents**.
 
 ---
