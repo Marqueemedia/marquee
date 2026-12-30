@@ -3,12 +3,12 @@
 //! Owns `QbitAuth`, `authenticate`, `send_authed`, `send_authed_checked`, and `validate_qbit_hash`.
 //! Does *not* own torrent queue/add/relocate/limit operations (`qbittorrent::mod`).
 //! Invariants: serializes logins under `HttpClientFactory::session_lock` to prevent concurrent
-//! IP bans; rejects empty `SID=` cookies; skips cookie eviction on business `403` responses (e.g.
-//! `setLocation` filesystem permission errors).
+//! IP bans; rejects empty `SID=` / `QBT_SID_<port>=` cookies; skips cookie eviction on business
+//! `403` responses (e.g. `setLocation` filesystem permission errors).
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::{COOKIE, REFERER, SET_COOKIE};
 
 use crate::downloads::{ClientConnection, validate_torrent_hash};
 use crate::http::{
@@ -47,6 +47,24 @@ pub(super) fn validate_qbit_hash(external_id: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("Invalid qBittorrent torrent hash; 'all' and multi-hash delimiters are not allowed"))
 }
 
+pub(super) fn is_qbit_session_cookie(pair: &str) -> bool {
+    let Some((raw_name, val)) = pair.split_once('=') else {
+        return false;
+    };
+    if val.trim().is_empty() {
+        return false;
+    }
+    let name = raw_name.trim();
+    let stripped = name
+        .strip_prefix("__Host-")
+        .or_else(|| name.strip_prefix("__Secure-"))
+        .unwrap_or(name);
+    stripped == "SID"
+        || stripped
+            .strip_prefix("QBT_SID_")
+            .is_some_and(|suffix| !suffix.is_empty())
+}
+
 pub(super) async fn authenticate(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
@@ -73,9 +91,11 @@ pub(super) async fn authenticate(
         return Ok(QbitAuth::Cookie(cached));
     }
 
-    let url = format!("{}/api/v2/auth/login", clean_base(conn));
+    let base = clean_base(conn);
+    let url = format!("{base}/api/v2/auth/login");
     let res = http
         .post(&url)
+        .header(REFERER, base)
         .form(&[("username", username), ("password", secret)])
         .send()
         .await
@@ -87,8 +107,9 @@ pub(super) async fn authenticate(
             )
         })?;
 
-    if !res.status().is_success() {
-        bail!("qBittorrent login returned HTTP {}", res.status());
+    let status = res.status();
+    if !status.is_success() {
+        bail!("qBittorrent login returned HTTP {status}");
     }
 
     let cookie = res
@@ -98,10 +119,7 @@ pub(super) async fn authenticate(
         .filter_map(|v| v.to_str().ok())
         .filter_map(|s| s.split(';').next())
         .map(str::trim)
-        .find(|pair| {
-            pair.strip_prefix("SID=")
-                .is_some_and(|val| !val.trim().is_empty())
-        })
+        .find(|pair| is_qbit_session_cookie(pair))
         .map(str::to_string);
 
     let body = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
@@ -111,8 +129,11 @@ pub(super) async fn authenticate(
     if body_trimmed.eq_ignore_ascii_case("Fails.") {
         bail!("qBittorrent rejected credentials");
     }
-    if cookie.is_none() && !body_trimmed.eq_ignore_ascii_case("Ok.") {
-        bail!("qBittorrent login returned unexpected response without SID cookie");
+    if cookie.is_none()
+        && status != StatusCode::NO_CONTENT
+        && !body_trimmed.eq_ignore_ascii_case("Ok.")
+    {
+        bail!("qBittorrent login returned unexpected response without session cookie");
     }
 
     Ok(match cookie {

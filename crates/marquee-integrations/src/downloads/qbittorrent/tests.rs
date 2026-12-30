@@ -6,6 +6,60 @@
 use super::*;
 
 #[test]
+fn qbit_session_cookie_matches_legacy_sid_and_5_3_port_scoped_cookies() {
+    assert!(auth::is_qbit_session_cookie("SID=abc123"));
+    assert!(auth::is_qbit_session_cookie("QBT_SID_8080=Hu/3j0iqLAdL7b0w7Thd0Z7huuJ8rwL2"));
+    assert!(auth::is_qbit_session_cookie("__Host-QBT_SID_443=xyz789"));
+    assert!(auth::is_qbit_session_cookie("__Secure-QBT_SID_8443=xyz789"));
+    assert!(!auth::is_qbit_session_cookie("SID="));
+    assert!(!auth::is_qbit_session_cookie("QBT_SID_8080=   "));
+    assert!(!auth::is_qbit_session_cookie("QBT_SID_=abc"));
+    assert!(!auth::is_qbit_session_cookie("OTHER=abc123"));
+}
+
+#[tokio::test]
+async fn qbit_5_3_login_accepts_204_and_qbt_sid_port_cookie() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .and(header("referer", srv.uri().as_str()))
+        .respond_with(
+            ResponseTemplate::new(204)
+                .insert_header("set-cookie", "QBT_SID_8080=tok532; HttpOnly; path=/"),
+        )
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/version"))
+        .and(header("cookie", "QBT_SID_8080=tok532"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("v5.3.2"))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: Some("admin".to_string()),
+        secret: Some("marquee123".to_string()),
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let res = test(&http, &factory, &conn, &HttpResilience::new())
+        .await
+        .unwrap();
+    assert!(res.ok, "expected ok, got: {:?}", res);
+    assert_eq!(res.version.as_deref(), Some("v5.3.2"));
+}
+
+#[test]
 fn resolve_output_path_prefers_content_path_and_joins_safe_name() {
     assert_eq!(
         resolve_output_path("/downloads/Movie (2025)", "/downloads", "Other").as_deref(),
