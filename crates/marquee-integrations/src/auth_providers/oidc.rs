@@ -23,8 +23,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::http::{
-    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, SsrfBlockedError, is_public_origin_url,
-    read_limited_json, redact_urls_in_text, reject_cloud_metadata_url, validate_base_url,
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, SsrfBlockedError, is_non_public_ip,
+    is_public_origin_url, read_limited_json, redact_urls_in_text, reject_cloud_metadata_url,
+    validate_base_url,
 };
 
 fn is_ssrf_blocked(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -77,6 +78,12 @@ pub struct OidcDiscoveryDoc {
     pub jwks_uri: Option<String>,
     #[serde(default)]
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    /// Set by [`OidcHttpClient::fetch_discovery`] based on the peer IP actually connected to
+    /// when fetching `.well-known/openid-configuration`. `true` for globally routable public
+    /// IdPs (enforcing public-only backchannels to block public-to-private SSRF pivots);
+    /// `false` for homelab LAN/Docker/split-horizon DNS issuers.
+    #[serde(skip)]
+    pub issuer_resolved_public: bool,
 }
 
 impl OidcDiscoveryDoc {
@@ -128,6 +135,9 @@ pub struct OidcTokenExchangeRequest<'a> {
     pub code_verifier: &'a str,
     pub auth_method: OidcTokenAuthMethod,
     pub allow_insecure_tls: bool,
+    /// When `true` (public IdP), enforces `PublicOnlyDnsResolver` so a public issuer cannot
+    /// DNS-rebind or pivot token exchange onto private LAN/Docker/loopback addresses.
+    pub require_public: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +152,31 @@ pub enum OidcHttpError {
     HttpStatus { status: u16, message: String },
     #[error("{0}")]
     External(String),
+}
+
+fn validate_backchannel_url_preflight(
+    raw_url: &str,
+    require_public: bool,
+) -> std::result::Result<(), OidcHttpError> {
+    reject_cloud_metadata_url(raw_url).map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
+    if require_public {
+        let parsed = url::Url::parse(raw_url.trim()).map_err(|e| {
+            OidcHttpError::SsrfBlocked(format!("Invalid OIDC backchannel URL: {e}"))
+        })?;
+        if !is_public_origin_url(&parsed) {
+            return Err(OidcHttpError::SsrfBlocked(
+                "Blocked OIDC backchannel request to non-public IP or local host".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Result returned by [`OidcHttpClient::fetch_discovery`].
+pub struct OidcDiscoveryFetch {
+    pub validated_issuer: String,
+    pub doc: OidcDiscoveryDoc,
+    pub from_cache: bool,
 }
 
 /// Instance-owned OIDC HTTP client with a 15-minute discovery document cache.
@@ -183,15 +218,12 @@ impl OidcHttpClient {
             .await;
     }
 
-    async fn client_for_url(
+    async fn client_for_backchannel(
         &self,
-        raw_url: &str,
+        require_public: bool,
         allow_insecure_tls: bool,
     ) -> std::result::Result<reqwest::Client, OidcHttpError> {
-        let public_only = url::Url::parse(raw_url.trim())
-            .ok()
-            .is_some_and(|u| is_public_origin_url(&u));
-        let res = if public_only {
+        let res = if require_public {
             self.http
                 .get_or_build_public_only_no_redirects(allow_insecure_tls, None)
                 .await
@@ -203,15 +235,21 @@ impl OidcHttpClient {
         res.map_err(|e| OidcHttpError::External(redact_urls_in_text(&e.to_string())))
     }
 
-    /// Fetches `{issuer}/.well-known/openid-configuration` (returns `(validated_issuer, doc)`).
-    /// Callers must invoke [`Self::cache_validated_discovery`] after validating the document
-    /// (and never cache when `bypass_cache` is `true`).
+    /// Fetches `{issuer}/.well-known/openid-configuration` (returns [`OidcDiscoveryFetch`]).
+    /// Callers must invoke [`Self::cache_validated_discovery`] only on cache misses
+    /// (`!fetched.from_cache && !bypass_cache`) so hits do not reset the 15-minute TTL.
+    ///
+    /// Uses `MetadataSafeDnsResolver` for the admin-configured issuer URL so split-horizon DNS
+    /// and Docker network aliases (e.g. `https://auth.example.com` resolving to LAN/Docker IPs)
+    /// work seamlessly while still blocking cloud metadata / link-local ranges, and records
+    /// `doc.issuer_resolved_public` from the actual connected peer IP so public IdPs still have
+    /// strict public-only SSRF enforcement on all discovered backchannel endpoints.
     pub async fn fetch_discovery(
         &self,
         issuer_url: &str,
         allow_insecure_tls: bool,
         bypass_cache: bool,
-    ) -> std::result::Result<(String, OidcDiscoveryDoc), OidcHttpError> {
+    ) -> std::result::Result<OidcDiscoveryFetch, OidcHttpError> {
         let raw_issuer = issuer_url.trim().trim_end_matches('/');
         if raw_issuer.is_empty() {
             return Err(OidcHttpError::Validation(
@@ -228,11 +266,17 @@ impl OidcHttpClient {
 
         let cache_key = (validated_issuer.clone(), allow_insecure_tls);
         if !bypass_cache && let Some(cached) = self.discovery_cache.get(&cache_key).await {
-            return Ok((validated_issuer, cached));
+            return Ok(OidcDiscoveryFetch {
+                validated_issuer,
+                doc: cached,
+                from_cache: true,
+            });
         }
 
         let discovery_url = format!("{validated_issuer}/.well-known/openid-configuration");
-        let client = self.client_for_url(&discovery_url, allow_insecure_tls).await?;
+        let client = self
+            .client_for_backchannel(false, allow_insecure_tls)
+            .await?;
 
         let res = client
             .get(&discovery_url)
@@ -241,19 +285,31 @@ impl OidcHttpClient {
             .await
             .map_err(|e| map_reqwest_oidc_error("OIDC discovery failed", e))?;
 
+        let issuer_resolved_public = match res.remote_addr() {
+            Some(addr) => !is_non_public_ip(addr.ip()),
+            None => url::Url::parse(&discovery_url)
+                .ok()
+                .is_some_and(|u| is_public_origin_url(&u)),
+        };
+
         if !res.status().is_success() {
             return Err(OidcHttpError::HttpStatus {
                 status: res.status().as_u16(),
                 message: format!("OIDC discovery returned HTTP {}", res.status()),
             });
         }
-        let doc: OidcDiscoveryDoc = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
+        let mut doc: OidcDiscoveryDoc = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
             .await
             .map_err(|e| {
                 OidcHttpError::External(format!("Invalid OIDC discovery document: {e}"))
             })?;
+        doc.issuer_resolved_public = issuer_resolved_public;
 
-        Ok((validated_issuer, doc))
+        Ok(OidcDiscoveryFetch {
+            validated_issuer,
+            doc,
+            from_cache: false,
+        })
     }
 
     /// Exchanges an authorization code + PKCE verifier at `token_endpoint`, using either
@@ -262,10 +318,9 @@ impl OidcHttpClient {
         &self,
         req: OidcTokenExchangeRequest<'_>,
     ) -> std::result::Result<OidcTokenResponse, OidcHttpError> {
-        reject_cloud_metadata_url(req.token_endpoint)
-            .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
+        validate_backchannel_url_preflight(req.token_endpoint, req.require_public)?;
         let client = self
-            .client_for_url(req.token_endpoint, req.allow_insecure_tls)
+            .client_for_backchannel(req.require_public, req.allow_insecure_tls)
             .await?;
 
         let mut form: Vec<(&str, &str)> = vec![
@@ -326,10 +381,12 @@ impl OidcHttpClient {
         &self,
         jwks_uri: &str,
         allow_insecure_tls: bool,
+        require_public: bool,
     ) -> std::result::Result<Value, OidcHttpError> {
-        reject_cloud_metadata_url(jwks_uri)
-            .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
-        let client = self.client_for_url(jwks_uri, allow_insecure_tls).await?;
+        validate_backchannel_url_preflight(jwks_uri, require_public)?;
+        let client = self
+            .client_for_backchannel(require_public, allow_insecure_tls)
+            .await?;
 
         let res = client
             .get(jwks_uri)
@@ -354,11 +411,11 @@ impl OidcHttpClient {
         userinfo_endpoint: &str,
         access_token: &str,
         allow_insecure_tls: bool,
+        require_public: bool,
     ) -> std::result::Result<Value, OidcHttpError> {
-        reject_cloud_metadata_url(userinfo_endpoint)
-            .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
+        validate_backchannel_url_preflight(userinfo_endpoint, require_public)?;
         let client = self
-            .client_for_url(userinfo_endpoint, allow_insecure_tls)
+            .client_for_backchannel(require_public, allow_insecure_tls)
             .await?;
 
         let res = client
@@ -424,15 +481,21 @@ mod tests {
             .await;
 
         let oidc = OidcHttpClient::new(HttpClientFactory::new_default());
-        let (iss1, doc1) = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
+        let fetched1 = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
+        assert!(!fetched1.from_cache);
+        let (iss1, doc1) = (fetched1.validated_issuer, fetched1.doc);
         oidc.cache_validated_discovery(&iss1, false, doc1.clone())
             .await;
-        let (_, doc2) = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
+        let fetched2 = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
+        assert!(fetched2.from_cache);
+        let doc2 = fetched2.doc;
         assert_eq!(doc1.token_endpoint, doc2.token_endpoint);
         assert_eq!(
             doc1.preferred_token_auth_method(),
             OidcTokenAuthMethod::ClientSecretBasic
         );
+
+        assert!(!doc1.issuer_resolved_public);
 
         let tok = oidc
             .exchange_code(OidcTokenExchangeRequest {
@@ -444,10 +507,48 @@ mod tests {
                 code_verifier: "verifier-xyz",
                 auth_method: doc1.preferred_token_auth_method(),
                 allow_insecure_tls: false,
+                require_public: doc1.issuer_resolved_public,
             })
             .await
             .unwrap();
         assert_eq!(tok.access_token.as_deref(), Some("acc-1"));
+
+        // When require_public=true (public IdP), BOTH hostname and literal-IP loopback/RFC1918
+        // backchannels must be blocked pre-flight even though reqwest skips DNS hooks on literal IPs.
+        for blocked_url in [
+            "http://localhost:9999/jwks",
+            "http://127.0.0.1:9999/jwks",
+            "https://192.168.1.50/jwks",
+            "https://[::1]/jwks",
+        ] {
+            let blocked = oidc
+                .fetch_jwks_json(blocked_url, false, true)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(blocked, OidcHttpError::SsrfBlocked(_)),
+                "expected SsrfBlocked for {blocked_url}, got {blocked:?}"
+            );
+        }
+
+        let blocked_token = oidc
+            .exchange_code(OidcTokenExchangeRequest {
+                token_endpoint: &doc1.token_endpoint,
+                code: "code-123",
+                redirect_uri: "http://localhost/cb",
+                client_id: "marquee-client",
+                client_secret: Some("super-secret"),
+                code_verifier: "verifier-xyz",
+                auth_method: doc1.preferred_token_auth_method(),
+                allow_insecure_tls: false,
+                require_public: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked_token, OidcHttpError::SsrfBlocked(_)),
+            "expected SsrfBlocked for literal-IP token_endpoint, got {blocked_token:?}"
+        );
     }
 
     #[test]

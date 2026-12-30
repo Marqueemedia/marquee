@@ -2,7 +2,7 @@
 //!
 //! Owns `OidcClaims`, `fetch_jwks`, `verify_oidc_id_token`, and JWK key-type/curve matching.
 //! Does *not* own discovery document fetching or PKCE state (`external_auth::oidc`).
-//! Invariants: keys `jwks_cache` by `{allow_insecure_tls}:{jwks_uri}` and serializes refreshes
+//! Invariants: keys `jwks_cache` by `{allow_insecure_tls}:{require_public}:{jwks_uri}` and serializes refreshes
 //! via `HttpClientFactory::session_lock`; enforces required spec claims `sub, exp, iat, iss, aud`,
 //! `azp`, and `nonce`; rejects symmetric algorithms and mismatched key types/curves.
 
@@ -45,14 +45,15 @@ impl ExternalAuthService {
         &self,
         jwks_uri: &str,
         allow_insecure_tls: bool,
+        require_public: bool,
         force_refresh: bool,
     ) -> Result<JwkSet, CoreError> {
         reject_cloud_metadata_url(jwks_uri).map_err(|e| CoreError::External(e.to_string()))?;
-        let cache_key = format!("{allow_insecure_tls}:{jwks_uri}");
+        let cache_key = format!("{allow_insecure_tls}:{require_public}:{jwks_uri}");
         if !force_refresh && let Some(cached) = self.jwks_cache.get(&cache_key).await {
             return Ok(cached);
         }
-        // Serialize concurrent JWKS refreshes per (allow_insecure_tls, jwks_uri).
+        // Serialize concurrent JWKS refreshes per (allow_insecure_tls, require_public, jwks_uri).
         let lock_arc = self.http.session_lock(&format!("oidc_jwks:{cache_key}")).await;
         let _guard = lock_arc.lock().await;
         if !force_refresh && let Some(cached) = self.jwks_cache.get(&cache_key).await {
@@ -60,7 +61,7 @@ impl ExternalAuthService {
         }
         let jwks_json = self
             .oidc_http
-            .fetch_jwks_json(jwks_uri, allow_insecure_tls)
+            .fetch_jwks_json(jwks_uri, allow_insecure_tls, require_public)
             .await
             .map_err(|e| CoreError::External(e.to_string()))?;
         let jwks: JwkSet = serde_json::from_value(jwks_json)
@@ -69,10 +70,12 @@ impl ExternalAuthService {
         Ok(jwks)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn verify_oidc_id_token(
         &self,
         jwks_uri: &str,
         allow_insecure_tls: bool,
+        require_public: bool,
         id_token: &str,
         expected_issuer: &str,
         expected_audience: &str,
@@ -90,14 +93,16 @@ impl ExternalAuthService {
 
         let mut refreshed = false;
         let mut jwks = self
-            .fetch_jwks(jwks_uri, allow_insecure_tls, false)
+            .fetch_jwks(jwks_uri, allow_insecure_tls, require_public, false)
             .await?;
         let jwk = match find_matching_jwk(&jwks, header.kid.as_deref(), header.alg) {
             Some(k) => k,
             None => {
                 // Key rotation: force a single JWKS refresh and retry lookup.
                 refreshed = true;
-                jwks = self.fetch_jwks(jwks_uri, allow_insecure_tls, true).await?;
+                jwks = self
+                    .fetch_jwks(jwks_uri, allow_insecure_tls, require_public, true)
+                    .await?;
                 find_matching_jwk(&jwks, header.kid.as_deref(), header.alg).ok_or_else(|| {
                     CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())
                 })?
@@ -118,7 +123,9 @@ impl ExternalAuthService {
             Ok(data) => data,
             Err(err) if !refreshed && matches!(err.kind(), JwtErrorKind::InvalidSignature) => {
                 // Same-kid key rotation: force a single JWKS refresh and re-verify once (FED-06).
-                let fresh_jwks = self.fetch_jwks(jwks_uri, allow_insecure_tls, true).await?;
+                let fresh_jwks = self
+                    .fetch_jwks(jwks_uri, allow_insecure_tls, require_public, true)
+                    .await?;
                 let fresh_jwk = find_matching_jwk(&fresh_jwks, header.kid.as_deref(), header.alg)
                     .ok_or_else(|| {
                         CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())

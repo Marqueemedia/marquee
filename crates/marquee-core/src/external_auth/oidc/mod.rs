@@ -18,9 +18,7 @@ use url::Url;
 use marquee_integrations::auth_providers::{
     OidcDiscoveryDoc, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
 };
-use marquee_integrations::http::{
-    is_public_origin_url, reject_cloud_metadata_url, validate_public_backchannel_url,
-};
+use marquee_integrations::http::{reject_cloud_metadata_url, validate_public_backchannel_url};
 
 use crate::auth::{AuditContext, AuthPrincipal};
 use crate::crypto::generate_opaque_token;
@@ -45,6 +43,7 @@ pub(in super::super) struct PendingOidcState {
     userinfo_endpoint: Option<String>,
     jwks_uri: String,
     allow_insecure_tls: bool,
+    issuer_resolved_public: bool,
 }
 
 struct ValidatedOidcDiscovery {
@@ -54,6 +53,7 @@ struct ValidatedOidcDiscovery {
     token_auth_method: OidcTokenAuthMethod,
     userinfo_endpoint: Option<String>,
     jwks_uri: String,
+    issuer_resolved_public: bool,
 }
 
 fn resolve_expected_issuer(
@@ -192,17 +192,14 @@ fn validate_oidc_discovery_doc(
         token_auth_method,
         userinfo_endpoint,
         jwks_uri,
+        issuer_resolved_public: doc.issuer_resolved_public,
     })
 }
 
 async fn validate_oidc_discovery_backchannels(
-    validated_issuer: &str,
     discovery: &ValidatedOidcDiscovery,
 ) -> Result<(), CoreError> {
-    let Ok(parsed_issuer) = Url::parse(validated_issuer) else {
-        return Ok(());
-    };
-    if !is_public_origin_url(&parsed_issuer) {
+    if !discovery.issuer_resolved_public {
         return Ok(());
     }
     for (field, raw_url) in [
@@ -228,7 +225,7 @@ impl ExternalAuthService {
         validation_field: &'static str,
         bypass_cache: bool,
     ) -> Result<ValidatedOidcDiscovery, CoreError> {
-        let (validated_issuer, doc) = self
+        let fetched = self
             .oidc_http
             .fetch_discovery(issuer_url, allow_insecure_tls, bypass_cache)
             .await
@@ -242,13 +239,18 @@ impl ExternalAuthService {
                 | OidcHttpError::External(msg) => CoreError::External(msg),
             })?;
 
-        let discovery = validate_oidc_discovery_doc(&validated_issuer, &doc)?;
-        validate_oidc_discovery_backchannels(&validated_issuer, &discovery).await?;
-
-        if !bypass_cache {
-            self.oidc_http
-                .cache_validated_discovery(&validated_issuer, allow_insecure_tls, doc)
-                .await;
+        let discovery = validate_oidc_discovery_doc(&fetched.validated_issuer, &fetched.doc)?;
+        if !fetched.from_cache {
+            validate_oidc_discovery_backchannels(&discovery).await?;
+            if !bypass_cache {
+                self.oidc_http
+                    .cache_validated_discovery(
+                        &fetched.validated_issuer,
+                        allow_insecure_tls,
+                        fetched.doc,
+                    )
+                    .await;
+            }
         }
         Ok(discovery)
     }
@@ -311,6 +313,7 @@ impl ExternalAuthService {
                     userinfo_endpoint: discovery.userinfo_endpoint,
                     jwks_uri: discovery.jwks_uri,
                     allow_insecure_tls: cfg.oidc.allow_insecure_tls,
+                    issuer_resolved_public: discovery.issuer_resolved_public,
                 },
             )
             .await;
@@ -379,6 +382,7 @@ impl ExternalAuthService {
                 code_verifier: pending.code_verifier.expose_secret(),
                 auth_method: pending.token_auth_method,
                 allow_insecure_tls: pending.allow_insecure_tls,
+                require_public: pending.issuer_resolved_public,
             })
             .await
         {
@@ -405,6 +409,7 @@ impl ExternalAuthService {
             .verify_oidc_id_token(
                 &pending.jwks_uri,
                 pending.allow_insecure_tls,
+                pending.issuer_resolved_public,
                 id_tok,
                 &pending.expected_issuer,
                 &pending.client_id,
@@ -434,7 +439,12 @@ impl ExternalAuthService {
             if let Some(access_token) = non_empty_trimmed(token.access_token.as_deref()) {
                 match self
                     .oidc_http
-                    .fetch_userinfo_json(userinfo_url, access_token, pending.allow_insecure_tls)
+                    .fetch_userinfo_json(
+                        userinfo_url,
+                        access_token,
+                        pending.allow_insecure_tls,
+                        pending.issuer_resolved_public,
+                    )
                     .await
                 {
                     Ok(ui_json) => {
@@ -647,6 +657,7 @@ mod tests {
             ),
             jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
             token_endpoint_auth_methods_supported: None,
+            issuer_resolved_public: true,
         };
         assert!(validate_oidc_discovery_doc("https://accounts.google.com", &google).is_ok());
 
@@ -657,6 +668,7 @@ mod tests {
             userinfo_endpoint: None,
             jwks_uri: Some("https://idp.example.com/jwks".to_string()),
             token_endpoint_auth_methods_supported: None,
+            issuer_resolved_public: true,
         };
         assert!(validate_oidc_discovery_doc("https://idp.example.com", &embedded_cred).is_err());
 
@@ -667,6 +679,7 @@ mod tests {
             userinfo_endpoint: None,
             jwks_uri: Some("http://idp.local:8080/jwks".to_string()),
             token_endpoint_auth_methods_supported: None,
+            issuer_resolved_public: false,
         };
         assert!(validate_oidc_discovery_doc("http://idp.local:8080", &meta_auth).is_err());
 
@@ -678,6 +691,7 @@ mod tests {
                 userinfo_endpoint: None,
                 jwks_uri: Some("https://idp.example.com/jwks".to_string()),
                 token_endpoint_auth_methods_supported: None,
+                issuer_resolved_public: true,
             },
             OidcDiscoveryDoc {
                 issuer: Some("https://idp.example.com".to_string()),
@@ -686,6 +700,7 @@ mod tests {
                 userinfo_endpoint: None,
                 jwks_uri: Some("https://idp.example.com/jwks".to_string()),
                 token_endpoint_auth_methods_supported: None,
+                issuer_resolved_public: true,
             },
             OidcDiscoveryDoc {
                 issuer: Some("https://idp.example.com".to_string()),
@@ -694,6 +709,7 @@ mod tests {
                 userinfo_endpoint: Some("http://idp.example.com/userinfo".to_string()),
                 jwks_uri: Some("https://idp.example.com/jwks".to_string()),
                 token_endpoint_auth_methods_supported: None,
+                issuer_resolved_public: true,
             },
             OidcDiscoveryDoc {
                 issuer: Some("https://idp.example.com".to_string()),
@@ -702,6 +718,7 @@ mod tests {
                 userinfo_endpoint: None,
                 jwks_uri: Some("http://idp.example.com/jwks".to_string()),
                 token_endpoint_auth_methods_supported: None,
+                issuer_resolved_public: true,
             },
         ];
         for doc in downgrade_cases {
@@ -715,7 +732,33 @@ mod tests {
             userinfo_endpoint: Some("http://localhost:8080/userinfo".to_string()),
             jwks_uri: Some("http://localhost:8080/jwks".to_string()),
             token_endpoint_auth_methods_supported: None,
+            issuer_resolved_public: false,
         };
         assert!(validate_oidc_discovery_doc("http://localhost:8080", &local_dev).is_ok());
+    }
+
+    #[tokio::test]
+    async fn backchannel_ssrf_blocks_public_to_private_pivot_but_allows_split_horizon_lan() {
+        let public_pivot = ValidatedOidcDiscovery {
+            expected_issuer: "https://evil-idp.example.com".to_string(),
+            authorization_endpoint: Url::parse("https://evil-idp.example.com/auth").unwrap(),
+            token_endpoint: "https://127.0.0.1:9898/token".to_string(),
+            token_auth_method: OidcTokenAuthMethod::ClientSecretPost,
+            userinfo_endpoint: None,
+            jwks_uri: "https://192.168.1.50/jwks".to_string(),
+            issuer_resolved_public: true,
+        };
+        assert!(validate_oidc_discovery_backchannels(&public_pivot).await.is_err());
+
+        let split_horizon = ValidatedOidcDiscovery {
+            expected_issuer: "https://auth.myhomelab.com".to_string(),
+            authorization_endpoint: Url::parse("https://auth.myhomelab.com/auth").unwrap(),
+            token_endpoint: "https://auth.myhomelab.com/api/oidc/token".to_string(),
+            token_auth_method: OidcTokenAuthMethod::ClientSecretPost,
+            userinfo_endpoint: Some("https://auth.myhomelab.com/api/oidc/userinfo".to_string()),
+            jwks_uri: "https://auth.myhomelab.com/jwks.json".to_string(),
+            issuer_resolved_public: false,
+        };
+        assert!(validate_oidc_discovery_backchannels(&split_horizon).await.is_ok());
     }
 }

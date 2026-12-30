@@ -6,6 +6,6 @@
 pub mod oidc;
 
 pub use oidc::{
-    OidcDiscoveryDoc, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
-    OidcTokenResponse,
+    OidcDiscoveryDoc, OidcDiscoveryFetch, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod,
+    OidcTokenExchangeRequest, OidcTokenResponse,
 };

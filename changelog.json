@@ -18,6 +18,7 @@
       "Added dead-tracker reaper controls and grace-period validation under Settings → Downloads → Download Handling"
     ],
     "fixed": [
+      "Fixed OIDC discovery and backchannel SSRF handling for self-hosted split-horizon DNS and Docker network aliases (e.g. Authelia/Authentik resolving to LAN/Docker IPs) while preserving strict public-only backchannel SSRF and DNS-rebinding protection for public SaaS identity providers",
       "Switched sidebar queue summary polling to the lightweight /api/v1/downloads/queue/status endpoint, displayed the live app version in the settings rail footer, showed Daily Profile chips on TV Series library cards, and aligned backup download OpenAPI content types (application/json and application/vnd.sqlite3)",
       "Removed Prowlarr download-client sync (matching Sonarr/Radarr, since Prowlarr masks download-client passwords/API keys and does not proxy download clients) and fixed Transmission RPC URL normalization when base_url ends with /transmission",
       "Hardened Media Issues reporting & remediation with strict target/episode/file validation, IDOR & closed-issue watch/comment guards, non-staff peer privacy & staff-comment attribution, PG FOR UPDATE locking, FK indexes, and accurate season-scoped auto-resolution",
