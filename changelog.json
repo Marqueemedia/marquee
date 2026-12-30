@@ -10,6 +10,7 @@
       "Added fail-closed orphan /downloads scanner, Unix hardlink (nlink) true-reclaimable byte accounting, weekly non-destructive health alerting, and manual 1-click reclaimer under Settings → Downloads → Storage Hygiene"
     ],
     "improved": [
+      "Made Library Mass Edit context-aware: hides Minimum Availability on TV/Anime selections, adds bulk Monitor Episodes presets (e.g. Future/Missing/Latest Season), Monitor New Seasons, and Season Folders controls for episodic titles, and scopes movie-only vs. show-only fields cleanly on mixed selections",
       "Protected untracked cross-seed sibling torrents by comparing leaf payload paths (and file lists on shared NoSubfolder roots) before removing torrent data, passing delete_files = false and skipping local cleanup when shared",
       "Extended fatal tracker error detection to Transmission, Deluge, and rTorrent alongside qBittorrent while keeping multi-tracker torrents alive whenever any active tracker is healthy",
       "Added dead-tracker reaper controls and grace-period validation under Settings → Downloads → Download Handling"

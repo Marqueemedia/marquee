@@ -680,13 +680,9 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
     rt.targets
         .bulk_update_targets(BulkUpdateTargetsInput {
             target_ids: vec![vt_1080.summary.id, vt_hdr.summary.id],
-            label: None,
             monitored: Some(true),
-            quality_profile_id: None,
-            root_folder_id: None,
-            minimum_availability: None,
             add_tag_ids: vec![tag_4k.id],
-            remove_tag_ids: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

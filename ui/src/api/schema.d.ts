@@ -5321,11 +5321,14 @@ export interface components {
             add_tag_ids?: components["schemas"]["TagId"][];
             label?: string | null;
             minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
+            monitor_new_items?: components["schemas"]["MonitorNewItems"] | null;
+            monitor_preset?: components["schemas"]["MonitorPreset"] | null;
             monitored?: boolean | null;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             remove_tag_ids?: components["schemas"]["TagId"][];
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
             target_ids: components["schemas"]["VersionTargetId"][];
+            use_season_folders?: boolean | null;
         };
         BulkOrganizeApplyBody: {
             exclude_target_ids?: components["schemas"]["VersionTargetId"][];

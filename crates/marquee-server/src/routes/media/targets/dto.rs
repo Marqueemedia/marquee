@@ -308,6 +308,9 @@ pub struct BulkEditTargetsBody {
     pub target_ids: Vec<VersionTargetId>,
     pub label: Option<String>,
     pub monitored: Option<bool>,
+    pub monitor_preset: Option<MonitorPreset>,
+    pub monitor_new_items: Option<marquee_domain::MonitorNewItems>,
+    pub use_season_folders: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<QualityProfileId>)]
     pub quality_profile_id: Option<Option<QualityProfileId>>,

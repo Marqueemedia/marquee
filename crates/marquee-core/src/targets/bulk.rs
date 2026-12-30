@@ -1,21 +1,23 @@
 //! Bulk target mutation operations (`bulk_update_targets`).
 //!
-//! Owns applying quality profile, monitoring, root folder, and tag add/remove/replace edits
+//! Owns applying quality profile, monitoring (including episodic presets, new-item monitoring,
+//! and season folders), movie minimum availability, root folder, and tag add/remove edits
 //! across multiple `version_targets` in one transaction. Does *not* own single-target CRUD
 //! (`targets::crud`) or physical file relocation (`targets::relocation`).
-//! Invariants: acquires target locks in deterministic sorted order, batches N×M tag mutations,
-//! and deduplicates post-commit `DomainEvent::MediaUpdated` emissions per media item.
+//! Invariants: acquires target locks in deterministic sorted order, scopes movie-only and
+//! episodic-only fields by `media_items.media_type`, batches N×M tag mutations, and deduplicates
+//! post-commit `DomainEvent::MediaUpdated` emissions per media item.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
-use marquee_db::entities::{root_folders, version_target_tags, version_targets};
+use marquee_db::entities::{media_items, root_folders, version_target_tags, version_targets};
 use marquee_db::rollups::{
     RollupPolicy, load_domain_quality_profile_in_tx, recompute_target_rollups_with_policy,
 };
 use marquee_domain::quality::QualityProfile;
-use marquee_domain::{MediaItemId, QualityProfileId, VersionTargetId};
+use marquee_domain::{MediaItemId, MonitorPreset, QualityProfileId, VersionTargetId};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
@@ -83,7 +85,8 @@ impl TargetService {
             .lock_targets(target_ids.iter().copied().map(VersionTargetId::new))
             .await;
 
-        let now = Utc::now().fixed_offset();
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
         let rescore_files = input.quality_profile_id.is_some();
 
         // Phase 1: commit target metadata and tag updates in a single fast write_tx_retry
@@ -151,6 +154,33 @@ impl TargetService {
                             ensure_folder_within_root(&t.folder_path, &rf.path)?;
                         }
                     }
+                    let media_ids: Vec<i64> = targets
+                        .iter()
+                        .map(|t| t.media_item_id)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let needs_media_types = input.minimum_availability.is_some()
+                        || input.monitor_preset.is_some()
+                        || input.monitor_new_items.is_some()
+                        || input.use_season_folders.is_some();
+                    let mut media_types_by_item: HashMap<i64, String> = HashMap::new();
+                    if needs_media_types {
+                        for media_chunk in media_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                            let rows: Vec<(i64, String)> = media_items::Entity::find()
+                                .select_only()
+                                .column(media_items::Column::Id)
+                                .column(media_items::Column::MediaType)
+                                .filter(media_items::Column::Id.is_in(media_chunk.to_vec()))
+                                .into_tuple()
+                                .all(tx)
+                                .await?;
+                            for (mid, mt) in rows {
+                                media_types_by_item.insert(mid, mt);
+                            }
+                        }
+                    }
+
                     if let Some(ref new_label) = clean_label {
                         // Guard against duplicate (library_id, media_item_id, label) within the
                         // selected batch AND against unselected sibling targets in the same library.
@@ -164,12 +194,6 @@ impl TargetService {
                             }
                         }
                         let selected_set: HashSet<i64> = target_ids.iter().copied().collect();
-                        let media_ids: Vec<i64> = targets
-                            .iter()
-                            .map(|t| t.media_item_id)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
                         for media_chunk in media_ids.chunks(SQL_IN_CHUNK_SIZE) {
                             let existing_same_label = version_targets::Entity::find()
                                 .filter(
@@ -194,6 +218,12 @@ impl TargetService {
                     let mut pairs = Vec::with_capacity(targets.len());
                     for t in targets {
                         let tid = t.id;
+                        let item_id = t.media_item_id;
+                        let was_monitored = t.monitored;
+                        let is_movie = media_types_by_item
+                            .get(&item_id)
+                            .map(String::as_str)
+                            == Some("movie");
                         let effective_pid = match input.quality_profile_id {
                             Some(opt) => opt.map(QualityProfileId::as_i64),
                             None => t.quality_profile_id,
@@ -211,8 +241,26 @@ impl TargetService {
                         if let Some(rfid) = input.root_folder_id {
                             active.root_folder_id = Set(rfid.as_i64());
                         }
-                        if let Some(avail) = input.minimum_availability {
-                            active.minimum_availability = Set(avail.as_str().to_string());
+                        if is_movie {
+                            if let Some(avail) = input.minimum_availability {
+                                active.minimum_availability = Set(avail.as_str().to_string());
+                            }
+                        } else {
+                            if let Some(preset) = input.monitor_preset {
+                                active.monitor_preset = Set(preset.as_str().to_string());
+                                if input.monitored.is_none()
+                                    && preset != MonitorPreset::None
+                                    && !was_monitored
+                                {
+                                    active.monitored = Set(true);
+                                }
+                            }
+                            if let Some(mni) = input.monitor_new_items {
+                                active.monitor_new_items = Set(mni.as_str().to_string());
+                            }
+                            if let Some(sf) = input.use_season_folders {
+                                active.use_season_folders = Set(sf);
+                            }
                         }
                         active.updated_at = Set(now);
                         active.update(tx).await.map_err(|e| {
@@ -225,6 +273,14 @@ impl TargetService {
                                 e.into()
                             }
                         })?;
+                        if !is_movie
+                            && let Some(preset) = input.monitor_preset
+                        {
+                            crate::targets::monitoring::apply_monitor_preset_to_episodes_in_tx(
+                                tx, tid, item_id, preset, now_utc,
+                            )
+                            .await?;
+                        }
                         pairs.push((tid, effective_pid));
                     }
 

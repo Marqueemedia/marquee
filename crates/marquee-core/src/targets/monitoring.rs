@@ -451,7 +451,8 @@ pub(super) async fn apply_monitor_preset_to_episodes_in_tx(
         }
     }
 
-    for chunk in missing_models.chunks(MAX_BATCH_INPUT) {
+    // 5 columns per row => 150 rows keeps SQLite bind params <= 750.
+    for chunk in missing_models.chunks(150) {
         version_target_episodes::Entity::insert_many(chunk.to_vec())
             .on_conflict_do_nothing()
             .exec(tx)
@@ -459,7 +460,7 @@ pub(super) async fn apply_monitor_preset_to_episodes_in_tx(
     }
 
     for (mon_val, ep_ids) in [(true, to_monitor), (false, to_unmonitor)] {
-        for chunk in ep_ids.chunks(MAX_BATCH_INPUT) {
+        for chunk in ep_ids.chunks(400) {
             version_target_episodes::Entity::update_many()
                 .col_expr(
                     version_target_episodes::Column::Monitored,

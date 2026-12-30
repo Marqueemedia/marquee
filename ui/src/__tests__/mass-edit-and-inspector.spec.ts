@@ -521,9 +521,8 @@ describe('MassEditModal, AddMediaModal & LibraryQuickInspector', () => {
       expect(dialog.textContent).toContain('job #777');
 
       // Selecting same tag for Add and Remove triggers conflict warning and disables Apply
-      const selects = Array.from(dialog.querySelectorAll('select')) as HTMLSelectElement[];
-      const addTagSelect = selects[3]!;
-      const removeTagSelect = selects[4]!;
+      const addTagSelect = dialog.querySelector('#mass-edit-add-tag') as HTMLSelectElement;
+      const removeTagSelect = dialog.querySelector('#mass-edit-remove-tag') as HTMLSelectElement;
       addTagSelect.value = '1';
       addTagSelect.dispatchEvent(new Event('change'));
       removeTagSelect.value = '1';
@@ -1074,5 +1073,98 @@ describe('MassEditModal, AddMediaModal & LibraryQuickInspector', () => {
     });
     expect(wrapper.emitted('close')).toBeTruthy();
     wrapper.unmount();
+  });
+
+  it('MassEditModal adapts fields by selection context (movies-only, TV/anime-only, and mixed)', async () => {
+    const profiles = [
+      { id: '1', name: 'Movie 4K', media_type: 'movie' } as never,
+      { id: '2', name: 'TV 1080p', media_type: 'series' } as never,
+      { id: '3', name: 'Anime Subs', media_type: 'anime' } as never,
+      { id: '4', name: 'Universal', media_type: 'any' } as never,
+    ];
+
+    // 1. Movies-only: shows Minimum Availability, hides episodic controls
+    const movieWrapper = mount(MassEditModal, {
+      props: {
+        open: true,
+        targetIds: ['10', '11'],
+        mediaType: 'movie',
+        selectedMediaCounts: { movies: 2, series: 0, anime: 0 },
+        profiles,
+        tags: [],
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    expect(movieWrapper.find('#mass-edit-min-avail').exists()).toBe(true);
+    expect(movieWrapper.find('#mass-edit-monitor-preset').exists()).toBe(false);
+    expect(movieWrapper.find('#mass-edit-monitor-new-items').exists()).toBe(false);
+    expect(movieWrapper.find('#mass-edit-season-folders').exists()).toBe(false);
+    expect(movieWrapper.find('#mass-edit-profile').text()).toContain('Movie 4K');
+    expect(movieWrapper.find('#mass-edit-profile').text()).not.toContain('TV 1080p');
+    movieWrapper.unmount();
+
+    // 2. TV + Anime only (even with mediaType=null): hides Minimum Availability, shows episodic controls & submits them
+    bulkEditTargetsMock.mockReset().mockResolvedValueOnce([]);
+    const showWrapper = mount(MassEditModal, {
+      props: {
+        open: true,
+        targetIds: ['20', '21', '22'],
+        mediaType: null,
+        selectedMediaCounts: { movies: 0, series: 2, anime: 1 },
+        profiles,
+        tags: [],
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    expect(showWrapper.find('#mass-edit-min-avail').exists()).toBe(false);
+    expect(showWrapper.find('#mass-edit-monitor-preset').exists()).toBe(true);
+    expect(showWrapper.find('#mass-edit-monitor-new-items').exists()).toBe(true);
+    expect(showWrapper.find('#mass-edit-season-folders').exists()).toBe(true);
+    expect(showWrapper.find('#mass-edit-profile').text()).not.toContain('Movie 4K');
+    expect(showWrapper.find('#mass-edit-profile').text()).toContain('TV 1080p');
+    expect(showWrapper.find('#mass-edit-profile').text()).toContain('Anime Subs');
+
+    await showWrapper.find('#mass-edit-monitor-preset').setValue('future');
+    await showWrapper.find('#mass-edit-monitor-new-items').setValue('none');
+    await showWrapper.find('#mass-edit-season-folders').setValue('false');
+    await flushPromises();
+
+    const applyBtn = showWrapper.findAll('button').find((b) => b.text().includes('Apply Changes'));
+    expect(applyBtn).toBeDefined();
+    await applyBtn!.trigger('click');
+    await flushPromises();
+
+    expect(bulkEditTargetsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_ids: ['20', '21', '22'],
+        monitor_preset: 'future',
+        monitor_new_items: 'none',
+        use_season_folders: false,
+        minimum_availability: undefined,
+      }),
+    );
+    showWrapper.unmount();
+
+    // 3. Mixed Movies + Shows: shows mixed context note and scoped labels for both sets of fields
+    const mixedWrapper = mount(MassEditModal, {
+      props: {
+        open: true,
+        targetIds: ['10', '20', '21'],
+        mediaType: null,
+        selectedMediaCounts: { movies: 1, series: 2, anime: 0 },
+        profiles,
+        tags: [],
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    expect(mixedWrapper.text()).toContain('Mixed selection (1 movie, 2 shows)');
+    expect(mixedWrapper.text()).toContain('Minimum Availability (Movies)');
+    expect(mixedWrapper.text()).toContain('Monitor Episodes (Shows)');
+    expect(mixedWrapper.find('#mass-edit-min-avail').exists()).toBe(true);
+    expect(mixedWrapper.find('#mass-edit-monitor-preset').exists()).toBe(true);
+    mixedWrapper.unmount();
   });
 });

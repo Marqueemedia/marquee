@@ -29815,6 +29815,26 @@
               }
             ]
           },
+          "monitor_new_items": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorNewItems"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitor_preset": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorPreset"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "monitored": {
             "type": [
               "boolean",
@@ -29852,6 +29872,12 @@
             "items": {
               "$ref": "#/components/schemas/VersionTargetId"
             }
+          },
+          "use_season_folders": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },

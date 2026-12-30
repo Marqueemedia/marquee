@@ -15,10 +15,21 @@ import type { RootFolderResponse } from '@/api/libraries';
 import { applyOrganizeBulk } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { listTags, type TagResponse } from '@/api/tags';
-import { bulkEditTargets, deleteTarget, type MinimumAvailability } from '@/api/targets';
+import {
+  bulkEditTargets,
+  deleteTarget,
+  type MinimumAvailability,
+  type MonitorNewItems,
+  type MonitorPreset,
+} from '@/api/targets';
 import { useMassEditRouting } from '@/composables/useMassEditRouting';
 import { ApiClientError, errorMessage } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
+import {
+  MINIMUM_AVAILABILITY_OPTIONS,
+  MONITOR_NEW_ITEMS_OPTIONS,
+  MONITOR_PRESET_OPTIONS,
+} from '@/lib/targets';
 import { useJobsStore } from '@/stores/jobs';
 import MassEditBulkActions from './MassEditBulkActions.vue';
 import MassEditRoutingPreview from './MassEditRoutingPreview.vue';
@@ -30,6 +41,7 @@ const props = withDefaults(
     open: boolean;
     targetIds: string[];
     mediaType?: 'movie' | 'series' | 'anime' | null;
+    selectedMediaCounts?: { movies: number; series: number; anime: number } | null;
     profiles?: QualityProfileResponse[];
     tags?: TagResponse[];
     rootFolders?: RootFolderResponse[];
@@ -41,6 +53,7 @@ const props = withDefaults(
   }>(),
   {
     mediaType: null,
+    selectedMediaCounts: null,
     profiles: undefined,
     tags: undefined,
     rootFolders: () => [],
@@ -65,7 +78,45 @@ const fetchedTags = ref<TagResponse[]>([]);
 const rawProfiles = computed(() =>
   props.profiles && props.profiles.length > 0 ? props.profiles : fetchedProfiles.value,
 );
+const hasMovies = computed(() => {
+  if (props.selectedMediaCounts) return props.selectedMediaCounts.movies > 0;
+  if (props.mediaType) return props.mediaType === 'movie';
+  return true;
+});
+
+const hasEpisodic = computed(() => {
+  if (props.selectedMediaCounts) {
+    return props.selectedMediaCounts.series > 0 || props.selectedMediaCounts.anime > 0;
+  }
+  if (props.mediaType) return props.mediaType === 'series' || props.mediaType === 'anime';
+  return true;
+});
+
+const isMixedSelection = computed(() => hasMovies.value && hasEpisodic.value);
+
+const selectionContextNote = computed(() => {
+  const c = props.selectedMediaCounts;
+  if (!c || !isMixedSelection.value) return '';
+  const showCount = c.series + c.anime;
+  const movieLabel = c.movies === 1 ? '1 movie' : `${c.movies} movies`;
+  const showLabel = showCount === 1 ? '1 show' : `${showCount} shows`;
+  return `Mixed selection (${movieLabel}, ${showLabel}). Movie-only and episode-only fields apply only to matching titles.`;
+});
+
 const effectiveProfiles = computed(() => {
+  const c = props.selectedMediaCounts;
+  if (c) {
+    const activeTypes = new Set<string>();
+    if (c.movies > 0) activeTypes.add('movie');
+    if (c.series > 0) activeTypes.add('series');
+    if (c.anime > 0) activeTypes.add('anime');
+    if (activeTypes.size > 0 && activeTypes.size < 3) {
+      return rawProfiles.value.filter(
+        (p) => !p.media_type || p.media_type === 'any' || activeTypes.has(p.media_type),
+      );
+    }
+    return rawProfiles.value;
+  }
   const mt = props.mediaType;
   if (!mt) return rawProfiles.value;
   return rawProfiles.value.filter(
@@ -84,6 +135,9 @@ const effectiveTags = computed(() =>
 
 const versionLabel = ref<string>('');
 const monitoredChoice = ref<'unchanged' | 'true' | 'false'>('unchanged');
+const monitorPreset = ref<'' | MonitorPreset>('');
+const monitorNewItems = ref<'' | MonitorNewItems>('');
+const useSeasonFoldersChoice = ref<'unchanged' | 'true' | 'false'>('unchanged');
 const profileId = ref<string>('');
 const minAvailability = ref<'' | MinimumAvailability>('');
 const rootFolderId = ref<string>('');
@@ -162,7 +216,11 @@ const hasChanges = computed(
     versionLabel.value.trim() !== '' ||
     monitoredChoice.value !== 'unchanged' ||
     profileId.value !== '' ||
-    minAvailability.value !== '' ||
+    (hasMovies.value && minAvailability.value !== '') ||
+    (hasEpisodic.value &&
+      (monitorPreset.value !== '' ||
+        monitorNewItems.value !== '' ||
+        useSeasonFoldersChoice.value !== 'unchanged')) ||
     rootFolderId.value !== '' ||
     addTagId.value !== '' ||
     removeTagId.value !== '',
@@ -212,6 +270,16 @@ async function applyBulk(andSearch = false): Promise<void> {
           : profileId.value;
     const monitoredPatch =
       monitoredChoice.value === 'unchanged' ? undefined : monitoredChoice.value === 'true';
+    const monitorPresetPatch =
+      hasEpisodic.value && monitorPreset.value ? monitorPreset.value : undefined;
+    const monitorNewItemsPatch =
+      hasEpisodic.value && monitorNewItems.value ? monitorNewItems.value : undefined;
+    const useSeasonFoldersPatch =
+      hasEpisodic.value && useSeasonFoldersChoice.value !== 'unchanged'
+        ? useSeasonFoldersChoice.value === 'true'
+        : undefined;
+    const minAvailabilityPatch =
+      hasMovies.value && minAvailability.value ? minAvailability.value : undefined;
     const labelPatch = versionLabel.value.trim() || undefined;
     const remainingIds = ids.filter((id) => !savedTargetIds.value.has(id));
     saveProgress.value = { current: ids.length - remainingIds.length, total: ids.length };
@@ -221,8 +289,11 @@ async function applyBulk(andSearch = false): Promise<void> {
         target_ids: chunk,
         label: labelPatch,
         monitored: monitoredPatch,
+        monitor_preset: monitorPresetPatch,
+        monitor_new_items: monitorNewItemsPatch,
+        use_season_folders: useSeasonFoldersPatch,
         quality_profile_id: qualityProfilePatch,
-        minimum_availability: minAvailability.value || undefined,
+        minimum_availability: minAvailabilityPatch,
         root_folder_id: rootFolderId.value || undefined,
         add_tag_ids: addTagId.value ? [addTagId.value] : undefined,
         remove_tag_ids: removeTagId.value ? [removeTagId.value] : undefined,
@@ -354,7 +425,18 @@ async function runBulkDelete(): Promise<void> {
 }
 
 watch(
-  [versionLabel, monitoredChoice, profileId, minAvailability, rootFolderId, addTagId, removeTagId],
+  [
+    versionLabel,
+    monitoredChoice,
+    monitorPreset,
+    monitorNewItems,
+    useSeasonFoldersChoice,
+    profileId,
+    minAvailability,
+    rootFolderId,
+    addTagId,
+    removeTagId,
+  ],
   () => {
     if (savedTargetIds.value.size > 0) {
       savedTargetIds.value = new Set();
@@ -384,6 +466,9 @@ watch(
     resetRoutingState();
     versionLabel.value = '';
     monitoredChoice.value = 'unchanged';
+    monitorPreset.value = '';
+    monitorNewItems.value = '';
+    useSeasonFoldersChoice.value = 'unchanged';
     profileId.value = '';
     minAvailability.value = '';
     rootFolderId.value = '';
@@ -424,6 +509,13 @@ watch(
         <p class="text-xs text-muted">
           Only fields you change below will be updated across the selected targets.
         </p>
+
+        <div
+          v-if="selectionContextNote"
+          class="border border-border bg-obi/60 px-3 py-2 text-xs text-muted rounded-ui"
+        >
+          {{ selectionContextNote }}
+        </div>
 
         <div
           v-if="tagConflict"
@@ -488,8 +580,10 @@ watch(
             </select>
           </div>
 
-          <div class="space-y-1">
-            <label for="mass-edit-min-avail" class="block micro-label">Minimum Availability</label>
+          <div v-if="hasMovies" class="space-y-1">
+            <label for="mass-edit-min-avail" class="block micro-label">
+              Minimum Availability{{ isMixedSelection ? ' (Movies)' : '' }}
+            </label>
             <select
               id="mass-edit-min-avail"
               v-model="minAvailability"
@@ -497,9 +591,68 @@ watch(
               class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
             >
               <option value="">No Change</option>
-              <option value="announced">Announced</option>
-              <option value="in_cinemas">In Cinemas</option>
-              <option value="released">Released</option>
+              <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </div>
+
+          <div v-if="hasEpisodic" class="space-y-1">
+            <label for="mass-edit-monitor-preset" class="block micro-label">
+              Monitor Episodes{{ isMixedSelection ? ' (Shows)' : '' }}
+            </label>
+            <select
+              id="mass-edit-monitor-preset"
+              v-model="monitorPreset"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">No Change</option>
+              <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+            <p v-if="monitorPreset" class="text-[11px] text-muted">
+              {{
+                monitorPreset === 'none'
+                  ? 'Unmonitors all episodes for selected shows.'
+                  : monitoredChoice === 'unchanged'
+                    ? 'Applies to episodes and enables monitoring on paused shows.'
+                    : 'Re-evaluates episode monitoring for selected shows.'
+              }}
+            </p>
+          </div>
+
+          <div v-if="hasEpisodic" class="space-y-1">
+            <label for="mass-edit-monitor-new-items" class="block micro-label">
+              Monitor New Seasons{{ isMixedSelection ? ' (Shows)' : '' }}
+            </label>
+            <select
+              id="mass-edit-monitor-new-items"
+              v-model="monitorNewItems"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">No Change</option>
+              <option v-for="opt in MONITOR_NEW_ITEMS_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </div>
+
+          <div v-if="hasEpisodic" class="space-y-1">
+            <label for="mass-edit-season-folders" class="block micro-label">
+              Season Folders{{ isMixedSelection ? ' (Shows)' : '' }}
+            </label>
+            <select
+              id="mass-edit-season-folders"
+              v-model="useSeasonFoldersChoice"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="unchanged">No Change</option>
+              <option value="true">Use Season Folders</option>
+              <option value="false">No Season Folders</option>
             </select>
           </div>
 

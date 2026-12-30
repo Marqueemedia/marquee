@@ -1097,13 +1097,8 @@ async fn target_service_security_and_safety_guards() {
         .targets
         .bulk_update_targets(marquee_core::BulkUpdateTargetsInput {
             target_ids: too_many,
-            label: None,
             monitored: Some(false),
-            quality_profile_id: None,
-            root_folder_id: None,
-            minimum_availability: None,
-            add_tag_ids: vec![],
-            remove_tag_ids: vec![],
+            ..Default::default()
         })
         .await
         .unwrap_err();

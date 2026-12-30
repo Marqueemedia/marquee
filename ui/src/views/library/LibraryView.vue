@@ -152,6 +152,40 @@ const selectedMediaTypeForMassEdit = computed<'movie' | 'series' | 'anime' | nul
   return only === 'movie' || only === 'series' || only === 'anime' ? only : null;
 });
 
+const selectedMediaCountsForMassEdit = computed<{
+  movies: number;
+  series: number;
+  anime: number;
+} | null>(() => {
+  const totalSelected = selectedIds.value.size;
+  if (totalSelected === 0) return null;
+  if (currentLibrary.value) {
+    const mt = currentLibrary.value.media_type;
+    if (mt === 'movie') return { movies: totalSelected, series: 0, anime: 0 };
+    if (mt === 'series') return { movies: 0, series: totalSelected, anime: 0 };
+    if (mt === 'anime') return { movies: 0, series: 0, anime: totalSelected };
+  }
+  if (currentVirtualLibrary.value) {
+    const mt = currentVirtualLibrary.value.media_type;
+    if (mt === 'movie') return { movies: totalSelected, series: 0, anime: 0 };
+    if (mt === 'series') return { movies: 0, series: totalSelected, anime: 0 };
+    if (mt === 'anime') return { movies: 0, series: 0, anime: totalSelected };
+  }
+  let movies = 0;
+  let series = 0;
+  let anime = 0;
+  let matched = 0;
+  for (const card of items.value) {
+    if (!selectedIds.value.has(String(card.version_target_id))) continue;
+    matched += 1;
+    if (card.media_type === 'movie') movies += 1;
+    else if (card.media_type === 'series') series += 1;
+    else if (card.media_type === 'anime') anime += 1;
+  }
+  if (matched === 0 || matched < totalSelected) return null;
+  return { movies, series, anime };
+});
+
 function handleBulkSearchQueued(payload: { jobId: string; count: number }): void {
   activeBulkSearchJobId.value = payload.jobId;
   const tracked = jobs.get(payload.jobId);
@@ -721,6 +755,7 @@ onMounted(async () => {
       :open="massEditOpen"
       :target-ids="Array.from(selectedIds)"
       :media-type="selectedMediaTypeForMassEdit"
+      :selected-media-counts="selectedMediaCountsForMassEdit"
       :profiles="profiles"
       :tags="tags"
       :root-folders="selectedLibraryForMassEdit?.root_folders ?? []"

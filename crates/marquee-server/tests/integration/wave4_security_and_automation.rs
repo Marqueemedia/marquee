@@ -1038,4 +1038,171 @@ async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_sea
     .await;
     assert_eq!(clear_status, StatusCode::OK);
     assert!(clear_body[0]["quality_profile_id"].is_null());
+
+    // Context-aware mixed bulk edit: TV series receives monitor_preset/monitor_new_items/
+    // use_season_folders (and ignores minimum_availability); movie receives minimum_availability
+    // (and ignores episodic fields).
+    let tv_dir = dir.path().join("tv");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    let tv_lib = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "TV Shows".to_string(),
+            media_type: marquee_domain::MediaType::Series,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let series_item = runtime
+        .catalog
+        .upsert_series(marquee_core::UpsertSeriesInput {
+            media_type: marquee_domain::MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: marquee_domain::SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: marquee_domain::EpisodeOrdering::TvdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_item.id,
+            vec![marquee_core::UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2022-02-18".to_string()),
+                episodes: vec![
+                    marquee_core::UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Past Ep".to_string()),
+                        overview: None,
+                        air_date: Some("2022-02-18".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                    marquee_core::UpsertEpisodeInput {
+                        episode_number: 2,
+                        tvdb_id: None,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Future Ep".to_string()),
+                        overview: None,
+                        air_date: Some("2099-05-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                ],
+            }],
+            Some(&runtime.quality),
+        )
+        .await
+        .unwrap();
+    let tv_target = runtime
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: series_item.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Severance (2022)".to_string(),
+            quality_profile_id: None,
+            monitored: false,
+            monitor_preset: marquee_domain::MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: marquee_domain::MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (mix_status, mix_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/targets/bulk-edit",
+        Some(&api_key),
+        Some(json!({
+            "target_ids": [target.summary.id.to_string(), tv_target.summary.id.to_string()],
+            "minimum_availability": "announced",
+            "monitor_preset": "future",
+            "monitor_new_items": "none",
+            "use_season_folders": false,
+        })),
+    )
+    .await;
+    assert_eq!(mix_status, StatusCode::OK, "mixed bulk-edit failed: {mix_body}");
+
+    let (_, movie_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/targets/{}", target.summary.id),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(movie_after["summary"]["minimum_availability"], "announced");
+    assert_eq!(movie_after["summary"]["monitor_preset"], "all");
+    assert_eq!(movie_after["summary"]["monitor_new_items"], "all");
+
+    let (_, tv_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/targets/{}", tv_target.summary.id),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(tv_after["summary"]["minimum_availability"], "released");
+    assert_eq!(tv_after["summary"]["monitored"], true);
+    assert_eq!(tv_after["summary"]["monitor_preset"], "future");
+    assert_eq!(tv_after["summary"]["monitor_new_items"], "none");
+    assert_eq!(tv_after["summary"]["use_season_folders"], false);
+    assert_eq!(tv_after["summary"]["monitored_episode_count"], 1);
+    let eps = tv_after["episodes"].as_array().unwrap();
+    let ep1 = eps.iter().find(|e| e["episode_number"] == 1).unwrap();
+    let ep2 = eps.iter().find(|e| e["episode_number"] == 2).unwrap();
+    assert_eq!(ep1["monitored"], false);
+    assert_eq!(ep2["monitored"], true);
 }
