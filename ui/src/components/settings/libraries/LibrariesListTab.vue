@@ -145,6 +145,12 @@ function scanLabelModeText(lib: LibraryResponse): string {
             <span class="px-2 py-0.5 border border-border bg-bg text-fg rounded-chip">
               Profile: {{ profileName(lib.default_quality_profile_id) }}
             </span>
+            <span
+              v-if="lib.media_type === 'series' && lib.default_daily_quality_profile_id != null"
+              class="px-2 py-0.5 border border-border bg-bg text-fg rounded-chip"
+            >
+              Daily Profile: {{ profileName(lib.default_daily_quality_profile_id) }}
+            </span>
             <span class="px-2 py-0.5 border border-border bg-bg text-muted rounded-chip">
               {{ scanProfileLabel(lib) }}
             </span>

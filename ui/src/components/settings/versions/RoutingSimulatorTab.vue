@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+/**
+ * Live Routing Simulator tab for testing how routing rules match sample media attributes.
+ *
+ * Scopes quality profile choices, content-rating placeholders, and movie-only edition fields
+ * to the selected `media_type` before invoking `/api/v1/routing/evaluate`.
+ */
+import { computed, reactive, ref, watch } from 'vue';
 import { CheckCircle2, Loader2, Play } from 'lucide-vue-next';
 import type { GenreResponse, MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
@@ -12,7 +18,7 @@ import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 
-defineProps<{
+const props = defineProps<{
   profiles: QualityProfileResponse[];
   tags: TagResponse[];
   genres: GenreResponse[];
@@ -37,6 +43,33 @@ const simForm = reactive({
 });
 const simLoading = ref(false);
 const simResult = ref<EvaluateRoutingResponse | null>(null);
+
+const compatibleProfiles = computed(() =>
+  props.profiles.filter((p) => {
+    const scope = (p.media_type ?? 'any').toLowerCase();
+    return scope === 'any' || scope === simForm.media_type;
+  }),
+);
+
+const contentRatingPlaceholder = computed(() =>
+  simForm.media_type === 'movie' ? 'PG-13, R...' : 'TV-14, TV-MA...',
+);
+
+watch(
+  () => simForm.media_type,
+  (nextType) => {
+    if (
+      simForm.quality_profile_id &&
+      !compatibleProfiles.value.some((p) => String(p.id) === simForm.quality_profile_id)
+    ) {
+      simForm.quality_profile_id = '';
+    }
+    if (nextType !== 'movie') {
+      simForm.edition = '';
+    }
+  },
+  { flush: 'sync' },
+);
 
 function toggleSimChip(list: string[], value: string): void {
   const idx = list.indexOf(value);
@@ -102,7 +135,7 @@ async function runSimulation(): Promise<void> {
           <span class="text-xs text-muted">Quality Profile</span>
           <select v-model="simForm.quality_profile_id" class="field text-base sm:text-sm">
             <option value="">None</option>
-            <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
+            <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
               {{ qualityProfileOptionLabel(p) }}
             </option>
           </select>
@@ -132,7 +165,12 @@ async function runSimulation(): Promise<void> {
         </label>
         <label class="block space-y-1">
           <span class="text-xs text-muted">Content Rating</span>
-          <input v-model="simForm.content_rating" type="text" class="field text-base sm:text-sm" placeholder="PG, R..." />
+          <input
+            v-model="simForm.content_rating"
+            type="text"
+            class="field text-base sm:text-sm"
+            :placeholder="contentRatingPlaceholder"
+          />
         </label>
         <label class="block space-y-1">
           <span class="text-xs text-muted">Language</span>
@@ -140,7 +178,7 @@ async function runSimulation(): Promise<void> {
         </label>
       </div>
 
-      <label class="block space-y-1">
+      <label v-if="simForm.media_type === 'movie'" class="block space-y-1">
         <span class="text-xs text-muted">Edition</span>
         <input v-model="simForm.edition" type="text" class="field text-base sm:text-sm" placeholder="Director's Cut, IMAX..." />
       </label>

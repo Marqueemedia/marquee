@@ -36,6 +36,7 @@ import TraktImportListFields from '@/components/settings/import-lists/TraktImpor
 import { listImportExclusions, type ImportExclusionResponse } from '@/api/mediaManagement';
 import { useImportListsSettings } from '@/composables/useImportListsSettings';
 import { useSettingsTab } from '@/composables/useSettingsTab';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const {
   providers,
@@ -50,8 +51,9 @@ const {
   modalFeedback,
   feedback,
   lists,
-  libraries,
-  profiles,
+  compatibleLibraries,
+  compatibleProfiles,
+  providerFixedMediaType,
   multiUserStatus,
   applyingSharingMode,
   oauthProviders,
@@ -475,7 +477,11 @@ function requestSave(): void {
           </label>
           <label class="block space-y-1">
             <span class="micro-label">Media Filter</span>
-            <select v-model="form.media_filter" class="field text-base sm:text-sm">
+            <select
+              v-model="form.media_filter"
+              :disabled="Boolean(providerFixedMediaType)"
+              class="field text-base sm:text-sm"
+            >
               <option value="all">All</option>
               <option value="movie">Movies Only</option>
               <option value="series">Series Only</option>
@@ -502,7 +508,7 @@ function requestSave(): void {
             <span class="micro-label">Target Library (blank = Routing Rules)</span>
             <select v-model="form.target_library_id" class="field text-base sm:text-sm">
               <option value="">Auto (Library Routing Rules)</option>
-              <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
+              <option v-for="lib in compatibleLibraries" :key="lib.id" :value="lib.id">
                 {{ lib.name }} ({{ lib.media_type }})
               </option>
             </select>
@@ -511,7 +517,9 @@ function requestSave(): void {
             <span class="micro-label">Quality Profile</span>
             <select v-model="form.quality_profile_id" class="field text-base sm:text-sm">
               <option value="">{{ form.action === 'create_request' ? 'Requester Default' : 'Library Default' }}</option>
-              <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+              <option v-for="p in compatibleProfiles" :key="p.id" :value="p.id">
+                {{ qualityProfileOptionLabel(p) }}
+              </option>
             </select>
           </label>
           <label

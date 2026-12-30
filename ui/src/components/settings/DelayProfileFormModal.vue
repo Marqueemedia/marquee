@@ -117,9 +117,31 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => [form.enable_usenet, form.enable_torrent] as const,
+  ([usenetOn, torrentOn]) => {
+    if (!usenetOn && torrentOn && form.preferred_protocol === 'usenet') {
+      form.preferred_protocol = 'torrent';
+    } else if (!torrentOn && usenetOn && form.preferred_protocol === 'torrent') {
+      form.preferred_protocol = 'usenet';
+    } else if (!usenetOn || !torrentOn) {
+      form.fallback_protocol_delay_mins = 0;
+    }
+  },
+);
+
+const bothProtocolsEnabled = computed(() => form.enable_usenet && form.enable_torrent);
+
 const liveSummary = computed(() => {
   const parts: string[] = [];
-  if (form.preferred_protocol === 'usenet') {
+  if (!form.enable_usenet && !form.enable_torrent) {
+    return 'Enable at least one protocol (Usenet or Torrent).';
+  }
+  if (!form.enable_usenet) {
+    parts.push('Torrents only (Usenet disabled).');
+  } else if (!form.enable_torrent) {
+    parts.push('Paid NZB (Usenet) only (Torrents disabled).');
+  } else if (form.preferred_protocol === 'usenet') {
     parts.push(
       form.fallback_protocol_delay_mins > 0
         ? `Prefer Paid NZB (Usenet); hold Torrents for ${form.fallback_protocol_delay_mins}m before falling back.`
@@ -135,7 +157,10 @@ const liveSummary = computed(() => {
     parts.push('Best quality & custom format score wins regardless of protocol.');
   }
 
-  const maxQual = Math.max(Number(form.usenet_delay_mins) || 0, Number(form.torrent_delay_mins) || 0);
+  const activeDelays: number[] = [];
+  if (form.enable_usenet) activeDelays.push(Number(form.usenet_delay_mins) || 0);
+  if (form.enable_torrent) activeDelays.push(Number(form.torrent_delay_mins) || 0);
+  const maxQual = activeDelays.length > 0 ? Math.max(...activeDelays) : 0;
   if (maxQual > 0) {
     const bypassNote = form.bypass_if_highest_quality
       ? ' (instantly bypassed once quality meets cutoff)'
@@ -150,7 +175,7 @@ const liveSummary = computed(() => {
     parts.push(`Bypass quality wait when CF score ≥ ${Number(cfRaw)}.`);
   }
 
-  if (form.min_usenet_age_mins > 0) {
+  if (form.enable_usenet && form.min_usenet_age_mins > 0) {
     parts.push(`Wait ${form.min_usenet_age_mins}m after publish for Usenet propagation.`);
   }
 
@@ -308,8 +333,8 @@ async function handleSave(): Promise<void> {
         </p>
       </div>
 
-      <!-- Source Priority Cards -->
-      <div class="space-y-2 border-t border-border pt-3">
+      <!-- Source Priority Cards (only relevant when both protocols are enabled) -->
+      <div v-if="bothProtocolsEnabled" class="space-y-2 border-t border-border pt-3">
         <span class="micro-label">Source Priority</span>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <button
@@ -392,7 +417,7 @@ async function handleSave(): Promise<void> {
         </div>
 
         <div v-if="qualityPreset === 'custom'" class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-          <label class="block space-y-1">
+          <label v-if="form.enable_usenet" class="block space-y-1">
             <span class="micro-label">Usenet Quality Wait (min)</span>
             <input
               v-model.number="form.usenet_delay_mins"
@@ -402,7 +427,7 @@ async function handleSave(): Promise<void> {
               class="field font-mono text-base sm:text-sm"
             />
           </label>
-          <label class="block space-y-1">
+          <label v-if="form.enable_torrent" class="block space-y-1">
             <span class="micro-label">Torrent Quality Wait (min)</span>
             <input
               v-model.number="form.torrent_delay_mins"
@@ -441,7 +466,7 @@ async function handleSave(): Promise<void> {
           </label>
         </div>
 
-        <div class="space-y-2">
+        <div v-if="form.enable_usenet" class="space-y-2">
           <label class="block space-y-1.5">
             <span class="micro-label">
               Minimum Usenet Propagation Age: {{ form.min_usenet_age_mins }} min

@@ -11,11 +11,14 @@
     ],
     "improved": [
       "Made Library Mass Edit context-aware: hides Minimum Availability on TV/Anime selections, adds bulk Monitor Episodes presets (e.g. Future/Missing/Latest Season), Monitor New Seasons, and Season Folders controls for episodic titles, and scopes movie-only vs. show-only fields cleanly on mixed selections",
+      "Made Retention Rules, Virtual Libraries, Routing Rules, Routing Simulator, Import Lists, Delay Profiles, Version Targets, Library Filters, and Library Forms context-aware across Movie, TV Series, and Anime contexts, with full Retention Scope & Conditions editing and sticky modal footers",
+      "Improved WCAG 2.1 AA accessibility and theme contrast across Dark and Light modes (fixing accessible label mismatches in sidebar/topbar/poster cards, darkening light-mode semantic chip tokens to >= 4.5:1 across all 7 palettes, and raising calendar adjacent-month legibility)",
       "Protected untracked cross-seed sibling torrents by comparing leaf payload paths (and file lists on shared NoSubfolder roots) before removing torrent data, passing delete_files = false and skipping local cleanup when shared",
       "Extended fatal tracker error detection to Transmission, Deluge, and rTorrent alongside qBittorrent while keeping multi-tracker torrents alive whenever any active tracker is healthy",
       "Added dead-tracker reaper controls and grace-period validation under Settings → Downloads → Download Handling"
     ],
     "fixed": [
+      "Switched sidebar queue summary polling to the lightweight /api/v1/downloads/queue/status endpoint, displayed the live app version in the settings rail footer, showed Daily Profile chips on TV Series library cards, and aligned backup download OpenAPI content types (application/json and application/vnd.sqlite3)",
       "Removed Prowlarr download-client sync (matching Sonarr/Radarr, since Prowlarr masks download-client passwords/API keys and does not proxy download clients) and fixed Transmission RPC URL normalization when base_url ends with /transmission",
       "Hardened Media Issues reporting & remediation with strict target/episode/file validation, IDOR & closed-issue watch/comment guards, non-staff peer privacy & staff-comment attribution, PG FOR UPDATE locking, FK indexes, and accurate season-scoped auto-resolution",
       "Expanded fatal tracker rejection patterns to catch 'torrent has been trumped', 'torrent has been nuked', and 'torrent does not exist' messages"

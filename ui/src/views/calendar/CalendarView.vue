@@ -380,10 +380,13 @@ const {
             <div
               v-for="cell in calendarCells"
               :key="cell.iso"
-              class="min-h-[108px] p-2 space-y-1.5 bg-bg min-w-0"
+              class="min-h-[108px] p-2 space-y-1.5 min-w-0"
               :class="[
-                cell.isToday ? 'bg-obi/30' : '',
-                !cell.inCurrentMonth ? 'opacity-45' : '',
+                cell.isToday
+                  ? 'bg-obi/30'
+                  : cell.inCurrentMonth
+                    ? 'bg-bg'
+                    : 'bg-obi/40',
               ]"
             >
               <div class="flex items-center justify-between">
@@ -392,7 +395,9 @@ const {
                   :class="
                     cell.isToday
                       ? 'bg-accent text-accent-fg font-semibold'
-                      : 'text-muted'
+                      : cell.inCurrentMonth
+                        ? 'text-muted'
+                        : 'text-subtle'
                   "
                 >
                   {{ cell.day.getDate() }}

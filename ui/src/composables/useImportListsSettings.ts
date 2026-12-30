@@ -120,6 +120,41 @@ export function useImportListsSettings() {
 
   const activeProvider = computed(() => getImportListProvider(form.provider));
 
+  const providerFixedMediaType = computed<'movie' | 'anime' | null>(() => {
+    if (form.provider === 'letterboxd') return 'movie';
+    if (form.provider === 'anilist' || form.provider === 'myanimelist') return 'anime';
+    return null;
+  });
+
+  const effectiveMediaScope = computed<'any' | 'movie' | 'series' | 'anime'>(() => {
+    if (providerFixedMediaType.value) return providerFixedMediaType.value;
+    return form.media_filter === 'all' ? 'any' : form.media_filter;
+  });
+
+  const compatibleLibraries = computed(() => {
+    const scope = effectiveMediaScope.value;
+    if (scope === 'any') return libraries.value;
+    return libraries.value.filter(
+      (lib) => lib.media_type === scope || String(lib.id) === String(form.target_library_id),
+    );
+  });
+
+  const compatibleProfiles = computed(() => {
+    const selectedLib = form.target_library_id
+      ? libraries.value.find((l) => String(l.id) === String(form.target_library_id))
+      : null;
+    const scope = selectedLib?.media_type ?? effectiveMediaScope.value;
+    if (scope === 'any') return profiles.value;
+    return profiles.value.filter(
+      (p) =>
+        p.media_type === 'any' ||
+        p.media_type === scope ||
+        String(p.id) === String(form.quality_profile_id),
+    );
+  });
+
+  let hydratingEdit = false;
+
   const modalTitle = computed(() =>
     editingId.value
       ? `Edit ${activeProvider.value.label} Import List`
@@ -173,6 +208,34 @@ export function useImportListsSettings() {
         form.request_user_id = auth.principal?.user_id ?? requestUserOptions.value[0]?.id ?? '';
       }
     },
+  );
+
+  watch(
+    () => [form.provider, form.media_filter, form.target_library_id] as const,
+    () => {
+      if (!modalOpen.value || hydratingEdit) return;
+      const scope = effectiveMediaScope.value;
+      if (form.target_library_id && scope !== 'any') {
+        const lib = libraries.value.find((l) => String(l.id) === String(form.target_library_id));
+        if (lib && lib.media_type && lib.media_type !== scope) {
+          form.target_library_id = '';
+          form.root_folder_id = null;
+        }
+      }
+      if (form.quality_profile_id) {
+        const selectedLib = form.target_library_id
+          ? libraries.value.find((l) => String(l.id) === String(form.target_library_id))
+          : null;
+        const profScope = selectedLib?.media_type ?? scope;
+        if (profScope !== 'any') {
+          const prof = profiles.value.find((p) => String(p.id) === String(form.quality_profile_id));
+          if (prof && prof.media_type && prof.media_type !== 'any' && prof.media_type !== profScope) {
+            form.quality_profile_id = '';
+          }
+        }
+      }
+    },
+    { flush: 'sync' },
   );
 
   watch(clearSecret, (clearing) => {
@@ -309,6 +372,13 @@ export function useImportListsSettings() {
   function selectProvider(provider: ImportListProviderType): void {
     if (form.provider === provider) return;
     form.provider = provider;
+    if (provider === 'letterboxd') {
+      form.media_filter = 'movie';
+    } else if (provider === 'anilist' || provider === 'myanimelist') {
+      form.media_filter = 'anime';
+    } else if (form.media_filter === 'movie' || form.media_filter === 'anime') {
+      // Keep user's explicit choice unless leaving a single-media provider with no edits.
+    }
     form.secret_override = '';
     showSecrets.value = false;
     clearSecret.value = false;
@@ -331,13 +401,15 @@ export function useImportListsSettings() {
   }
 
   function openEdit(item: ImportListResponse): void {
-    resetForm();
-    editingId.value = item.id;
-    editingHasSavedSecret.value = item.has_secret_override;
-    form.provider = item.provider;
-    form.name = item.name;
-    form.enabled = item.enabled;
-    form.action = item.action;
+    hydratingEdit = true;
+    try {
+      resetForm();
+      editingId.value = item.id;
+      editingHasSavedSecret.value = item.has_secret_override;
+      form.provider = item.provider;
+      form.name = item.name;
+      form.enabled = item.enabled;
+      form.action = item.action;
     form.media_filter = item.media_filter;
     hydrateProviderConfig(
       item.provider,
@@ -361,10 +433,13 @@ export function useImportListsSettings() {
     form.search_on_add = item.search_on_add;
     form.min_rating = item.min_rating != null ? String(item.min_rating) : '';
     form.min_year = item.min_year != null ? String(item.min_year) : '';
-    form.max_items_per_sync = item.max_items_per_sync;
-    form.sync_interval_minutes = item.sync_interval_minutes;
-    form.sync_level = item.sync_level ?? 'disabled';
-    modalOpen.value = true;
+      form.max_items_per_sync = item.max_items_per_sync;
+      form.sync_interval_minutes = item.sync_interval_minutes;
+      form.sync_level = item.sync_level ?? 'disabled';
+      modalOpen.value = true;
+    } finally {
+      hydratingEdit = false;
+    }
   }
 
   function markEditingSecretPersisted(): void {
@@ -627,6 +702,9 @@ export function useImportListsSettings() {
     lists,
     libraries,
     profiles,
+    compatibleLibraries,
+    compatibleProfiles,
+    providerFixedMediaType,
     multiUserStatus,
     applyingSharingMode,
     oauthProviders,

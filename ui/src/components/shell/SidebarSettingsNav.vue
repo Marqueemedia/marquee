@@ -63,11 +63,6 @@ const filteredSettingsGroups = computed(() => {
         :key="item.id"
         type="button"
         :aria-current="isActive(item.to) ? 'page' : undefined"
-        :aria-label="
-          shell.healthForPrefix(item.actionPrefixes)
-            ? `${t(item.labelKey)} — ${healthTooltip(item.actionPrefixes)}`
-            : undefined
-        "
         class="relative flex w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm transition-colors cursor-pointer"
         :class="[
           mode === 'mobile' ? 'min-h-[40px] py-2' : 'py-1.5',
@@ -113,6 +108,9 @@ const filteredSettingsGroups = computed(() => {
             {{ shell.healthForPrefix(item.actionPrefixes)?.count }}
           </span>
         </UiTooltip>
+        <span v-if="shell.healthForPrefix(item.actionPrefixes)" class="sr-only">
+          — {{ healthTooltip(item.actionPrefixes) }}
+        </span>
       </button>
     </div>
   </template>

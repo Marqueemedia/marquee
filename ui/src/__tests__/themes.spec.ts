@@ -139,6 +139,13 @@ describe('Modernist Obi Theme Engine', () => {
         }
       }
 
+      for (const chipFg of ['fg', 'muted', 'ok', 'warn', 'err', 'info'] as const) {
+        const ratio = contrastRatio(hexToRgb(tokens[chipFg]), hexToRgb(tokens.chip));
+        if (ratio < 4.5) {
+          failures.push(`${preset}/${mode}: --${chipFg} on --chip = ${ratio.toFixed(2)}:1`);
+        }
+      }
+
       const btnRatio = contrastRatio(hexToRgb(tokens['accent-fg']), hexToRgb(tokens.accent));
       if (btnRatio < 4.5) {
         failures.push(`${preset}/${mode}: --accent-fg on --accent = ${btnRatio.toFixed(2)}:1`);

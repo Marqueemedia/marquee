@@ -18,7 +18,8 @@ import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const RESOLUTION_OPTIONS = ['2160p', '1080p', '720p', '480p'] as const;
 const HDR_FORMAT_OPTIONS = ['DV', 'HDR10+', 'HDR10', 'HLG'] as const;
-const RATING_OPTIONS = ['G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'] as const;
+const MOVIE_RATING_OPTIONS = ['G', 'PG', 'PG-13', 'R', 'NC-17'] as const;
+const TV_RATING_OPTIONS = ['TV-Y', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'] as const;
 const LANG_OPTIONS = ['en', 'ja', 'ko', 'fr', 'es', 'de', 'it', 'zh'] as const;
 
 const props = defineProps<{
@@ -73,11 +74,31 @@ const selectedLibrary = computed(
 const availableRootFolders = computed(() => selectedLibrary.value?.root_folders ?? []);
 
 const matchingProfiles = computed(() =>
-  props.profiles.filter((p) => {
-    if (p.media_type === 'any') return true;
-    if (form.media_type === 'movie') return p.media_type === 'movie';
-    return p.media_type === 'series' || p.media_type === 'anime';
-  }),
+  props.profiles.filter(
+    (p) => p.media_type === 'any' || p.media_type === form.media_type,
+  ),
+);
+
+const ratingOptions = computed<readonly string[]>(() =>
+  form.media_type === 'movie' ? MOVIE_RATING_OPTIONS : TV_RATING_OPTIONS,
+);
+
+const ruleNamePlaceholder = computed(() => {
+  if (form.media_type === 'anime') return 'e.g. Dual Audio Anime → Anime Library';
+  if (form.media_type === 'series') return 'e.g. Kids TV → Kids Series Library';
+  return 'e.g. 4K HDR Movies → 4K Library';
+});
+
+const defaultLabelPlaceholder = computed(() => {
+  if (form.media_type === 'anime') return 'e.g. Subbed, Dual Audio';
+  if (form.media_type === 'series') return 'e.g. 1080p, Kids';
+  return 'e.g. 4K, Kids';
+});
+
+const editionRegexPlaceholder = computed(() =>
+  form.media_type === 'movie'
+    ? "e.g. (director'?s?\\s*cut|imax)"
+    : 'e.g. (uncensored|remastered)',
 );
 
 function toggleListItem(list: string[], value: string): void {
@@ -103,7 +124,7 @@ function hydrateForm(): void {
     form.hdr_mode = r.conditions.hdr_mode ?? 'any';
     form.hdr_formats = form.hdr_mode === 'sdr_only' ? [] : [...(r.conditions.hdr_formats ?? [])];
 
-    const knownRatings = new Set<string>(RATING_OPTIONS);
+    const knownRatings = new Set<string>(ratingOptions.value);
     const rawRatings = r.conditions.content_ratings ?? [];
     form.content_ratings = rawRatings.filter((x) => knownRatings.has(x));
     form.custom_ratings = rawRatings.filter((x) => !knownRatings.has(x)).join(', ');
@@ -153,8 +174,8 @@ function hydrateForm(): void {
 }
 
 watch(
-  () => props.open,
-  (isOpen) => {
+  () => [props.open, props.editing?.id ? String(props.editing.id) : '__new__'] as const,
+  ([isOpen]) => {
     if (isOpen) hydrateForm();
   },
   { immediate: true },
@@ -172,6 +193,8 @@ watch(
     }
     const validProfileIds = new Set(matchingProfiles.value.map((p) => String(p.id)));
     form.quality_profile_ids = form.quality_profile_ids.filter((id) => validProfileIds.has(id));
+    const validRatings = new Set(ratingOptions.value);
+    form.content_ratings = form.content_ratings.filter((r) => validRatings.has(r));
     if (form.media_type !== 'movie') {
       form.relocate_on_import = false;
     }
@@ -319,7 +342,7 @@ async function submit(): Promise<void> {
             v-model="form.name"
             type="text"
             class="field text-base sm:text-sm"
-            placeholder="e.g. 4K HDR Movies → 4K Library"
+            :placeholder="ruleNamePlaceholder"
             required
           />
         </label>
@@ -360,7 +383,7 @@ async function submit(): Promise<void> {
             v-model="form.default_label"
             type="text"
             class="field text-base sm:text-sm"
-            placeholder="e.g. 4K, Kids"
+            :placeholder="defaultLabelPlaceholder"
           />
         </label>
       </div>
@@ -494,7 +517,7 @@ async function submit(): Promise<void> {
             <span class="text-xs font-medium text-muted">Content Ratings</span>
             <div class="flex flex-wrap gap-1">
               <button
-                v-for="rating in RATING_OPTIONS"
+                v-for="rating in ratingOptions"
                 :key="rating"
                 type="button"
                 class="px-2 py-0.5 text-[11px] font-mono border rounded-chip transition-colors"
@@ -550,7 +573,7 @@ async function submit(): Promise<void> {
             v-model="form.edition_regex"
             type="text"
             class="field font-mono text-base sm:text-sm"
-            placeholder="e.g. (director'?s?\s*cut|imax)"
+            :placeholder="editionRegexPlaceholder"
           />
         </label>
       </div>

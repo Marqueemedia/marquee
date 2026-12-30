@@ -81,6 +81,24 @@ const selectedLibrary = computed(
   () => props.libraries.find((l) => String(l.id) === form.library_id) ?? null,
 );
 const availableRootFolders = computed(() => selectedLibrary.value?.root_folders ?? []);
+const compatibleProfiles = computed(() =>
+  props.profiles.filter(
+    (p) =>
+      p.media_type === 'any' ||
+      p.media_type === props.mediaType ||
+      (form.quality_profile_id !== '' && String(p.id) === form.quality_profile_id),
+  ),
+);
+const editionPlaceholder = computed(() =>
+  props.mediaType === 'movie'
+    ? "Director's Cut, Extended, IMAX..."
+    : 'Uncensored, Remastered, Blu-ray Cut...',
+);
+const labelPlaceholder = computed(() => {
+  if (props.mediaType === 'anime') return 'e.g. 1080p Subbed, Dual Audio';
+  if (props.mediaType === 'series') return 'e.g. 4K, 1080p, Daily';
+  return 'e.g. 4K Remux, 1080p';
+});
 
 const labelTouched = ref(false);
 const tagsTouched = ref(false);
@@ -181,8 +199,8 @@ function hydrateCreateForm(): void {
     libDailyId ||
     (defaultLib?.default_quality_profile_id
       ? String(defaultLib.default_quality_profile_id)
-      : props.profiles[0]
-        ? String(props.profiles[0].id)
+      : compatibleProfiles.value[0]
+        ? String(compatibleProfiles.value[0].id)
         : '');
   form.minimum_availability = (defaultLib?.default_minimum_availability ?? 'released') as MinimumAvailability;
   form.monitor_preset = (defaultLib?.default_monitor_preset ?? 'all') as MonitorPreset;
@@ -233,6 +251,7 @@ watch(
       hydrateEditForm(props.editingTarget);
     }
   },
+  { immediate: true },
 );
 
 watch(
@@ -410,7 +429,7 @@ async function submitTarget(): Promise<void> {
             @change="profileTouched = true; dailyDefaultApplied = false"
           >
             <option value="">None</option>
-            <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
+            <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
               {{ qualityProfileOptionLabel(p) }}
             </option>
           </select>
@@ -436,10 +455,10 @@ async function submitTarget(): Promise<void> {
             v-model="form.edition"
             type="text"
             class="field text-base sm:text-sm"
-            placeholder="Director's Cut, Extended, IMAX..."
+            :placeholder="editionPlaceholder"
           />
         </label>
-        <div class="flex flex-wrap gap-1.5">
+        <div v-if="mediaType === 'movie'" class="flex flex-wrap gap-1.5">
           <button
             v-for="preset in EDITION_PRESETS"
             :key="preset"
@@ -578,7 +597,7 @@ async function submitTarget(): Promise<void> {
             v-model="form.label"
             type="text"
             class="field text-base sm:text-sm"
-            placeholder="e.g. 4K Remux, 1080p"
+            :placeholder="labelPlaceholder"
             required
             @input="labelTouched = true"
           />

@@ -34,7 +34,6 @@ export type JobPage = Schema<'Paginated_JobResponse'>;
 export type JobState = Schema<'JobState'>;
 export type JobScheduleResponse = Schema<'JobScheduleResponse'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
-type QueueEntryResponse = Schema<'QueueEntryResponse'>;
 
 export type FsBrowseQuery = NonNullable<QueryParams<Operation<'/api/v1/system/fs/browse', 'get'>>>;
 export type UpdateCheckQuery = NonNullable<QueryParams<Operation<'/api/v1/system/update-check', 'get'>>>;
@@ -238,39 +237,21 @@ export async function getSystemHealthIssues(): Promise<{
   }
 }
 
-const ACTIVE_DOWNLOAD_STATES = new Set<string>(['submitting', 'queued', 'downloading', 'relocating', 'importing']);
-const FAILED_DOWNLOAD_STATES = new Set<string>(['failed', 'needs_manual_import']);
-const FINISHED_DOWNLOAD_STATES = new Set<string>(['imported', 'imported_seeding', 'removed']);
-
-function summarizeQueue(entries: QueueEntryResponse[]): QueueTelemetrySummary {
-  let active = 0;
-  let downloading = 0;
-  let failed = 0;
-  for (const entry of entries) {
-    const tracked = entry.tracked_download?.state;
-    const clientStatus = entry.item.status;
-    if (tracked && FINISHED_DOWNLOAD_STATES.has(tracked)) continue;
-    active += 1;
-    if ((tracked && FAILED_DOWNLOAD_STATES.has(tracked)) || (!tracked && clientStatus === 'failed')) {
-      failed += 1;
-    } else if (
-      (tracked && ACTIVE_DOWNLOAD_STATES.has(tracked)) ||
-      (!tracked && clientStatus === 'downloading')
-    ) {
-      downloading += 1;
-    }
-  }
-  return { active_count: active, downloading_count: downloading, failed_count: failed };
-}
-
-/** Sidebar queue badge: counts derived client-side from `/downloads/queue`. */
+/** Sidebar queue badge: lightweight summary from `/downloads/queue/status`. */
 export async function getQueueSummary(): Promise<{
   summary: QueueTelemetrySummary;
   supported: boolean;
 }> {
   try {
-    const entries = await api.get('/api/v1/downloads/queue');
-    return { summary: summarizeQueue(entries), supported: true };
+    const status = await api.get('/api/v1/downloads/queue/status');
+    return {
+      summary: {
+        active_count: status.total_count,
+        downloading_count: status.count,
+        failed_count: status.errors || status.unknown_errors ? 1 : 0,
+      },
+      supported: true,
+    };
   } catch (err) {
     const empty = { active_count: 0, downloading_count: 0, failed_count: 0 };
     // Transient failures keep polling; only unsupported/forbidden disables it.

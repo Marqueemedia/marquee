@@ -320,9 +320,24 @@ const showMediaTypeFilter = computed(
   () => !props.libraryId && ((facets.value?.media_types?.length ?? 0) > 1 || Boolean(filterMediaType.value)),
 );
 
+const scopedFilterProfiles = computed(() => {
+  const scopeType =
+    currentLibrary.value?.media_type ??
+    (currentVirtualLibrary.value?.media_type && currentVirtualLibrary.value.media_type !== 'any'
+      ? currentVirtualLibrary.value.media_type
+      : null);
+  if (!scopeType) return profiles.value;
+  return profiles.value.filter(
+    (p) =>
+      p.media_type === 'any' ||
+      p.media_type === scopeType ||
+      (filterProfileId.value !== '' && String(p.id) === filterProfileId.value),
+  );
+});
+
 const filterOptions = computed<LibraryFilterOptions>(() => ({
   facets: facets.value,
-  profiles: profiles.value,
+  profiles: scopedFilterProfiles.value,
   genres: genres.value,
   people: people.value,
   tags: tags.value,

@@ -92,7 +92,6 @@ function handlePlateClick(): void {
     tabindex="0"
     role="button"
     :aria-pressed="selectable ? checked : selected"
-    :aria-label="year ? `${title} (${year})` : title"
     @click="handlePlateClick"
     @keydown.enter.prevent="handlePlateClick"
     @keydown.space.prevent="handlePlateClick"
@@ -102,7 +101,7 @@ function handlePlateClick(): void {
       <img
         v-if="posterUrl"
         :src="posterUrl"
-        :alt="title"
+        alt=""
         loading="lazy"
         decoding="async"
         referrerpolicy="no-referrer"
@@ -110,6 +109,7 @@ function handlePlateClick(): void {
       />
       <div
         v-else
+        aria-hidden="true"
         class="flex h-full w-full flex-col justify-between p-3 bg-obi text-muted"
       >
         <div class="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-widest">

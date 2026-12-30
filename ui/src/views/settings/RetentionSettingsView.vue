@@ -22,6 +22,9 @@ import {
 import { useI18n } from 'vue-i18n';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import RetentionRuleEditorModal from '@/components/settings/RetentionRuleEditorModal.vue';
+import { listLibraries, type LibraryResponse } from '@/api/libraries';
+import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import {
   createRetentionRule,
   deleteRetentionRule,
@@ -33,16 +36,15 @@ import {
   triggerRetentionEvaluate,
   triggerRetentionExecute,
   updateRetentionRule,
-  type RetentionActionKind,
   type RetentionHistoryResponse,
   type RetentionPresetSpec,
   type RetentionPreviewResponse,
   type RetentionRuleResponse,
   type RetentionRuleSpec,
-  type RetentionTriggerMode,
   type SaveRetentionRuleBody,
   type WatchSyncCursorResponse,
 } from '@/api/retention';
+import { listTags, type TagResponse } from '@/api/tags';
 import { errorMessage } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
@@ -58,6 +60,9 @@ const presets = ref<RetentionPresetSpec[]>([]);
 const rules = ref<RetentionRuleResponse[]>([]);
 const cursors = ref<WatchSyncCursorResponse[]>([]);
 const history = ref<RetentionHistoryResponse[]>([]);
+const libraries = ref<LibraryResponse[]>([]);
+const profiles = ref<QualityProfileResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
 
 const previewOpen = ref(false);
 const previewLoading = ref(false);
@@ -65,26 +70,15 @@ const previewReport = ref<RetentionPreviewResponse | null>(null);
 
 const editorOpen = ref(false);
 const editingId = ref<number | null>(null);
+const editorInitialName = ref('');
+const editorInitialEnabled = ref(true);
+const editorInitialDryRun = ref(true);
+const editorInitialPriority = ref(10);
+const editorInitialRule = ref<RetentionRuleSpec | null>(null);
 const saving = ref(false);
 const runningJob = ref<'evaluate' | 'execute' | null>(null);
 const confirmDeleteRule = ref<RetentionRuleResponse | null>(null);
 const confirmExecuteOpen = ref(false);
-
-const formName = ref('');
-const formEnabled = ref(true);
-const formDryRun = ref(true);
-const formPriority = ref(10);
-const formTriggerMode = ref<RetentionTriggerMode>('scheduled');
-const formTriggerFreeGb = ref<number | null>(null);
-const formTargetFreeGb = ref<number | null>(null);
-const formGraceDays = ref(14);
-const formActionKind = ref<RetentionActionKind>('prune_target');
-const formKeepUnmonitored = ref(false);
-const formKeepNewestEpisodes = ref<number | null>(null);
-const formExcludeWatchlist = ref(true);
-const formRespectSeeding = ref(true);
-const formAddExclusion = ref(true);
-const formBaseRule = ref<RetentionRuleSpec | null>(null);
 
 const canMutateRules = computed(
   () =>
@@ -101,16 +95,22 @@ async function loadAll(): Promise<void> {
   if (!canViewRetention.value) return;
   loading.value = true;
   try {
-    const [p, r, c, h] = await Promise.all([
+    const [p, r, c, h, libs, profs, tagList] = await Promise.all([
       listRetentionPresets(),
       listRetentionRules(),
       getWatchSyncStatus(),
       listRetentionHistory({ limit: 100 }),
+      listLibraries().catch(() => [] as LibraryResponse[]),
+      listQualityProfiles().catch(() => [] as QualityProfileResponse[]),
+      listTags().catch(() => [] as TagResponse[]),
     ]);
     presets.value = p;
     rules.value = r;
     cursors.value = c;
     history.value = h;
+    libraries.value = libs;
+    profiles.value = profs;
+    tags.value = tagList;
   } catch (err) {
     toasts.error('Load failed', errorMessage(err, 'Could not load retention settings.'));
   } finally {
@@ -118,30 +118,26 @@ async function loadAll(): Promise<void> {
   }
 }
 
-function hydrateEditor(name: string, enabled: boolean, dryRun: boolean, priority: number, rule: RetentionRuleSpec): void {
-  formName.value = name;
-  formEnabled.value = enabled;
-  formDryRun.value = dryRun;
-  formPriority.value = priority;
-  formTriggerMode.value = rule.trigger_mode;
-  formTriggerFreeGb.value = rule.trigger_free_gb ?? null;
-  formTargetFreeGb.value = rule.target_free_gb ?? null;
-  formGraceDays.value = rule.grace_days;
-  formActionKind.value = rule.action_kind;
-  formKeepUnmonitored.value = rule.keep_unmonitored_target;
-  formKeepNewestEpisodes.value = rule.action_config?.keep_newest_episodes ?? null;
-  formExcludeWatchlist.value = rule.conditions?.exclude_on_watchlist ?? true;
-  formRespectSeeding.value = rule.respect_active_seeding;
-  formAddExclusion.value = rule.add_import_exclusion;
-  formBaseRule.value = rule;
+function setEditorSeed(
+  name: string,
+  enabled: boolean,
+  dryRun: boolean,
+  priority: number,
+  rule: RetentionRuleSpec,
+): void {
+  editorInitialName.value = name;
+  editorInitialEnabled.value = enabled;
+  editorInitialDryRun.value = dryRun;
+  editorInitialPriority.value = priority;
+  editorInitialRule.value = rule;
 }
 
 function openCreateFromPreset(preset?: RetentionPresetSpec): void {
   editingId.value = null;
   if (preset) {
-    hydrateEditor(preset.name, true, true, 10, preset.rule);
+    setEditorSeed(preset.name, true, true, 10, preset.rule);
   } else {
-    hydrateEditor('', true, true, 10, {
+    setEditorSeed('', true, true, 10, {
       trigger_mode: 'scheduled',
       trigger_free_gb: null,
       target_free_gb: null,
@@ -170,41 +166,12 @@ function openCreateFromPreset(preset?: RetentionPresetSpec): void {
 
 function openEdit(rule: RetentionRuleResponse): void {
   editingId.value = rule.id;
-  hydrateEditor(rule.name, rule.enabled, rule.dry_run, rule.priority, rule.rule);
+  setEditorSeed(rule.name, rule.enabled, rule.dry_run, rule.priority, rule.rule);
   editorOpen.value = true;
 }
 
-async function handleSave(): Promise<void> {
-  if (!formBaseRule.value) return;
+async function handleSave(body: SaveRetentionRuleBody): Promise<void> {
   saving.value = true;
-  const body: SaveRetentionRuleBody = {
-    name: formName.value.trim(),
-    enabled: formEnabled.value,
-    dry_run: formDryRun.value,
-    priority: Number(formPriority.value) || 0,
-    rule: {
-      ...formBaseRule.value,
-      trigger_mode: formTriggerMode.value,
-      trigger_free_gb: formTriggerMode.value === 'disk_watermark' ? formTriggerFreeGb.value : null,
-      target_free_gb: formTriggerMode.value === 'disk_watermark' ? formTargetFreeGb.value : null,
-      grace_days: Number(formGraceDays.value) || 0,
-      action_kind: formActionKind.value,
-      keep_unmonitored_target: formKeepUnmonitored.value,
-      action_config: {
-        ...formBaseRule.value.action_config,
-        keep_newest_episodes:
-          formActionKind.value === 'rolling_series_window'
-            ? formKeepNewestEpisodes.value
-            : null,
-      },
-      conditions: {
-        ...formBaseRule.value.conditions,
-        exclude_on_watchlist: formExcludeWatchlist.value,
-      },
-      add_import_exclusion: formAddExclusion.value,
-      respect_active_seeding: formRespectSeeding.value,
-    },
-  };
   try {
     if (editingId.value !== null) {
       await updateRetentionRule(editingId.value, body);
@@ -589,115 +556,21 @@ onMounted(() => {
     </ArchitecturalModal>
 
     <!-- Rule Editor Modal -->
-    <ArchitecturalModal
+    <RetentionRuleEditorModal
       :open="editorOpen"
-      :title="editingId !== null ? t('retention.editor.editTitle') : t('retention.editor.createTitle')"
-      size="lg"
-      :busy="saving"
+      :editing-id="editingId"
+      :initial-name="editorInitialName"
+      :initial-enabled="editorInitialEnabled"
+      :initial-dry-run="editorInitialDryRun"
+      :initial-priority="editorInitialPriority"
+      :initial-rule="editorInitialRule"
+      :libraries="libraries"
+      :profiles="profiles"
+      :tags="tags"
+      :saving="saving"
       @close="editorOpen = false"
-    >
-      <form class="space-y-4" @submit.prevent="handleSave">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="space-y-1 text-xs">
-            <span class="text-muted">{{ t('retention.editor.name') }}</span>
-            <input
-              v-model="formName"
-              required
-              type="text"
-              class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-            />
-          </label>
-          <label class="space-y-1 text-xs">
-            <span class="text-muted">{{ t('retention.editor.graceDays') }}</span>
-            <input
-              v-model.number="formGraceDays"
-              min="0"
-              max="90"
-              type="number"
-              class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-            />
-          </label>
-          <label class="space-y-1 text-xs">
-            <span class="text-muted">{{ t('retention.editor.triggerMode') }}</span>
-            <select
-              v-model="formTriggerMode"
-              class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-            >
-              <option value="scheduled">{{ t('retention.badges.scheduled') }}</option>
-              <option value="disk_watermark">{{ t('retention.badges.diskWatermark') }}</option>
-            </select>
-          </label>
-          <label class="space-y-1 text-xs">
-            <span class="text-muted">{{ t('retention.editor.actionKind') }}</span>
-            <select
-              v-model="formActionKind"
-              class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-            >
-              <option value="prune_target">{{ t('retention.actions.prune_target') }}</option>
-              <option value="downgrade_to_sibling">{{ t('retention.actions.downgrade_to_sibling') }}</option>
-              <option value="rolling_series_window">{{ t('retention.actions.rolling_series_window') }}</option>
-            </select>
-          </label>
-        </div>
-
-        <div v-if="formTriggerMode === 'disk_watermark'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="space-y-1 text-xs">
-            <span class="text-muted">{{ t('retention.editor.triggerFreeGb') }}</span>
-            <input
-              v-model.number="formTriggerFreeGb"
-              min="1"
-              type="number"
-              class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-            />
-          </label>
-          <label class="space-y-1 text-xs">
-            <span class="text-muted">{{ t('retention.editor.targetFreeGb') }}</span>
-            <input
-              v-model.number="formTargetFreeGb"
-              min="2"
-              type="number"
-              class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-            />
-          </label>
-        </div>
-
-        <label v-if="formActionKind === 'rolling_series_window'" class="block space-y-1 text-xs">
-          <span class="text-muted">{{ t('retention.editor.keepNewestEpisodes') }}</span>
-          <input
-            v-model.number="formKeepNewestEpisodes"
-            min="1"
-            type="number"
-            class="w-full rounded-ui border border-border bg-bg px-3 py-2 text-base sm:text-sm text-fg"
-          />
-        </label>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-          <label class="flex items-center gap-2"><input v-model="formEnabled" type="checkbox" /> {{ t('retention.editor.enabled') }}</label>
-          <label class="flex items-center gap-2"><input v-model="formDryRun" type="checkbox" /> {{ t('retention.editor.dryRun') }}</label>
-          <label class="flex items-center gap-2"><input v-model="formExcludeWatchlist" type="checkbox" /> {{ t('retention.editor.excludeWatchlist') }}</label>
-          <label class="flex items-center gap-2"><input v-model="formRespectSeeding" type="checkbox" /> {{ t('retention.editor.respectSeeding') }}</label>
-          <label class="flex items-center gap-2"><input v-model="formAddExclusion" type="checkbox" /> {{ t('retention.editor.addExclusion') }}</label>
-          <label class="flex items-center gap-2"><input v-model="formKeepUnmonitored" type="checkbox" /> {{ t('retention.editor.keepUnmonitored') }}</label>
-        </div>
-
-        <div class="flex items-center justify-end gap-2 pt-2 border-t border-border">
-          <button
-            type="button"
-            class="rounded-ui border border-border bg-card px-3 py-1.5 text-xs font-medium text-fg cursor-pointer"
-            @click="editorOpen = false"
-          >
-            {{ t('retention.editor.cancel') }}
-          </button>
-          <button
-            type="submit"
-            :disabled="saving"
-            class="rounded-ui bg-accent px-3 py-1.5 text-xs font-semibold text-accent-fg cursor-pointer disabled:opacity-50"
-          >
-            {{ t('retention.editor.save') }}
-          </button>
-        </div>
-      </form>
-    </ArchitecturalModal>
+      @save="handleSave"
+    />
 
     <ConfirmModal
       :open="confirmDeleteRule !== null"

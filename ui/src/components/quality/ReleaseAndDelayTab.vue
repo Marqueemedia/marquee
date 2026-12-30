@@ -5,7 +5,7 @@
  * Hosts `ReleaseProfilesTab`, `DelayProfilesTab`, `DelayProfileFormModal`, delete confirmation,
  * and the global hybrid protocol preference save (previously tucked inside Indexers settings).
  */
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DelayProfileFormModal from '@/components/settings/DelayProfileFormModal.vue';
 import DelayProfilesTab from '@/components/settings/indexers/DelayProfilesTab.vue';
@@ -47,6 +47,12 @@ const tagNameMap = computed<Record<string, string>>(() => {
 });
 
 const protocolPreference = ref<string>(props.automation?.protocol_preference ?? 'none');
+watch(
+  () => props.automation?.protocol_preference,
+  (next) => {
+    if (next) protocolPreference.value = next;
+  },
+);
 const savingProtocolPref = ref(false);
 const dpModalOpen = ref(false);
 const dpEditing = ref<DelayProfileResponse | null>(null);

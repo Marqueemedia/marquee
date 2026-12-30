@@ -28531,7 +28531,8 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/octet-stream": number[];
+                    "application/json": unknown;
+                    "application/vnd.sqlite3": number[];
                 };
             };
             /** @description Invalid backup filename */

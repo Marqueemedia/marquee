@@ -25,6 +25,10 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const displayVersion =
+  typeof __APP_VERSION__ === 'string' && __APP_VERSION__.length > 0
+    ? `v${__APP_VERSION__}`
+    : t('app.version');
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -169,7 +173,7 @@ function exitSettings(): void {
         v-if="isSettingsRoute"
         class="flex items-center justify-between px-2 py-1.5 font-mono text-[11px] text-rail-muted"
       >
-        <span>{{ t('app.version') }}</span>
+        <span>{{ displayVersion }}</span>
         <span
           class="inline-flex items-center gap-1.5"
           :class="shell.sseConnected ? 'text-ok' : 'text-rail-muted'"
@@ -200,9 +204,11 @@ function exitSettings(): void {
         <button
           type="button"
           :aria-label="
-            shell.totalHealthCount > 0
-              ? t('nav.healthNoticesTooltip', { count: shell.totalHealthCount })
-              : t('nav.items.settings')
+            isCollapsed
+              ? shell.totalHealthCount > 0
+                ? t('nav.healthNoticesTooltip', { count: shell.totalHealthCount })
+                : t('nav.items.settings')
+              : undefined
           "
           class="relative flex items-center rounded-md transition-colors cursor-pointer text-rail-muted hover:bg-rail-hover hover:text-rail-fg"
           :class="[
@@ -230,7 +236,7 @@ function exitSettings(): void {
                   : { backgroundColor: 'var(--warn-soft)', color: 'var(--warn)' }
               "
             >
-              {{ shell.totalHealthCount }}
+              {{ shell.totalHealthCount }}<span class="sr-only"> notices</span>
             </span>
           </template>
         </button>

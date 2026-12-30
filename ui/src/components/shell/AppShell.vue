@@ -250,16 +250,18 @@ async function handleSignOut(): Promise<void> {
               class="flex h-10 sm:h-8 items-center gap-2 border border-border bg-card px-1.5 sm:pr-2.5 hover:bg-obi rounded-md shadow-xs cursor-pointer transition-colors"
               aria-haspopup="menu"
               :aria-expanded="userMenuOpen"
-              :aria-label="auth.username || 'Account'"
               @click="userMenuOpen = !userMenuOpen"
             >
-              <span class="flex h-6 w-6 sm:h-5 sm:w-5 items-center justify-center bg-accent font-sans text-[10px] font-semibold text-accent-fg rounded-md">
+              <span
+                aria-hidden="true"
+                class="flex h-6 w-6 sm:h-5 sm:w-5 items-center justify-center bg-accent font-sans text-[10px] font-semibold text-accent-fg rounded-md"
+              >
                 {{ auth.initials }}
               </span>
-              <span class="hidden md:inline text-xs font-medium text-fg">
-                {{ auth.username }}
+              <span class="sr-only md:not-sr-only md:inline text-xs font-medium text-fg">
+                {{ auth.username || 'Account' }}
               </span>
-              <ChevronDown class="hidden sm:block h-3 w-3 text-muted" />
+              <ChevronDown class="hidden sm:block h-3 w-3 text-muted" aria-hidden="true" />
             </button>
 
             <!-- v1 Elevated User Popover -->

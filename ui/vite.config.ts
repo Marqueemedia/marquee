@@ -1,10 +1,19 @@
+import fs from 'node:fs';
 import { fileURLToPath, URL } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import vue from '@vitejs/plugin-vue';
 import { defineConfig } from 'vite';
 
+const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as {
+  version?: string;
+};
+const apiTarget = process.env.VITE_API_TARGET || 'http://127.0.0.1:9898';
+
 export default defineConfig({
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version ?? ''),
+  },
   plugins: [vue(), tailwindcss()],
   resolve: {
     alias: {
@@ -12,14 +21,22 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
+    port: Number(process.env.VITE_PORT || 5173),
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:9898',
+        target: apiTarget,
+        changeOrigin: true,
+      },
+      '/MediaCover': {
+        target: apiTarget,
+        changeOrigin: true,
+      },
+      '/MediaCoverProxy': {
+        target: apiTarget,
         changeOrigin: true,
       },
       '/healthz': {
-        target: 'http://127.0.0.1:9898',
+        target: apiTarget,
         changeOrigin: true,
       },
     },

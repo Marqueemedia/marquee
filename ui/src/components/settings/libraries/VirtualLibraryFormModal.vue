@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import {
   createVirtualLibrary,
@@ -16,7 +16,17 @@ import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const RESOLUTION_CHIPS = ['2160p', '1080p', '720p', '480p'] as const;
 const HDR_CHIPS = ['DV', 'DV HDR10', 'HDR10+', 'HDR10', 'HLG', 'SDR'] as const;
-const CONTENT_RATING_CHIPS = ['G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'] as const;
+const MOVIE_RATING_CHIPS = ['G', 'PG', 'PG-13', 'R', 'NC-17'] as const;
+const TV_RATING_CHIPS = ['TV-Y', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'] as const;
+const CONTENT_RATING_CHIPS = [...MOVIE_RATING_CHIPS, ...TV_RATING_CHIPS] as const;
+
+const STATUS_OPTIONS = [
+  { value: 'released', label: 'Released', scope: 'movie' },
+  { value: 'continuing', label: 'Continuing', scope: 'episodic' },
+  { value: 'ended', label: 'Ended', scope: 'episodic' },
+  { value: 'upcoming', label: 'Upcoming', scope: 'any' },
+  { value: 'in_production', label: 'In Production', scope: 'any' },
+] as const;
 
 const props = defineProps<{
   open: boolean;
@@ -59,6 +69,53 @@ const form = reactive({
   search: '',
 });
 
+const compatibleLibraries = computed(() =>
+  form.media_type === 'any'
+    ? props.libraries
+    : props.libraries.filter((l) => l.media_type === form.media_type),
+);
+
+const compatibleProfiles = computed(() =>
+  form.media_type === 'any'
+    ? props.profiles
+    : props.profiles.filter((p) => p.media_type === 'any' || p.media_type === form.media_type),
+);
+
+const compatibleRatingChips = computed<readonly string[]>(() => {
+  if (form.media_type === 'movie') return MOVIE_RATING_CHIPS;
+  if (form.media_type === 'series' || form.media_type === 'anime') return TV_RATING_CHIPS;
+  return CONTENT_RATING_CHIPS;
+});
+
+const compatibleStatusOptions = computed(() => {
+  if (form.media_type === 'movie') {
+    return STATUS_OPTIONS.filter((o) => o.scope === 'movie' || o.scope === 'any');
+  }
+  if (form.media_type === 'series' || form.media_type === 'anime') {
+    return STATUS_OPTIONS.filter((o) => o.scope === 'episodic' || o.scope === 'any');
+  }
+  return STATUS_OPTIONS;
+});
+
+let hydrating = false;
+
+watch(
+  () => form.media_type,
+  () => {
+    if (hydrating) return;
+    const validLibIds = new Set(compatibleLibraries.value.map((l) => String(l.id)));
+    form.library_ids = form.library_ids.filter((id) => validLibIds.has(id));
+    const validProfileIds = new Set(compatibleProfiles.value.map((p) => String(p.id)));
+    form.quality_profile_ids = form.quality_profile_ids.filter((id) => validProfileIds.has(id));
+    const validRatings = new Set(compatibleRatingChips.value);
+    form.content_ratings = form.content_ratings.filter((r) => validRatings.has(r));
+    if (form.status && !compatibleStatusOptions.value.some((s) => s.value === form.status)) {
+      form.status = '';
+    }
+  },
+  { flush: 'sync' },
+);
+
 function toggleStr(list: string[], val: string): void {
   const idx = list.indexOf(val);
   if (idx >= 0) list.splice(idx, 1);
@@ -74,62 +131,67 @@ function boolToTri(v: boolean | null | undefined): 'any' | 'true' | 'false' {
 }
 
 function hydrate(v: VirtualLibraryResponse | null): void {
-  modalError.value = '';
-  if (!v) {
-    form.name = '';
-    form.media_type = 'any';
-    form.enabled = true;
-    form.library_ids = [];
-    form.quality_profile_ids = [];
-    form.tag_ids = [];
-    form.genre_ids = [];
-    form.resolutions = [];
-    form.custom_resolutions = '';
-    form.hdr_formats = [];
-    form.custom_hdr_formats = '';
-    form.content_ratings = [];
-    form.custom_content_ratings = '';
-    form.status = '';
-    form.monitored = 'any';
-    form.has_file = 'any';
-    form.cutoff_met = 'any';
-    form.year_min = '';
-    form.year_max = '';
-    form.search = '';
-    return;
+  hydrating = true;
+  try {
+    modalError.value = '';
+    if (!v) {
+      form.name = '';
+      form.media_type = 'any';
+      form.enabled = true;
+      form.library_ids = [];
+      form.quality_profile_ids = [];
+      form.tag_ids = [];
+      form.genre_ids = [];
+      form.resolutions = [];
+      form.custom_resolutions = '';
+      form.hdr_formats = [];
+      form.custom_hdr_formats = '';
+      form.content_ratings = [];
+      form.custom_content_ratings = '';
+      form.status = '';
+      form.monitored = 'any';
+      form.has_file = 'any';
+      form.cutoff_met = 'any';
+      form.year_min = '';
+      form.year_max = '';
+      form.search = '';
+      return;
+    }
+
+    form.name = v.name;
+    form.media_type = v.media_type;
+    form.enabled = v.enabled;
+    const r = v.rules ?? {};
+    form.library_ids = (r.library_ids ?? []).map(String);
+    form.quality_profile_ids = (r.quality_profile_ids ?? []).map(String);
+    form.tag_ids = (r.tag_ids ?? []).map(String);
+    form.genre_ids = (r.genre_ids ?? []).map(String);
+
+    const knownRes = new Set<string>(RESOLUTION_CHIPS);
+    const resAll = r.resolutions ?? [];
+    form.resolutions = resAll.filter((x) => knownRes.has(x));
+    form.custom_resolutions = resAll.filter((x) => !knownRes.has(x)).join(', ');
+
+    const knownHdr = new Set<string>(HDR_CHIPS);
+    const hdrAll = r.hdr_formats ?? [];
+    form.hdr_formats = hdrAll.filter((x) => knownHdr.has(x));
+    form.custom_hdr_formats = hdrAll.filter((x) => !knownHdr.has(x)).join(', ');
+
+    const knownRatings = new Set<string>(compatibleRatingChips.value);
+    const ratingAll = r.content_ratings ?? [];
+    form.content_ratings = ratingAll.filter((x) => knownRatings.has(x));
+    form.custom_content_ratings = ratingAll.filter((x) => !knownRatings.has(x)).join(', ');
+
+    form.status = r.status ?? '';
+    form.monitored = boolToTri(r.monitored);
+    form.has_file = boolToTri(r.has_file);
+    form.cutoff_met = boolToTri(r.cutoff_met);
+    form.year_min = r.year_min != null ? String(r.year_min) : '';
+    form.year_max = r.year_max != null ? String(r.year_max) : '';
+    form.search = r.search ?? '';
+  } finally {
+    hydrating = false;
   }
-
-  form.name = v.name;
-  form.media_type = v.media_type;
-  form.enabled = v.enabled;
-  const r = v.rules ?? {};
-  form.library_ids = (r.library_ids ?? []).map(String);
-  form.quality_profile_ids = (r.quality_profile_ids ?? []).map(String);
-  form.tag_ids = (r.tag_ids ?? []).map(String);
-  form.genre_ids = (r.genre_ids ?? []).map(String);
-
-  const knownRes = new Set<string>(RESOLUTION_CHIPS);
-  const resAll = r.resolutions ?? [];
-  form.resolutions = resAll.filter((x) => knownRes.has(x));
-  form.custom_resolutions = resAll.filter((x) => !knownRes.has(x)).join(', ');
-
-  const knownHdr = new Set<string>(HDR_CHIPS);
-  const hdrAll = r.hdr_formats ?? [];
-  form.hdr_formats = hdrAll.filter((x) => knownHdr.has(x));
-  form.custom_hdr_formats = hdrAll.filter((x) => !knownHdr.has(x)).join(', ');
-
-  const knownRatings = new Set<string>(CONTENT_RATING_CHIPS);
-  const ratingAll = r.content_ratings ?? [];
-  form.content_ratings = ratingAll.filter((x) => knownRatings.has(x));
-  form.custom_content_ratings = ratingAll.filter((x) => !knownRatings.has(x)).join(', ');
-
-  form.status = r.status ?? '';
-  form.monitored = boolToTri(r.monitored);
-  form.has_file = boolToTri(r.has_file);
-  form.cutoff_met = boolToTri(r.cutoff_met);
-  form.year_min = r.year_min != null ? String(r.year_min) : '';
-  form.year_max = r.year_max != null ? String(r.year_max) : '';
-  form.search = r.search ?? '';
 }
 
 watch(
@@ -216,11 +278,11 @@ async function save(): Promise<void> {
         </label>
       </div>
 
-      <div v-if="libraries.length" class="space-y-1.5">
+      <div v-if="compatibleLibraries.length" class="space-y-1.5">
         <span class="micro-label block">Source Libraries (empty = all)</span>
         <div class="flex flex-wrap gap-1.5">
           <button
-            v-for="lib in libraries"
+            v-for="lib in compatibleLibraries"
             :key="String(lib.id)"
             type="button"
             class="px-2.5 py-1 rounded-ui border text-xs cursor-pointer"
@@ -272,7 +334,7 @@ async function save(): Promise<void> {
         <span class="micro-label block">Content Ratings</span>
         <div class="flex flex-wrap gap-1.5">
           <button
-            v-for="rating in CONTENT_RATING_CHIPS"
+            v-for="rating in compatibleRatingChips"
             :key="rating"
             type="button"
             class="px-2 py-1 rounded-ui border font-mono text-[11px] cursor-pointer"
@@ -285,11 +347,11 @@ async function save(): Promise<void> {
         <input v-model="form.custom_content_ratings" aria-label="Custom content ratings" type="text" placeholder="Extra ratings (comma-separated, e.g. U, 12A)" class="field font-mono text-base sm:text-xs" />
       </div>
 
-      <div v-if="profiles.length" class="space-y-1.5">
+      <div v-if="compatibleProfiles.length" class="space-y-1.5">
         <span class="micro-label block">Quality Profiles</span>
         <div class="flex flex-wrap gap-1.5">
           <button
-            v-for="p in profiles"
+            v-for="p in compatibleProfiles"
             :key="String(p.id)"
             type="button"
             class="px-2.5 py-1 rounded-ui border text-xs cursor-pointer"
@@ -338,11 +400,9 @@ async function save(): Promise<void> {
           <span class="micro-label">Status</span>
           <select v-model="form.status" class="field text-base sm:text-xs">
             <option value="">Any</option>
-            <option value="released">Released</option>
-            <option value="continuing">Continuing</option>
-            <option value="ended">Ended</option>
-            <option value="upcoming">Upcoming</option>
-            <option value="in_production">In Production</option>
+            <option v-for="opt in compatibleStatusOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
           </select>
         </label>
         <label class="block space-y-1">

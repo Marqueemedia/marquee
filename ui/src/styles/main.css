@@ -141,16 +141,16 @@
   --accent: #18181B;
   --accent-fg: #FAFAFA;
   --accent-soft: rgba(24, 24, 27, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 /* 2. Cinema Amber */
@@ -202,16 +202,16 @@
   --accent: #A15407;
   --accent-fg: #FFFFFF;
   --accent-soft: rgba(161, 84, 7, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 /* 3. Cobalt */
@@ -263,16 +263,16 @@
   --accent: #1D4ED8;
   --accent-fg: #FFFFFF;
   --accent-soft: rgba(29, 78, 216, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 /* 4. Emerald */
@@ -324,16 +324,16 @@
   --accent: #047857;
   --accent-fg: #FFFFFF;
   --accent-soft: rgba(4, 120, 87, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 /* 5. Violet */
@@ -385,16 +385,16 @@
   --accent: #6D28D9;
   --accent-fg: #FFFFFF;
   --accent-soft: rgba(109, 40, 217, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 /* 6. Crimson */
@@ -446,16 +446,16 @@
   --accent: #C81E1E;
   --accent-fg: #FFFFFF;
   --accent-soft: rgba(200, 30, 30, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 /* 7. Midnight OLED */
@@ -507,16 +507,16 @@
   --accent: #0369A1;
   --accent-fg: #FFFFFF;
   --accent-soft: rgba(3, 105, 161, 0.10);
-  --ok: #047857;
-  --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #A15407;
+  --ok: #046A4D;
+  --ok-soft: rgba(4, 106, 77, 0.10);
+  --warn: #92400E;
   --warn-fg: #FFFFFF;
-  --warn-soft: rgba(161, 84, 7, 0.10);
-  --err: #C81E1E;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --err: #B91C1C;
   --err-fg: #FFFFFF;
-  --err-soft: rgba(200, 30, 30, 0.10);
-  --info: #0369A1;
-  --info-soft: rgba(3, 105, 161, 0.10);
+  --err-soft: rgba(185, 28, 28, 0.10);
+  --info: #075985;
+  --info-soft: rgba(7, 89, 133, 0.10);
 }
 
 @layer base {

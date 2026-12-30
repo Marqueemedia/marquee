@@ -78,6 +78,28 @@ const hasAnimeProfiles = computed(() =>
   props.profiles.some((p) => p.media_type === 'anime'),
 );
 
+const namePlaceholder = computed(() => {
+  if (form.media_type === 'series') return 'TV Series';
+  if (form.media_type === 'anime') return 'Anime';
+  return 'Movies';
+});
+
+const folderPlaceholder = computed(() => {
+  if (form.media_type === 'series') return '/media/tv';
+  if (form.media_type === 'anime') return '/media/anime';
+  return '/media/movies';
+});
+
+const customLabelPlaceholder = computed(() => {
+  if (form.media_type === 'series') return 'e.g. Kids TV, Archive';
+  if (form.media_type === 'anime') return 'e.g. Dual Audio, Subbed';
+  return 'e.g. Old Movies, Archive';
+});
+
+const folderBrowserInitialPath = computed(
+  () => folderInput.value || props.editing?.root_folders[0]?.path || stagedFolders.value[0] || '/',
+);
+
 function pickStarterProfileId(mediaType: MediaType): string {
   const compat = props.profiles.filter((p) => p.media_type === 'any' || p.media_type === mediaType);
   if (mediaType === 'movie') {
@@ -432,7 +454,7 @@ async function submit(): Promise<void> {
           <input
             v-model="form.name"
             type="text"
-            placeholder="Movies"
+            :placeholder="namePlaceholder"
             class="field text-base sm:text-sm"
             required
           />
@@ -610,7 +632,7 @@ async function submit(): Promise<void> {
                 v-model="form.scan_custom_label"
                 type="text"
                 maxlength="64"
-                placeholder="e.g. Old Movies, Archive"
+                :placeholder="customLabelPlaceholder"
                 class="field text-base sm:text-sm"
               />
             </label>
@@ -623,7 +645,7 @@ async function submit(): Promise<void> {
               Labels newly discovered files with this library's name (ideal for dedicated 4K / HD / Kids libraries). Existing labels are never overwritten on rescan.
             </template>
             <template v-else-if="form.scan_label_mode === 'custom'">
-              Stamps newly discovered files with your custom label (e.g. "Old Movies"). Editions and multi-version copies still disambiguate automatically; existing labels are never overwritten on rescan.
+              Stamps newly discovered files with your custom label. Editions and multi-version copies still disambiguate automatically; existing labels are never overwritten on rescan.
             </template>
             <template v-else>
               Single-version titles without an edition tag are labeled "Default"; editions and additional versions are disambiguated automatically.
@@ -713,7 +735,7 @@ async function submit(): Promise<void> {
           <input
             v-model="folderInput" aria-label="Root folder path"
             type="text"
-            placeholder="/media/movies"
+            :placeholder="folderPlaceholder"
             class="field flex-1 min-w-0 font-mono text-base sm:text-xs"
             @keydown.enter.prevent="handleAddFolder()"
           />
@@ -738,7 +760,7 @@ async function submit(): Promise<void> {
 
         <FolderBrowser
           v-if="showBrowser"
-          :initial-path="folderInput || stagedFolders[0] || '/'"
+          :initial-path="folderBrowserInitialPath"
           @select="(p) => handleAddFolder(p)"
           @cancel="showBrowser = false"
         />

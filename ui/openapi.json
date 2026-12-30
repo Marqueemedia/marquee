@@ -25798,7 +25798,10 @@
           "200": {
             "description": "Stream backup JSON or SQLite snapshot file",
             "content": {
-              "application/octet-stream": {
+              "application/json": {
+                "schema": {}
+              },
+              "application/vnd.sqlite3": {
                 "schema": {
                   "type": "array",
                   "items": {

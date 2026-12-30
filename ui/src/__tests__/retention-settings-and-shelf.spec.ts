@@ -15,6 +15,7 @@ import { useAuthStore } from '@/stores/auth';
 
 const mockListPresets = vi.fn();
 const mockListRules = vi.fn();
+const mockCreateRule = vi.fn();
 const mockGetWatchSyncStatus = vi.fn();
 const mockListHistory = vi.fn();
 const mockPreviewRule = vi.fn();
@@ -24,7 +25,7 @@ const mockKeepLeavingSoonItem = vi.fn();
 vi.mock('@/api/retention', () => ({
   listRetentionPresets: (...a: unknown[]) => mockListPresets(...a),
   listRetentionRules: (...a: unknown[]) => mockListRules(...a),
-  createRetentionRule: vi.fn(),
+  createRetentionRule: (...a: unknown[]) => mockCreateRule(...a),
   updateRetentionRule: vi.fn(),
   deleteRetentionRule: vi.fn(),
   previewRetentionRule: (...a: unknown[]) => mockPreviewRule(...a),
@@ -34,6 +35,24 @@ vi.mock('@/api/retention', () => ({
   keepLeavingSoonItem: (...a: unknown[]) => mockKeepLeavingSoonItem(...a),
   triggerRetentionEvaluate: vi.fn(),
   triggerRetentionExecute: vi.fn(),
+}));
+
+vi.mock('@/api/libraries', () => ({
+  listLibraries: vi.fn().mockResolvedValue([
+    { id: '1', name: 'Movies', media_type: 'movie', root_folders: [] },
+    { id: '2', name: 'TV Series', media_type: 'series', root_folders: [] },
+  ]),
+}));
+
+vi.mock('@/api/quality', () => ({
+  listQualityProfiles: vi.fn().mockResolvedValue([
+    { id: '10', name: 'Movies 4K', media_type: 'movie', mode: 'simple' },
+    { id: '20', name: 'TV 1080p', media_type: 'series', mode: 'simple' },
+  ]),
+}));
+
+vi.mock('@/api/tags', () => ({
+  listTags: vi.fn().mockResolvedValue([{ id: '5', name: 'keep' }]),
 }));
 
 const samplePreset: RetentionPresetSpec = {
@@ -180,13 +199,24 @@ describe('RetentionSettingsView & LeavingSoonShelf', () => {
 
     wrapper.unmount();
 
-    // With library.delete + system.settings, mutation buttons appear.
+    // With library.delete + system.settings, mutation buttons appear and rule editor exposes Scope & Conditions.
     setUserPerms(['system.settings', 'library.view', 'library.delete']);
-    const adminWrapper = mount(RetentionSettingsView, { global: { plugins: [i18n, router] } });
+    mockCreateRule.mockResolvedValue(sampleRule);
+    const adminWrapper = mount(RetentionSettingsView, {
+      global: { plugins: [i18n, router], stubs: { Teleport: true } },
+    });
     await flushPromises();
     expect(adminWrapper.find('[data-new-rule]').exists()).toBe(true);
     expect(adminWrapper.find('[data-run-evaluate]').exists()).toBe(true);
     expect(adminWrapper.find('[data-run-execute]').exists()).toBe(true);
+
+    await adminWrapper.find('[data-new-rule]').trigger('click');
+    await flushPromises();
+    expect(adminWrapper.text()).toContain('Ended series only');
+    await adminWrapper.find('[data-retention-scope-media="movie"]').trigger('click');
+    await flushPromises();
+    expect(adminWrapper.text()).not.toContain('Ended series only');
+    adminWrapper.unmount();
   });
 
   it('LeavingSoonShelf hides when empty and gates Keep Permanently on library.manage || requests.manage', async () => {

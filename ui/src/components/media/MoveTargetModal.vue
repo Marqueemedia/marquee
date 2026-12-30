@@ -231,7 +231,7 @@ async function submit(confirmedReplace = false): Promise<void> {
     :busy="submitting"
     @close="emit('close')"
   >
-    <form class="space-y-4" @submit.prevent="submit(false)">
+    <form id="move-target-form" class="space-y-4" @submit.prevent="submit(false)">
       <div
         v-if="errorMsg"
         role="alert"
@@ -365,13 +365,16 @@ async function submit(confirmedReplace = false): Promise<void> {
           </select>
         </label>
       </div>
+    </form>
 
-      <div class="flex items-center justify-end gap-2 pt-2 border-t border-border">
+    <template #footer>
+      <div class="flex items-center justify-end gap-2">
         <button type="button" class="btn" :disabled="submitting" @click="emit('close')">
           Cancel
         </button>
         <button
           type="submit"
+          form="move-target-form"
           class="btn"
           :class="
             hasSiblingCollision && form.collision_mode === 'replace_existing'
@@ -391,7 +394,7 @@ async function submit(confirmedReplace = false): Promise<void> {
           </span>
         </button>
       </div>
-    </form>
+    </template>
   </ArchitecturalModal>
 
   <ConfirmModal

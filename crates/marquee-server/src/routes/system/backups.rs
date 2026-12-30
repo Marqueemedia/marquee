@@ -316,7 +316,14 @@ fn require_sqlite_backup_admin(
     params(("filename" = String, Path, description = "Backup snapshot filename (.json or .sqlite)")),
     security(("CookieAuth" = [])),
     responses(
-        (status = 200, description = "Stream backup JSON or SQLite snapshot file", content_type = "application/octet-stream", body = Vec<u8>),
+        (
+            status = 200,
+            description = "Stream backup JSON or SQLite snapshot file",
+            content(
+                (serde_json::Value = "application/json"),
+                (Vec<u8> = "application/vnd.sqlite3")
+            )
+        ),
         (status = 400, description = "Invalid backup filename", body = ErrorEnvelope),
         (status = 403, description = "Requires interactive Admin session with system.settings and system.users", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
