@@ -8,6 +8,9 @@ node_modules/
 ui/node_modules/
 ui/dist/
 ui/.vite/
+ui/playwright-report/
+ui/test-results/
+ui/e2e/.state/
 *.tsbuildinfo
 
 # Local data, secrets, and databases
@@ -30,6 +33,7 @@ secret.key
 # Local QA / fuzzing artifacts
 docs/schemathesis-report.txt
 schema-coverage.html
+.schemathesis/
 
 # OS & Editors
 .DS_Store

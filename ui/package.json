@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "typecheck": "node ./scripts/typecheck.mjs",
     "test": "vitest run",
+    "test:e2e": "playwright test",
+    "test:e2e:ui": "playwright test --ui",
     "i18n:check": "node ./scripts/i18n-check.mjs",
     "api:export": "cargo run --locked -q -p marquee-server --bin marquee -- openapi -o openapi.json",
     "api:gen": "openapi-typescript ./openapi.json -o src/api/schema.d.ts",
@@ -27,6 +29,8 @@
     "vue-router": "^5.6.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.11",
     "@vitejs/plugin-vue": "^6.1.1",
