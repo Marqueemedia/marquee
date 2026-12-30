@@ -72,13 +72,20 @@ const form = reactive({
 const compatibleLibraries = computed(() =>
   form.media_type === 'any'
     ? props.libraries
-    : props.libraries.filter((l) => l.media_type === form.media_type),
+    : props.libraries.filter(
+        (l) => l.media_type === form.media_type || form.library_ids.includes(String(l.id)),
+      ),
 );
 
 const compatibleProfiles = computed(() =>
   form.media_type === 'any'
     ? props.profiles
-    : props.profiles.filter((p) => p.media_type === 'any' || p.media_type === form.media_type),
+    : props.profiles.filter(
+        (p) =>
+          p.media_type === 'any' ||
+          p.media_type === form.media_type ||
+          form.quality_profile_ids.includes(String(p.id)),
+      ),
 );
 
 const compatibleRatingChips = computed<readonly string[]>(() => {
@@ -89,10 +96,14 @@ const compatibleRatingChips = computed<readonly string[]>(() => {
 
 const compatibleStatusOptions = computed(() => {
   if (form.media_type === 'movie') {
-    return STATUS_OPTIONS.filter((o) => o.scope === 'movie' || o.scope === 'any');
+    return STATUS_OPTIONS.filter(
+      (o) => o.scope === 'movie' || o.scope === 'any' || o.value === form.status,
+    );
   }
   if (form.media_type === 'series' || form.media_type === 'anime') {
-    return STATUS_OPTIONS.filter((o) => o.scope === 'episodic' || o.scope === 'any');
+    return STATUS_OPTIONS.filter(
+      (o) => o.scope === 'episodic' || o.scope === 'any' || o.value === form.status,
+    );
   }
   return STATUS_OPTIONS;
 });
@@ -103,13 +114,30 @@ watch(
   () => form.media_type,
   () => {
     if (hydrating) return;
-    const validLibIds = new Set(compatibleLibraries.value.map((l) => String(l.id)));
+    const strictLibs =
+      form.media_type === 'any'
+        ? props.libraries
+        : props.libraries.filter((l) => l.media_type === form.media_type);
+    const validLibIds = new Set(strictLibs.map((l) => String(l.id)));
     form.library_ids = form.library_ids.filter((id) => validLibIds.has(id));
-    const validProfileIds = new Set(compatibleProfiles.value.map((p) => String(p.id)));
+
+    const strictProfiles =
+      form.media_type === 'any'
+        ? props.profiles
+        : props.profiles.filter((p) => p.media_type === 'any' || p.media_type === form.media_type);
+    const validProfileIds = new Set(strictProfiles.map((p) => String(p.id)));
     form.quality_profile_ids = form.quality_profile_ids.filter((id) => validProfileIds.has(id));
+
     const validRatings = new Set(compatibleRatingChips.value);
     form.content_ratings = form.content_ratings.filter((r) => validRatings.has(r));
-    if (form.status && !compatibleStatusOptions.value.some((s) => s.value === form.status)) {
+
+    const strictStatuses =
+      form.media_type === 'movie'
+        ? STATUS_OPTIONS.filter((o) => o.scope === 'movie' || o.scope === 'any')
+        : form.media_type === 'series' || form.media_type === 'anime'
+          ? STATUS_OPTIONS.filter((o) => o.scope === 'episodic' || o.scope === 'any')
+          : STATUS_OPTIONS;
+    if (form.status && !strictStatuses.some((s) => s.value === form.status)) {
       form.status = '';
     }
   },

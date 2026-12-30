@@ -18,6 +18,9 @@
       "Added dead-tracker reaper controls and grace-period validation under Settings → Downloads → Download Handling"
     ],
     "fixed": [
+      "Fixed zero-gap force_replace searches parking in Delay Profiles (where they were superseded by the still-present broken file) and ensured whole-series force_replace queries all monitored seasons",
+      "Fixed Prowlarr config backup normalization to strip retired download-client sync fields on restore and default omitted sync_indexers to true",
+      "Hardened context-aware Settings modals (Routing Rules, Delay Profiles, Retention Rules, and Virtual Libraries) to preserve visible legacy cross-type selections on open while cleanly pruning incompatible or disabled-protocol fields on interactive edits and save",
       "Fixed qBittorrent 5.3+ WebUI authentication to recognize port-scoped QBT_SID_<port> session cookies (including __Host-/__Secure- prefixes), accept HTTP 204 No Content login responses, and include the Referer header for CSRF-protected instances",
       "Fixed OIDC discovery and backchannel SSRF handling for self-hosted split-horizon DNS and Docker network aliases (e.g. Authelia/Authentik resolving to LAN/Docker IPs) while preserving strict public-only backchannel SSRF and DNS-rebinding protection for public SaaS identity providers",
       "Switched sidebar queue summary polling to the lightweight /api/v1/downloads/queue/status endpoint, displayed the live app version in the settings rail footer, showed Daily Profile chips on TV Series library cards, and aligned backup download OpenAPI content types (application/json and application/vnd.sqlite3)",

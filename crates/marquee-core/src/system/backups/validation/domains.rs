@@ -20,22 +20,22 @@ pub(super) const MAX_EXTENSION_LEN: usize = 32;
 const MAX_TEMPLATE_LEN: usize = 512;
 const MAX_RECYCLE_BIN_CLEANUP_DAYS: u32 = 3650;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ProwlarrConfigBackup {
     #[serde(default)]
     pub(super) base_url: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     sync_indexers: bool,
-    #[serde(default)]
-    sync_download_clients: bool,
     #[serde(default)]
     pub(super) tag_filter: String,
     #[serde(default)]
     last_synced_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub(super) synced_indexer_ids: Vec<i64>,
-    #[serde(default)]
-    pub(super) synced_download_client_ids: Vec<i64>,
 }
 
 pub(super) fn validate_backup_clean_url(raw: &str, field: &str) -> Result<(), CoreError> {

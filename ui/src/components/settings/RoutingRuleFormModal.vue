@@ -75,7 +75,10 @@ const availableRootFolders = computed(() => selectedLibrary.value?.root_folders 
 
 const matchingProfiles = computed(() =>
   props.profiles.filter(
-    (p) => p.media_type === 'any' || p.media_type === form.media_type,
+    (p) =>
+      p.media_type === 'any' ||
+      p.media_type === form.media_type ||
+      form.quality_profile_ids.includes(String(p.id)),
   ),
 );
 
@@ -107,70 +110,77 @@ function toggleListItem(list: string[], value: string): void {
   else list.push(value);
 }
 
+let hydrating = false;
+
 function hydrateForm(): void {
-  errorMsg.value = '';
-  const r = props.editing;
-  if (r) {
-    form.name = r.name;
-    form.enabled = r.enabled;
-    form.media_type = r.media_type;
-    form.target_library_id = String(r.target_library_id);
-    form.target_root_folder_id = String(r.target_root_folder_id);
-    form.default_label = r.default_label ?? '';
-    form.tag_ids = (r.conditions.tag_ids ?? []).map(String);
-    form.genre_ids = (r.conditions.genre_ids ?? []).map(String);
-    form.quality_profile_ids = (r.conditions.quality_profile_ids ?? []).map(String);
-    form.resolutions = [...(r.conditions.resolutions ?? [])];
-    form.hdr_mode = r.conditions.hdr_mode ?? 'any';
-    form.hdr_formats = form.hdr_mode === 'sdr_only' ? [] : [...(r.conditions.hdr_formats ?? [])];
+  hydrating = true;
+  try {
+    errorMsg.value = '';
+    const r = props.editing;
+    if (r) {
+      form.name = r.name;
+      form.enabled = r.enabled;
+      form.media_type = r.media_type;
+      form.target_library_id = String(r.target_library_id);
+      form.target_root_folder_id = String(r.target_root_folder_id);
+      form.default_label = r.default_label ?? '';
+      form.tag_ids = (r.conditions.tag_ids ?? []).map(String);
+      form.genre_ids = (r.conditions.genre_ids ?? []).map(String);
+      form.quality_profile_ids = (r.conditions.quality_profile_ids ?? []).map(String);
+      form.resolutions = [...(r.conditions.resolutions ?? [])];
+      form.hdr_mode = r.conditions.hdr_mode ?? 'any';
+      form.hdr_formats = form.hdr_mode === 'sdr_only' ? [] : [...(r.conditions.hdr_formats ?? [])];
 
-    const knownRatings = new Set<string>(ratingOptions.value);
-    const rawRatings = r.conditions.content_ratings ?? [];
-    form.content_ratings = rawRatings.filter((x) => knownRatings.has(x));
-    form.custom_ratings = rawRatings.filter((x) => !knownRatings.has(x)).join(', ');
+      const knownRatings = new Set<string>(ratingOptions.value);
+      const rawRatings = r.conditions.content_ratings ?? [];
+      form.content_ratings = rawRatings.filter((x) => knownRatings.has(x));
+      form.custom_ratings = rawRatings.filter((x) => !knownRatings.has(x)).join(', ');
 
-    const knownLangs = new Set<string>(LANG_OPTIONS);
-    const rawLangs = r.conditions.original_languages ?? [];
-    form.original_languages = rawLangs.filter((x) => knownLangs.has(x));
-    form.custom_languages = rawLangs.filter((x) => !knownLangs.has(x)).join(', ');
+      const knownLangs = new Set<string>(LANG_OPTIONS);
+      const rawLangs = r.conditions.original_languages ?? [];
+      form.original_languages = rawLangs.filter((x) => knownLangs.has(x));
+      form.custom_languages = rawLangs.filter((x) => !knownLangs.has(x)).join(', ');
 
-    form.edition_regex = r.conditions.edition_regex ?? '';
-    form.relocate_on_import = r.relocate_on_import;
-    form.auto_move_on_retag = r.auto_move_on_retag;
-    form.import_conflict_policy = r.import_conflict_policy;
-    form.apply_to_unified_arr = r.apply_to_unified_arr;
-    return;
+      form.edition_regex = r.conditions.edition_regex ?? '';
+      form.relocate_on_import = r.relocate_on_import;
+      form.auto_move_on_retag = r.auto_move_on_retag;
+      form.import_conflict_policy = r.import_conflict_policy;
+      form.apply_to_unified_arr = r.apply_to_unified_arr;
+      return;
+    }
+
+    form.name = '';
+    form.enabled = true;
+    form.media_type = 'movie';
+    const firstLib = props.libraries.find((l) => l.media_type === 'movie') ?? props.libraries[0] ?? null;
+    if (firstLib) {
+      form.media_type = firstLib.media_type;
+      form.target_library_id = String(firstLib.id);
+      const rf = firstLib.root_folders.find((f) => f.is_default) ?? firstLib.root_folders[0];
+      form.target_root_folder_id = rf ? String(rf.id) : '';
+    } else {
+      form.target_library_id = '';
+      form.target_root_folder_id = '';
+    }
+    form.default_label = '';
+    form.tag_ids = [];
+    form.genre_ids = [];
+    form.quality_profile_ids = [];
+    form.resolutions = [];
+    form.hdr_mode = 'any';
+    form.hdr_formats = [];
+    form.content_ratings = [];
+    form.custom_ratings = '';
+    form.original_languages = [];
+    form.custom_languages = '';
+    form.edition_regex = '';
+    form.relocate_on_import = false;
+    form.auto_move_on_retag = false;
+    form.import_conflict_policy = 'warn_keep_current';
+    form.apply_to_unified_arr = false;
+  } finally {
+    hydrating = false;
   }
-
-  form.name = '';
-  form.enabled = true;
-  form.media_type = 'movie';
-  const firstLib = props.libraries.find((l) => l.media_type === 'movie') ?? props.libraries[0] ?? null;
-  if (firstLib) {
-    form.media_type = firstLib.media_type;
-    form.target_library_id = String(firstLib.id);
-    const rf = firstLib.root_folders.find((f) => f.is_default) ?? firstLib.root_folders[0];
-    form.target_root_folder_id = rf ? String(rf.id) : '';
-  } else {
-    form.target_library_id = '';
-    form.target_root_folder_id = '';
-  }
-  form.default_label = '';
-  form.tag_ids = [];
-  form.genre_ids = [];
-  form.quality_profile_ids = [];
-  form.resolutions = [];
-  form.hdr_mode = 'any';
-  form.hdr_formats = [];
-  form.content_ratings = [];
-  form.custom_ratings = '';
-  form.original_languages = [];
-  form.custom_languages = '';
-  form.edition_regex = '';
-  form.relocate_on_import = false;
-  form.auto_move_on_retag = false;
-  form.import_conflict_policy = 'warn_keep_current';
-  form.apply_to_unified_arr = false;
 }
 
 watch(
@@ -184,6 +194,7 @@ watch(
 watch(
   () => form.media_type,
   () => {
+    if (hydrating) return;
     if (!matchingLibraries.value.some((l) => String(l.id) === form.target_library_id)) {
       const first =
         matchingLibraries.value.find((l) => l.is_default) ?? matchingLibraries.value[0] ?? null;
@@ -191,7 +202,11 @@ watch(
       const rf = first?.root_folders.find((f) => f.is_default) ?? first?.root_folders[0];
       form.target_root_folder_id = rf ? String(rf.id) : '';
     }
-    const validProfileIds = new Set(matchingProfiles.value.map((p) => String(p.id)));
+    const validProfileIds = new Set(
+      props.profiles
+        .filter((p) => p.media_type === 'any' || p.media_type === form.media_type)
+        .map((p) => String(p.id)),
+    );
     form.quality_profile_ids = form.quality_profile_ids.filter((id) => validProfileIds.has(id));
     const validRatings = new Set(ratingOptions.value);
     form.content_ratings = form.content_ratings.filter((r) => validRatings.has(r));
@@ -199,6 +214,7 @@ watch(
       form.relocate_on_import = false;
     }
   },
+  { flush: 'sync' },
 );
 
 watch(

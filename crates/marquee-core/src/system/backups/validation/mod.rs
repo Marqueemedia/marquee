@@ -174,11 +174,9 @@ pub(super) fn validate_known_setting_json(
                     Some("content"),
                 ));
             }
-            if parsed.synced_indexer_ids.len() > 2_000
-                || parsed.synced_download_client_ids.len() > 2_000
-            {
+            if parsed.synced_indexer_ids.len() > 2_000 {
                 return Err(CoreError::validation(
-                    "prowlarr.config synced ID arrays cannot exceed 2000 entries",
+                    "prowlarr.config synced_indexer_ids cannot exceed 2000 entries",
                     Some("content"),
                 ));
             }

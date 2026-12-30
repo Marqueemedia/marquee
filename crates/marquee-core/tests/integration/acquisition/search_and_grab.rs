@@ -4349,3 +4349,376 @@ async fn wave5c_auto_sweep_paginates_past_pre_air_nulls_and_skips_failed_cooldow
         "sweep must not stamp last_searched_at when zero indexers returned ok"
     );
 }
+
+#[tokio::test]
+async fn audit_force_replace_bypasses_delay_profile_and_searches_all_monitored_seasons() {
+    use marquee_core::{EnqueueJobRequest, JOB_TARGET_SEARCH};
+    use marquee_db::entities::{
+        media_file_episodes, media_files, pending_delayed_grabs, tracked_downloads,
+        version_target_episodes,
+    };
+    use marquee_domain::QueueClass;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use std::sync::Mutex;
+
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("tv_force_replace_audit");
+    std::fs::create_dir_all(&lib_root).unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "ForceReplace Audit TV".into(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![lib_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV ForceReplace Profile".into(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            language: "any".into(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".into(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: marquee_domain::quality::default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "ReplaceAuditShow".into(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".into()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "828282".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Broken Ep".into()),
+                        overview: None,
+                        air_date: Some("2024-01-01".into()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Missing Ep".into()),
+                        overview: None,
+                        air_date: Some("2025-01-01".into()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let tv_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "ReplaceAuditShow".into(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .unwrap();
+
+    // Mark Season 1 Ep 1 as already downloaded & meeting cutoff (zero-gap broken file still on disk)
+    // while Season 2 Ep 1 stays missing (!has_file).
+    let s1_ep_id = marquee_db::entities::episodes::Entity::find()
+        .filter(marquee_db::entities::episodes::Column::MediaItemId.eq(show.id.as_i64()))
+        .filter(marquee_db::entities::episodes::Column::SeasonNumber.eq(1))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let broken_path = lib_root.join("ReplaceAuditShow/Season 01/ReplaceAuditShow - S01E01 - 1080p WEB-DL.mkv");
+    std::fs::create_dir_all(broken_path.parent().unwrap()).unwrap();
+    std::fs::write(&broken_path, b"broken-video").unwrap();
+    let now_ts = Utc::now().fixed_offset();
+    rt.db
+        .write_tx(|tx| {
+            let tid = tv_target.summary.id.as_i64();
+            Box::pin(async move {
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(tid),
+                    relative_path: Set("Season 01/ReplaceAuditShow - S01E01 - 1080p WEB-DL.mkv".into()),
+                    size_bytes: Set(1_500_000_000),
+                    quality_tier: Set(Some("WEBDL-1080p".into())),
+                    custom_format_score: Set(Some(0)),
+                    release_group: Set(Some("BROKEN".into())),
+                    original_filename: Set(Some("ReplaceAuditShow.S01E01.1080p.WEB-DL-BROKEN.mkv".into())),
+                    discovered_at: Set(now_ts),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_file_episodes::ActiveModel {
+                    media_file_id: Set(mf.id),
+                    episode_id: Set(s1_ep_id),
+                }
+                .insert(tx)
+                .await?;
+                let vte = version_target_episodes::Entity::find()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(tid))
+                    .filter(version_target_episodes::Column::EpisodeId.eq(s1_ep_id))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: version_target_episodes::ActiveModel = vte.into();
+                am.has_file = Set(true);
+                am.cutoff_met = Set(true);
+                am.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Configure an active 180m Delay Profile with bypass_if_highest_quality = false so normal grabs
+    // would be parked in `pending_delayed_grabs`.
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 180,
+                torrent_delay_mins: 180,
+                fallback_protocol_delay_mins: 60,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: false,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let dc_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dc_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dc_srv)
+        .await;
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "QBit ForceReplace".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dc_srv.uri(),
+            username: Some("admin".into()),
+            secret: Some("pass".into()),
+            category_movies: Some("movies".into()),
+            category_tv: Some("tv".into()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let seen_seasons = Arc::new(Mutex::new(Vec::<String>::new()));
+    let idx_srv = MockServer::start().await;
+    let recent_pub = Utc::now().to_rfc2822();
+    {
+        let seen = seen_seasons.clone();
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(move |req: &wiremock::Request| {
+                let s = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "season")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(s.clone());
+                let body = match s.as_str() {
+                    "1" => format!(r#"<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>ReplaceAuditShow.S01.1080p.WEB-DL-GOOD</title><guid>s1-rep</guid><pubDate>{recent_pub}</pubDate><enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111111" length="2000000000"/><torznab:attr name="seeders" value="20"/></item></channel></rss>"#),
+                    "2" => format!(r#"<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>ReplaceAuditShow.S02.1080p.WEB-DL-GOOD</title><guid>s2-rep</guid><pubDate>{recent_pub}</pubDate><enclosure url="magnet:?xt=urn:btih:2222222222222222222222222222222222222222" length="2000000000"/><torznab:attr name="seeders" value="20"/></item></channel></rss>"#),
+                    _ => r#"<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>"#.to_string(),
+                };
+                ResponseTemplate::new(200).set_body_string(body)
+            })
+            .mount(&idx_srv)
+            .await;
+    }
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "ForceReplace Idx".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: idx_srv.uri(),
+            api_key: Some(secrecy::SecretString::from("k".to_string())),
+            categories: vec![5000],
+            enabled: true,
+            enable_rss: false,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Run whole-series target_search with force_replace: true (same path as 1-click remediation).
+    rt.jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_TARGET_SEARCH.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: None,
+            priority: 0,
+            payload: serde_json::json!({
+                "version_target_id": tv_target.summary.id.as_i64(),
+                "force_replace": true,
+            }),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    let dispatched = rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    assert_eq!(dispatched, 1);
+    rt.tasks.close();
+    rt.tasks.wait().await;
+
+    let recorded = seen_seasons.lock().unwrap().clone();
+    assert!(
+        recorded.contains(&"1".to_string()),
+        "whole-series force_replace must include cutoff-met Season 1 alongside missing Season 2, saw {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"2".to_string()),
+        "whole-series force_replace must also search Season 2, saw {recorded:?}"
+    );
+
+    let grabs = tracked_downloads::Entity::find()
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(
+        grabs.len(),
+        2,
+        "force_replace must grab both seasons immediately instead of parking in delay profile"
+    );
+    let delayed = pending_delayed_grabs::Entity::find()
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(
+        delayed.is_empty(),
+        "force_replace must not park zero-gap replacements in pending_delayed_grabs"
+    );
+}

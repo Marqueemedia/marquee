@@ -50,7 +50,22 @@ const form = reactive({
   tag_ids: [] as string[],
 });
 
-function detectPreset(usenetMins: number, torrentMins: number): QualityPreset {
+function detectPreset(
+  usenetMins: number,
+  torrentMins: number,
+  enableUsenet = true,
+  enableTorrent = true,
+): QualityPreset {
+  if (!enableUsenet && enableTorrent) {
+    return [0, 60, 180, 360].includes(torrentMins)
+      ? (String(torrentMins) as QualityPreset)
+      : 'custom';
+  }
+  if (enableUsenet && !enableTorrent) {
+    return [0, 60, 180, 360].includes(usenetMins)
+      ? (String(usenetMins) as QualityPreset)
+      : 'custom';
+  }
   if (usenetMins === torrentMins && [0, 60, 180, 360].includes(usenetMins)) {
     return String(usenetMins) as QualityPreset;
   }
@@ -72,46 +87,58 @@ function toggleTag(tagId: string): void {
   else form.tag_ids.push(tagId);
 }
 
+let hydrating = false;
+
 watch(
   () => [props.open, props.editing] as const,
   ([open, dp]) => {
     if (!open) return;
-    error.value = '';
-    if (dp) {
-      form.name = dp.name;
-      form.priority = dp.priority;
-      form.enabled = dp.enabled;
-      form.is_default = dp.is_default;
-      form.media_type = (dp.media_type ?? 'any') as RuleMediaScope;
-      form.enable_usenet = dp.enable_usenet ?? true;
-      form.enable_torrent = dp.enable_torrent ?? true;
-      form.preferred_protocol = dp.preferred_protocol;
-      form.usenet_delay_mins = dp.usenet_delay_mins;
-      form.torrent_delay_mins = dp.torrent_delay_mins;
-      form.fallback_protocol_delay_mins = dp.fallback_protocol_delay_mins;
-      form.min_usenet_age_mins = dp.min_usenet_age_mins;
-      form.bypass_if_highest_quality = dp.bypass_if_highest_quality;
-      form.bypass_if_above_cf_score =
-        dp.bypass_if_above_cf_score != null ? String(dp.bypass_if_above_cf_score) : '';
-      form.tag_ids = dp.tag_ids.map((id) => String(id));
-      qualityPreset.value = detectPreset(dp.usenet_delay_mins, dp.torrent_delay_mins);
-    } else {
-      form.name = '';
-      form.priority = 10;
-      form.enabled = true;
-      form.is_default = false;
-      form.media_type = 'any';
-      form.enable_usenet = true;
-      form.enable_torrent = true;
-      form.preferred_protocol = 'usenet';
-      form.usenet_delay_mins = 180;
-      form.torrent_delay_mins = 180;
-      form.fallback_protocol_delay_mins = 60;
-      form.min_usenet_age_mins = 15;
-      form.bypass_if_highest_quality = true;
-      form.bypass_if_above_cf_score = '';
-      form.tag_ids = [];
-      qualityPreset.value = '180';
+    hydrating = true;
+    try {
+      error.value = '';
+      if (dp) {
+        form.name = dp.name;
+        form.priority = dp.priority;
+        form.enabled = dp.enabled;
+        form.is_default = dp.is_default;
+        form.media_type = (dp.media_type ?? 'any') as RuleMediaScope;
+        form.enable_usenet = dp.enable_usenet ?? true;
+        form.enable_torrent = dp.enable_torrent ?? true;
+        form.preferred_protocol = dp.preferred_protocol;
+        form.usenet_delay_mins = dp.usenet_delay_mins;
+        form.torrent_delay_mins = dp.torrent_delay_mins;
+        form.fallback_protocol_delay_mins = dp.fallback_protocol_delay_mins;
+        form.min_usenet_age_mins = dp.min_usenet_age_mins;
+        form.bypass_if_highest_quality = dp.bypass_if_highest_quality;
+        form.bypass_if_above_cf_score =
+          dp.bypass_if_above_cf_score != null ? String(dp.bypass_if_above_cf_score) : '';
+        form.tag_ids = dp.tag_ids.map((id) => String(id));
+        qualityPreset.value = detectPreset(
+          dp.usenet_delay_mins,
+          dp.torrent_delay_mins,
+          form.enable_usenet,
+          form.enable_torrent,
+        );
+      } else {
+        form.name = '';
+        form.priority = 10;
+        form.enabled = true;
+        form.is_default = false;
+        form.media_type = 'any';
+        form.enable_usenet = true;
+        form.enable_torrent = true;
+        form.preferred_protocol = 'usenet';
+        form.usenet_delay_mins = 180;
+        form.torrent_delay_mins = 180;
+        form.fallback_protocol_delay_mins = 60;
+        form.min_usenet_age_mins = 15;
+        form.bypass_if_highest_quality = true;
+        form.bypass_if_above_cf_score = '';
+        form.tag_ids = [];
+        qualityPreset.value = '180';
+      }
+    } finally {
+      hydrating = false;
     }
   },
   { immediate: true },
@@ -120,14 +147,17 @@ watch(
 watch(
   () => [form.enable_usenet, form.enable_torrent] as const,
   ([usenetOn, torrentOn]) => {
+    if (hydrating) return;
     if (!usenetOn && torrentOn && form.preferred_protocol === 'usenet') {
       form.preferred_protocol = 'torrent';
     } else if (!torrentOn && usenetOn && form.preferred_protocol === 'torrent') {
       form.preferred_protocol = 'usenet';
-    } else if (!usenetOn || !torrentOn) {
+    }
+    if (!usenetOn || !torrentOn) {
       form.fallback_protocol_delay_mins = 0;
     }
   },
+  { flush: 'sync' },
 );
 
 const bothProtocolsEnabled = computed(() => form.enable_usenet && form.enable_torrent);
@@ -205,13 +235,19 @@ async function handleSave(): Promise<void> {
     enable_usenet: form.enable_usenet,
     enable_torrent: form.enable_torrent,
     preferred_protocol: form.preferred_protocol,
-    usenet_delay_mins: Math.max(0, Number(form.usenet_delay_mins) || 0),
-    torrent_delay_mins: Math.max(0, Number(form.torrent_delay_mins) || 0),
+    usenet_delay_mins: form.enable_usenet
+      ? Math.max(0, Number(form.usenet_delay_mins) || 0)
+      : 0,
+    torrent_delay_mins: form.enable_torrent
+      ? Math.max(0, Number(form.torrent_delay_mins) || 0)
+      : 0,
     fallback_protocol_delay_mins:
-      form.preferred_protocol === 'none'
+      !bothProtocolsEnabled.value || form.preferred_protocol === 'none'
         ? 0
         : Math.max(0, Number(form.fallback_protocol_delay_mins) || 0),
-    min_usenet_age_mins: Math.max(0, Number(form.min_usenet_age_mins) || 0),
+    min_usenet_age_mins: form.enable_usenet
+      ? Math.max(0, Number(form.min_usenet_age_mins) || 0)
+      : 0,
     bypass_if_highest_quality: form.bypass_if_highest_quality,
     bypass_if_above_cf_score: cfVal !== null && Number.isFinite(cfVal) ? cfVal : null,
     tag_ids: form.is_default ? [] : form.tag_ids,

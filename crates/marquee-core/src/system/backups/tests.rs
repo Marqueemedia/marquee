@@ -144,6 +144,28 @@ fn validate_known_setting_json_enforces_allowlist_and_strict_semantic_validation
         )
         .is_ok()
     );
+
+    // Legacy Prowlarr backup payloads containing retired download-client sync fields must still
+    // validate cleanly, strip the retired keys on normalization, and default sync_indexers to true.
+    let huge_retired_ids: Vec<i64> = (1..=2500).collect();
+    let legacy_prowlarr = serde_json::json!({
+        "base_url": "http://prowlarr.local:9696/",
+        "sync_download_clients": true,
+        "synced_download_client_ids": huge_retired_ids,
+        "synced_indexer_ids": [10, 20],
+        "tag_filter": "hd"
+    });
+    let normalized_prowlarr = validate_known_setting_json(
+        super::settings_registry::KEY_PROWLARR_CONFIG,
+        &legacy_prowlarr.to_string(),
+    )
+    .expect("legacy prowlarr.config backup must validate")
+    .expect("prowlarr.config returns normalized json");
+    let normalized_val: serde_json::Value = serde_json::from_str(&normalized_prowlarr).unwrap();
+    assert_eq!(normalized_val["base_url"], "http://prowlarr.local:9696");
+    assert_eq!(normalized_val["sync_indexers"], true);
+    assert!(normalized_val.get("sync_download_clients").is_none());
+    assert!(normalized_val.get("synced_download_client_ids").is_none());
 }
 
 #[cfg(unix)]

@@ -137,7 +137,14 @@ const siblingProfiles = computed(() => {
         String(p.id) === formEnsureSiblingProfileId.value,
     );
   }
-  return compatibleProfiles.value;
+  if (scopeMediaTypes.value.length === 0) return props.profiles;
+  const set = new Set(scopeMediaTypes.value);
+  return props.profiles.filter(
+    (p) =>
+      p.media_type === 'any' ||
+      set.has(p.media_type) ||
+      String(p.id) === formEnsureSiblingProfileId.value,
+  );
 });
 
 function toggleList(list: string[], value: string): string[] {
@@ -242,18 +249,38 @@ watch(
       props.libraries.filter((l) => set.has(l.media_type)).map((l) => String(l.id)),
     );
     scopeLibraryIds.value = scopeLibraryIds.value.filter((id) => validLibIds.has(id));
+    if (formEnsureSiblingLibraryId.value && !validLibIds.has(formEnsureSiblingLibraryId.value)) {
+      formEnsureSiblingLibraryId.value = '';
+    }
     const validProfileIds = new Set(
       props.profiles
         .filter((p) => p.media_type === 'any' || set.has(p.media_type))
         .map((p) => String(p.id)),
     );
     scopeProfileIds.value = scopeProfileIds.value.filter((id) => validProfileIds.has(id));
+    if (formEnsureSiblingProfileId.value && !validProfileIds.has(formEnsureSiblingProfileId.value)) {
+      formEnsureSiblingProfileId.value = '';
+    }
     if (!includesEpisodic.value) {
       condSeriesEndedOnly.value = false;
       condSeriesAbandonedDays.value = '';
     }
   },
   { deep: true, flush: 'sync' },
+);
+
+watch(
+  formEnsureSiblingLibraryId,
+  (libId) => {
+    if (hydrating || !libId || !formEnsureSiblingProfileId.value) return;
+    const sibLib = props.libraries.find((l) => String(l.id) === libId);
+    if (!sibLib) return;
+    const prof = props.profiles.find((p) => String(p.id) === formEnsureSiblingProfileId.value);
+    if (prof && prof.media_type !== 'any' && prof.media_type !== sibLib.media_type) {
+      formEnsureSiblingProfileId.value = '';
+    }
+  },
+  { flush: 'sync' },
 );
 
 function handleSubmit(): void {

@@ -169,8 +169,9 @@ impl AcquisitionService {
         const MAX_WHOLE_SERIES_AUTO_SEASONS: usize = 12;
 
         if season.is_none() && episode.is_none() {
-            let (seasons, wanted_ep_ids_by_season) =
-                self.plan_whole_series_auto_seasons(target_id).await?;
+            let (seasons, wanted_ep_ids_by_season) = self
+                .plan_whole_series_auto_seasons(target_id, force_replace)
+                .await?;
             if !seasons.is_empty() {
                 let mut agg_grabbed = 0usize;
                 let mut agg_delayed = 0usize;
@@ -275,6 +276,7 @@ impl AcquisitionService {
     async fn plan_whole_series_auto_seasons(
         &self,
         target_id: VersionTargetId,
+        force_replace: bool,
     ) -> Result<(Vec<i32>, HashMap<i32, Vec<EpisodeId>>), CoreError> {
         let conn = self.db.read().conn();
         let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
@@ -318,7 +320,7 @@ impl AcquisitionService {
             }
             if let Some(&s) = ep_season.get(&vte.episode_id) {
                 monitored_seasons.insert(s);
-                if !vte.has_file || !vte.cutoff_met {
+                if force_replace || !vte.has_file || !vte.cutoff_met {
                     wanted_seasons.insert(s);
                     wanted_ep_ids_by_season
                         .entry(s)
@@ -475,7 +477,17 @@ impl AcquisitionService {
                 fallback_triggered,
             };
 
-            match self.hold_or_grab_release(grab_req).await {
+            // Zero-gap `force_replace` must bypass delay-profile holding (otherwise
+            // `is_delayed_grab_still_upgrade` supersedes the hold against the still-present broken
+            // library file) while keeping `bypass_delay: false` so post-prefetch torrent info-hash
+            // blocklist checks still prevent re-grabbing the just-blocklisted release.
+            let grab_res = if force_replace {
+                self.grab_release(grab_req).await.map(GrabOutcome::Grabbed)
+            } else {
+                self.hold_or_grab_release(grab_req).await
+            };
+
+            match grab_res {
                 Ok(GrabOutcome::Grabbed(_)) => {
                     proto_failures.insert(best.protocol, 0);
                     grabbed += 1;
