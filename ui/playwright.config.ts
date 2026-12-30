@@ -5,7 +5,7 @@ const BASE_URL = `http://127.0.0.1:${UI_PORT}`;
 
 export default defineConfig({
   testDir: './e2e',
-  testIgnore: /docker-auth-labs\.spec\.ts/,
+  testIgnore: /docker-.*-labs\.spec\.ts/,
   globalSetup: './e2e/lifecycle.ts',
   fullyParallel: false,
   workers: 1,

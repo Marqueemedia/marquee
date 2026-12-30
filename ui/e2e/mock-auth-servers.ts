@@ -520,13 +520,15 @@ export async function spawnIsolatedMarquee(opts: {
   publicUrl?: string;
   trustedProxies?: string;
   bindPort: number;
+  configDir?: string;
+  keepConfigDirOnStop?: boolean;
 }): Promise<IsolatedMarqueeHandle> {
   const binary = path.join(REPO_ROOT, 'target/debug/marquee');
   if (!fs.existsSync(binary)) {
     throw new Error(`Missing marquee binary at ${binary}. Build marquee-server first.`);
   }
 
-  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marquee-sso-e2e-'));
+  const configDir = opts.configDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'marquee-sso-e2e-'));
   const directOrigin = `http://127.0.0.1:${opts.bindPort}`;
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -594,7 +596,9 @@ export async function spawnIsolatedMarquee(opts: {
         });
       });
     }
-    fs.rmSync(configDir, { recursive: true, force: true });
+    if (!opts.keepConfigDirOnStop) {
+      fs.rmSync(configDir, { recursive: true, force: true });
+    }
   };
 
   return {
