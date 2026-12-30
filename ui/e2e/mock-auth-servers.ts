@@ -5,10 +5,11 @@
  *
  * Zero external network calls or Docker dependencies required.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,9 +76,45 @@ export interface MockOidcIdpHandle {
  * - Cryptographically signed `id_token` (`iss`, `sub`, `aud`, `exp`, `iat`, `nonce`, `groups`)
  * - Bearer-authenticated `/userinfo` endpoint
  */
+function generateSelfSignedCert(): { key: string; cert: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'marquee-tls-e2e-'));
+  const keyPath = path.join(dir, 'key.pem');
+  const certPath = path.join(dir, 'cert.pem');
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=127.0.0.1',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1,DNS:localhost',
+      ],
+      { stdio: 'ignore' },
+    );
+    return {
+      key: fs.readFileSync(keyPath, 'utf8'),
+      cert: fs.readFileSync(certPath, 'utf8'),
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function startMockOidcIdp(opts?: {
   clientId?: string;
   clientSecret?: string;
+  tls?: boolean;
 }): Promise<MockOidcIdpHandle> {
   const clientId = opts?.clientId ?? 'marquee-e2e-client';
   const clientSecret = opts?.clientSecret ?? 'marquee-e2e-oidc-secret';
@@ -124,7 +161,7 @@ export async function startMockOidcIdp(opts?: {
     return `${signingInput}.${base64Url(signature)}`;
   }
 
-  const server = http.createServer(async (req, res) => {
+  const requestHandler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const url = new URL(req.url ?? '/', issuerUrl);
 
     if (req.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
@@ -281,10 +318,14 @@ export async function startMockOidcIdp(opts?: {
 
     res.writeHead(404);
     res.end('Not found');
-  });
+  };
+
+  const server: http.Server = opts?.tls
+    ? https.createServer(generateSelfSignedCert(), requestHandler)
+    : http.createServer(requestHandler);
 
   const port = await listenEphemeral(server);
-  issuerUrl = `http://127.0.0.1:${port}`;
+  issuerUrl = `${opts?.tls ? 'https' : 'http'}://127.0.0.1:${port}`;
 
   return {
     issuerUrl,
@@ -406,7 +447,9 @@ export async function startReverseProxy(opts: {
     for (const key of Object.keys(headers)) {
       if (
         /^remote-(user|email|groups|name)$/i.test(key) ||
-        /^x-authentik-/i.test(key)
+        /^x-authentik-/i.test(key) ||
+        /^tailscale-user-/i.test(key) ||
+        /^cf-access-/i.test(key)
       ) {
         delete headers[key];
       }

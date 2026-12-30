@@ -11,6 +11,7 @@
     "typecheck": "node ./scripts/typecheck.mjs",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "test:e2e:docker": "playwright test -c playwright.docker.config.ts",
     "test:e2e:ui": "playwright test --ui",
     "i18n:check": "node ./scripts/i18n-check.mjs",
     "api:export": "cargo run --locked -q -p marquee-server --bin marquee -- openapi -o openapi.json",

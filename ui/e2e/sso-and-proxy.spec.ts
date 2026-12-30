@@ -599,4 +599,167 @@ test.describe.serial('SSO (OIDC), Forward-Auth, Jellyfin & Reverse Proxy Subpath
       await jf.close();
     }
   });
+
+  test('Self-signed HTTPS OIDC fails closed by default and succeeds with allow_insecure_tls, plus Tailscale & Cloudflare Forward-Auth presets', async ({
+    browser,
+  }) => {
+    const httpsIdp = await startMockOidcIdp({ tls: true });
+
+    try {
+      // 1. Self-signed HTTPS OIDC MUST fail closed when allow_insecure_tls = false
+      const strictTest = await adminApiFetch('/api/v1/settings/auth/oidc/test', {
+        method: 'POST',
+        body: {
+          issuer_url: httpsIdp.issuerUrl,
+          allow_insecure_tls: false,
+        },
+      });
+      expect(strictTest.ok, 'Self-signed HTTPS OIDC should fail when allow_insecure_tls=false').toBe(false);
+
+      // 2. With allow_insecure_tls = true, discovery test and full browser login succeed
+      const relaxedTest = await adminApiFetch('/api/v1/settings/auth/oidc/test', {
+        method: 'POST',
+        body: {
+          issuer_url: httpsIdp.issuerUrl,
+          allow_insecure_tls: true,
+        },
+      });
+      expect(relaxedTest.ok, `HTTPS OIDC test failed: ${await relaxedTest.text()}`).toBeTruthy();
+
+      const saveOidc = await adminApiFetch('/api/v1/settings/auth', {
+        method: 'PUT',
+        body: {
+          local_auth_enabled: true,
+          session_lifetime_days: 7,
+          oidc: {
+            enabled: true,
+            display_name: 'SelfSignedSSO',
+            issuer_url: httpsIdp.issuerUrl,
+            client_id: httpsIdp.clientId,
+            scopes: 'openid profile email groups',
+            group_claim: 'groups',
+            group_role_map: { 'marquee-admins': 'Admin' },
+            default_role: 'Viewer',
+            auto_provision: true,
+            allow_insecure_tls: true,
+          },
+          oidc_client_secret: httpsIdp.clientSecret,
+        },
+      });
+      expect(saveOidc.ok).toBeTruthy();
+
+      httpsIdp.setNextUser({
+        sub: 'tls-admin-1',
+        preferred_username: 'tls_sso_admin',
+        email: 'tls_admin@e2e.local',
+        groups: ['marquee-admins'],
+      });
+
+      // Browser context ignores self-signed TLS on the mock IdP redirect, while Marquee validates via allow_insecure_tls
+      const tlsContext = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        storageState: { cookies: [], origins: [] },
+        ignoreHTTPSErrors: true,
+      });
+      const tlsPage = await tlsContext.newPage();
+      try {
+        await tlsPage.goto(`${subpathBase}/login`);
+        await waitForSubpathSettled(tlsPage);
+        await tlsPage.getByRole('button', { name: /Sign in with SelfSignedSSO/i }).click();
+        await expect(tlsPage).toHaveURL(`${subpathBase}/`, { timeout: 15_000 });
+        await waitForSubpathSettled(tlsPage);
+        await dismissWhatsNew(tlsPage);
+        await expect(tlsPage.getByRole('button', { name: 'tls_sso_admin' })).toBeVisible();
+      } finally {
+        await tlsContext.close();
+      }
+
+      // 3. Tailscale Forward-Auth preset (`Tailscale-User-Login`)
+      const tsRes = await adminApiFetch('/api/v1/settings/auth', {
+        method: 'PUT',
+        body: {
+          local_auth_enabled: true,
+          session_lifetime_days: 7,
+          oidc: { enabled: false },
+          forward_auth: {
+            enabled: true,
+            preset: 'tailscale',
+            user_header: 'Tailscale-User-Login',
+            email_header: 'Tailscale-User-Login',
+            groups_header: '',
+            group_delimiter: ',',
+            group_role_map: {},
+            default_role: 'Viewer',
+            auto_provision: true,
+          },
+        },
+      });
+      expect(tsRes.ok, `enable Tailscale FA failed: ${await tsRes.text()}`).toBeTruthy();
+
+      proxy.setInjectedHeaders({
+        'Tailscale-User-Login': 'kevin@tailnet.ts.net',
+      });
+      const tsRun = await openIncognitoPage(browser);
+      try {
+        await tsRun.page.goto(`${subpathBase}/login`);
+        await expect(tsRun.page).toHaveURL(`${subpathBase}/`, { timeout: 12_000 });
+        await waitForSubpathSettled(tsRun.page);
+        await dismissWhatsNew(tsRun.page);
+        await expect(tsRun.page.locator('aside').getByRole('button', { name: /^Settings/i })).toHaveCount(0);
+        tsRun.assertClean();
+      } finally {
+        await tsRun.context.close();
+      }
+
+      // 4. Cloudflare Access Forward-Auth preset (`Cf-Access-Authenticated-User-Email`)
+      const cfRes = await adminApiFetch('/api/v1/settings/auth', {
+        method: 'PUT',
+        body: {
+          local_auth_enabled: true,
+          session_lifetime_days: 7,
+          forward_auth: {
+            enabled: true,
+            preset: 'cloudflare',
+            user_header: 'Cf-Access-Authenticated-User-Email',
+            email_header: 'Cf-Access-Authenticated-User-Email',
+            groups_header: '',
+            group_delimiter: ',',
+            group_role_map: {},
+            default_role: 'Requester',
+            auto_provision: true,
+          },
+        },
+      });
+      expect(cfRes.ok, `enable Cloudflare FA failed: ${await cfRes.text()}`).toBeTruthy();
+
+      proxy.setInjectedHeaders({
+        'Cf-Access-Authenticated-User-Email': 'cf_requester@example.org',
+      });
+      const cfRun = await openIncognitoPage(browser);
+      try {
+        await cfRun.page.goto(`${subpathBase}/login`);
+        await expect(cfRun.page).toHaveURL(`${subpathBase}/`, { timeout: 12_000 });
+        await waitForSubpathSettled(cfRun.page);
+        await dismissWhatsNew(cfRun.page);
+        await cfRun.page.goto(`${subpathBase}/requests`);
+        await waitForSubpathSettled(cfRun.page);
+        await expect(cfRun.page).toHaveURL(`${subpathBase}/requests`);
+        cfRun.assertClean();
+      } finally {
+        await cfRun.context.close();
+      }
+    } finally {
+      proxy.setInjectedHeaders({});
+      await adminApiFetch('/api/v1/settings/auth', {
+        method: 'PUT',
+        body: {
+          local_auth_enabled: true,
+          session_lifetime_days: 7,
+          oidc: { enabled: false },
+          forward_auth: { enabled: false },
+        },
+      });
+      await httpsIdp.close();
+    }
+  });
 });
