@@ -347,6 +347,11 @@ pub fn has_hardcoded_subtitle_tag(raw_filename: &str) -> bool {
             matches!(
                 tok,
                 "KORSUB"
+                    | "KORSUBS"
+                    | "CHISUB"
+                    | "CHISUBS"
+                    | "CHNSUB"
+                    | "CHNSUBS"
                     | "HARDSUB"
                     | "HARDSUBS"
                     | "HARDSUBBED"
@@ -370,7 +375,17 @@ pub fn has_hardcoded_subtitle_tag(raw_filename: &str) -> bool {
     if tokens.iter().any(|tok| {
         matches!(
             *tok,
-            "KORSUB" | "HARDSUB" | "HARDSUBS" | "HARDSUBBED" | "HCSUB" | "HCSUBS"
+            "KORSUB"
+                | "KORSUBS"
+                | "CHISUB"
+                | "CHISUBS"
+                | "CHNSUB"
+                | "CHNSUBS"
+                | "HARDSUB"
+                | "HARDSUBS"
+                | "HARDSUBBED"
+                | "HCSUB"
+                | "HCSUBS"
         )
     }) {
         return true;

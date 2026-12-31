@@ -286,6 +286,9 @@ fn hardcoded_subtitle_tag_detector_true_positives_and_negatives() {
 
     for sample in [
         "Parasite.2019.KORSUB.1080p.HDRip.mkv",
+        "Film.2024.KORSUBS.1080p.mkv",
+        "Film.2024.CHISUB.1080p.mkv",
+        "Film.2024.CHNSUBS.720p.mkv",
         "Dune.2024.1080p.HC.WEB-DL.mkv",
         "Movie.Name.HC.HDRip.XviD.mkv",
         "Show.S01E02.HC.1080p.mkv",
