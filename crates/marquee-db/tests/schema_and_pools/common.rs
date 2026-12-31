@@ -12,6 +12,7 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "user_permission_overrides",
     "user_identities",
     "sessions",
+    "device_pairing_codes",
     "api_keys",
     "user_calendar_tokens",
     "settings",

@@ -40,6 +40,16 @@ impl IamService {
             return Ok(None);
         }
         let token_hash = crate::crypto::sha256_hex(raw_token);
+        self.session_id_for_token_hash(&token_hash).await
+    }
+
+    pub async fn session_id_for_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionId>, CoreError> {
+        if token_hash.trim().is_empty() {
+            return Ok(None);
+        }
         let row = sessions::Entity::find()
             .filter(sessions::Column::TokenHash.eq(token_hash))
             .one(self.db.read().conn())
@@ -100,7 +110,11 @@ impl IamService {
         let now = Utc::now().fixed_offset();
         let rows = sessions::Entity::find()
             .filter(sessions::Column::UserId.eq(user_id.to_string()))
-            .filter(sessions::Column::ExpiresAt.gt(now))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(sessions::Column::ExpiresAt.gt(now))
+                    .add(sessions::Column::RefreshExpiresAt.gt(now)),
+            )
             .order_by_desc(sessions::Column::CreatedAt)
             .all(self.db.read().conn())
             .await?;
@@ -118,7 +132,13 @@ impl IamService {
                 ip_address: s.ip_address,
                 user_agent: s.user_agent,
                 auth_provider: s.auth_provider,
+                client_kind: s.client_kind,
+                device_name: s.device_name,
+                device_model: s.device_model,
+                app_version: s.app_version,
+                last_seen_at: s.last_seen_at.map(|d| d.with_timezone(&Utc)),
                 expires_at: s.expires_at.with_timezone(&Utc),
+                refresh_expires_at: s.refresh_expires_at.map(|d| d.with_timezone(&Utc)),
                 created_at: s.created_at.with_timezone(&Utc),
             });
         }

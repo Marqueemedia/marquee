@@ -11,12 +11,13 @@ use std::collections::BTreeSet;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    Set,
 };
 use tokio_util::sync::CancellationToken;
 
 use marquee_db::PgLockExt;
-use marquee_db::entities::{api_keys, sessions, users};
+use marquee_db::entities::{api_keys, device_pairing_codes, sessions, users};
 use marquee_domain::{ApiKeyId, SessionId, UserId};
 
 use crate::crypto::{generate_opaque_token, sha256_hex};
@@ -30,12 +31,16 @@ const CLEANUP_BATCH_SIZE: u64 = 500;
 
 impl AuthService {
     pub async fn authenticate_session(&self, raw_token: &str) -> Result<AuthPrincipal, CoreError> {
-        if raw_token.trim().is_empty() {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with(super::DEVICE_ACCESS_TOKEN_PREFIX)
+            || trimmed.starts_with(super::DEVICE_REFRESH_TOKEN_PREFIX)
+        {
             return Err(CoreError::Unauthorized(
                 "Invalid or expired session".to_string(),
             ));
         }
-        let token_hash = sha256_hex(raw_token);
+        let token_hash = sha256_hex(trimmed);
         let now = Utc::now();
 
         if self.sessions.is_token_hash_revoked(&token_hash).await {
@@ -46,6 +51,11 @@ impl AuthService {
 
         if let Some((cached, cache_epoch)) = self.sessions.get_with_epoch(&token_hash).await {
             if cached.expires_at > now {
+                if cached.principal.auth_method != AuthMethod::Session {
+                    return Err(CoreError::Unauthorized(
+                        "Invalid or expired session".to_string(),
+                    ));
+                }
                 let mut principal = cached.principal;
                 principal.credential_expires_at = Some(cached.expires_at);
                 principal.auth_epoch = cache_epoch;
@@ -65,6 +75,12 @@ impl AuthService {
                 "Invalid or expired session".to_string(),
             ));
         };
+
+        if sess.client_kind != "web" {
+            return Err(CoreError::Unauthorized(
+                "Invalid or expired session".to_string(),
+            ));
+        }
 
         let expires_at = sess.expires_at.with_timezone(&Utc);
         if expires_at <= now {
@@ -95,6 +111,7 @@ impl AuthService {
             .insert_if_epoch(
                 token_hash,
                 CachedSession {
+                    session_id: sess.id.parse().ok(),
                     principal: principal.clone(),
                     expires_at,
                 },
@@ -123,8 +140,8 @@ impl AuthService {
         let mut live = load_principal_conn(conn, &user).await?;
 
         match principal.auth_method {
-            AuthMethod::Session => {
-                live.auth_method = AuthMethod::Session;
+            AuthMethod::Session | AuthMethod::DeviceSession => {
+                live.auth_method = principal.auth_method;
                 let Some(ref hash) = principal.session_token_hash else {
                     return Ok(false);
                 };
@@ -136,6 +153,11 @@ impl AuthService {
                 else {
                     return Ok(false);
                 };
+                if (principal.auth_method == AuthMethod::DeviceSession)
+                    == (sess.client_kind == "web")
+                {
+                    return Ok(false);
+                }
                 if sess.expires_at.with_timezone(&Utc) <= now {
                     return Ok(false);
                 }
@@ -232,7 +254,19 @@ impl AuthService {
                 .write_tx_retry(|tx| {
                     Box::pin(async move {
                         let rows = sessions::Entity::find()
-                            .filter(sessions::Column::ExpiresAt.lte(now))
+                            .filter(
+                                Condition::any()
+                                    .add(
+                                        Condition::all()
+                                            .add(sessions::Column::RefreshExpiresAt.is_null())
+                                            .add(sessions::Column::ExpiresAt.lte(now)),
+                                    )
+                                    .add(
+                                        Condition::all()
+                                            .add(sessions::Column::RefreshExpiresAt.is_not_null())
+                                            .add(sessions::Column::RefreshExpiresAt.lte(now)),
+                                    ),
+                            )
                             .order_by_asc(sessions::Column::ExpiresAt)
                             .limit(CLEANUP_BATCH_SIZE)
                             .all(tx)
@@ -304,6 +338,40 @@ impl AuthService {
             if !keys.is_empty() {
                 self.sessions.invalidate_batch(&[], &keys).await;
             }
+            total_affected += deleted_count;
+            if raw_len < CLEANUP_BATCH_SIZE as usize {
+                break;
+            }
+        }
+
+        let pairing_cutoff = now - chrono::Duration::hours(1);
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let (deleted_count, raw_len) = self
+                .db
+                .write_tx_retry(|tx| {
+                    Box::pin(async move {
+                        let rows = device_pairing_codes::Entity::find()
+                            .filter(device_pairing_codes::Column::ExpiresAt.lte(pairing_cutoff))
+                            .order_by_asc(device_pairing_codes::Column::Id)
+                            .limit(CLEANUP_BATCH_SIZE)
+                            .all(tx)
+                            .await?;
+                        if rows.is_empty() {
+                            return Ok::<(u64, usize), CoreError>((0, 0));
+                        }
+                        let raw_len = rows.len();
+                        let ids: Vec<i64> = rows.into_iter().map(|r| r.id).collect();
+                        let res = device_pairing_codes::Entity::delete_many()
+                            .filter(device_pairing_codes::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                        Ok((res.rows_affected, raw_len))
+                    })
+                })
+                .await?;
             total_affected += deleted_count;
             if raw_len < CLEANUP_BATCH_SIZE as usize {
                 break;
@@ -408,6 +476,8 @@ impl AuthService {
                         auth_subject: Set(subject),
                         expires_at: Set(expires_at.fixed_offset()),
                         created_at: Set(now.fixed_offset()),
+                        client_kind: Set("web".to_string()),
+                        ..Default::default()
                     }
                     .insert(tx)
                     .await?;
@@ -439,6 +509,7 @@ impl AuthService {
 
         principal.credential_expires_at = Some(expires_at);
         let entry = CachedSession {
+            session_id: Some(session_id),
             principal: principal.clone(),
             expires_at,
         };
@@ -454,6 +525,7 @@ impl AuthService {
                 .insert_if_epoch(
                     token_hash,
                     CachedSession {
+                        session_id: Some(session_id),
                         principal: principal.clone(),
                         expires_at,
                     },

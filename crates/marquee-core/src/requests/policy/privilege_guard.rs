@@ -24,7 +24,7 @@ use super::evaluation::{
     resolve_principal_profile_grants_conn,
 };
 use super::role_quota_to_spec;
-use crate::auth::{AuthMethod, AuthPrincipal};
+use crate::auth::AuthPrincipal;
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::hooks::UserPrivilegeGuard;
@@ -137,7 +137,7 @@ impl UserPrivilegeGuard for RequestUserPrivilegeGuard {
         // Unrestricted interactive sessions already hold all of their own privileges;
         // scoped API keys targeting self are NOT exempted.
         if live_actor.user_id == target_principal.user_id
-            && matches!(live_actor.auth_method, AuthMethod::Session)
+            && live_actor.auth_method.is_interactive_session()
         {
             return Ok(());
         }

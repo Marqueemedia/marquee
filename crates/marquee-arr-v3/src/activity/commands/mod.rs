@@ -22,7 +22,7 @@ use marquee_core::jobs::{
     JOB_HOUSEKEEPING_PRUNING, is_library_job_kind, is_queue_job_kind, library_scan_dedup_key,
 };
 use marquee_core::{
-    AppRuntime, AuthMethod, AuthPrincipal, EnqueueJobRequest, JOB_COLLECTION_SYNC,
+    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COLLECTION_SYNC,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN,
     JOB_RECYCLE_BIN_CLEANUP, JOB_RSS_SYNC, JobView, PageRequest,
 };
@@ -285,7 +285,7 @@ fn require_command_permission(name: &str, principal: &AuthPrincipal) -> Result<(
     match name {
         "CleanUpRecycleBin" => {
             principal.require_permission("system.settings")?;
-            if !matches!(principal.auth_method, AuthMethod::Session) {
+            if !principal.auth_method.is_interactive_session() {
                 return Err(ArrError::forbidden(
                     "Interactive session authentication is required for CleanUpRecycleBin; use the Marquee web UI",
                 ));

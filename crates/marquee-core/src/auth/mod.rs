@@ -10,6 +10,7 @@
 mod api_keys;
 mod audit;
 mod calendar_tokens;
+mod device_sessions;
 mod local_login;
 mod lockout;
 mod passwords;
@@ -19,6 +20,10 @@ mod sessions;
 mod validation;
 
 pub use calendar_tokens::CONFIG_KEY_CALENDAR_FEED_TOKEN;
+pub use device_sessions::{
+    DEVICE_ACCESS_TOKEN_PREFIX, DEVICE_REFRESH_TOKEN_PREFIX, DeviceCodePollOutcome,
+    DeviceCodeResult, DeviceSessionMeta, DeviceSessionTokens, PairingQrResult,
+};
 pub use lockout::{ensure_not_last_admin, ensure_not_last_admin_with_proxy};
 pub(crate) use lockout::{
     AuthLoginPolicySnapshot, load_auth_login_policy_tx, user_has_usable_login_tx,
@@ -103,11 +108,16 @@ impl AuditContext {
     }
 }
 
+struct AuthTouchCaches {
+    api_keys: Cache<i64, ()>,
+    device_sessions: Cache<String, ()>,
+}
+
 #[derive(Clone)]
 pub struct AuthService {
     db: DbPools,
     sessions: SessionStore,
-    api_key_touch_cache: Cache<i64, ()>,
+    touch_caches: Arc<AuthTouchCaches>,
     password_semaphore: Arc<Semaphore>,
     task_tracker: Option<TaskTracker>,
     config_store: Option<ConfigStore>,
@@ -120,10 +130,16 @@ impl AuthService {
         Self {
             db,
             sessions: SessionStore::new(),
-            api_key_touch_cache: Cache::builder()
-                .max_capacity(4096)
-                .time_to_live(Duration::from_secs(300))
-                .build(),
+            touch_caches: Arc::new(AuthTouchCaches {
+                api_keys: Cache::builder()
+                    .max_capacity(4096)
+                    .time_to_live(Duration::from_secs(300))
+                    .build(),
+                device_sessions: Cache::builder()
+                    .max_capacity(4096)
+                    .time_to_live(Duration::from_secs(300))
+                    .build(),
+            }),
             password_semaphore: Arc::new(Semaphore::new(MAX_PASSWORD_CONCURRENCY)),
             task_tracker: None,
             config_store: None,

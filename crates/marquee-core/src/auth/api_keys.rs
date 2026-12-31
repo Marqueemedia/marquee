@@ -468,14 +468,17 @@ impl AuthService {
                 })
             })
             .await?;
-        self.api_key_touch_cache.invalidate(&id.as_i64()).await;
+        self.touch_caches.api_keys.invalidate(&id.as_i64()).await;
         self.sessions.invalidate_api_key(id, user_id).await;
         Ok(())
     }
 
     pub async fn authenticate_api_key(&self, raw_key: &str) -> Result<AuthPrincipal, CoreError> {
         let trimmed = raw_key.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.starts_with(super::DEVICE_ACCESS_TOKEN_PREFIX)
+            || trimmed.starts_with(super::DEVICE_REFRESH_TOKEN_PREFIX)
+        {
             return Err(CoreError::Unauthorized("Invalid API key".to_string()));
         }
         let before_epoch = self.sessions.epoch();
@@ -529,7 +532,7 @@ impl AuthService {
             principal.auth_method = AuthMethod::ApiKey { scoped: false };
         }
 
-        let touch_entry = self.api_key_touch_cache.entry(key_row.id).or_insert(()).await;
+        let touch_entry = self.touch_caches.api_keys.entry(key_row.id).or_insert(()).await;
         if touch_entry.is_fresh() {
             let key_id = key_row.id;
             let db = self.db.clone();

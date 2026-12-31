@@ -48,6 +48,10 @@ pub const JOB_SESSION_CLEANUP: &str = "session_cleanup";
 pub const JOB_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
 pub const MAX_PREFERENCES_JSON_BYTES: usize = 64 * 1024;
 
+fn default_client_kind() -> String {
+    "web".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserIdentityView {
     pub id: UserIdentityId,
@@ -157,7 +161,19 @@ pub struct SessionView {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub auth_provider: Option<String>,
+    #[serde(default = "default_client_kind")]
+    pub client_kind: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub device_model: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub last_seen_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub refresh_expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 

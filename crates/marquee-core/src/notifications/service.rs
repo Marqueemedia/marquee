@@ -27,7 +27,7 @@ use marquee_integrations::notifications::{
     notification_channel_capabilities,
 };
 
-use crate::auth::{AuthMethod, AuthPrincipal};
+use crate::auth::AuthPrincipal;
 use crate::error::{CoreError, is_unique_violation};
 use crate::iam::resolve_actor_context_tx;
 use crate::settings::SettingsService;
@@ -252,7 +252,7 @@ impl NotificationService {
         let touches_script = incoming_type == Some(NotificationChannelType::CustomScript)
             || existing_type == Some(NotificationChannelType::CustomScript);
         if touches_script {
-            if principal.auth_method != AuthMethod::Session {
+            if !principal.auth_method.is_interactive_session() {
                 return Err(CoreError::Forbidden(
                     "Interactive session required for custom_script notification channels".into(),
                 ));

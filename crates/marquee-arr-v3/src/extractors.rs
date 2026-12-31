@@ -17,7 +17,7 @@ use axum::{
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
-use marquee_core::{AppRuntime, AuditContext, AuthMethod, AuthPrincipal, CoreError};
+use marquee_core::{AppRuntime, AuditContext, AuthPrincipal, CoreError};
 use marquee_domain::{LibraryId, MediaType};
 
 use crate::auth::ArrClientIp;
@@ -401,7 +401,8 @@ where
     }
 }
 
-/// Pre-body RBAC extractor requiring `system.settings` and an interactive [`AuthMethod::Session`].
+/// Pre-body RBAC extractor requiring `system.settings` and an interactive session
+/// ([`marquee_core::AuthMethod::is_interactive_session`]).
 ///
 /// Mirrors `/api/v1` session-only control-plane guards so leaked API keys cannot modify
 /// filesystem-mutating settings (e.g., `recycleBin`).
@@ -416,7 +417,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
         principal.require_permission("system.settings")?;
-        if !matches!(principal.auth_method, AuthMethod::Session) {
+        if !principal.auth_method.is_interactive_session() {
             return Err(ArrError::forbidden(
                 "Interactive session authentication is required for this endpoint; use the Marquee web UI",
             ));

@@ -3789,6 +3789,150 @@ async fn migration_000039_subtitle_skip_hardcoded_down_up_parity() {
     .await;
 }
 
+#[tokio::test]
+async fn migration_000040_mobile_device_sessions_constraints_and_down_up_parity() {
+    use marquee_db::entities::{device_pairing_codes, sessions, users};
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0040_mobile_device_sessions.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+    let uid = uuid::Uuid::new_v4().to_string();
+
+    pools
+        .write_tx(|tx| {
+            let uid = uid.clone();
+            Box::pin(async move {
+                users::ActiveModel {
+                    id: Set(uid.clone()),
+                    username: Set("m0040_user".to_string()),
+                    email: Set(None),
+                    password_hash: Set(None),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+
+                // Two web sessions with NULL refresh_token_hash must coexist.
+                for idx in 0..2 {
+                    sessions::ActiveModel {
+                        id: Set(uuid::Uuid::new_v4().to_string()),
+                        user_id: Set(uid.clone()),
+                        token_hash: Set(format!("web_tok_{idx:060}")),
+                        client_kind: Set("web".to_string()),
+                        expires_at: Set(now + chrono::Duration::days(1)),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+
+                // One mobile session with refresh token hash.
+                sessions::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4().to_string()),
+                    user_id: Set(uid.clone()),
+                    token_hash: Set(format!("mob_tok_{:056}", 1)),
+                    client_kind: Set("mobile_ios".to_string()),
+                    device_name: Set(Some("iPhone".to_string())),
+                    device_model: Set(Some("iPhone 16 Pro".to_string())),
+                    app_version: Set(Some("1.0.0".to_string())),
+                    refresh_token_hash: Set(Some("ref_hash_unique_1".to_string())),
+                    refresh_expires_at: Set(Some(now + chrono::Duration::days(90))),
+                    expires_at: Set(now + chrono::Duration::hours(24)),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                device_pairing_codes::ActiveModel {
+                    flow: Set("web_qr".to_string()),
+                    code_hash: Set("code_hash_m0040_1".to_string()),
+                    user_id: Set(Some(uid)),
+                    status: Set("pending".to_string()),
+                    platform: Set(Some("ios".to_string())),
+                    expires_at: Set(now + chrono::Duration::minutes(5)),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("seed m0040 rows");
+
+    let bad_client = format!(
+        "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, client_kind) \
+         VALUES ('{}', '{uid}', 'bad_client_tok', '{now}', '{now}', 'smart_fridge')",
+        uuid::Uuid::new_v4()
+    );
+    crate::common::assert_rejected_sql(&pools, &bad_client, "invalid sessions.client_kind").await;
+
+    let dup_refresh = format!(
+        "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, client_kind, refresh_token_hash) \
+         VALUES ('{}', '{uid}', 'dup_ref_tok', '{now}', '{now}', 'mobile_android', 'ref_hash_unique_1')",
+        uuid::Uuid::new_v4()
+    );
+    crate::common::assert_rejected_sql(&pools, &dup_refresh, "duplicate sessions.refresh_token_hash").await;
+
+    let bad_flow = format!(
+        "INSERT INTO device_pairing_codes (flow, code_hash, status, expires_at, created_at) \
+         VALUES ('magic', 'bad_flow_hash', 'pending', '{now}', '{now}')"
+    );
+    crate::common::assert_rejected_sql(&pools, &bad_flow, "invalid device_pairing_codes.flow").await;
+
+    let bad_status = format!(
+        "INSERT INTO device_pairing_codes (flow, code_hash, status, expires_at, created_at) \
+         VALUES ('web_qr', 'bad_status_hash', 'bogus', '{now}', '{now}')"
+    );
+    crate::common::assert_rejected_sql(&pools, &bad_status, "invalid device_pairing_codes.status").await;
+
+    let bad_platform = format!(
+        "INSERT INTO device_pairing_codes (flow, code_hash, status, platform, expires_at, created_at) \
+         VALUES ('device_code', 'bad_plat_hash', 'pending', 'symbian', '{now}', '{now}')"
+    );
+    crate::common::assert_rejected_sql(&pools, &bad_platform, "invalid device_pairing_codes.platform").await;
+
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[("users", 1), ("sessions", 3)],
+    )
+    .await;
+
+    let reopened = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("reopen after down/up");
+    let has_prev_idx: Option<(String,)> = reopened
+        .read()
+        .conn()
+        .query_one_raw(marquee_db::migration::sea_orm::Statement::from_string(
+            marquee_db::migration::sea_orm::DbBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='sessions' AND name='idx_sessions_previous_refresh_token_hash'",
+        ))
+        .await
+        .expect("query sqlite_master")
+        .and_then(|row| row.try_get_by_index::<String>(0).ok().map(|v| (v,)));
+    assert_eq!(
+        has_prev_idx.as_ref().map(|r| r.0.as_str()),
+        Some("idx_sessions_previous_refresh_token_hash"),
+        "idx_sessions_previous_refresh_token_hash must exist after down/up"
+    );
+    reopened.close_gracefully().await;
+}
+
 
 
 

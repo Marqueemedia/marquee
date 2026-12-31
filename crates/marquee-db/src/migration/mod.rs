@@ -39,6 +39,7 @@ mod m20270105_000036_retention_and_watch_state;
 mod m20270106_000037_request_status_archived;
 mod m20270107_000038_subtitles;
 mod m20270108_000039_subtitle_skip_hardcoded;
+mod m20270109_000040_mobile_device_sessions;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -86,6 +87,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270106_000037_request_status_archived::Migration),
             Box::new(m20270107_000038_subtitles::Migration),
             Box::new(m20270108_000039_subtitle_skip_hardcoded::Migration),
+            Box::new(m20270109_000040_mobile_device_sessions::Migration),
         ]
     }
 }

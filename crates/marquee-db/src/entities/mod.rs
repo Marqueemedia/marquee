@@ -9,6 +9,7 @@ pub mod collections;
 pub mod custom_formats;
 pub mod delay_profile_tags;
 pub mod delay_profiles;
+pub mod device_pairing_codes;
 pub mod download_blocklist;
 pub mod download_blocklist_episodes;
 pub mod download_client_tags;

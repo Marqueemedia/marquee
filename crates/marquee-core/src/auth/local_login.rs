@@ -211,6 +211,8 @@ impl AuthService {
                         auth_subject: Set(None),
                         expires_at: Set(expires_at),
                         created_at: Set(now_fixed),
+                        client_kind: Set("web".to_string()),
+                        ..Default::default()
                     }
                     .insert(tx)
                     .await?;
@@ -240,6 +242,7 @@ impl AuthService {
             .insert_if_epoch(
                 token_hash,
                 CachedSession {
+                    session_id: Some(session_id),
                     principal: principal.clone(),
                     expires_at: expires_at.with_timezone(&Utc),
                 },
@@ -379,6 +382,8 @@ impl AuthService {
                         auth_subject: Set(None),
                         expires_at: Set(expires_at),
                         created_at: Set(now_fixed),
+                        client_kind: Set("web".to_string()),
+                        ..Default::default()
                     }
                     .insert(tx)
                     .await?;
@@ -415,6 +420,7 @@ impl AuthService {
         };
 
         let entry = CachedSession {
+            session_id: Some(session_id),
             principal: principal.clone(),
             expires_at: expires_at.with_timezone(&Utc),
         };
@@ -430,6 +436,7 @@ impl AuthService {
                 .insert_if_epoch(
                     token_hash,
                     CachedSession {
+                        session_id: Some(session_id),
                         principal: principal.clone(),
                         expires_at: expires_at.with_timezone(&Utc),
                     },
@@ -439,6 +446,139 @@ impl AuthService {
         }
 
         Ok((principal, raw_token))
+    }
+
+    /// Authenticates a local username/password and issues a mobile device session token pair
+    /// atomically inside a single `write_tx_retry` (policy check + user lock + password re-check).
+    pub async fn login_local_device(
+        &self,
+        username: &str,
+        password: &str,
+        meta: super::DeviceSessionMeta,
+        ip: Option<String>,
+        ua: Option<String>,
+    ) -> Result<(AuthPrincipal, super::DeviceSessionTokens), CoreError> {
+        let valid = meta.validated()?;
+        let ua_capped = ua.map(|s| truncate_user_agent(&s));
+        let found = find_user_by_username_ci(self.db.read().conn(), username).await?;
+
+        let Some(user) = found else {
+            let _ = self
+                .verify_password_offloaded(password, DUMMY_PASSWORD_HASH)
+                .await;
+            self.record_login_failed(None, "local", ip.as_deref(), ua_capped.as_deref())
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid username or password".to_string(),
+            ));
+        };
+
+        let Some(pw_hash) = non_empty_password_hash(user.password_hash.as_deref()) else {
+            let _ = self
+                .verify_password_offloaded(password, DUMMY_PASSWORD_HASH)
+                .await;
+            self.record_login_failed(Some(&user.id), "local", ip.as_deref(), ua_capped.as_deref())
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid username or password".to_string(),
+            ));
+        };
+
+        if !self.verify_password_offloaded(password, pw_hash).await? || user.disabled {
+            self.record_login_failed(Some(&user.id), "local", ip.as_deref(), ua_capped.as_deref())
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid username or password".to_string(),
+            ));
+        }
+
+        let issued = super::device_sessions::GeneratedDeviceSession::new();
+        let before_epoch = self.sessions.epoch();
+        let env_proxy = self.env_trusted_proxies_configured();
+        let tx_res = self
+            .db
+            .write_tx_retry(|tx| {
+                let user_id = user.id.clone();
+                let expected_hash = user.password_hash.clone();
+                let access_hash = issued.access_hash.clone();
+                let refresh_hash = issued.refresh_hash.clone();
+                let session_id = issued.session_id;
+                let access_expires_at = issued.access_expires_at;
+                let refresh_expires_at = issued.refresh_expires_at;
+                let now = issued.now;
+                let client_kind = valid.client_kind.clone();
+                let device_name = valid.device_name.clone();
+                let device_model = valid.device_model.clone();
+                let app_version = valid.app_version.clone();
+                let ip = ip.clone();
+                let ua = ua_capped.clone();
+                Box::pin(async move {
+                    let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
+                    if !policy.local_auth_enabled {
+                        return Err(CoreError::Forbidden(
+                            "Local authentication is disabled".to_string(),
+                        ));
+                    }
+                    let Some(fresh_user) = users::Entity::find_by_id(&user_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::Unauthorized(
+                            "Invalid username or password".to_string(),
+                        ));
+                    };
+                    if fresh_user.disabled || fresh_user.password_hash != expected_hash {
+                        return Err(CoreError::Unauthorized(
+                            "Invalid username or password".to_string(),
+                        ));
+                    }
+                    let tmp_gen = super::device_sessions::GeneratedDeviceSession {
+                        session_id,
+                        access_token: String::new(),
+                        refresh_token: String::new(),
+                        access_hash,
+                        refresh_hash,
+                        access_expires_at,
+                        refresh_expires_at,
+                        now,
+                    };
+                    super::device_sessions::insert_device_session_tx(
+                        tx,
+                        &fresh_user,
+                        &tmp_gen,
+                        "local",
+                        None,
+                        "auth.device_login",
+                        &client_kind,
+                        Some(device_name),
+                        device_model,
+                        app_version,
+                        ip.as_deref(),
+                        ua.as_deref(),
+                    )
+                    .await
+                })
+            })
+            .await;
+
+        let principal = match tx_res {
+            Ok(p) => p,
+            Err(err) => {
+                if matches!(err, CoreError::Unauthorized(_) | CoreError::Forbidden(_)) {
+                    self.record_login_failed(
+                        Some(&user.id),
+                        "local",
+                        ip.as_deref(),
+                        ua_capped.as_deref(),
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+
+        Ok(self.cache_device_session(principal, issued, before_epoch).await)
     }
 
     pub async fn logout(&self, raw_token: &str) -> Result<(), CoreError> {

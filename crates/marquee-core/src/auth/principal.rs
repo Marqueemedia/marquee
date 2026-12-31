@@ -25,7 +25,21 @@ use crate::error::CoreError;
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
     Session,
+    DeviceSession,
     ApiKey { scoped: bool },
+}
+
+impl AuthMethod {
+    /// Returns `true` for interactive human sessions (browser cookie or paired mobile device).
+    pub const fn is_interactive_session(self) -> bool {
+        matches!(self, Self::Session | Self::DeviceSession)
+    }
+
+    /// Returns `true` strictly for browser-cookie web sessions (required for destructive server
+    /// recovery actions such as live/staged database restores).
+    pub const fn is_web_session(self) -> bool {
+        matches!(self, Self::Session)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,9 +113,10 @@ impl AuthPrincipal {
         }
     }
 
-    /// Enforces an interactive browser/cookie session, rejecting API keys.
+    /// Enforces an interactive human session (browser cookie or paired mobile device session),
+    /// rejecting API keys.
     pub fn require_session(&self) -> Result<(), CoreError> {
-        if matches!(self.auth_method, AuthMethod::Session) {
+        if self.auth_method.is_interactive_session() {
             Ok(())
         } else {
             Err(CoreError::Forbidden(
@@ -119,6 +134,30 @@ impl AuthPrincipal {
         } else {
             Err(CoreError::Forbidden(
                 "This action requires an interactive Admin session".to_string(),
+            ))
+        }
+    }
+
+    /// Enforces a browser-cookie web session strictly (rejecting both API keys and mobile
+    /// `DeviceSession` Bearer tokens).
+    pub fn require_web_session(&self) -> Result<(), CoreError> {
+        if self.auth_method.is_web_session() {
+            Ok(())
+        } else {
+            Err(CoreError::Forbidden(
+                "This action requires an interactive web browser session".to_string(),
+            ))
+        }
+    }
+
+    /// Enforces a browser-cookie web session held by an effective system `Admin`.
+    pub fn require_admin_web_session(&self) -> Result<(), CoreError> {
+        self.require_web_session()?;
+        if self.is_effective_admin() {
+            Ok(())
+        } else {
+            Err(CoreError::Forbidden(
+                "This action requires an interactive Admin web browser session".to_string(),
             ))
         }
     }

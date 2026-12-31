@@ -15,6 +15,15 @@ pub struct Model {
     pub auth_subject: Option<String>,
     pub expires_at: DateTimeWithTimeZone,
     pub created_at: DateTimeWithTimeZone,
+    pub client_kind: String,
+    pub device_name: Option<String>,
+    pub device_model: Option<String>,
+    pub app_version: Option<String>,
+    #[sea_orm(unique)]
+    pub refresh_token_hash: Option<String>,
+    pub previous_refresh_token_hash: Option<String>,
+    pub refresh_expires_at: Option<DateTimeWithTimeZone>,
+    pub last_seen_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -191,7 +191,7 @@ impl AuthService {
                             kept_live = true;
                             continue;
                         }
-                        if is_kept && is_live {
+                        if is_kept && is_live && sess.client_kind == "web" {
                             current_meta =
                                 Some((sess.auth_provider.clone(), sess.auth_subject.clone()));
                         }
@@ -226,6 +226,8 @@ impl AuthService {
                             auth_subject: Set(auth_subject.clone()),
                             expires_at: Set(new_expires),
                             created_at: Set(now_fixed),
+                            client_kind: Set("web".to_string()),
+                            ..Default::default()
                         }
                         .insert(tx)
                         .await?;
@@ -262,6 +264,7 @@ impl AuthService {
                     &revoked_hashes,
                     rh,
                     CachedSession {
+                        session_id: None,
                         principal,
                         expires_at: exp_utc,
                     },
