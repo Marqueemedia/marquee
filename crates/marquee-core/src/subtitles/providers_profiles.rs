@@ -394,14 +394,18 @@ impl SubtitleService {
                     };
 
                     let origin_changed = !same_url_origin(&existing.base_url, &base_url);
+                    let provider_type_changed =
+                        existing.provider_type != input.provider_type.as_str();
                     let tls_downgraded = !existing.allow_insecure_tls && input.allow_insecure_tls;
                     let reusing_api_key =
                         !input.clear_api_key && new_api_key.is_none() && prev_secrets.api_key.is_some();
                     let reusing_password =
                         !input.clear_password && new_password.is_none() && prev_secrets.password.is_some();
-                    if (origin_changed || tls_downgraded) && (reusing_api_key || reusing_password) {
+                    if (origin_changed || tls_downgraded || provider_type_changed)
+                        && (reusing_api_key || reusing_password)
+                    {
                         return Err(CoreError::validation(
-                            "Changing provider URL origin or enabling allow_insecure_tls requires re-entering stored credentials",
+                            "Changing provider type, URL origin, or enabling allow_insecure_tls requires re-entering stored credentials",
                             Some("api_key"),
                         ));
                     }
@@ -424,6 +428,7 @@ impl SubtitleService {
                     }
 
                     let creds_or_url_changed = origin_changed
+                        || provider_type_changed
                         || existing.base_url != base_url
                         || new_api_key.is_some()
                         || new_password.is_some()
@@ -485,17 +490,24 @@ impl SubtitleService {
         &self,
         input: TestSubtitleProviderInput,
     ) -> Result<SubtitleProviderTestResult, CoreError> {
-        let base_url = self.validate_base_url(input.provider_type, input.base_url.as_deref())?;
         let new_api_key = clean_secret_opt(input.api_key);
         let new_password = clean_secret_opt(input.password);
         let mut username = clean_opt_string(input.username);
 
-        let (resolved_api_key, resolved_password) = if let Some(pid) = input.provider_id {
+        let (base_url, resolved_api_key, resolved_password) = if let Some(pid) = input.provider_id {
             let conn = self.db.read().conn();
             let existing = subtitle_providers::Entity::find_by_id(pid)
                 .one(conn)
                 .await?
                 .ok_or_else(|| CoreError::NotFound(format!("Subtitle provider {pid} not found")))?;
+            let provider_type_changed = existing.provider_type != input.provider_type.as_str();
+            let raw_base = input
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!provider_type_changed).then_some(existing.base_url.as_str()));
+            let base_url = self.validate_base_url(input.provider_type, raw_base)?;
             let prev_secrets = self.decrypt_provider_secrets(&existing)?;
             let origin_changed = !same_url_origin(&existing.base_url, &base_url);
             let tls_downgraded = !existing.allow_insecure_tls && input.allow_insecure_tls;
@@ -503,9 +515,11 @@ impl SubtitleService {
                 !input.clear_api_key && new_api_key.is_none() && prev_secrets.api_key.is_some();
             let reusing_password =
                 !input.clear_password && new_password.is_none() && prev_secrets.password.is_some();
-            if (origin_changed || tls_downgraded) && (reusing_api_key || reusing_password) {
+            if (origin_changed || tls_downgraded || provider_type_changed)
+                && (reusing_api_key || reusing_password)
+            {
                 return Err(CoreError::validation(
-                    "Changing provider URL origin or enabling allow_insecure_tls requires re-entering stored credentials",
+                    "Changing provider type, URL origin, or enabling allow_insecure_tls requires re-entering stored credentials",
                     Some("api_key"),
                 ));
             }
@@ -513,6 +527,7 @@ impl SubtitleService {
                 username = Self::provider_username(&existing);
             }
             (
+                base_url,
                 if input.clear_api_key {
                     None
                 } else {
@@ -525,7 +540,8 @@ impl SubtitleService {
                 },
             )
         } else {
-            (new_api_key, new_password)
+            let base_url = self.validate_base_url(input.provider_type, input.base_url.as_deref())?;
+            (base_url, new_api_key, new_password)
         };
 
         let cfg = SubtitleProviderConfig {

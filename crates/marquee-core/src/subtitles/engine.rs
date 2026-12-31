@@ -40,7 +40,7 @@ use marquee_domain::subtitles::{
     sanitize_subtitle_text, score_subtitle_candidate, serialize_srt, serialize_vtt,
     subtitle_languages_match, validate_subtitle_text,
 };
-use marquee_domain::{JobId, LibraryId, MediaFileId, MediaItemId, VersionTargetId};
+use marquee_domain::{JobId, LibraryId, MediaFileId, MediaItemId, UserId, VersionTargetId};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
 use marquee_integrations::subtitles::{
@@ -77,6 +77,15 @@ pub const MAX_MANUAL_SUBTITLE_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOCAL_SUBTITLE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = concat!("Marquee v", env!("CARGO_PKG_VERSION"));
 const PROVIDER_SEARCH_CONCURRENCY: usize = 4;
+
+/// Char-boundary-safe truncation for PostgreSQL `VARCHAR(N)` columns.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
 
 struct FileSubtitleContext {
     file: media_files::Model,
@@ -597,9 +606,9 @@ impl SubtitleService {
                 forced: hit.forced,
                 hearing_impaired: hit.hearing_impaired,
                 moviehash_match: hit.moviehash_match,
-                matched_by_id: true,
-                season: query.season,
-                episode: query.episode,
+                matched_by_id: hit.matched_by_id,
+                season: hit.season,
+                episode: hit.episode,
             };
             let Some(scored) = score_subtitle_candidate(&target_ctx, &rule, &meta, strip_sdh) else {
                 continue;
@@ -633,12 +642,31 @@ impl SubtitleService {
 
     async fn align_subtitle_to_video(
         &self,
+        root_path: &Path,
         video_abs: &Path,
         probed: Option<&ProbedMediaInfo>,
         format: SubtitleFormat,
         text: &str,
         cancel: &CancellationToken,
     ) -> Result<(String, AlignmentResult, &'static str), CoreError> {
+        let root_chk = root_path.to_path_buf();
+        let video_chk = video_abs.to_path_buf();
+        let safe_video = tokio::task::spawn_blocking(move || -> Result<PathBuf, CoreError> {
+            let safe = ensure_within_root(&root_chk, &video_chk)?;
+            let meta = std::fs::symlink_metadata(&safe).map_err(|e| {
+                CoreError::validation(format!("Video file inaccessible: {e}"), Some("video_path"))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CoreError::validation(
+                    "Refusing to align subtitle against symlink or non-regular video path",
+                    Some("video_path"),
+                ));
+            }
+            Ok(safe)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("align path check join failed: {e}")))??;
+
         let prober = MediaInfoProber::with_semaphore(self.ffprobe_semaphore.clone());
         // 1. Golden sub-to-sub fast path (< 50 ms): extract existing embedded text track.
         let mut align_ref: Option<AlignRef> = None;
@@ -648,7 +676,7 @@ impl SubtitleService {
                 .iter()
                 .find(|s| s.is_text && !s.is_forced)
             && let Ok(ref_srt) = prober
-                .extract_embedded_subtitle_stream_srt(video_abs, golden.subtitle_index)
+                .extract_embedded_subtitle_stream_srt(&safe_video, golden.subtitle_index)
                 .await
         {
             let cues = parse_srt(&ref_srt);
@@ -674,14 +702,23 @@ impl SubtitleService {
                         .map(|a| a.audio_index)
                 })
                 .unwrap_or(0);
-            let spans = extract_audio_speech_spans(&prober, video_abs, audio_idx, None, cancel)
-                .await
-                .map_err(|e| {
-                    CoreError::External(format!(
-                        "Timing sync reference unavailable: {}",
-                        redact_secrets_in_text(&e.to_string())
-                    ))
-                })?;
+            let total_duration_ms = probed
+                .and_then(|p| p.runtime_secs)
+                .map(|s| (s as i64).saturating_mul(1000));
+            let spans = extract_audio_speech_spans(
+                &prober,
+                &safe_video,
+                audio_idx,
+                total_duration_ms,
+                cancel,
+            )
+            .await
+            .map_err(|e| {
+                CoreError::External(format!(
+                    "Timing sync reference unavailable: {}",
+                    redact_secrets_in_text(&e.to_string())
+                ))
+            })?;
             align_ref = Some(AlignRef::AudioVad(spans));
         }
 
@@ -770,7 +807,8 @@ impl SubtitleService {
         let issue_hook = self.issue_hook.clone();
         let details_json = details.to_string();
 
-        let (saved, hook_events) = self
+        let release_name = release_name.map(|s| truncate_chars(&s, 512));
+        let commit_res = self
             .db
             .write_tx_retry(|tx| {
                 let rel_path = rel_path.clone();
@@ -781,6 +819,13 @@ impl SubtitleService {
                 let details_json = details_json.clone();
                 let issue_hook = issue_hook.clone();
                 Box::pin(async move {
+                    if media_files::Entity::find_by_id(fid).one(tx).await?.is_none() {
+                        return Err(CoreError::NotFound(format!("Media file {fid} not found")));
+                    }
+                    let item_exists = media_items::Entity::find_by_id(mid)
+                        .one(tx)
+                        .await?
+                        .is_some();
                     let existing = media_subtitles::Entity::find()
                         .filter(media_subtitles::Column::MediaFileId.eq(fid))
                         .filter(media_subtitles::Column::RelativePath.eq(&rel_path))
@@ -824,7 +869,7 @@ impl SubtitleService {
 
                     subtitle_history::ActiveModel {
                         media_file_id: Set(Some(fid)),
-                        media_item_id: Set(Some(mid)),
+                        media_item_id: Set(item_exists.then_some(mid)),
                         action: Set(history_action.as_str().to_string()),
                         language: Set(language),
                         forced: Set(forced),
@@ -840,7 +885,7 @@ impl SubtitleService {
                     .insert(tx)
                     .await?;
 
-                    OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
+                    OutboxDispatcher::enqueue_in_tx_debounced(
                         tx,
                         OutboxEventInput {
                             topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -872,7 +917,21 @@ impl SubtitleService {
                     Ok::<_, CoreError>((saved, hook_events))
                 })
             })
-            .await?;
+            .await;
+
+        let (saved, hook_events) = match commit_res {
+            Ok(v) => v,
+            Err(err @ CoreError::NotFound(_)) => {
+                // Best-effort cleanup of the newly written sidecar if the owning video vanished.
+                let _ = Self::remove_sidecar_file_on_disk(
+                    ctx.root_path.clone(),
+                    ctx.target_dir.join(&rel_path),
+                )
+                .await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: MediaItemId::new(mid),
@@ -895,6 +954,12 @@ impl SubtitleService {
         cancel: &CancellationToken,
     ) -> Result<MediaSubtitleView, CoreError> {
         let (perms, chown_group) = self.require_writable_mode().await?;
+        if input.provider_sub_id.chars().count() > 128 {
+            return Err(CoreError::validation(
+                "provider_sub_id must be at most 128 characters",
+                Some("provider_sub_id"),
+            ));
+        }
         let ctx = self.resolve_file_context_read(media_file_id).await?;
         let lang = canonicalize_subtitle_language(&input.language).ok_or_else(|| {
             CoreError::validation(
@@ -931,6 +996,9 @@ impl SubtitleService {
             forced: input.forced,
             hearing_impaired: input.hearing_impaired,
             moviehash_match: input.moviehash_match,
+            matched_by_id: false,
+            season: None,
+            episode: None,
             download_token: input.download_token,
             uploader: None,
             download_count: None,
@@ -970,7 +1038,14 @@ impl SubtitleService {
         };
 
         let prof = ctx.effective_profile.profile.as_ref();
-        let strip_sdh = prof.is_some_and(|p| p.strip_sdh_when_standard);
+        let matching_rule = prof.and_then(|p| {
+            p.items.iter().find(|i| {
+                i.forced == input.forced && subtitle_languages_match(&i.language, &lang)
+            })
+        });
+        let strip_sdh = prof.is_some_and(|p| p.strip_sdh_when_standard)
+            && input.hearing_impaired
+            && matching_rule.is_some_and(|r| r.hearing_impaired == HearingImpairedPolicy::Exclude);
         let utf8_bom = prof.is_some_and(|p| p.utf8_bom);
         let hi_style = prof.map_or(HiTagStyle::Sdh, |p| p.hi_tag_style);
         let mark_default = prof.is_some_and(|p| p.mark_default_flag);
@@ -998,7 +1073,14 @@ impl SubtitleService {
             )
         {
             match self
-                .align_subtitle_to_video(&ctx.video_abs, ctx.probed.as_ref(), dl.format, &final_text, cancel)
+                .align_subtitle_to_video(
+                    &ctx.root_path,
+                    &ctx.video_abs,
+                    ctx.probed.as_ref(),
+                    dl.format,
+                    &final_text,
+                    cancel,
+                )
                 .await
             {
                 Ok((aligned, _res, method)) => {
@@ -1038,15 +1120,24 @@ impl SubtitleService {
                 mark_default,
                 fmt_w,
             );
+            let canon_target = ensure_within_root(&root_w, &target_w)?;
+            let parent_canon = ensure_within_root(&root_w, parent)?;
+            let candidate_abs = parent_canon.join(&fname);
+            let rel = normalize_rel_path(
+                candidate_abs
+                    .strip_prefix(&canon_target)
+                    .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?,
+            )?;
+            if rel.chars().count() > 512 {
+                return Err(CoreError::validation(
+                    "Subtitle sidecar path exceeds 512 characters",
+                    Some("relative_path"),
+                ));
+            }
             let dest = parent.join(fname);
             let perms_ref = perms.as_ref().map(|(d, f)| (d.as_str(), f.as_str()));
             write_subtitle_atomic(&root_w, &dest, &bytes, true, perms_ref, chown_group.as_deref())?;
-            let canon_target = ensure_within_root(&root_w, &target_w)?;
-            let canon_dest = ensure_within_root(&root_w, &dest)?;
-            let rel = canon_dest
-                .strip_prefix(&canon_target)
-                .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
-            normalize_rel_path(rel)
+            Ok(rel)
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("subtitle write join failed: {e}")))??;
@@ -1149,15 +1240,24 @@ impl SubtitleService {
                 mark_default,
                 fmt_w,
             );
+            let canon_target = ensure_within_root(&root_w, &target_w)?;
+            let parent_canon = ensure_within_root(&root_w, parent)?;
+            let candidate_abs = parent_canon.join(&fname);
+            let rel = normalize_rel_path(
+                candidate_abs
+                    .strip_prefix(&canon_target)
+                    .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?,
+            )?;
+            if rel.chars().count() > 512 {
+                return Err(CoreError::validation(
+                    "Subtitle sidecar path exceeds 512 characters",
+                    Some("relative_path"),
+                ));
+            }
             let dest = parent.join(fname);
             let perms_ref = perms.as_ref().map(|(d, f)| (d.as_str(), f.as_str()));
             write_subtitle_atomic(&root_w, &dest, &bytes, true, perms_ref, chown_group.as_deref())?;
-            let canon_target = ensure_within_root(&root_w, &target_w)?;
-            let canon_dest = ensure_within_root(&root_w, &dest)?;
-            let rel = canon_dest
-                .strip_prefix(&canon_target)
-                .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
-            normalize_rel_path(rel)
+            Ok(rel)
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("manual upload write join failed: {e}")))??;
@@ -1180,6 +1280,56 @@ impl SubtitleService {
             json!({ "size_bytes": input.raw_bytes.len() }),
         )
         .await
+    }
+
+    /// Validates Read-Only Safe Mode, row existence, and editable text format before enqueueing
+    /// `JOB_SUBTITLE_SYNC_TIMING` so callers receive immediate `403`/`404`/`400` errors.
+    pub async fn enqueue_sync_subtitle_timing(
+        &self,
+        media_subtitle_id: i64,
+        user_id: Option<UserId>,
+    ) -> Result<JobId, CoreError> {
+        let _ = self.require_writable_mode().await?;
+        let sub_row = media_subtitles::Entity::find_by_id(media_subtitle_id)
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Media subtitle {media_subtitle_id} not found"))
+            })?;
+        if sub_row.source == "embedded" {
+            return Err(CoreError::validation(
+                "Embedded subtitle streams cannot be re-synced in place",
+                Some("media_subtitle_id"),
+            ));
+        }
+        if sub_row.relative_path.is_none() {
+            return Err(CoreError::validation(
+                "Subtitle row has no sidecar file path",
+                None::<&str>,
+            ));
+        }
+        let fmt = SubtitleFormat::from_str(&sub_row.format).unwrap_or(SubtitleFormat::Other);
+        if !matches!(fmt, SubtitleFormat::Srt | SubtitleFormat::Vtt | SubtitleFormat::Ass) {
+            return Err(CoreError::validation(
+                "Timing sync supports only .srt, .vtt, and .ass sidecars",
+                Some("format"),
+            ));
+        }
+        let jobs = self.jobs.as_ref().ok_or_else(|| {
+            CoreError::Internal(anyhow::anyhow!("JobEngine is not configured"))
+        })?;
+        let res = jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_SUBTITLE_SYNC_TIMING.to_string(),
+                queue_class: QueueClass::DiskIo,
+                dedup_key: Some(format!("subtitle_sync_timing:{media_subtitle_id}")),
+                priority: 6,
+                payload: json!({ "media_subtitle_id": media_subtitle_id }),
+                max_attempts: 1,
+                created_by_user_id: user_id,
+            })
+            .await?;
+        Ok(res.job_id)
     }
 
     /// Re-synchronizes an external text subtitle track against the owning video's embedded golden
@@ -1241,7 +1391,14 @@ impl SubtitleService {
 
         let decoded = decode_subtitle_to_utf8(&raw_bytes);
         let (mut aligned_text, alignment, method) = self
-            .align_subtitle_to_video(&ctx.video_abs, ctx.probed.as_ref(), fmt, &decoded, cancel)
+            .align_subtitle_to_video(
+                &ctx.root_path,
+                &ctx.video_abs,
+                ctx.probed.as_ref(),
+                fmt,
+                &decoded,
+                cancel,
+            )
             .await?;
         if ctx
             .effective_profile
@@ -1254,7 +1411,7 @@ impl SubtitleService {
         }
 
         let root_w = ctx.root_path.clone();
-        let sub_abs_w = sub_abs;
+        let sub_abs_w = sub_abs.clone();
         let bytes = aligned_text.into_bytes();
         tokio::task::spawn_blocking(move || {
             let perms_ref = perms.as_ref().map(|(d, f)| (d.as_str(), f.as_str()));
@@ -1283,7 +1440,7 @@ impl SubtitleService {
         .to_string();
         let issue_hook = self.issue_hook.clone();
 
-        let hook_events = self
+        let tx_res = self
             .db
             .write_tx_retry(|tx| {
                 let video_dir_str = video_dir_str.clone();
@@ -1295,18 +1452,28 @@ impl SubtitleService {
                 let pt = sub_row.provider_type.clone();
                 let psid = sub_row.provider_sub_id.clone();
                 Box::pin(async move {
-                    if let Some(row) = media_subtitles::Entity::find_by_id(media_subtitle_id)
+                    if media_files::Entity::find_by_id(fid).one(tx).await?.is_none() {
+                        return Err(CoreError::NotFound(format!("Media file {fid} not found")));
+                    }
+                    let Some(row) = media_subtitles::Entity::find_by_id(media_subtitle_id)
                         .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
-                    {
-                        let mut am: media_subtitles::ActiveModel = row.into();
-                        am.timing_synced = Set(true);
-                        am.update(tx).await?;
-                    }
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media subtitle {media_subtitle_id} not found"
+                        )));
+                    };
+                    let item_exists = media_items::Entity::find_by_id(mid)
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    let mut am: media_subtitles::ActiveModel = row.into();
+                    am.timing_synced = Set(true);
+                    am.update(tx).await?;
                     subtitle_history::ActiveModel {
                         media_file_id: Set(Some(fid)),
-                        media_item_id: Set(Some(mid)),
+                        media_item_id: Set(item_exists.then_some(mid)),
                         action: Set(SubtitleHistoryAction::Synced.as_str().to_string()),
                         language: Set(lang),
                         forced: Set(forced),
@@ -1321,7 +1488,7 @@ impl SubtitleService {
                     }
                     .insert(tx)
                     .await?;
-                    OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
+                    OutboxDispatcher::enqueue_in_tx_debounced(
                         tx,
                         OutboxEventInput {
                             topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -1352,7 +1519,17 @@ impl SubtitleService {
                     Ok::<_, CoreError>(events)
                 })
             })
-            .await?;
+            .await;
+
+        let hook_events = match tx_res {
+            Ok(ev) => ev,
+            Err(err @ CoreError::NotFound(_)) => {
+                // Best-effort cleanup if the owning video or subtitle vanished during alignment.
+                let _ = Self::remove_sidecar_file_on_disk(ctx.root_path.clone(), sub_abs).await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: MediaItemId::new(mid),
@@ -1433,12 +1610,20 @@ impl SubtitleService {
             .write_tx_retry(|tx| {
                 let sub_row = sub_row.clone();
                 Box::pin(async move {
+                    let file_exists = media_files::Entity::find_by_id(sub_row.media_file_id)
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    let item_exists = media_items::Entity::find_by_id(mid)
+                        .one(tx)
+                        .await?
+                        .is_some();
                     media_subtitles::Entity::delete_by_id(media_subtitle_id)
                         .exec(tx)
                         .await?;
                     subtitle_history::ActiveModel {
-                        media_file_id: Set(Some(sub_row.media_file_id)),
-                        media_item_id: Set(Some(mid)),
+                        media_file_id: Set(file_exists.then_some(sub_row.media_file_id)),
+                        media_item_id: Set(item_exists.then_some(mid)),
                         action: Set(SubtitleHistoryAction::Deleted.as_str().to_string()),
                         language: Set(sub_row.language),
                         forced: Set(sub_row.forced),
@@ -1474,6 +1659,14 @@ impl SubtitleService {
         enqueue_search: bool,
     ) -> Result<Option<JobId>, CoreError> {
         let _ = self.require_writable_mode().await?;
+        if let Some(ref r) = reason
+            && r.chars().count() > 255
+        {
+            return Err(CoreError::validation(
+                "reason must be at most 255 characters",
+                Some("reason"),
+            ));
+        }
         let sub_row = media_subtitles::Entity::find_by_id(media_subtitle_id)
             .one(self.db.read().conn())
             .await?
@@ -1502,8 +1695,17 @@ impl SubtitleService {
                 let sub_row = sub_row.clone();
                 let reason = reason.clone();
                 Box::pin(async move {
-                    if let (Some(pt), Some(psid)) =
-                        (sub_row.provider_type.clone(), sub_row.provider_sub_id.clone())
+                    let file_exists = media_files::Entity::find_by_id(fid)
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    let item_exists = media_items::Entity::find_by_id(mid)
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    if file_exists
+                        && let (Some(pt), Some(psid)) =
+                            (sub_row.provider_type.clone(), sub_row.provider_sub_id.clone())
                     {
                         let model = subtitle_blocklist::ActiveModel {
                             media_file_id: Set(fid),
@@ -1531,8 +1733,8 @@ impl SubtitleService {
                         .exec(tx)
                         .await?;
                     subtitle_history::ActiveModel {
-                        media_file_id: Set(Some(fid)),
-                        media_item_id: Set(Some(mid)),
+                        media_file_id: Set(file_exists.then_some(fid)),
+                        media_item_id: Set(item_exists.then_some(mid)),
                         action: Set(SubtitleHistoryAction::Blocklisted.as_str().to_string()),
                         language: Set(sub_row.language),
                         forced: Set(sub_row.forced),
@@ -1558,18 +1760,23 @@ impl SubtitleService {
         });
 
         let job_id = if enqueue_search && let Some(ref jobs) = self.jobs {
-            jobs.enqueue(EnqueueJobRequest {
-                kind: JOB_SUBTITLE_POST_IMPORT.to_string(),
-                queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(format!("subtitle_post_import:{fid}")),
-                priority: 5,
-                payload: json!({ "media_file_id": fid, "force_replace": true }),
-                max_attempts: 1,
-                created_by_user_id: None,
-            })
-            .await
-            .ok()
-            .map(|r| r.job_id)
+            Some(
+                jobs.enqueue(EnqueueJobRequest {
+                    kind: JOB_SUBTITLE_POST_IMPORT.to_string(),
+                    queue_class: QueueClass::ExternalApi,
+                    dedup_key: Some(format!("subtitle_post_import:force:{fid}")),
+                    priority: 5,
+                    payload: json!({
+                        "media_file_id": fid,
+                        "force_replace": true,
+                        "language": sub_row.language,
+                    }),
+                    max_attempts: 1,
+                    created_by_user_id: None,
+                })
+                .await?
+                .job_id,
+            )
         } else {
             None
         };
@@ -1657,6 +1864,7 @@ impl SubtitleService {
             .write_tx_retry(|tx| {
                 let actor = actor.clone();
                 let hook = hook.clone();
+                let target = target.clone();
                 Box::pin(async move {
                     let live = IamService::resolve_live_principal_tx(tx, &actor).await?;
                     if !live.has_permission("library.manage")
@@ -1667,7 +1875,7 @@ impl SubtitleService {
                                 .to_string(),
                         ));
                     }
-                    hook.mark_subtitle_issue_remediating_tx(tx, issue_id, note)
+                    hook.mark_subtitle_issue_remediating_tx(tx, &target, note)
                         .await
                 })
             })
@@ -1676,8 +1884,8 @@ impl SubtitleService {
         let mut job_id = None;
         if let Some(sub_id) = sync_target_sub_id {
             if let Some(ref jobs) = self.jobs {
-                job_id = jobs
-                    .enqueue(EnqueueJobRequest {
+                job_id = Some(
+                    jobs.enqueue(EnqueueJobRequest {
                         kind: JOB_SUBTITLE_SYNC_TIMING.to_string(),
                         queue_class: QueueClass::DiskIo,
                         dedup_key: Some(format!("subtitle_sync_timing:{sub_id}")),
@@ -1686,15 +1894,15 @@ impl SubtitleService {
                         max_attempts: 1,
                         created_by_user_id: Some(actor.user_id),
                     })
-                    .await
-                    .ok()
-                    .map(|r| r.job_id);
+                    .await?
+                    .job_id,
+                );
             }
         } else {
             if input.blocklist_current {
                 let subs = media_subtitles::Entity::find()
                     .filter(media_subtitles::Column::MediaFileId.eq(fid))
-                    .filter(media_subtitles::Column::Source.eq("provider"))
+                    .filter(media_subtitles::Column::Source.ne("embedded"))
                     .order_by_asc(media_subtitles::Column::Id)
                     .all(self.db.read().conn())
                     .await?;
@@ -1714,23 +1922,24 @@ impl SubtitleService {
                 }
             }
             if let Some(ref jobs) = self.jobs {
-                job_id = jobs
-                    .enqueue(EnqueueJobRequest {
+                job_id = Some(
+                    jobs.enqueue(EnqueueJobRequest {
                         kind: JOB_SUBTITLE_POST_IMPORT.to_string(),
                         queue_class: QueueClass::ExternalApi,
-                        dedup_key: Some(format!("subtitle_post_import:{fid}")),
+                        dedup_key: Some(format!("subtitle_post_import:force:{fid}")),
                         priority: 8,
                         payload: json!({
                             "media_file_id": fid,
                             "force_replace": true,
+                            "language": filter_lang,
                             "issue_id": issue_id,
                         }),
                         max_attempts: 1,
                         created_by_user_id: Some(actor.user_id),
                     })
-                    .await
-                    .ok()
-                    .map(|r| r.job_id);
+                    .await?
+                    .job_id,
+                );
             }
         }
 
@@ -1751,7 +1960,8 @@ impl SubtitleService {
     pub async fn run_post_import_for_file(
         &self,
         media_file_id: MediaFileId,
-        _force_replace: bool,
+        force_replace: bool,
+        filter_language: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<SubtitlePostImportSummary, CoreError> {
         let mut summary = SubtitlePostImportSummary {
@@ -1819,20 +2029,68 @@ impl SubtitleService {
             summary.skipped_reason = Some("read_only_mode".to_string());
             return Ok(summary);
         }
-        if ctx.effective_profile.disabled {
+        if ctx.effective_profile.disabled && !force_replace {
             summary.skipped_reason = Some("profile_disabled".to_string());
             return Ok(summary);
         }
-        let Some(ref profile) = ctx.effective_profile.profile else {
-            summary.skipped_reason = Some("no_profile".to_string());
-            return Ok(summary);
-        };
 
         let refreshed_subs = media_subtitles::Entity::find()
             .filter(media_subtitles::Column::MediaFileId.eq(media_file_id.as_i64()))
             .all(self.db.read().conn())
             .await?;
-        let missing = Self::evaluate_missing_slots(&ctx.file, profile, &refreshed_subs, Utc::now());
+
+        let filter_lang = filter_language
+            .as_deref()
+            .and_then(canonicalize_subtitle_language);
+        let default_min_score = if ctx.item.media_type == "movie" {
+            70
+        } else {
+            80
+        };
+
+        let missing: Vec<super::types::MissingSubtitleSlotView> = if force_replace {
+            if let Some(ref fl) = filter_lang {
+                let matching_item = ctx
+                    .effective_profile
+                    .profile
+                    .as_ref()
+                    .and_then(|p| p.items.iter().find(|i| subtitle_languages_match(&i.language, fl)));
+                vec![super::types::MissingSubtitleSlotView {
+                    language: fl.clone(),
+                    forced: matching_item.is_some_and(|i| i.forced),
+                    hearing_impaired: matching_item
+                        .map_or(HearingImpairedPolicy::Any, |i| i.hearing_impaired),
+                    min_score: matching_item.map_or(default_min_score, |i| i.min_score),
+                    is_upgrade: false,
+                }]
+            } else if let Some(ref profile) = ctx.effective_profile.profile {
+                profile
+                    .items
+                    .iter()
+                    .map(|i| super::types::MissingSubtitleSlotView {
+                        language: i.language.clone(),
+                        forced: i.forced,
+                        hearing_impaired: i.hearing_impaired,
+                        min_score: i.min_score,
+                        is_upgrade: false,
+                    })
+                    .collect()
+            } else {
+                vec![super::types::MissingSubtitleSlotView {
+                    language: "en".to_string(),
+                    forced: false,
+                    hearing_impaired: HearingImpairedPolicy::Any,
+                    min_score: default_min_score,
+                    is_upgrade: false,
+                }]
+            }
+        } else {
+            let Some(ref profile) = ctx.effective_profile.profile else {
+                summary.skipped_reason = Some("no_profile".to_string());
+                return Ok(summary);
+            };
+            Self::evaluate_missing_slots(&ctx.file, profile, &refreshed_subs, Utc::now())
+        };
         if missing.is_empty() {
             summary.skipped_reason = Some("up_to_date".to_string());
             return Ok(summary);
@@ -1847,10 +2105,8 @@ impl SubtitleService {
                 .await?;
             let min_score = if slot.min_score > 0 {
                 slot.min_score
-            } else if ctx.item.media_type == "movie" {
-                70
             } else {
-                80
+                default_min_score
             };
             let current_best = refreshed_subs
                 .iter()
@@ -1862,7 +2118,9 @@ impl SubtitleService {
             let Some(best) = candidates.into_iter().find(|c| {
                 c.meets_threshold
                     && c.score >= min_score
-                    && (!slot.is_upgrade || current_best.is_none_or(|prev| c.score > prev))
+                    && (force_replace
+                        || !slot.is_upgrade
+                        || current_best.is_none_or(|prev| c.score > prev))
             }) else {
                 continue;
             };
@@ -1926,55 +2184,69 @@ impl SubtitleService {
             return Ok(summary);
         }
 
-        let wanted = self
-            .list_wanted_missing(SubtitleWantedQuery {
-                page: 1,
-                page_size: 100,
-                ..Default::default()
-            })
-            .await?;
+        const MAX_FILES_CHECKED_PER_SWEEP: usize = 100;
+        const PAGE_SIZE: u64 = 100;
         let hour_bucket = (now.timestamp().div_euclid(7_200)).rem_euclid(84);
-        let file_ids: Vec<i64> = wanted.items.iter().map(|i| i.media_file_id.as_i64()).collect();
-        let file_dates: BTreeMap<i64, chrono::DateTime<Utc>> = if file_ids.is_empty() {
-            BTreeMap::new()
-        } else {
-            media_files::Entity::find()
+        let mut page = 1u64;
+
+        'outer: loop {
+            if cancel.is_cancelled() || summary.files_checked >= MAX_FILES_CHECKED_PER_SWEEP {
+                break;
+            }
+            let wanted = self
+                .list_wanted_missing(SubtitleWantedQuery {
+                    page,
+                    page_size: PAGE_SIZE,
+                    ..Default::default()
+                })
+                .await?;
+            if wanted.items.is_empty() {
+                break;
+            }
+            let fetched_len = wanted.items.len() as u64;
+            let file_ids: Vec<i64> = wanted.items.iter().map(|i| i.media_file_id.as_i64()).collect();
+            let file_dates: BTreeMap<i64, chrono::DateTime<Utc>> = media_files::Entity::find()
                 .filter(media_files::Column::Id.is_in(file_ids))
                 .all(self.db.read().conn())
                 .await?
                 .into_iter()
                 .map(|f| (f.id, f.discovered_at.with_timezone(&Utc)))
-                .collect()
-        };
+                .collect();
 
-        for item in wanted.items {
-            if cancel.is_cancelled() {
+            for item in wanted.items {
+                if cancel.is_cancelled() || summary.files_checked >= MAX_FILES_CHECKED_PER_SWEEP {
+                    break 'outer;
+                }
+                let fid = item.media_file_id.as_i64();
+                let age_days = file_dates
+                    .get(&fid)
+                    .map(|d| (now - *d).num_days())
+                    .unwrap_or(0);
+                if age_days >= 14 && (fid.rem_euclid(84) != hour_bucket) {
+                    summary.skipped_backoff += 1;
+                    continue;
+                }
+                summary.files_checked += 1;
+                if let Ok(res) = self
+                    .run_post_import_for_file(item.media_file_id, false, None, cancel)
+                    .await
+                {
+                    summary.downloaded += res.downloaded;
+                }
+                if let Ok((still_enabled, still_available)) = self.has_available_provider().await
+                    && still_enabled
+                    && !still_available
+                {
+                    summary.stopped_on_quota = true;
+                    break 'outer;
+                }
+                tokio::task::yield_now().await;
+            }
+
+            if fetched_len < PAGE_SIZE || page * PAGE_SIZE >= wanted.total {
                 break;
             }
-            let fid = item.media_file_id.as_i64();
-            let age_days = file_dates
-                .get(&fid)
-                .map(|d| (now - *d).num_days())
-                .unwrap_or(0);
-            if age_days >= 14 && (fid.rem_euclid(84) != hour_bucket) {
-                summary.skipped_backoff += 1;
-                continue;
-            }
-            summary.files_checked += 1;
-            if let Ok(res) = self
-                .run_post_import_for_file(item.media_file_id, false, cancel)
-                .await
-            {
-                summary.downloaded += res.downloaded;
-            }
-            if let Ok((still_enabled, still_available)) = self.has_available_provider().await
-                && still_enabled
-                && !still_available
-            {
-                summary.stopped_on_quota = true;
-                break;
-            }
-            tokio::task::yield_now().await;
+            page += 1;
         }
         Ok(summary)
     }

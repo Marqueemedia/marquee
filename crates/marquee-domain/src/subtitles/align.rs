@@ -65,6 +65,8 @@ pub struct AlignmentResult {
     pub fps_ratio: f64,
     pub global_offset_ms: i64,
     pub segments: Vec<AlignmentSegment>,
+    /// Per-cue resolved offsets indexed by the *original* unsorted target cue order.
+    pub cue_offsets_ms: Vec<i64>,
     pub split_count: usize,
     pub overlap_score: f64,
     pub confidence: f64,
@@ -74,10 +76,16 @@ impl AlignmentResult {
     /// Maps a target cue's `(start_ms, end_ms)` into the reference timeline.
     pub fn map_cue(&self, cue_idx: usize, start_ms: i64, end_ms: i64) -> (i64, i64) {
         let offset = self
-            .segments
-            .iter()
-            .find(|s| cue_idx >= s.cue_start_idx && cue_idx < s.cue_end_idx)
-            .map_or(self.global_offset_ms, |s| s.offset_ms);
+            .cue_offsets_ms
+            .get(cue_idx)
+            .copied()
+            .or_else(|| {
+                self.segments
+                    .iter()
+                    .find(|s| cue_idx >= s.cue_start_idx && cue_idx < s.cue_end_idx)
+                    .map(|s| s.offset_ms)
+            })
+            .unwrap_or(self.global_offset_ms);
         let dur = (end_ms - start_ms).max(0);
         let ns = ((start_ms as f64) * self.fps_ratio).round() as i64 + offset;
         let clamped_start = ns.max(0);
@@ -229,8 +237,13 @@ fn solve_piecewise_dp(
             }
         }
     }
-    palette.sort_unstable();
-    palette.truncate(24);
+    let mut scored_palette: Vec<(i64, f64)> = palette
+        .into_iter()
+        .map(|off| (off, overlap_ms_shifted(reference, scaled_target, off)))
+        .collect();
+    scored_palette.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored_palette.truncate(24);
+    let mut palette: Vec<i64> = scored_palette.into_iter().map(|(off, _)| off).collect();
     if !palette.contains(&global_off) {
         palette.push(global_off);
     }
@@ -331,28 +344,59 @@ pub fn align_spans(
         &[1.0]
     };
 
+    let mut indexed: Vec<(usize, TimeSpan)> = target_spans.iter().copied().enumerate().collect();
+    indexed.sort_by_key(|&(_, s)| (s.start_ms, s.end_ms));
+    let sorted_target: Vec<TimeSpan> = indexed.iter().map(|&(_, s)| s).collect();
+
     let mut best_result: Option<AlignmentResult> = None;
     for &ratio in ratios {
-        let scaled = scale_spans(target_spans, ratio);
+        let scaled = scale_spans(&sorted_target, ratio);
         let (global_off, global_score, peaks) =
             find_global_offset(&ref_norm, &scaled, opts.max_offset_ms);
-        let (segments, seg_score) =
+        let (dp_segments, dp_seg_score) =
             solve_piecewise_dp(&ref_norm, &scaled, global_off, &peaks, opts);
-        let split_count = segments.len().saturating_sub(1);
+        let dp_split_count = dp_segments.len().saturating_sub(1);
         // Slightly prefer ratio == 1.0 and fewer splits when overlap scores tie.
         let ratio_tie_penalty = if (ratio - 1.0).abs() < 1e-6 {
             0.0
         } else {
             tgt_total_ms * 0.005
         };
-        let ranked_score = seg_score - ratio_tie_penalty - (split_count as f64) * tgt_total_ms * 0.005;
-        let confidence = (seg_score / tgt_total_ms).clamp(0.0, 1.0);
+        let dp_ranked_score =
+            dp_seg_score - ratio_tie_penalty - (dp_split_count as f64) * tgt_total_ms * 0.005;
+        let global_ranked_score = global_score - ratio_tie_penalty;
+
+        let (segments, split_count, overlap_score, raw_score) =
+            if global_ranked_score >= dp_ranked_score {
+                (
+                    vec![AlignmentSegment {
+                        cue_start_idx: 0,
+                        cue_end_idx: sorted_target.len(),
+                        offset_ms: global_off,
+                    }],
+                    0,
+                    global_ranked_score,
+                    global_score,
+                )
+            } else {
+                (dp_segments, dp_split_count, dp_ranked_score, dp_seg_score)
+            };
+
+        let mut cue_offsets_ms = vec![global_off; target_spans.len()];
+        for seg in &segments {
+            for sorted_pos in seg.cue_start_idx..seg.cue_end_idx.min(indexed.len()) {
+                cue_offsets_ms[indexed[sorted_pos].0] = seg.offset_ms;
+            }
+        }
+
+        let confidence = (raw_score / tgt_total_ms).clamp(0.0, 1.0);
         let candidate = AlignmentResult {
             fps_ratio: ratio,
             global_offset_ms: global_off,
             segments,
+            cue_offsets_ms,
             split_count,
-            overlap_score: ranked_score.max(global_score - ratio_tie_penalty),
+            overlap_score,
             confidence,
         };
         if best_result

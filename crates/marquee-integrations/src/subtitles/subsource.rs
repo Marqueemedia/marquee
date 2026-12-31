@@ -123,8 +123,9 @@ impl SubSourceProvider {
     async fn resolve_movie_id(
         &self,
         query: &SubtitleSearchQuery,
-    ) -> Result<Option<i64>, SubtitleProviderError> {
+    ) -> Result<Option<(i64, bool)>, SubtitleProviderError> {
         let tt_opt = query.imdb_id.as_deref().and_then(ensure_tt_imdb);
+        let used_imdb = tt_opt.is_some();
         let cache_key = if let Some(ref tt) = tt_opt {
             format!("imdb:{tt}")
         } else if !query.title.trim().is_empty() {
@@ -133,7 +134,7 @@ impl SubSourceProvider {
             return Ok(None);
         };
         if let Some(id) = self.movie_id_cache.get(&cache_key).await {
-            return Ok(Some(id));
+            return Ok(Some((id, used_imdb)));
         }
 
         let client = client_for_config(&self.http_factory, &self.cfg).await?;
@@ -183,7 +184,7 @@ impl SubSourceProvider {
         if let Some(m) = picked {
             let _ = &m.title;
             self.movie_id_cache.insert(cache_key, m.id).await;
-            Ok(Some(m.id))
+            Ok(Some((m.id, used_imdb)))
         } else {
             Ok(None)
         }
@@ -232,7 +233,7 @@ impl SubtitleProvider for SubSourceProvider {
         &self,
         query: &SubtitleSearchQuery,
     ) -> Result<Vec<ProviderSubtitleHit>, SubtitleProviderError> {
-        let Some(movie_id) = self.resolve_movie_id(query).await? else {
+        let Some((movie_id, matched_by_id)) = self.resolve_movie_id(query).await? else {
             return Ok(Vec::new());
         };
         let is_tv = !matches!(query.media_type, Some(MediaType::Movie))
@@ -314,6 +315,9 @@ impl SubtitleProvider for SubSourceProvider {
                     forced: false,
                     hearing_impaired: sub.hearing_impaired.unwrap_or(false),
                     moviehash_match: false,
+                    matched_by_id,
+                    season: None,
+                    episode: None,
                     download_token: sub.id.to_string(),
                     uploader: sub.author,
                     download_count: sub.downloads,

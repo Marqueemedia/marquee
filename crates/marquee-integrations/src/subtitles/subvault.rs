@@ -24,7 +24,8 @@ use super::{
     ProviderSubtitleHit, SubtitleProvider, SubtitleProviderCapabilities, SubtitleProviderConfig,
     SubtitleProviderError, SubtitleSearchQuery, allow_loopback, build_rate_limit_key,
     build_std_headers, client_for_config, map_common_error_status, parse_json_body,
-    send_with_manual_redirects, subtitle_provider_capabilities, validate_provider_url,
+    send_with_manual_redirects, subtitle_provider_capabilities, validate_provider_download_url,
+    validate_provider_url,
 };
 
 /// Subvault (ex-Gestdown) TV subtitle proxy client.
@@ -236,6 +237,9 @@ impl SubtitleProvider for SubvaultProvider {
                     forced: false,
                     hearing_impaired: sub.hearing_impaired.unwrap_or(false),
                     moviehash_match: false,
+                    matched_by_id: true,
+                    season: Some(season),
+                    episode: Some(episode),
                     download_token: dl_token,
                     uploader: None,
                     download_count: sub.download_count,
@@ -262,7 +266,12 @@ impl SubtitleProvider for SubvaultProvider {
                 hit.download_token.trim_start_matches('/')
             )
         };
-        let dl_url = validate_provider_url(&dl_raw, allow_loopback(&self.cfg))?;
+        let dl_url = validate_provider_download_url(
+            &dl_raw,
+            &[&self.api_base_url],
+            &["subvault.tv"],
+            allow_loopback(&self.cfg),
+        )?;
         let client = client_for_config(&self.http_factory, &self.cfg).await?;
         let headers = build_std_headers(&self.cfg.user_agent);
         let rate_key = build_rate_limit_key(SubtitleProviderType::Subvault, self.api_base_url.as_str());

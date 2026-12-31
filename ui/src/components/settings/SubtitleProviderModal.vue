@@ -114,7 +114,7 @@ function buildBaseBody(): SaveSubtitleProviderBody {
     name: form.name.trim(),
     provider_type: form.provider_type,
     enabled: form.enabled,
-    priority: Number(form.priority) || 100,
+    priority: Number.isFinite(Number(form.priority)) ? Number(form.priority) : 100,
     base_url: form.base_url.trim() || null,
     username: form.username.trim() || null,
     api_key: form.api_key.trim() || null,

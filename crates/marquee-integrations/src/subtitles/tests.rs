@@ -20,8 +20,9 @@ use crate::http::HttpClientFactory;
 use crate::resilience::HttpResilience;
 
 use super::{
-    MAX_ARCHIVE_ENTRIES, SubtitleProviderConfig, SubtitleProviderError, SubtitleSearchQuery,
-    build_subtitle_provider, extract_subtitle_payload, parse_silencedetect_to_speech_spans,
+    MAX_ARCHIVE_ENTRIES, ProviderSubtitleHit, SubtitleProviderConfig, SubtitleProviderError,
+    SubtitleSearchQuery, build_subtitle_provider, extract_subtitle_payload,
+    parse_silencedetect_to_speech_spans,
 };
 
 fn test_cfg(
@@ -238,7 +239,7 @@ async fn subdl_subsource_subvault_animetosho_and_jimaku_contracts_work_end_to_en
     let sdl_dl = subdl.download(&sh[0], Some(1), Some(3)).await.unwrap();
     assert!(String::from_utf8(sdl_dl.raw_bytes).unwrap().contains("SubDL"));
 
-    // SubDL must NOT leak `x-api-key` to an unrelated third-party download host.
+    // SubDL must reject unrelated third-party download origins with SsrfBlocked (0 requests sent).
     let third_party = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/ext.srt"))
@@ -247,13 +248,13 @@ async fn subdl_subsource_subvault_animetosho_and_jimaku_contracts_work_end_to_en
         .await;
     let mut ext_hit = sh[0].clone();
     ext_hit.download_token = format!("{}/ext.srt", third_party.uri());
-    let _ = subdl.download(&ext_hit, Some(1), Some(3)).await.unwrap();
-    let ext_reqs = third_party.received_requests().await.unwrap();
-    assert_eq!(ext_reqs.len(), 1);
+    let ext_err = subdl.download(&ext_hit, Some(1), Some(3)).await.unwrap_err();
     assert!(
-        ext_reqs[0].headers.get("x-api-key").is_none(),
-        "x-api-key must not be sent to third-party download origins"
+        matches!(ext_err, SubtitleProviderError::SsrfBlocked(_)),
+        "expected SsrfBlocked, got {ext_err:?}"
     );
+    let ext_reqs = third_party.received_requests().await.unwrap();
+    assert!(ext_reqs.is_empty(), "unrelated download host must never be contacted");
 
     // 2. SubSource X-API-Key movie lookup + list
     Mock::given(method("GET"))
@@ -424,4 +425,110 @@ async fn subdl_subsource_subvault_animetosho_and_jimaku_contracts_work_end_to_en
         .unwrap();
     assert_eq!(ja_hits.len(), 1);
     assert_eq!(ja_hits[0].release_name, "ep01.ass");
+
+    // Arbitrary public HTTPS download_token must be blocked across URL-based providers.
+    let mut evil_sv = ja_hits[0].clone();
+    evil_sv.download_token = "https://evil.example/sub.srt".to_string();
+    assert!(matches!(
+        subvault.download(&evil_sv, Some(1), Some(1)).await.unwrap_err(),
+        SubtitleProviderError::SsrfBlocked(_)
+    ));
+    assert!(matches!(
+        tosho.download(&evil_sv, None, Some(5)).await.unwrap_err(),
+        SubtitleProviderError::SsrfBlocked(_)
+    ));
+    assert!(matches!(
+        jimaku.download(&evil_sv, None, Some(1)).await.unwrap_err(),
+        SubtitleProviderError::SsrfBlocked(_)
+    ));
+}
+
+#[tokio::test]
+async fn opensubtitles_retries_once_on_401_and_parses_406_reset_time() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": "jwt-fresh",
+            "base_url": server.uri()
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subtitles"))
+        .respond_with(ResponseTemplate::new(406).set_body_json(json!({
+            "remaining": 0,
+            "reset_time_utc": "2027-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/download"))
+        .and(header("authorization", "Bearer jwt-fresh"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/download"))
+        .and(header("authorization", "Bearer jwt-fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "link": format!("{}/file.srt", server.uri()),
+            "remaining": 19,
+            "reset_time_utc": "2027-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/file.srt"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(
+            b"1\n00:00:01,000 --> 00:00:02,000\nRetried\n".as_slice(),
+        ))
+        .mount(&server)
+        .await;
+
+    let mut cfg = test_cfg(SubtitleProviderType::OpenSubtitles, server.uri(), Some("os-key"));
+    cfg.username = Some("user".to_string());
+    cfg.password = Some("pass".to_string().into());
+    let os = build_subtitle_provider(cfg, HttpClientFactory::new_default(), HttpResilience::new())
+        .unwrap();
+
+    let s_err = os
+        .search(&SubtitleSearchQuery {
+            imdb_id: Some("tt1234567".to_string()),
+            languages: vec!["en".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    match s_err {
+        SubtitleProviderError::QuotaExhausted { reset_at, remaining } => {
+            assert_eq!(remaining, Some(0));
+            assert!(reset_at.is_some(), "expected reset_time_utc parsed on 406 search");
+        }
+        other => panic!("expected QuotaExhausted, got {other:?}"),
+    }
+
+    let hit = ProviderSubtitleHit {
+        provider_type: SubtitleProviderType::OpenSubtitles,
+        provider_sub_id: "123".to_string(),
+        language: "en".to_string(),
+        format: SubtitleFormat::Srt,
+        release_name: "Test".to_string(),
+        forced: false,
+        hearing_impaired: false,
+        moviehash_match: false,
+        matched_by_id: true,
+        season: None,
+        episode: None,
+        download_token: "123".to_string(),
+        uploader: None,
+        download_count: None,
+    };
+    let dl = os.download(&hit, None, None).await.unwrap();
+    assert_eq!(dl.quota_remaining, Some(19));
+    assert!(String::from_utf8(dl.raw_bytes).unwrap().contains("Retried"));
 }

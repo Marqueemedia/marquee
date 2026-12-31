@@ -218,14 +218,24 @@ impl SubtitleService {
                 Box::pin(async move {
                     match scope {
                         SubtitleAssignmentScope::Library => {
-                            if libraries::Entity::find_by_id(entity_id).one(tx).await?.is_none() {
+                            if libraries::Entity::find_by_id(entity_id)
+                                .lock_exclusive_pg(tx)
+                                .one(tx)
+                                .await?
+                                .is_none()
+                            {
                                 return Err(CoreError::NotFound(format!(
                                     "Library {entity_id} not found"
                                 )));
                             }
                         }
                         SubtitleAssignmentScope::MediaItem => {
-                            if media_items::Entity::find_by_id(entity_id).one(tx).await?.is_none() {
+                            if media_items::Entity::find_by_id(entity_id)
+                                .lock_exclusive_pg(tx)
+                                .one(tx)
+                                .await?
+                                .is_none()
+                            {
                                 return Err(CoreError::NotFound(format!(
                                     "Media item {entity_id} not found"
                                 )));
@@ -233,6 +243,7 @@ impl SubtitleService {
                         }
                         SubtitleAssignmentScope::VersionTarget => {
                             if version_targets::Entity::find_by_id(entity_id)
+                                .lock_exclusive_pg(tx)
                                 .one(tx)
                                 .await?
                                 .is_none()

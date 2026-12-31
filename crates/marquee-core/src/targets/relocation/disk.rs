@@ -453,7 +453,9 @@ pub(super) async fn transfer_target_files_on_disk(
                 updated_rel_paths.push((file_id, norm));
             }
 
-            // Move matching regular non-symlink sidecars next to the moved media file.
+            // Move matching regular non-symlink sidecars next to the moved media file (preserving
+            // immediate `Subs/` or `Subtitles/` subdirectories).
+            let src_parent = src_abs.parent();
             let old_stem = src_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let new_stem = dst_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let dst_parent = dst_abs.parent().unwrap_or(&dest_dir);
@@ -471,7 +473,29 @@ pub(super) async fn transfer_target_files_on_disk(
                 let Some(sc_name) = sc.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let sc_dst = dst_parent.join(remap_sidecar_filename(sc_name, old_stem, new_stem));
+                let rel_subdir = src_parent
+                    .and_then(|sp| sc.parent().and_then(|p| p.strip_prefix(sp).ok()))
+                    .filter(|p| !p.as_os_str().is_empty());
+                let sc_dst_parent = match rel_subdir {
+                    Some(sub) => {
+                        let p = dst_parent.join(sub);
+                        if ensure_within_root(&dest_root, &p).is_err() {
+                            continue;
+                        }
+                        if create_dir_all_with_perms_and_group(
+                            &p,
+                            folder_mode.as_deref(),
+                            chown_group_ref,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        p
+                    }
+                    None => dst_parent.to_path_buf(),
+                };
+                let sc_dst = sc_dst_parent.join(remap_sidecar_filename(sc_name, old_stem, new_stem));
                 if ensure_within_root(&dest_root, &sc_dst).is_err() {
                     continue;
                 }

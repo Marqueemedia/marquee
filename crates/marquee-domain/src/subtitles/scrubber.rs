@@ -89,13 +89,28 @@ fn parse_hms_ms(raw: &str) -> Option<i64> {
         [m, s] => (0, m.parse::<i64>().ok()?, s.parse::<i64>().ok()?),
         _ => return None,
     };
+    if h < 0 || m < 0 || s < 0 {
+        return None;
+    }
     let ms = match frac_str {
-        Some(f) if f.len() == 1 => f.parse::<i64>().ok()? * 100,
-        Some(f) if f.len() == 2 => f.parse::<i64>().ok()? * 10,
-        Some(f) if f.len() >= 3 => f[..3].parse::<i64>().ok()?,
-        _ => 0,
+        Some(f) => {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match f.len() {
+                0 => 0,
+                1 => f.parse::<i64>().ok()?.checked_mul(100)?,
+                2 => f.parse::<i64>().ok()?.checked_mul(10)?,
+                _ => f[..3].parse::<i64>().ok()?,
+            }
+        }
+        None => 0,
     };
-    Some(((h * 3600 + m * 60 + s) * 1000) + ms)
+    let total_secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?;
+    total_secs.checked_mul(1000)?.checked_add(ms)
 }
 
 fn format_hms_ms(ms: i64, comma: bool) -> String {
@@ -122,13 +137,23 @@ fn parse_cue_blocks(input: &str, skip_vtt_header: bool) -> Vec<SubtitleCue> {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.trim_end());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
     let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
+    for lines in blocks {
         if lines.is_empty() {
             continue;
         }

@@ -290,7 +290,7 @@ impl ScannerService {
         let (pruned_ids, pruned_ep_ids) =
             collect_pruned_files(&ctx, can_prune, &seen_paths, &mut report);
 
-        if !pending_upserts.is_empty() || !pruned_ids.is_empty() {
+        let touched_ids = if !pending_upserts.is_empty() || !pruned_ids.is_empty() {
             self.commit_target_scan_changes(
                 target_id,
                 &ctx.media_item,
@@ -301,7 +301,25 @@ impl ScannerService {
                 &profile,
                 &ruleset,
             )
-            .await?;
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        // Notify hooks about unchanged on-disk files so newly dropped sidecar subtitles are picked up.
+        if !self.file_hooks.is_empty() {
+            let touched_set: std::collections::HashSet<i64> = touched_ids.into_iter().collect();
+            let unchanged_ids: Vec<marquee_domain::MediaFileId> = ctx
+                .existing_files
+                .iter()
+                .filter(|f| seen_paths.contains(&f.relative_path) && !touched_set.contains(&f.id))
+                .map(|f| marquee_domain::MediaFileId::new(f.id))
+                .collect();
+            if !unchanged_ids.is_empty() {
+                for hook in &self.file_hooks {
+                    hook.after_target_scanned(target_id, &unchanged_ids).await;
+                }
+            }
         }
 
         Ok((report, warnings, root_appeared_empty))

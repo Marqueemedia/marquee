@@ -1433,3 +1433,349 @@ async fn fix_subtitle_issue_enforces_perms_and_enqueues_remediation() {
 
     pools.close_gracefully().await;
 }
+
+#[tokio::test]
+async fn audit_hardening_issue_auto_resolve_provider_type_guard_sync_validation_and_reason_bound() {
+    use marquee_db::entities::{
+        episodes, media_file_episodes, media_issues,
+    };
+    use marquee_domain::enums::{MediaType, SubtitleFormat, SubtitleProviderType};
+    use crate::hooks::SubtitleIssueHook;
+    use crate::subtitles::{SaveSubtitleProviderInput, TestSubtitleProviderInput};
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("audit_sub.db");
+    let pools =
+        crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+            .await
+            .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let (lib_id, item_id, vt_id, file1_id, ep1_id, ep2_id, root_path, target_dir) = pools
+        .write_tx(|tx| {
+            let root_p = tmp.path().join("tv");
+            std::fs::create_dir_all(root_p.join("Show/Subs")).unwrap();
+            let vid = root_p.join("Show/Show.S01E01.mkv");
+            std::fs::write(&vid, b"video").unwrap();
+            std::fs::write(root_p.join("Show/Show.S01E01.en.srt"), b"1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+            std::fs::write(root_p.join("Show/Subs/Show.S01E01.es.srt"), b"1\n00:00:01,000 --> 00:00:02,000\nHola\n").unwrap();
+            let td = root_p.join("Show");
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("TV".to_string()),
+                    media_type: Set("series".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(root_p.to_string_lossy().to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Show".to_string()),
+                    sort_title: Set("show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Show".to_string()),
+                    monitored: Set(true),
+                    minimum_availability: Set("released".to_string()),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    use_season_folders: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let s1 = marquee_db::entities::seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let s2 = marquee_db::entities::seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(2),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let ep1 = episodes::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_id: Set(s1.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let ep2 = episodes::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_id: Set(s2.id),
+                    season_number: Set(2),
+                    episode_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let f1 = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set("Show.S01E01.mkv".to_string()),
+                    size_bytes: Set(5),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                media_file_episodes::ActiveModel {
+                    media_file_id: Set(f1.id),
+                    episode_id: Set(ep1.id),
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                Ok::<_, crate::error::CoreError>((lib.id, item.id, vt.id, f1.id, ep1.id, ep2.id, root_p, td))
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. Unscoped single-target subtitle issue persists target/file on remediating and
+    //    season-2 issue does NOT falsely resolve when season-1 subtitle updates.
+    let (unscoped_issue_id, s2_issue_id, sub_ext_id, sub_emb_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let u = media_issues::ActiveModel {
+                    media_item_id: Set(item_id),
+                    version_target_id: Set(None),
+                    media_file_id: Set(None),
+                    category: Set("subtitle".to_string()),
+                    status: Set("open".to_string()),
+                    description: Set("Missing sub".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let s2 = media_issues::ActiveModel {
+                    media_item_id: Set(item_id),
+                    version_target_id: Set(Some(vt_id)),
+                    season_number: Set(Some(2)),
+                    media_file_id: Set(None),
+                    category: Set("subtitle".to_string()),
+                    status: Set("open".to_string()),
+                    description: Set("Season 2 bad sub".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let ext = media_subtitles::ActiveModel {
+                    media_file_id: Set(file1_id),
+                    source: Set("sidecar".to_string()),
+                    relative_path: Set(Some("Show.S01E01.en.srt".to_string())),
+                    language: Set("en".to_string()),
+                    format: Set("srt".to_string()),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                let emb = media_subtitles::ActiveModel {
+                    media_file_id: Set(file1_id),
+                    source: Set("embedded".to_string()),
+                    stream_index: Set(Some(1)),
+                    language: Set("en".to_string()),
+                    format: Set("pgs".to_string()),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                Ok::<_, crate::error::CoreError>((u.id, s2.id, ext.id, emb.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let _ = (lib_id, ep1_id, ep2_id, root_path, MediaType::Series, SubtitleFormat::Srt);
+    let (subs, _, req_svc) = build_test_subtitle_service(pools.clone(), tmp.path());
+
+    let target = req_svc.load_subtitle_issue_target(unscoped_issue_id).await.unwrap();
+    pools
+        .write_tx(|tx| {
+            let r = req_svc.clone();
+            let t = target.clone();
+            Box::pin(async move {
+                r.mark_subtitle_issue_remediating_tx(tx, &t, "working").await?;
+                Ok::<_, crate::error::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    let u_mid = media_issues::Entity::find_by_id(unscoped_issue_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u_mid.version_target_id, Some(vt_id));
+    assert_eq!(u_mid.media_file_id, Some(file1_id));
+
+    pools
+        .write_tx(|tx| {
+            let r = req_svc.clone();
+            Box::pin(async move {
+                r.auto_resolve_subtitle_issues_tx(
+                    tx,
+                    MediaFileId::new(file1_id),
+                    VersionTargetId::new(vt_id),
+                    "fixed",
+                )
+                .await?;
+                Ok::<_, crate::error::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    let u_after = media_issues::Entity::find_by_id(unscoped_issue_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let s2_after = media_issues::Entity::find_by_id(s2_issue_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u_after.status, "resolved");
+    assert_eq!(s2_after.status, "open", "Season 2 issue must not resolve from Season 1 file");
+
+    // 3. blocklist_and_replace_subtitle rejects >255-char reason BEFORE deleting file on disk.
+    let err = subs
+        .blocklist_and_replace_subtitle(sub_ext_id, Some("x".repeat(256)), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::error::CoreError::Validation { .. }));
+    assert!(target_dir.join("Show.S01E01.en.srt").exists(), "file must remain on disk");
+
+    // 4. enqueue_sync_subtitle_timing rejects missing (404), embedded (400), and read-only (403).
+    assert!(matches!(
+        subs.enqueue_sync_subtitle_timing(999_999_999, None).await.unwrap_err(),
+        crate::error::CoreError::NotFound(_)
+    ));
+    assert!(matches!(
+        subs.enqueue_sync_subtitle_timing(sub_emb_id, None).await.unwrap_err(),
+        crate::error::CoreError::Validation { .. }
+    ));
+
+    // 5. Provider credential reuse rejected on provider_type change.
+    let created_prov = subs
+        .create_provider(SaveSubtitleProviderInput {
+            name: "OS-Guard".to_string(),
+            provider_type: SubtitleProviderType::OpenSubtitles,
+            enabled: true,
+            priority: 10,
+            base_url: Some("https://api.opensubtitles.com/api/v1".to_string()),
+            username: None,
+            api_key: Some("secret-key-123".to_string().into()),
+            password: None,
+            clear_api_key: false,
+            clear_password: false,
+            allow_insecure_tls: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        subs.update_provider(
+            created_prov.id,
+            SaveSubtitleProviderInput {
+                name: "OS-Guard".to_string(),
+                provider_type: SubtitleProviderType::SubDl,
+                enabled: true,
+                priority: 10,
+                base_url: Some("https://api.opensubtitles.com/api/v1".to_string()),
+                username: None,
+                api_key: None,
+                password: None,
+                clear_api_key: false,
+                clear_password: false,
+                allow_insecure_tls: false,
+            },
+        )
+        .await
+        .unwrap_err(),
+        crate::error::CoreError::Validation { .. }
+    ));
+    assert!(matches!(
+        subs.test_provider(TestSubtitleProviderInput {
+            provider_id: Some(created_prov.id),
+            provider_type: SubtitleProviderType::SubDl,
+            base_url: None,
+            username: None,
+            api_key: None,
+            password: None,
+            clear_api_key: false,
+            clear_password: false,
+            allow_insecure_tls: false,
+        })
+        .await
+        .unwrap_err(),
+        crate::error::CoreError::Validation { .. }
+    ));
+
+    // Read-Only Safe Mode must reject enqueue_sync_subtitle_timing immediately with 403.
+    let mut mm = crate::media_fs::load_media_management_config(&subs.config_store)
+        .await
+        .unwrap();
+    mm.read_only_mode = true;
+    crate::media_fs::save_media_management_config(&subs.config_store, mm)
+        .await
+        .unwrap();
+    assert!(matches!(
+        subs.enqueue_sync_subtitle_timing(sub_ext_id, None).await.unwrap_err(),
+        crate::error::CoreError::Forbidden(_)
+    ));
+
+    pools.close_gracefully().await;
+}

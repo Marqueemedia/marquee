@@ -23,7 +23,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
     DEDUP_SUBTITLE_INVENTORY_BACKFILL, EnqueueJobRequest, JOB_SUBTITLE_BACKLOG_SWEEP,
-    JOB_SUBTITLE_INVENTORY_BACKFILL, JOB_SUBTITLE_POST_IMPORT, JOB_SUBTITLE_SYNC_TIMING,
+    JOB_SUBTITLE_INVENTORY_BACKFILL, JOB_SUBTITLE_POST_IMPORT,
     MAX_MANUAL_SUBTITLE_UPLOAD_BYTES, ManualUploadSubtitleInput, SubtitleWantedQuery,
 };
 use marquee_domain::{LibraryId, MediaFileId, MediaItemId, QueueClass, VersionTargetId};
@@ -503,7 +503,7 @@ async fn upload_subtitle(
 
 #[utoipa::path(post, path = "/subtitles/{id}/sync", tag = "Subtitles",
     params(("id" = i64, Path, description = "Media subtitle ID")),
-    responses((status = 202, body = SubtitleJobQueuedResponse), (status = 403, body = ErrorEnvelope)))]
+    responses((status = 202, body = SubtitleJobQueuedResponse), (status = 400, body = ErrorEnvelope), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope)))]
 async fn sync_subtitle(
     RequireLibraryManage(principal): RequireLibraryManage,
     State(state): State<Arc<ServerState>>,
@@ -512,23 +512,15 @@ async fn sync_subtitle(
     state
         .check_ops_rate_limit("subtitles.sync", principal.user_id)
         .await?;
-    let res = state
+    let job_id = state
         .runtime
-        .jobs
-        .enqueue(EnqueueJobRequest {
-            kind: JOB_SUBTITLE_SYNC_TIMING.to_string(),
-            queue_class: QueueClass::DiskIo,
-            dedup_key: Some(format!("subtitle_sync_timing:{id}")),
-            priority: 6,
-            payload: json!({ "media_subtitle_id": id }),
-            max_attempts: 1,
-            created_by_user_id: Some(principal.user_id),
-        })
+        .subtitles
+        .enqueue_sync_subtitle_timing(id, Some(principal.user_id))
         .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(SubtitleJobQueuedResponse {
-            job_id: Some(res.job_id),
+            job_id: Some(job_id),
         }),
     ))
 }

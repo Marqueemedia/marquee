@@ -172,26 +172,26 @@ fn decodes_encodings_strips_ads_xss_and_sdh_and_preserves_ass_styles() {
     assert!(shifted.contains("{\\i1}Hello{\\i0}"));
 }
 
+fn build_spans(count: i64, break_at: Option<(i64, i64)>) -> Vec<TimeSpan> {
+    let mut t = 10_000i64;
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Some((b_idx, jump)) = break_at
+            && i == b_idx
+        {
+            t += jump;
+        }
+        let dur = 1_100 + ((i * 733) % 2_400);
+        let gap = 1_800 + ((i * 1_913 + i * i * 97) % 6_500);
+        out.push(TimeSpan { start_ms: t, end_ms: t + dur });
+        t += dur + gap;
+    }
+    out
+}
+
 #[test]
 fn dp_aligner_fixes_constant_offset_fps_drift_and_mid_episode_split() {
     // Non-periodic speech-like spans so offsets are uniquely identifiable (avoiding modulo aliasing).
-    let build_spans = |count: i64, break_at: Option<(i64, i64)>| -> Vec<TimeSpan> {
-        let mut t = 10_000i64;
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            if let Some((b_idx, jump)) = break_at
-                && i == b_idx
-            {
-                t += jump;
-            }
-            let dur = 1_100 + ((i * 733) % 2_400);
-            let gap = 1_800 + ((i * 1_913 + i * i * 97) % 6_500);
-            out.push(TimeSpan { start_ms: t, end_ms: t + dur });
-            t += dur + gap;
-        }
-        out
-    };
-
     // 1. Constant +3500 ms shift
     let reference = build_spans(60, None);
     let shifted_tgt: Vec<TimeSpan> = reference
@@ -233,10 +233,49 @@ fn dp_aligner_fixes_constant_offset_fps_drift_and_mid_episode_split() {
         fps_ratio: 1.0,
         global_offset_ms: -2_000,
         segments: vec![],
+        cue_offsets_ms: vec![],
         split_count: 0,
         overlap_score: 1.0,
         confidence: 1.0,
     });
     assert_eq!(aligned_cues[0].start_ms, 0);
     assert!(aligned_cues[1].start_ms >= aligned_cues[0].end_ms);
+}
+
+#[test]
+fn scrubber_handles_utf8_fractional_overflow_and_whitespace_blank_lines() {
+    let bad = "1\n00:00:01,éé --> 00:00:03,000\nMust skip\n   \n2\n99999999999999:00:00,000 --> 99999999999999:00:02,000\nOverflow\n\t\n3\n00:00:05,123 --> 00:00:07,456\nValid line A\n   \n4\n00:00:08,000 --> 00:00:10,000\nValid line B\n";
+    let cues = parse_srt(bad);
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].text, "Valid line A");
+    assert_eq!(cues[0].start_ms, 5_123);
+    assert_eq!(cues[1].text, "Valid line B");
+    assert_eq!(cues[1].start_ms, 8_000);
+}
+
+#[test]
+fn aligner_sorts_unsorted_ass_cues_and_keeps_unsplit_global_segment() {
+    let reference = build_spans(60, None);
+    let shift = 2_500i64;
+    let mut unsorted_tgt: Vec<TimeSpan> = reference
+        .iter()
+        .map(|s| TimeSpan {
+            start_ms: s.start_ms + shift,
+            end_ms: s.end_ms + shift,
+        })
+        .collect();
+    // Move a late ED/sign cue to index 0, mimicking style-grouped `.ass` files.
+    let late = unsorted_tgt.pop().unwrap();
+    unsorted_tgt.insert(0, late);
+
+    let opts = AlignOptions {
+        try_fps_ratios: false,
+        ..Default::default()
+    };
+    let res = align_spans(&reference, &unsorted_tgt, &opts).unwrap();
+    assert_eq!(res.split_count, 0, "expected single global segment, got {:?}", res.segments);
+    assert_eq!(res.segments.len(), 1);
+    assert!((res.global_offset_ms - (-shift)).abs() <= 100, "got {}", res.global_offset_ms);
+    let mapped_late = res.map_cue(0, unsorted_tgt[0].start_ms, unsorted_tgt[0].end_ms);
+    assert!((mapped_late.0 - reference.last().unwrap().start_ms).abs() <= 150);
 }

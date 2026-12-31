@@ -100,7 +100,7 @@ pub const fn subtitle_provider_capabilities(
             supports_tv: true,
             supports_anime: true,
             supports_moviehash: false,
-            supports_forced: true,
+            supports_forced: false,
             default_rps: 3,
             restricted_languages: None,
         },
@@ -238,6 +238,12 @@ pub struct ProviderSubtitleHit {
     pub forced: bool,
     pub hearing_impaired: bool,
     pub moviehash_match: bool,
+    /// True only when the provider matched using an external ID or moviehash (not fuzzy text).
+    pub matched_by_id: bool,
+    /// Provider-verified season number, if strictly confirmed by the provider response/endpoint.
+    pub season: Option<u32>,
+    /// Provider-verified episode number, if strictly confirmed by the provider response/endpoint.
+    pub episode: Option<u32>,
     /// Opaque provider download token (file ID, URL, or JSON token) passed back to `download()`.
     pub download_token: String,
     pub uploader: Option<String>,
@@ -377,6 +383,34 @@ pub(super) fn validate_provider_url(
     if !is_public_origin_url(&parsed) {
         return Err(SubtitleProviderError::SsrfBlocked(
             "Subtitle providers must resolve to public internet origins".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Validates a client-supplied provider download URL against both SSRF checks and a strict
+/// per-provider origin / HTTPS domain-suffix allowlist so arbitrary public URLs cannot be fetched.
+pub(super) fn validate_provider_download_url(
+    raw: &str,
+    allowed_base_urls: &[&Url],
+    allowed_host_suffixes: &[&str],
+    allow_loopback_flag: bool,
+) -> Result<Url, SubtitleProviderError> {
+    let parsed = validate_provider_url(raw, allow_loopback_flag)?;
+    let same_origin = allowed_base_urls
+        .iter()
+        .any(|base| same_url_origin(parsed.as_str(), base.as_str()));
+    let allowed_domain = parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|host| {
+            let lower = host.to_ascii_lowercase();
+            allowed_host_suffixes.iter().any(|suffix| {
+                let s = suffix.to_ascii_lowercase();
+                lower == s || lower.ends_with(&format!(".{s}"))
+            })
+        });
+    if !same_origin && !allowed_domain {
+        return Err(SubtitleProviderError::SsrfBlocked(
+            "Subtitle download URL does not match an allowed provider origin".to_string(),
         ));
     }
     Ok(parsed)

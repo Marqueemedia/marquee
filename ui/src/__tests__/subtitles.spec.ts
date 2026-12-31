@@ -646,3 +646,90 @@ describe('IssuesTabPanel Fix Subtitles action', () => {
     });
   });
 });
+
+describe('Audit hardening UI regressions', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  it('SubtitleProfileModal preserves 0 for upgrade_window_days and upgrade_until_score', async () => {
+    const { default: SubtitleProfileModal } = await import(
+      '@/components/settings/SubtitleProfileModal.vue'
+    );
+    const wrapper = mount(SubtitleProfileModal, {
+      props: {
+        open: true,
+        profile: {
+          id: 5,
+          name: 'Zero Config',
+          ignore_embedded_pgs: true,
+          auto_sync_timing: true,
+          strip_sdh_when_standard: false,
+          upgrade_until_score: 0,
+          upgrade_window_days: 0,
+          hi_tag_style: 'sdh',
+          mark_default_flag: false,
+          utf8_bom: false,
+          items: [
+            {
+              id: 1,
+              language: 'nb',
+              forced: false,
+              hearing_impaired: 'exclude',
+              only_when_audio_mismatch: false,
+              min_score: 0,
+            },
+          ],
+          created_at: '2026-12-30T00:00:00Z',
+          updated_at: '2026-12-30T00:00:00Z',
+        },
+        saving: false,
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    await wrapper.findAll('button').find((b) => b.text() === 'Save Profile')!.trigger('click');
+    const emitted = wrapper.emitted('save');
+    expect(emitted).toBeTruthy();
+    const payload = emitted![0]![0] as {
+      upgrade_until_score: number;
+      upgrade_window_days: number;
+      items: Array<{ language: string; min_score: number }>;
+    };
+    expect(payload.upgrade_until_score).toBe(0);
+    expect(payload.upgrade_window_days).toBe(0);
+    expect(payload.items[0]!.language).toBe('nb');
+    expect(payload.items[0]!.min_score).toBe(0);
+  });
+
+  it('SubtitlesSettingsView hides Unblock when user has system.settings without library.manage', async () => {
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-settings-only',
+      username: 'settingsadmin',
+      roles: ['SettingsOnly'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+    };
+    const subsApi = await import('@/api/subtitles');
+    vi.mocked(subsApi.listSubtitleBlocklist).mockResolvedValueOnce([
+      {
+        id: 7,
+        media_file_id: '55',
+        provider_type: 'opensubtitles',
+        provider_sub_id: 'os-7',
+        language: 'en',
+        reason: 'Out of sync',
+        created_at: '2026-12-30T00:00:00Z',
+      },
+    ]);
+    const wrapper = mount(SubtitlesSettingsView, {
+      global: { plugins: [i18n] },
+    });
+    await flushPromises();
+    await wrapper.findAll('button').find((b) => b.text() === 'History & Blocklist')!.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-subtitle-unblock-btn]').exists()).toBe(false);
+  });
+});

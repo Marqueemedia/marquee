@@ -37,10 +37,20 @@ impl JobHandler for SubtitlePostImportJobHandler {
             .get("force_replace")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let filter_language = ctx
+            .payload
+            .get("language")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         let summary = ctx
             .runtime
             .subtitles
-            .run_post_import_for_file(MediaFileId::new(fid), force_replace, &ctx.cancel)
+            .run_post_import_for_file(
+                MediaFileId::new(fid),
+                force_replace,
+                filter_language,
+                &ctx.cancel,
+            )
             .await
             .map_err(|e| anyhow::anyhow!("{}", redact_secrets_in_text(&e.to_string())))?;
         Ok(Some(json!({ "summary": summary })))

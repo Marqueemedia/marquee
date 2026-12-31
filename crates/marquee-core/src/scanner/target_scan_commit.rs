@@ -162,13 +162,13 @@ impl ScannerService {
         unmonitor_deleted: bool,
         profile: &Option<QualityProfile>,
         ruleset: &Arc<CompiledRuleset>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<i64>, CoreError> {
         let now = Utc::now().fixed_offset();
         let media_item_type = media_item.media_type.clone();
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
 
-        let (live_media_item_id, hook_events) = self
+        let (live_media_item_id, touched_file_ids, hook_events) = self
             .db
             .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
@@ -222,15 +222,16 @@ impl ScannerService {
                     }
 
                     let mut hook_events = Vec::new();
+                    let mut touched_file_ids = Vec::new();
                     if !filtered_upserts.is_empty() {
-                        let touched_ids = upsert_target_media_files_in_tx(
+                        touched_file_ids = upsert_target_media_files_in_tx(
                             tx,
                             target_row.id,
                             filtered_upserts,
                             now,
                         )
                         .await?;
-                        for fid in touched_ids {
+                        for &fid in &touched_file_ids {
                             for hook in &file_hooks {
                                 hook_events.extend(
                                     hook.on_file_discovered_tx(
@@ -270,7 +271,7 @@ impl ScannerService {
                     for hook in &target_hooks {
                         hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
                     }
-                    Ok::<_, CoreError>((live_mid, hook_events))
+                    Ok::<_, CoreError>((live_mid, touched_file_ids, hook_events))
                 })
             })
             .await?;
@@ -282,6 +283,12 @@ impl ScannerService {
         for ev in hook_events {
             self.events.publish(ev);
         }
-        Ok(())
+        for &fid in &touched_file_ids {
+            for hook in &self.file_hooks {
+                hook.after_file_discovered(target_id, marquee_domain::MediaFileId::new(fid))
+                    .await;
+            }
+        }
+        Ok(touched_file_ids)
     }
 }

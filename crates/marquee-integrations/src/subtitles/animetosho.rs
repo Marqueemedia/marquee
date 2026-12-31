@@ -23,7 +23,8 @@ use super::{
     SubtitleProviderError, SubtitleSearchQuery, allow_loopback, build_rate_limit_key,
     build_std_headers, client_for_config, extract_subtitle_payload,
     infer_subtitle_format_from_name, map_common_error_status, parse_json_body,
-    send_with_manual_redirects, subtitle_provider_capabilities, validate_provider_url,
+    send_with_manual_redirects, subtitle_provider_capabilities, validate_provider_download_url,
+    validate_provider_url,
 };
 
 /// AnimeTosho zero-key JSON feed adapter.
@@ -200,6 +201,9 @@ impl SubtitleProvider for AnimeToshoProvider {
                     forced: false,
                     hearing_impaired: false,
                     moviehash_match: false,
+                    matched_by_id: true,
+                    season: None,
+                    episode: None,
                     download_token: att_url.to_string(),
                     uploader: None,
                     download_count: None,
@@ -215,7 +219,12 @@ impl SubtitleProvider for AnimeToshoProvider {
         target_season: Option<u32>,
         target_episode: Option<u32>,
     ) -> Result<DownloadedSubtitle, SubtitleProviderError> {
-        let dl_url = validate_provider_url(&hit.download_token, allow_loopback(&self.cfg))?;
+        let dl_url = validate_provider_download_url(
+            &hit.download_token,
+            &[&self.api_base_url],
+            &["animetosho.org"],
+            allow_loopback(&self.cfg),
+        )?;
         let client = client_for_config(&self.http_factory, &self.cfg).await?;
         let headers = build_std_headers(&self.cfg.user_agent);
         let rate_key = build_rate_limit_key(SubtitleProviderType::AnimeTosho, self.api_base_url.as_str());

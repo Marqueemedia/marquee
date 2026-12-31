@@ -721,6 +721,41 @@ impl SubtitleIssueHook for RequestService {
                             Some("media_file_id"),
                         )
                     })?
+            } else if let Some(season_num) = issue.season_number {
+                let tf_ids: Vec<i64> = target_files.iter().map(|f| f.id).collect();
+                if tf_ids.is_empty() {
+                    return Err(CoreError::validation(
+                        "No media file found on disk for this subtitle issue",
+                        Some("media_file_id"),
+                    ));
+                }
+                let season_ep_ids: Vec<i64> = episodes::Entity::find()
+                    .filter(episodes::Column::MediaItemId.eq(issue.media_item_id))
+                    .filter(episodes::Column::SeasonNumber.eq(season_num))
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                if season_ep_ids.is_empty() {
+                    return Err(CoreError::validation(
+                        "No media file found for the reported season",
+                        Some("media_file_id"),
+                    ));
+                }
+                media_file_episodes::Entity::find()
+                    .filter(media_file_episodes::Column::EpisodeId.is_in(season_ep_ids))
+                    .filter(media_file_episodes::Column::MediaFileId.is_in(tf_ids))
+                    .order_by_asc(media_file_episodes::Column::MediaFileId)
+                    .one(conn)
+                    .await?
+                    .map(|j| j.media_file_id)
+                    .ok_or_else(|| {
+                        CoreError::validation(
+                            "No media file found for the reported season",
+                            Some("media_file_id"),
+                        )
+                    })?
             } else {
                 target_files.into_iter().next().map(|f| f.id).ok_or_else(|| {
                     CoreError::validation(
@@ -743,9 +778,15 @@ impl SubtitleIssueHook for RequestService {
     async fn mark_subtitle_issue_remediating_tx(
         &self,
         tx: &DatabaseTransaction,
-        issue_id: i64,
+        target: &SubtitleIssueTarget,
         note: &str,
     ) -> Result<Option<DomainEvent>, CoreError> {
+        let issue_id = target.issue_id;
+        // Canonical parent -> child PG lock order matching `replace_issue_release`.
+        let _ = version_targets::Entity::find_by_id(target.version_target_id.as_i64())
+            .lock_exclusive_pg(tx)
+            .one(tx)
+            .await?;
         let issue = media_issues::Entity::find_by_id(issue_id)
             .lock_exclusive_pg(tx)
             .one(tx)
@@ -765,7 +806,15 @@ impl SubtitleIssueHook for RequestService {
 
         let now = Utc::now().fixed_offset();
         let media_item_id = issue.media_item_id;
+        let fill_target = issue.version_target_id.is_none();
+        let fill_file = issue.media_file_id.is_none();
         let mut am: media_issues::ActiveModel = issue.into();
+        if fill_target {
+            am.version_target_id = Set(Some(target.version_target_id.as_i64()));
+        }
+        if fill_file {
+            am.media_file_id = Set(Some(target.media_file_id.as_i64()));
+        }
         am.status = Set(MediaIssueStatus::Remediating.as_str().to_string());
         am.remediation_kind = Set(Some("fix_subtitles".to_string()));
         am.updated_at = Set(now);
@@ -798,14 +847,35 @@ impl SubtitleIssueHook for RequestService {
     ) -> Result<Vec<DomainEvent>, CoreError> {
         let fid = media_file_id.as_i64();
         let vtid = version_target_id.as_i64();
+        let target_row = version_targets::Entity::find_by_id(vtid).one(tx).await?;
+        let mid_opt = target_row.as_ref().map(|t| t.media_item_id);
+        let is_single_target = if let Some(mid) = mid_opt {
+            version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(mid))
+                .all(tx)
+                .await?
+                .len()
+                == 1
+        } else {
+            false
+        };
+
+        let mut scope_cond = sea_orm::Condition::any()
+            .add(media_issues::Column::MediaFileId.eq(fid))
+            .add(media_issues::Column::VersionTargetId.eq(vtid));
+        if is_single_target && let Some(mid) = mid_opt {
+            scope_cond = scope_cond.add(
+                sea_orm::Condition::all()
+                    .add(media_issues::Column::MediaItemId.eq(mid))
+                    .add(media_issues::Column::VersionTargetId.is_null())
+                    .add(media_issues::Column::MediaFileId.is_null()),
+            );
+        }
+
         let candidates = media_issues::Entity::find()
             .filter(media_issues::Column::Category.eq("subtitle"))
             .filter(media_issues::Column::Status.is_in(["open", "remediating"]))
-            .filter(
-                sea_orm::Condition::any()
-                    .add(media_issues::Column::MediaFileId.eq(fid))
-                    .add(media_issues::Column::VersionTargetId.eq(vtid)),
-            )
+            .filter(scope_cond)
             .order_by_asc(media_issues::Column::Id)
             .lock_exclusive_pg(tx)
             .all(tx)
@@ -821,17 +891,35 @@ impl SubtitleIssueHook for RequestService {
             .into_iter()
             .map(|j| j.episode_id)
             .collect();
+        let file_season_numbers: HashSet<i32> = if file_ep_ids.is_empty() {
+            HashSet::new()
+        } else {
+            episodes::Entity::find()
+                .filter(episodes::Column::Id.is_in(file_ep_ids.iter().copied().collect::<Vec<_>>()))
+                .all(tx)
+                .await?
+                .into_iter()
+                .map(|e| e.season_number)
+                .collect()
+        };
 
         let now = Utc::now().fixed_offset();
         let mut events = Vec::new();
         for issue in candidates {
+            let scope_matches = if let Some(ep_id) = issue.episode_id {
+                file_ep_ids.contains(&ep_id)
+            } else if let Some(sn) = issue.season_number {
+                file_season_numbers.contains(&sn)
+            } else {
+                true
+            };
             let matches_file = issue.media_file_id == Some(fid);
-            let matches_target = issue.version_target_id == Some(vtid)
-                && match issue.episode_id {
-                    Some(ep_id) => file_ep_ids.contains(&ep_id),
-                    None => true,
-                };
-            if !matches_file && !matches_target {
+            let matches_target = issue.version_target_id == Some(vtid) && scope_matches;
+            let matches_single_unscoped = is_single_target
+                && issue.version_target_id.is_none()
+                && issue.media_file_id.is_none()
+                && scope_matches;
+            if !matches_file && !matches_target && !matches_single_unscoped {
                 continue;
             }
             let title = media_items::Entity::find_by_id(issue.media_item_id)

@@ -110,6 +110,11 @@ function removeItem(idx: number): void {
   form.items.splice(idx, 1);
 }
 
+function finiteOr(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function submit(): void {
   localError.value = '';
   if (!form.name.trim()) {
@@ -125,8 +130,8 @@ function submit(): void {
     ignore_embedded_pgs: form.ignore_embedded_pgs,
     auto_sync_timing: form.auto_sync_timing,
     strip_sdh_when_standard: form.strip_sdh_when_standard,
-    upgrade_until_score: Number(form.upgrade_until_score) || 100,
-    upgrade_window_days: Number(form.upgrade_window_days) || 30,
+    upgrade_until_score: finiteOr(form.upgrade_until_score, 100),
+    upgrade_window_days: finiteOr(form.upgrade_window_days, 30),
     hi_tag_style: form.hi_tag_style,
     mark_default_flag: form.mark_default_flag,
     utf8_bom: form.utf8_bom,
@@ -135,7 +140,7 @@ function submit(): void {
       forced: i.forced,
       hearing_impaired: i.hearing_impaired,
       only_when_audio_mismatch: i.only_when_audio_mismatch,
-      min_score: Number(i.min_score) || 0,
+      min_score: finiteOr(i.min_score, 0),
     })),
   });
 }

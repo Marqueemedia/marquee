@@ -25,7 +25,7 @@ use super::{
     build_std_headers, client_for_config, ensure_tt_imdb, extract_subtitle_payload,
     infer_subtitle_format_from_name, insert_header_secret, map_common_error_status,
     parse_json_body, send_with_manual_redirects, subtitle_provider_capabilities,
-    validate_provider_url,
+    validate_provider_download_url, validate_provider_url,
 };
 
 const DEFAULT_SUBDL_DOWNLOAD_BASE: &str = "https://dl.subdl.com";
@@ -67,6 +67,10 @@ struct SubDlEntry {
     subtitle_page: Option<String>,
     #[serde(default)]
     n_id: Option<i64>,
+    #[serde(default)]
+    season: Option<u32>,
+    #[serde(default)]
+    episode: Option<u32>,
 }
 
 impl SubDlProvider {
@@ -248,6 +252,9 @@ impl SubtitleProvider for SubDlProvider {
                 forced: false,
                 hearing_impaired: entry.hi.unwrap_or(false),
                 moviehash_match: false,
+                matched_by_id: query.imdb_id.is_some() || query.tmdb_id.is_some(),
+                season: entry.season,
+                episode: entry.episode,
                 download_token: full_dl,
                 uploader: entry.author,
                 download_count: None,
@@ -262,7 +269,12 @@ impl SubtitleProvider for SubDlProvider {
         target_season: Option<u32>,
         target_episode: Option<u32>,
     ) -> Result<DownloadedSubtitle, SubtitleProviderError> {
-        let dl_url = validate_provider_url(&hit.download_token, allow_loopback(&self.cfg))?;
+        let dl_url = validate_provider_download_url(
+            &hit.download_token,
+            &[&self.download_base_url, &self.api_base_url],
+            &["subdl.com"],
+            allow_loopback(&self.cfg),
+        )?;
         let client = client_for_config(&self.http_factory, &self.cfg).await?;
         let mut headers = build_std_headers(&self.cfg.user_agent);
         let trusted_subdl_host = same_url_origin(dl_url.as_str(), self.download_base_url.as_str())

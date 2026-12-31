@@ -66,6 +66,7 @@ pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     };
 
     let mut dir_files = Vec::new();
+    let mut sub_dirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path == media_file {
@@ -74,7 +75,18 @@ pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if let Some(name) = entry.file_name().to_str()
+                && (name.eq_ignore_ascii_case("subs") || name.eq_ignore_ascii_case("subtitles"))
+            {
+                sub_dirs.push(path);
+            }
+            continue;
+        }
+        if !meta.file_type().is_file() {
             continue;
         }
         dir_files.push(path);
@@ -87,6 +99,23 @@ pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| s.len() > stem_lower.len() && s.starts_with(&stem_lower))
         .collect();
+
+    // Also include regular non-symlink sidecars inside immediate `Subs/` or `Subtitles/` dirs.
+    for sub_dir in sub_dirs {
+        let Ok(sub_entries) = std::fs::read_dir(&sub_dir) else {
+            continue;
+        };
+        for entry in sub_entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            dir_files.push(p);
+        }
+    }
 
     let own_prefix = format!("{stem_lower}.");
     let mut out = Vec::new();

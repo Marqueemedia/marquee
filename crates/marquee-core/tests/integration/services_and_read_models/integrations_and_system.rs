@@ -1545,6 +1545,7 @@ async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
     use secrecy::ExposeSecret;
 
     let (runtime, dir) = boot_runtime().await;
+    let runtime = Box::new(runtime);
     let data_dir = dir.path().join("data");
     let old_key = runtime.secret_key.clone();
 
@@ -1605,9 +1606,13 @@ async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
     // Rotate DB secret key from old_key -> new_key; legacy Plex discovery AAD must rotate cleanly.
     let new_key_raw = SecretKey::ephemeral_for_tests();
     let new_key = std::sync::Arc::new(new_key_raw.clone());
-    let rot = marquee_core::rotate_database_secret_key(&runtime.db, &old_key, &new_key)
-        .await
-        .expect("rotate_database_secret_key must handle legacy Plex discovery AAD");
+    let rot = Box::pin(marquee_core::rotate_database_secret_key(
+        &runtime.db,
+        &old_key,
+        &new_key,
+    ))
+    .await
+    .expect("rotate_database_secret_key must handle legacy Plex discovery AAD");
     assert!(rot.settings >= 2);
 
     let rotated_row = settings::Entity::find_by_id("auth.plex.discovery_token_enc")
@@ -1623,35 +1628,52 @@ async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
     // 2. Finding #12: Restore the `old_key`-encrypted backup onto a runtime running with
     //    `primary = new_key, previous = old_key`. Restore must re-encrypt restored secrets under
     //    the active primary `new_key` so dropping `previous` later STILL decrypts them!
+    let db = runtime.db.clone();
+    let http_factory = runtime.http_factory.clone();
+    drop(runtime);
     let dual_key = std::sync::Arc::new(new_key_raw.clone().with_previous((*old_key).clone()));
-    let dual_runtime = AppRuntime::with_options(
-        runtime.db.clone(),
-        dual_key.clone(),
-        dual_key.source,
-        runtime.http_factory.clone(),
-        data_dir.clone(),
-    );
-    let restored = dual_runtime
-        .system
-        .restore_backup(&backup.filename)
+    let backup_filename = backup.filename.clone();
+    let restored_count = {
+        let db = db.clone();
+        let http_factory = http_factory.clone();
+        let data_dir = data_dir.clone();
+        Box::pin(async move {
+            let dual_runtime = Box::new(AppRuntime::with_options(
+                db,
+                dual_key.clone(),
+                dual_key.source,
+                http_factory,
+                data_dir,
+            ));
+            let restored = dual_runtime
+                .system
+                .restore_backup(&backup_filename)
+                .await
+                .expect("restore old_key backup with previous key configured");
+            restored.settings_restored
+        })
         .await
-        .expect("restore old_key backup with previous key configured");
-    assert!(restored.settings_restored >= 1);
+    };
+    assert!(restored_count >= 1);
 
     // Now boot a runtime with ONLY `new_key` (NO `previous` key!) and verify metadata secrets decrypt.
-    let primary_only_runtime = AppRuntime::with_options(
-        runtime.db.clone(),
-        new_key.clone(),
-        new_key.source,
-        runtime.http_factory.clone(),
-        data_dir,
-    );
-    let meta = primary_only_runtime
-        .settings
-        .get_metadata()
-        .await
-        .expect("restored backup secrets must have been re-encrypted under primary new_key");
-    assert!(meta.has_tmdb_api_key);
+    let has_tmdb = Box::pin(async move {
+        let primary_only_runtime = Box::new(AppRuntime::with_options(
+            db,
+            new_key.clone(),
+            new_key.source,
+            http_factory,
+            data_dir,
+        ));
+        let meta = primary_only_runtime
+            .settings
+            .get_metadata()
+            .await
+            .expect("restored backup secrets must have been re-encrypted under primary new_key");
+        meta.has_tmdb_api_key
+    })
+    .await;
+    assert!(has_tmdb);
 }
 
 #[tokio::test]

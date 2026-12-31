@@ -85,7 +85,17 @@ struct SearchAttributes {
     #[serde(default)]
     uploader: Option<UploaderInfo>,
     #[serde(default)]
+    feature_details: Option<FeatureDetails>,
+    #[serde(default)]
     files: Vec<SubtitleFileRef>,
+}
+
+#[derive(Deserialize)]
+struct FeatureDetails {
+    #[serde(default)]
+    season_number: Option<u32>,
+    #[serde(default)]
+    episode_number: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -356,9 +366,12 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         )
         .await?;
         if status == StatusCode::NOT_ACCEPTABLE {
+            let parsed = serde_json::from_slice::<DownloadResponse>(&bytes).ok();
             return Err(SubtitleProviderError::QuotaExhausted {
-                reset_at: None,
-                remaining: Some(0),
+                reset_at: parsed
+                    .as_ref()
+                    .and_then(|p| parse_reset_time_utc(p.reset_time_utc.as_deref())),
+                remaining: parsed.and_then(|p| p.remaining).or(Some(0)),
             });
         }
         if !status.is_success() {
@@ -394,6 +407,12 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 forced: attr.foreign_parts_only.unwrap_or(false),
                 hearing_impaired: attr.hearing_impaired.unwrap_or(false),
                 moviehash_match: attr.moviehash_match.unwrap_or(false),
+                matched_by_id: query.moviehash.is_some()
+                    || query.imdb_id.is_some()
+                    || query.tmdb_id.is_some()
+                    || attr.moviehash_match.unwrap_or(false),
+                season: attr.feature_details.as_ref().and_then(|f| f.season_number),
+                episode: attr.feature_details.as_ref().and_then(|f| f.episode_number),
                 download_token: file.file_id.to_string(),
                 uploader: attr.uploader.and_then(|u| u.name),
                 download_count: attr.download_count,
@@ -411,32 +430,61 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         let file_id: i64 = hit.download_token.trim().parse().map_err(|_| {
             SubtitleProviderError::InvalidConfig("Invalid OpenSubtitles file_id".to_string())
         })?;
-        let session = self.ensure_session().await?;
+        let mut session = self.ensure_session().await?;
         let client = client_for_config(&self.http_factory, &self.cfg).await?;
-        let dl_url = Url::parse(&format!(
-            "{}/download",
-            session.api_base_url.trim_end_matches('/')
-        ))
-        .map_err(|_| SubtitleProviderError::InvalidConfig("Invalid download URL".to_string()))?;
-        let mut headers = self.base_headers()?;
-        insert_bearer_auth(&mut headers, session.token.expose_secret())?;
         let body = json!({ "file_id": file_id });
-        let rate_key = build_rate_limit_key(SubtitleProviderType::OpenSubtitles, &session.api_base_url);
-        let (status, resp_headers, bytes) = send_with_manual_redirects(
-            &client,
-            &self.resilience,
-            &rate_key,
-            self.capabilities().default_rps,
-            Method::POST,
-            dl_url,
-            &headers,
-            Some(&body),
-            allow_loopback(&self.cfg),
-            MAX_SUBTITLE_JSON_BYTES,
-        )
-        .await?;
+        let mut rate_key =
+            build_rate_limit_key(SubtitleProviderType::OpenSubtitles, &session.api_base_url);
+        let (mut status, mut resp_headers, mut bytes) = {
+            let dl_url = Url::parse(&format!(
+                "{}/download",
+                session.api_base_url.trim_end_matches('/')
+            ))
+            .map_err(|_| SubtitleProviderError::InvalidConfig("Invalid download URL".to_string()))?;
+            let mut headers = self.base_headers()?;
+            insert_bearer_auth(&mut headers, session.token.expose_secret())?;
+            send_with_manual_redirects(
+                &client,
+                &self.resilience,
+                &rate_key,
+                self.capabilities().default_rps,
+                Method::POST,
+                dl_url,
+                &headers,
+                Some(&body),
+                allow_loopback(&self.cfg),
+                MAX_SUBTITLE_JSON_BYTES,
+            )
+            .await?
+        };
         if status == StatusCode::UNAUTHORIZED {
             self.session_cache.invalidate("jwt").await;
+            session = self.ensure_session().await?;
+            rate_key =
+                build_rate_limit_key(SubtitleProviderType::OpenSubtitles, &session.api_base_url);
+            let dl_url = Url::parse(&format!(
+                "{}/download",
+                session.api_base_url.trim_end_matches('/')
+            ))
+            .map_err(|_| SubtitleProviderError::InvalidConfig("Invalid download URL".to_string()))?;
+            let mut headers = self.base_headers()?;
+            insert_bearer_auth(&mut headers, session.token.expose_secret())?;
+            let retry = send_with_manual_redirects(
+                &client,
+                &self.resilience,
+                &rate_key,
+                self.capabilities().default_rps,
+                Method::POST,
+                dl_url,
+                &headers,
+                Some(&body),
+                allow_loopback(&self.cfg),
+                MAX_SUBTITLE_JSON_BYTES,
+            )
+            .await?;
+            status = retry.0;
+            resp_headers = retry.1;
+            bytes = retry.2;
         }
         if status == StatusCode::NOT_ACCEPTABLE {
             let parsed = serde_json::from_slice::<DownloadResponse>(&bytes).ok();

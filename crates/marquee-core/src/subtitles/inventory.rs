@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -20,10 +20,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 use marquee_db::DbPools;
-use marquee_db::entities::{
-    media_files, media_subtitles, subtitle_history, subtitle_profile_assignments, subtitle_providers,
-    version_targets,
-};
+use marquee_db::entities::{media_files, media_subtitles, subtitle_history, version_targets};
 use marquee_domain::subtitles::canonicalize_subtitle_language;
 use marquee_domain::{MediaFileId, MediaItemId, QueueClass, VersionTargetId};
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
@@ -618,56 +615,37 @@ impl FileLifecycleHook for SubtitleFileLifecycleHook {
 
     async fn after_file_imported(
         &self,
-        version_target_id: VersionTargetId,
+        _version_target_id: VersionTargetId,
         media_file_id: MediaFileId,
         _is_upgrade: bool,
     ) {
-        let (Some(db), Some(jobs)) = (&self.db, &self.jobs) else {
+        let Some(ref jobs) = self.jobs else {
             return;
         };
-        let conn = db.read().conn();
-        let Ok(Some(target)) = version_targets::Entity::find_by_id(version_target_id.as_i64())
-            .one(conn)
-            .await
-        else {
-            return;
-        };
-        let Ok(has_enabled_provider) = subtitle_providers::Entity::find()
-            .filter(subtitle_providers::Column::Enabled.eq(true))
-            .one(conn)
-            .await
-            .map(|o| o.is_some())
-        else {
-            return;
-        };
-        if !has_enabled_provider {
-            return;
-        }
-        let Ok(assigns) = subtitle_profile_assignments::Entity::find()
-            .all(conn)
-            .await
-        else {
-            return;
-        };
-        let effective = assigns
-            .iter()
-            .find(|a| a.scope_type == "version_target" && a.version_target_id == Some(target.id))
-            .or_else(|| {
-                assigns
-                    .iter()
-                    .find(|a| a.scope_type == "media_item" && a.media_item_id == Some(target.media_item_id))
+        let fid = media_file_id.as_i64();
+        // Always enqueue so local transferred sidecars and unflagged forced tracks are indexed
+        // even when no community subtitle provider or profile is assigned.
+        let _ = jobs
+            .enqueue(EnqueueJobRequest {
+                kind: super::jobs::JOB_SUBTITLE_POST_IMPORT.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("subtitle_post_import:{fid}")),
+                priority: 5,
+                payload: serde_json::json!({ "media_file_id": fid }),
+                max_attempts: 1,
+                created_by_user_id: None,
             })
-            .or_else(|| {
-                assigns
-                    .iter()
-                    .find(|a| a.scope_type == "library" && a.library_id == Some(target.library_id))
-            });
-        let Some(assign) = effective else {
+            .await;
+    }
+
+    async fn after_file_discovered(
+        &self,
+        _version_target_id: VersionTargetId,
+        media_file_id: MediaFileId,
+    ) {
+        let Some(ref jobs) = self.jobs else {
             return;
         };
-        if assign.disabled || assign.subtitle_profile_id.is_none() {
-            return;
-        }
         let fid = media_file_id.as_i64();
         let _ = jobs
             .enqueue(EnqueueJobRequest {
@@ -680,6 +658,82 @@ impl FileLifecycleHook for SubtitleFileLifecycleHook {
                 created_by_user_id: None,
             })
             .await;
+    }
+
+    async fn after_target_scanned(
+        &self,
+        version_target_id: VersionTargetId,
+        media_file_ids: &[MediaFileId],
+    ) {
+        let Some(ref db) = self.db else {
+            return;
+        };
+        if media_file_ids.is_empty() {
+            return;
+        }
+        let conn = db.read().conn();
+        let Ok(Some(target)) = version_targets::Entity::find_by_id(version_target_id.as_i64())
+            .one(conn)
+            .await
+        else {
+            return;
+        };
+        let Ok(Some(root)) = marquee_db::entities::root_folders::Entity::find_by_id(
+            target.root_folder_id,
+        )
+        .one(conn)
+        .await
+        else {
+            return;
+        };
+        let root_path = PathBuf::from(&root.path);
+        let target_dir = root_path.join(&target.folder_path);
+
+        for &fid in media_file_ids {
+            let Ok(Some(file_row)) = media_files::Entity::find_by_id(fid.as_i64()).one(conn).await
+            else {
+                continue;
+            };
+            let Ok(discovered) =
+                discover_sidecar_subtitles_for_video(&root_path, &target_dir, &file_row.relative_path)
+                    .await
+            else {
+                continue;
+            };
+            let Ok(existing_rows) = media_subtitles::Entity::find()
+                .filter(media_subtitles::Column::MediaFileId.eq(fid.as_i64()))
+                .filter(media_subtitles::Column::Source.ne("embedded"))
+                .all(conn)
+                .await
+            else {
+                continue;
+            };
+            let existing_paths: BTreeSet<String> = existing_rows
+                .into_iter()
+                .filter_map(|r| r.relative_path)
+                .collect();
+            let discovered_paths: BTreeSet<String> =
+                discovered.iter().map(|d| d.relative_path.clone()).collect();
+            if existing_paths == discovered_paths {
+                continue;
+            }
+            let now = Utc::now().fixed_offset();
+            let _ = db
+                .write_tx_retry(|tx| {
+                    let discovered = discovered.clone();
+                    Box::pin(async move {
+                        if media_files::Entity::find_by_id(fid.as_i64())
+                            .one(tx)
+                            .await?
+                            .is_none()
+                        {
+                            return Ok::<(), CoreError>(());
+                        }
+                        sync_media_file_subtitles_tx(tx, fid, None, Some(&discovered), now).await
+                    })
+                })
+                .await;
+        }
     }
 }
 
@@ -789,7 +843,7 @@ pub async fn extract_unflagged_forced_subtitles_for_file(
         return Ok(0);
     }
 
-    let mut committed: Vec<(String, String, i32)> = Vec::new();
+    let mut committed: Vec<(String, String, i32, PathBuf)> = Vec::new();
     for (stream, srt_text) in extracted {
         let lang = normalize_probed_sub_lang(stream.language.as_deref());
         let root_w = root_path.to_path_buf();
@@ -798,7 +852,7 @@ pub async fn extract_unflagged_forced_subtitles_for_file(
         let lang_w = lang.clone();
         let perms_w = perms.clone();
         let chown_w = chown_group.clone();
-        let write_out = tokio::task::spawn_blocking(move || -> Result<Option<String>, CoreError> {
+        let write_out = tokio::task::spawn_blocking(move || -> Result<Option<(String, PathBuf)>, CoreError> {
             let Some(parent) = video_abs_w.parent() else {
                 return Ok(None);
             };
@@ -806,6 +860,17 @@ pub async fn extract_unflagged_forced_subtitles_for_file(
                 return Ok(None);
             };
             let dest = parent.join(format!("{stem}.{lang_w}.forced.srt"));
+            // Check PG VARCHAR(512) bound BEFORE writing the sidecar to disk.
+            let canon_target = ensure_within_root(&root_w, &target_w)?;
+            let parent_canon = ensure_within_root(&root_w, parent)?;
+            let candidate_abs = parent_canon.join(format!("{stem}.{lang_w}.forced.srt"));
+            let rel = match candidate_abs.strip_prefix(&canon_target) {
+                Ok(r) => normalize_rel_path(r)?,
+                Err(_) => return Ok(None),
+            };
+            if rel.chars().count() > 512 {
+                return Ok(None);
+            }
             let perms_ref = perms_w.as_ref().map(|(d, f)| (d.as_str(), f.as_str()));
             match write_subtitle_atomic(
                 &root_w,
@@ -815,14 +880,7 @@ pub async fn extract_unflagged_forced_subtitles_for_file(
                 perms_ref,
                 chown_w.as_deref(),
             ) {
-                Ok(()) => {
-                    let canon_target = ensure_within_root(&root_w, &target_w)?;
-                    let canon_dest = ensure_within_root(&root_w, &dest)?;
-                    let rel = canon_dest
-                        .strip_prefix(&canon_target)
-                        .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
-                    Ok(Some(normalize_rel_path(rel)?))
-                }
+                Ok(()) => Ok(Some((rel, dest))),
                 Err(CoreError::Conflict(_)) => Ok(None),
                 Err(err) => Err(err),
             }
@@ -830,8 +888,8 @@ pub async fn extract_unflagged_forced_subtitles_for_file(
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("forced extract write join failed: {e}")))??;
 
-        if let Some(rel_path) = write_out {
-            committed.push((rel_path, lang, stream.stream_index));
+        if let Some((rel_path, dest_abs)) = write_out {
+            committed.push((rel_path, lang, stream.stream_index, dest_abs));
         }
     }
 
@@ -841,68 +899,96 @@ pub async fn extract_unflagged_forced_subtitles_for_file(
 
     let now = Utc::now().fixed_offset();
     let count = committed.len();
-    db.write_tx_retry(|tx| {
-        let committed = committed.clone();
-        Box::pin(async move {
-            for (rel_path, lang, stream_index) in committed {
-                let model = media_subtitles::ActiveModel {
-                    media_file_id: Set(media_file_id.as_i64()),
-                    source: Set("extracted".to_string()),
-                    stream_index: Set(None),
-                    relative_path: Set(Some(rel_path.clone())),
-                    language: Set(lang.clone()),
-                    format: Set("srt".to_string()),
-                    forced: Set(true),
-                    hearing_impaired: Set(false),
-                    is_upgradeable: Set(false),
-                    timing_synced: Set(true),
-                    discovered_at: Set(now),
-                    ..Default::default()
-                };
-                media_subtitles::Entity::insert(model)
-                    .on_conflict(
-                        sea_orm::sea_query::OnConflict::columns([
-                            media_subtitles::Column::MediaFileId,
-                            media_subtitles::Column::RelativePath,
-                        ])
-                        .update_columns([
-                            media_subtitles::Column::Source,
-                            media_subtitles::Column::Language,
-                            media_subtitles::Column::Format,
-                            media_subtitles::Column::Forced,
-                            media_subtitles::Column::HearingImpaired,
-                            media_subtitles::Column::IsUpgradeable,
-                            media_subtitles::Column::TimingSynced,
-                            media_subtitles::Column::DiscoveredAt,
-                        ])
-                        .to_owned(),
-                    )
-                    .exec(tx)
-                    .await?;
-                subtitle_history::ActiveModel {
-                    media_file_id: Set(Some(media_file_id.as_i64())),
-                    media_item_id: Set(Some(media_item_id.as_i64())),
-                    action: Set("extracted".to_string()),
-                    language: Set(lang),
-                    forced: Set(true),
-                    hearing_impaired: Set(false),
-                    details_json: Set(
-                        serde_json::json!({
-                            "relative_path": rel_path,
-                            "source_stream_index": stream_index,
-                        })
-                        .to_string(),
-                    ),
-                    created_at: Set(now),
-                    ..Default::default()
+    let file_still_exists = db
+        .write_tx_retry(|tx| {
+            let committed = committed.clone();
+            Box::pin(async move {
+                if media_files::Entity::find_by_id(media_file_id.as_i64())
+                    .one(tx)
+                    .await?
+                    .is_none()
+                {
+                    return Ok::<bool, CoreError>(false);
                 }
-                .insert(tx)
-                .await?;
-            }
-            Ok::<(), CoreError>(())
+                let item_exists = marquee_db::entities::media_items::Entity::find_by_id(
+                    media_item_id.as_i64(),
+                )
+                .one(tx)
+                .await?
+                .is_some();
+                for (rel_path, lang, stream_index, _) in committed {
+                    let model = media_subtitles::ActiveModel {
+                        media_file_id: Set(media_file_id.as_i64()),
+                        source: Set("extracted".to_string()),
+                        stream_index: Set(None),
+                        relative_path: Set(Some(rel_path.clone())),
+                        language: Set(lang.clone()),
+                        format: Set("srt".to_string()),
+                        forced: Set(true),
+                        hearing_impaired: Set(false),
+                        is_upgradeable: Set(false),
+                        timing_synced: Set(true),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    };
+                    media_subtitles::Entity::insert(model)
+                        .on_conflict(
+                            sea_orm::sea_query::OnConflict::columns([
+                                media_subtitles::Column::MediaFileId,
+                                media_subtitles::Column::RelativePath,
+                            ])
+                            .update_columns([
+                                media_subtitles::Column::Source,
+                                media_subtitles::Column::Language,
+                                media_subtitles::Column::Format,
+                                media_subtitles::Column::Forced,
+                                media_subtitles::Column::HearingImpaired,
+                                media_subtitles::Column::IsUpgradeable,
+                                media_subtitles::Column::TimingSynced,
+                                media_subtitles::Column::DiscoveredAt,
+                            ])
+                            .to_owned(),
+                        )
+                        .exec(tx)
+                        .await?;
+                    subtitle_history::ActiveModel {
+                        media_file_id: Set(Some(media_file_id.as_i64())),
+                        media_item_id: Set(item_exists.then_some(media_item_id.as_i64())),
+                        action: Set("extracted".to_string()),
+                        language: Set(lang),
+                        forced: Set(true),
+                        hearing_impaired: Set(false),
+                        details_json: Set(
+                            serde_json::json!({
+                                "relative_path": rel_path,
+                                "source_stream_index": stream_index,
+                            })
+                            .to_string(),
+                        ),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<bool, CoreError>(true)
+            })
         })
-    })
-    .await?;
+        .await?;
+
+    if !file_still_exists {
+        let root_cleanup = root_path.to_path_buf();
+        let cleanup_paths: Vec<PathBuf> = committed.into_iter().map(|(_, _, _, p)| p).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for p in cleanup_paths {
+                if let Ok(safe) = ensure_within_root(&root_cleanup, &p) {
+                    let _ = std::fs::remove_file(&safe);
+                }
+            }
+        })
+        .await;
+        return Ok(0);
+    }
 
     Ok(count)
 }

@@ -82,6 +82,7 @@ const confirmDeleteProf = ref<SubtitleProfileResponse | null>(null);
 
 const runningJob = ref<'sweep' | 'backfill' | null>(null);
 const canEdit = computed(() => auth.hasPermission('system.settings'));
+const canManageBlocklist = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 
 async function loadAll(): Promise<void> {
   loading.value = true;
@@ -564,8 +565,9 @@ async function handleUnblock(id: number): Promise<void> {
             <span v-if="b.reason" class="text-muted">{{ b.reason }}</span>
           </div>
           <button
-            v-if="canEdit"
+            v-if="canManageBlocklist"
             type="button"
+            data-subtitle-unblock-btn
             class="h-7 rounded-ui border border-border bg-bg px-2 text-[11px] text-fg hover:text-err cursor-pointer"
             @click="handleUnblock(b.id)"
           >

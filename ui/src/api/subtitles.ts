@@ -281,7 +281,7 @@ export const COMMON_SUBTITLE_LANGUAGES: ReadonlyArray<{ code: string; label: str
   { code: 'nl', label: 'Dutch (nl)' },
   { code: 'pl', label: 'Polish (pl)' },
   { code: 'sv', label: 'Swedish (sv)' },
-  { code: 'no', label: 'Norwegian (no)' },
+  { code: 'nb', label: 'Norwegian Bokmål (nb)' },
   { code: 'da', label: 'Danish (da)' },
   { code: 'fi', label: 'Finnish (fi)' },
   { code: 'ru', label: 'Russian (ru)' },

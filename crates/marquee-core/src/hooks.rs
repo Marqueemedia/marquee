@@ -263,6 +263,24 @@ pub trait FileLifecycleHook: Send + Sync {
         _is_upgrade: bool,
     ) {
     }
+
+    /// Optional post-commit notification invoked after a library/target scan inserts or updates
+    /// `media_file_id` (strictly outside any DB write transaction).
+    async fn after_file_discovered(
+        &self,
+        _version_target_id: VersionTargetId,
+        _media_file_id: MediaFileId,
+    ) {
+    }
+
+    /// Optional post-commit notification invoked after a target scan completes for existing
+    /// unchanged files present on disk (e.g. to reconcile newly dropped sidecar subtitles).
+    async fn after_target_scanned(
+        &self,
+        _version_target_id: VersionTargetId,
+        _media_file_ids: &[MediaFileId],
+    ) {
+    }
 }
 
 /// Narrow read-only health finding returned by [`SubtitleHealthLookup`].
@@ -302,7 +320,7 @@ pub trait SubtitleIssueHook: Send + Sync {
     async fn mark_subtitle_issue_remediating_tx(
         &self,
         tx: &DatabaseTransaction,
-        issue_id: i64,
+        target: &SubtitleIssueTarget,
         note: &str,
     ) -> Result<Option<DomainEvent>, CoreError>;
 

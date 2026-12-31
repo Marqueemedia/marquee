@@ -346,6 +346,17 @@ async fn subtitles_http_session_isolation_upload_bounds_wanted_and_issue_fix() {
     assert_eq!(st, StatusCode::ACCEPTED);
     assert_eq!(fix_res["media_file_id"], file_id.to_string());
 
+    // 6. Sync timing pre-enqueue validation returns 404 for nonexistent subtitle ID.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/subtitles/999999999/sync",
+        &session_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
     // Delete provider via interactive session succeeds.
     let (st, _, _) = send(
         &app,

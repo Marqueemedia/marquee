@@ -344,6 +344,31 @@ mod tests {
     }
 
     #[test]
+    fn collect_matching_sidecars_includes_subs_and_subtitles_subdirs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("Subs")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("Subtitles")).unwrap();
+        let movie = tmp.path().join("Movie.mkv");
+        let en = tmp.path().join("Movie.en.srt");
+        let es = tmp.path().join("Subs/Movie.es.srt");
+        let fr = tmp.path().join("Subtitles/Movie.fr.srt");
+        let other = tmp.path().join("Subs/Other.en.srt");
+        for p in [&movie, &en, &es, &fr, &other] {
+            std::fs::write(p, b"data").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, tmp.path().join("Subs/Movie.de.srt")).unwrap();
+
+        let sidecars = collect_matching_sidecars(&movie);
+        assert!(sidecars.contains(&en));
+        assert!(sidecars.contains(&es));
+        assert!(sidecars.contains(&fr));
+        assert!(!sidecars.contains(&other));
+        #[cfg(unix)]
+        assert!(!sidecars.contains(&tmp.path().join("Subs/Movie.de.srt")));
+    }
+
+    #[test]
     fn prune_empty_relocated_dir_cleans_season_subfolders_and_empty_targets_safely() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let old_root = tmp.path().join("old_root");
