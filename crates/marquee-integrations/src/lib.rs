@@ -21,6 +21,7 @@ pub mod metadata;
 pub mod notifications;
 pub mod quality_sync;
 pub mod resilience;
+pub mod subtitles;
 pub mod update_check;
 
 pub use artwork::{
@@ -135,6 +136,13 @@ pub use quality_sync::{
     match_release_to_seadex, slug_from_url, slugify,
 };
 pub use resilience::{HttpResilience, is_transient_status};
+pub use subtitles::{
+    DownloadedSubtitle, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSED_BYTES, MAX_SUBTITLE_DOWNLOAD_BYTES,
+    MAX_SUBTITLE_JSON_BYTES, MAX_UNCOMPRESSED_BYTES, OpenSubtitlesProvider, ProviderSubtitleHit,
+    SubtitleProvider, SubtitleProviderCapabilities, SubtitleProviderConfig, SubtitleProviderError,
+    SubtitleSearchQuery, build_subtitle_provider, extract_audio_speech_spans,
+    extract_subtitle_payload, parse_silencedetect_to_speech_spans, subtitle_provider_capabilities,
+};
 pub use update_check::{
     BranchUpdateFetchResult, BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE,
     DEFAULT_UPDATE_REPO_NAME, DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry,

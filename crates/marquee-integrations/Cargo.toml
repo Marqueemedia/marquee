@@ -46,5 +46,6 @@ zip.workspace = true
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+lzma-rust2 = { workspace = true, features = ["std", "xz", "encoder"] }
 proptest.workspace = true
 wiremock.workspace = true

@@ -230,6 +230,16 @@ impl MediaInfoProber {
         Self { semaphore }
     }
 
+    pub(crate) async fn acquire_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ProbeError> {
+        self.semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ProbeError::Io("ffprobe semaphore closed".to_string()))
+    }
+
     /// Check whether `ffprobe` binary is reachable on PATH.
     pub async fn is_available(&self) -> bool {
         ffprobe_available().await

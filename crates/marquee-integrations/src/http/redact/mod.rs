@@ -17,6 +17,7 @@ pub use self::url::{
 pub(super) const SENSITIVE_KEYS: &[&str] = &[
     "apikey",
     "api_key",
+    "api-key",
     "api_token",
     "x-plex-token",
     "x-emby-token",
