@@ -79,7 +79,12 @@ use crate::retention::{
     RetentionEvaluateJobHandler, RetentionExecuteJobHandler, RetentionService,
     RetentionTargetLifecycleHook, WatchActivitySyncJobHandler,
 };
-use crate::subtitles::SubtitleFileLifecycleHook;
+use crate::subtitles::{
+    JOB_SUBTITLE_BACKLOG_SWEEP, JOB_SUBTITLE_INVENTORY_BACKFILL, JOB_SUBTITLE_POST_IMPORT,
+    JOB_SUBTITLE_SYNC_TIMING, SubtitleBacklogSweepJobHandler, SubtitleFileLifecycleHook,
+    SubtitleInventoryBackfillJobHandler, SubtitlePostImportJobHandler, SubtitleService,
+    SubtitleSyncTimingJobHandler,
+};
 use crate::watchlist::{
     JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC,
     MdbListWatchlistSyncJobHandler, PlexWatchlistSyncJobHandler, TraktWatchlistSyncJobHandler,
@@ -122,6 +127,7 @@ pub struct AppRuntime {
     pub requests: RequestService,
     pub watchlist: WatchlistService,
     pub retention: RetentionService,
+    pub subtitles: SubtitleService,
     pub import_lists: ImportListService,
     pub iam: IamService,
     pub external_auth: ExternalAuthService,
@@ -252,7 +258,9 @@ impl AppRuntime {
             .with_target_hook(request_target_hook.clone())
             .with_target_hook(import_list_target_hook.clone())
             .with_target_hook(retention_target_hook.clone());
-        let subtitle_file_hook = Arc::new(SubtitleFileLifecycleHook::new());
+        let subtitle_file_hook = Arc::new(
+            SubtitleFileLifecycleHook::new().with_db_and_jobs(db.clone(), jobs.clone()),
+        );
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),
@@ -318,19 +326,6 @@ impl AppRuntime {
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_data_dir(data_dir.clone())
                 .with_settings(settings.clone());
-        let system = SystemService::new(
-            db.clone(),
-            config_store.clone(),
-            settings.clone(),
-            started_at,
-            secret_key_source,
-            data_dir,
-        )
-        .with_http_factory(http_factory.clone())
-        .with_events(events.clone())
-        .with_sessions(auth.sessions().clone())
-        .with_orphan_report_cache(acquisition.orphan_report_cache())
-        .with_iam_lifecycle_hook(invite_iam_hook.clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
@@ -340,7 +335,7 @@ impl AppRuntime {
         let iam = IamService::new(db.clone(), auth.clone())
             .with_config_store(config_store.clone())
             .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard::new(config_store.clone())))
-            .with_iam_lifecycle_hook(invite_iam_hook)
+            .with_iam_lifecycle_hook(invite_iam_hook.clone())
             .with_user_privilege_guard(request_privilege_guard.clone())
             .with_identity_hook(watchlist_identity_hook.clone());
         let external_auth = ExternalAuthService::new(
@@ -365,6 +360,31 @@ impl AppRuntime {
             jobs.clone(),
             events.clone(),
         );
+        let subtitles = SubtitleService::new(
+            db.clone(),
+            secret_key.clone(),
+            config_store.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+            events.clone(),
+            ffprobe_semaphore.clone(),
+        )
+        .with_jobs(jobs.clone())
+        .with_issue_hook(Arc::new(requests.clone()));
+        let system = SystemService::new(
+            db.clone(),
+            config_store.clone(),
+            settings.clone(),
+            started_at,
+            secret_key_source,
+            data_dir,
+        )
+        .with_http_factory(http_factory.clone())
+        .with_events(events.clone())
+        .with_sessions(auth.sessions().clone())
+        .with_orphan_report_cache(acquisition.orphan_report_cache())
+        .with_subtitle_health_lookup(Arc::new(subtitles.clone()))
+        .with_iam_lifecycle_hook(invite_iam_hook);
         let retention = RetentionService::new(
             db.clone(),
             media_servers.clone(),
@@ -490,6 +510,22 @@ impl AppRuntime {
             JOB_TRAKT_WATCHLIST_SYNC,
             Arc::new(TraktWatchlistSyncJobHandler),
         );
+        jobs.register_handler_sync(
+            JOB_SUBTITLE_POST_IMPORT,
+            Arc::new(SubtitlePostImportJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_SUBTITLE_BACKLOG_SWEEP,
+            Arc::new(SubtitleBacklogSweepJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_SUBTITLE_SYNC_TIMING,
+            Arc::new(SubtitleSyncTimingJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_SUBTITLE_INVENTORY_BACKFILL,
+            Arc::new(SubtitleInventoryBackfillJobHandler),
+        );
 
         Self {
             db,
@@ -514,6 +550,7 @@ impl AppRuntime {
             requests,
             watchlist,
             retention,
+            subtitles,
             import_lists,
             iam,
             external_auth,

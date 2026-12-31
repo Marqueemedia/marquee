@@ -20,14 +20,18 @@ use sea_orm::{
 use uuid::Uuid;
 
 use marquee_db::DbPools;
-use marquee_db::entities::{media_files, media_subtitles, subtitle_history};
+use marquee_db::entities::{
+    media_files, media_subtitles, subtitle_history, subtitle_profile_assignments, subtitle_providers,
+    version_targets,
+};
 use marquee_domain::subtitles::canonicalize_subtitle_language;
-use marquee_domain::{MediaFileId, MediaItemId, VersionTargetId};
+use marquee_domain::{MediaFileId, MediaItemId, QueueClass, VersionTargetId};
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::hooks::FileLifecycleHook;
+use crate::jobs::{EnqueueJobRequest, JobEngine};
 use crate::media_fs::{
     apply_file_permissions, apply_group_ownership, ensure_within_root, normalize_rel_path,
     rename_noreplace, sync_parent_dir,
@@ -487,13 +491,26 @@ pub fn rewrite_sidecar_rel_path_for_move(
 }
 
 /// Core-to-Sidecar `FileLifecycleHook` that keeps `media_subtitles` synchronized across imports,
-/// library scans, organize/rename moves, and target relocations strictly inside the caller's TX.
-#[derive(Debug, Default)]
-pub struct SubtitleFileLifecycleHook;
+/// library scans, organize/rename moves, and target relocations strictly inside the caller's TX,
+/// and optionally enqueues `subtitle_post_import` post-commit.
+#[derive(Clone, Default)]
+pub struct SubtitleFileLifecycleHook {
+    db: Option<DbPools>,
+    jobs: Option<JobEngine>,
+}
 
 impl SubtitleFileLifecycleHook {
     pub fn new() -> Self {
-        Self
+        Self {
+            db: None,
+            jobs: None,
+        }
+    }
+
+    pub fn with_db_and_jobs(mut self, db: DbPools, jobs: JobEngine) -> Self {
+        self.db = Some(db);
+        self.jobs = Some(jobs);
+        self
     }
 
     async fn sync_embedded_from_file_row_tx(
@@ -597,6 +614,72 @@ impl FileLifecycleHook for SubtitleFileLifecycleHook {
     ) -> Result<Vec<DomainEvent>, CoreError> {
         // `media_subtitles` and `subtitle_blocklist` cascade on `media_files` deletion.
         Ok(Vec::new())
+    }
+
+    async fn after_file_imported(
+        &self,
+        version_target_id: VersionTargetId,
+        media_file_id: MediaFileId,
+        _is_upgrade: bool,
+    ) {
+        let (Some(db), Some(jobs)) = (&self.db, &self.jobs) else {
+            return;
+        };
+        let conn = db.read().conn();
+        let Ok(Some(target)) = version_targets::Entity::find_by_id(version_target_id.as_i64())
+            .one(conn)
+            .await
+        else {
+            return;
+        };
+        let Ok(has_enabled_provider) = subtitle_providers::Entity::find()
+            .filter(subtitle_providers::Column::Enabled.eq(true))
+            .one(conn)
+            .await
+            .map(|o| o.is_some())
+        else {
+            return;
+        };
+        if !has_enabled_provider {
+            return;
+        }
+        let Ok(assigns) = subtitle_profile_assignments::Entity::find()
+            .all(conn)
+            .await
+        else {
+            return;
+        };
+        let effective = assigns
+            .iter()
+            .find(|a| a.scope_type == "version_target" && a.version_target_id == Some(target.id))
+            .or_else(|| {
+                assigns
+                    .iter()
+                    .find(|a| a.scope_type == "media_item" && a.media_item_id == Some(target.media_item_id))
+            })
+            .or_else(|| {
+                assigns
+                    .iter()
+                    .find(|a| a.scope_type == "library" && a.library_id == Some(target.library_id))
+            });
+        let Some(assign) = effective else {
+            return;
+        };
+        if assign.disabled || assign.subtitle_profile_id.is_none() {
+            return;
+        }
+        let fid = media_file_id.as_i64();
+        let _ = jobs
+            .enqueue(EnqueueJobRequest {
+                kind: super::jobs::JOB_SUBTITLE_POST_IMPORT.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("subtitle_post_import:{fid}")),
+                priority: 5,
+                payload: serde_json::json!({ "media_file_id": fid }),
+                max_attempts: 1,
+                created_by_user_id: None,
+            })
+            .await;
     }
 }
 

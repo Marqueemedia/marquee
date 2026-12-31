@@ -59,14 +59,11 @@ type ValidatedProfileItem = (String, bool, HearingImpairedPolicy, bool, i32);
 pub struct SubtitleService {
     pub(super) db: DbPools,
     pub(super) secret_key: Arc<SecretKey>,
-    #[allow(dead_code)]
     pub(super) config_store: ConfigStore,
     pub(super) http_factory: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
-    #[allow(dead_code)]
     pub(super) events: EventBus,
     pub(super) jobs: Option<JobEngine>,
-    #[allow(dead_code)]
     pub(super) ffprobe_semaphore: Arc<Semaphore>,
     pub(super) issue_hook: Option<Arc<dyn SubtitleIssueHook>>,
 }

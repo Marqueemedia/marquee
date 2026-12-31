@@ -34,6 +34,7 @@ pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
 pub const DEDUP_WATCH_ACTIVITY_SYNC: &str = "watch_activity_sync";
 pub const DEDUP_RETENTION_EVALUATE: &str = "retention_evaluate";
 pub const DEDUP_RETENTION_EXECUTE: &str = "retention_execute";
+pub const DEDUP_SUBTITLE_BACKLOG_SWEEP: &str = "subtitle_backlog_sweep";
 
 /// Minimum RBAC visibility tier required to inspect a job kind via `/api/v1/jobs` or `/api/v3/command`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +263,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_interval_secs: Some(1800),
         visibility: JobVisibility::System,
     },
+    JobSpec {
+        kind: "subtitle_backlog_sweep",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: -2,
+        schedule_dedup_key: Some(DEDUP_SUBTITLE_BACKLOG_SWEEP),
+        default_interval_secs: Some(7_200),
+        visibility: JobVisibility::Library,
+    },
     // --- On-demand jobs ---
     JobSpec {
         kind: "library_scan",
@@ -331,6 +340,30 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         kind: "import_list_sync",
         queue_class: QueueClass::ExternalApi,
         default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "subtitle_post_import",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 5,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "subtitle_sync_timing",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 5,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "subtitle_inventory_backfill",
+        queue_class: QueueClass::DiskIo,
+        default_priority: -5,
         schedule_dedup_key: None,
         default_interval_secs: None,
         visibility: JobVisibility::System,
@@ -560,7 +593,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 25);
+        assert_eq!(scheduled_count, 26);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));

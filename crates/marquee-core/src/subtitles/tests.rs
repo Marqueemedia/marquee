@@ -1027,3 +1027,410 @@ fn embedded_hi_track_does_not_satisfy_exclude_slot_even_with_strip_sdh() {
     assert_eq!(missing[0].language, "en");
     assert!(!missing[0].is_upgrade);
 }
+
+async fn seed_movie_fixture_with_root(
+    pools: &marquee_db::DbPools,
+    title: &str,
+    root_path: &std::path::Path,
+    audio_languages: Option<&str>,
+) -> (i64, i64, i64, i64) {
+    let now = Utc::now().fixed_offset();
+    let title = title.to_string();
+    let root_str = root_path.to_string_lossy().to_string();
+    let audio_languages = audio_languages.map(str::to_string);
+    let target_dir = root_path.join(&title);
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(target_dir.join(format!("{title}.mkv")), b"fake-video").unwrap();
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set(format!("Movies-{title}")),
+                    media_type: Set("movie".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(root_str),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set(title.clone()),
+                    sort_title: Set(title.to_lowercase()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set(title.clone()),
+                    monitored: Set(true),
+                    minimum_availability: Set("released".to_string()),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set(format!("{title}.mkv")),
+                    size_bytes: Set(10),
+                    audio_languages: Set(audio_languages),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((lib.id, item.id, vt.id, mf.id))
+            })
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn manual_upload_delete_blocklist_replace_and_backfill_work_end_to_end() {
+    use marquee_domain::enums::{SubtitleFormat, SubtitleHistoryAction, SubtitleSource};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new().unwrap();
+    let media_root = dir.path().join("media");
+    let db_path = dir.path().join("sub_engine.sqlite");
+    let pools =
+        crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+            .await
+            .unwrap();
+    let (subs, _, _) = build_test_subtitle_service(pools.clone(), dir.path());
+    let (lib_id, item_id, _vt_id, file_id) =
+        seed_movie_fixture_with_root(&pools, "BladeRunner", &media_root, Some("en")).await;
+
+    // Seed an existing external sidecar on disk so backfill discovers it.
+    let sidecar_on_disk = media_root.join("BladeRunner/BladeRunner.fr.srt");
+    std::fs::write(
+        &sidecar_on_disk,
+        "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n",
+    )
+    .unwrap();
+    let backfill = subs
+        .run_inventory_backfill(
+            Some(marquee_domain::LibraryId::new(lib_id)),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backfill.files_scanned, 1);
+    assert_eq!(backfill.sidecars_discovered, 1);
+
+    // Reject oversized (> 2 MiB) upload and malformed SRT.
+    let too_big = subs
+        .upload_manual_subtitle(
+            MediaFileId::new(file_id),
+            super::ManualUploadSubtitleInput {
+                language: "en".to_string(),
+                format: SubtitleFormat::Srt,
+                forced: false,
+                hearing_impaired: false,
+                filename: Some("big.srt".to_string()),
+                raw_bytes: vec![b'a'; super::MAX_MANUAL_SUBTITLE_UPLOAD_BYTES + 1],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(too_big, crate::error::CoreError::Validation { .. }));
+
+    let invalid = subs
+        .upload_manual_subtitle(
+            MediaFileId::new(file_id),
+            super::ManualUploadSubtitleInput {
+                language: "en".to_string(),
+                format: SubtitleFormat::Srt,
+                forced: false,
+                hearing_impaired: false,
+                filename: Some("bad.srt".to_string()),
+                raw_bytes: b"not a subtitle file at all".to_vec(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid, crate::error::CoreError::Validation { .. }));
+
+    // Valid upload writes sidecar inside target root and logs `uploaded` history.
+    let valid_srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello world\n<script>alert(1)</script>\n";
+    let uploaded = subs
+        .upload_manual_subtitle(
+            MediaFileId::new(file_id),
+            super::ManualUploadSubtitleInput {
+                language: "eng".to_string(),
+                format: SubtitleFormat::Srt,
+                forced: false,
+                hearing_impaired: false,
+                filename: Some("manual.srt".to_string()),
+                raw_bytes: valid_srt.to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.source, SubtitleSource::Manual);
+    assert_eq!(uploaded.language, "en");
+    let written_path = media_root
+        .join("BladeRunner")
+        .join(uploaded.relative_path.as_deref().unwrap());
+    let written_text = std::fs::read_to_string(&written_path).unwrap();
+    assert!(written_text.contains("Hello world"));
+    assert!(!written_text.contains("<script>"));
+
+    // Delete external subtitle removes file and DB row.
+    subs.delete_subtitle(uploaded.id).await.unwrap();
+    assert!(!written_path.exists());
+
+    // Refuse deleting embedded tracks.
+    let emb = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_subtitles::ActiveModel {
+                    media_file_id: Set(file_id),
+                    source: Set("embedded".to_string()),
+                    stream_index: Set(Some(2)),
+                    relative_path: Set(None),
+                    language: Set("en".to_string()),
+                    format: Set("srt".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    is_upgradeable: Set(false),
+                    timing_synced: Set(false),
+                    discovered_at: Set(Utc::now().fixed_offset()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        subs.delete_subtitle(emb.id).await,
+        Err(crate::error::CoreError::Validation { .. })
+    ));
+
+    // Blocklist & replace inserts into `subtitle_blocklist` and deletes sidecar.
+    let prov_sub = pools
+        .write_tx(|tx| {
+            let rel = "BladeRunner.es.srt".to_string();
+            Box::pin(async move {
+                media_subtitles::ActiveModel {
+                    media_file_id: Set(file_id),
+                    source: Set("provider".to_string()),
+                    stream_index: Set(None),
+                    relative_path: Set(Some(rel)),
+                    language: Set("es".to_string()),
+                    format: Set("srt".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    provider_type: Set(Some("opensubtitles".to_string())),
+                    provider_sub_id: Set(Some("os-999".to_string())),
+                    match_score: Set(Some(92)),
+                    is_upgradeable: Set(true),
+                    timing_synced: Set(false),
+                    discovered_at: Set(Utc::now().fixed_offset()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    std::fs::write(media_root.join("BladeRunner/BladeRunner.es.srt"), b"hola").unwrap();
+    let _ = subs
+        .blocklist_and_replace_subtitle(prov_sub.id, Some("Out of sync".to_string()), true)
+        .await
+        .unwrap();
+    assert!(!media_root.join("BladeRunner/BladeRunner.es.srt").exists());
+    let bl = subs.list_blocklist(Some(MediaFileId::new(file_id)), 50).await.unwrap();
+    assert_eq!(bl.len(), 1);
+    assert_eq!(bl[0].provider_sub_id, "os-999");
+
+    let hist = subs
+        .list_history(Some(marquee_domain::MediaItemId::new(item_id)), None, 50)
+        .await
+        .unwrap();
+    assert!(hist.iter().any(|h| h.action == SubtitleHistoryAction::Uploaded));
+    assert!(hist.iter().any(|h| h.action == SubtitleHistoryAction::Deleted));
+    assert!(hist.iter().any(|h| h.action == SubtitleHistoryAction::Blocklisted));
+
+    // Read-Only Safe Mode blocks subtitle uploads.
+    let mut mm = crate::media_fs::load_media_management_config(&subs.config_store)
+        .await
+        .unwrap();
+    mm.read_only_mode = true;
+    crate::media_fs::save_media_management_config(&subs.config_store, mm)
+        .await
+        .unwrap();
+    assert!(matches!(
+        subs.upload_manual_subtitle(
+            MediaFileId::new(file_id),
+            super::ManualUploadSubtitleInput {
+                language: "en".to_string(),
+                format: SubtitleFormat::Srt,
+                forced: false,
+                hearing_impaired: false,
+                filename: None,
+                raw_bytes: valid_srt.to_vec(),
+            },
+        )
+        .await,
+        Err(crate::error::CoreError::Forbidden(_))
+    ));
+
+    pools.close_gracefully().await;
+}
+
+#[tokio::test]
+async fn fix_subtitle_issue_enforces_perms_and_enqueues_remediation() {
+    use marquee_db::entities::media_issues;
+    use std::collections::BTreeSet;
+    use uuid::Uuid;
+
+    let dir = TempDir::new().unwrap();
+    let media_root = dir.path().join("media");
+    let db_path = dir.path().join("sub_fix.sqlite");
+    let pools =
+        crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+            .await
+            .unwrap();
+    let (subs, _, _) = build_test_subtitle_service(pools.clone(), dir.path());
+    let (_, item_id, vt_id, file_id) =
+        seed_movie_fixture_with_root(&pools, "Arrival", &media_root, Some("en")).await;
+    let now = Utc::now().fixed_offset();
+
+    let (user_id, issue_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let u = marquee_db::entities::users::ActiveModel {
+                    id: Set(Uuid::new_v4().to_string()),
+                    username: Set("sub_mgr".to_string()),
+                    password_hash: Set(Some("hash".to_string())),
+                    disabled: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let iss = media_issues::ActiveModel {
+                    media_item_id: Set(item_id),
+                    version_target_id: Set(Some(vt_id)),
+                    media_file_id: Set(Some(file_id)),
+                    category: Set("subtitle".to_string()),
+                    status: Set("open".to_string()),
+                    description: Set("Missing English subs".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((u.id, iss.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let actor_no_perm = crate::auth::AuthPrincipal {
+        user_id: marquee_domain::UserId::new(Uuid::parse_str(&user_id).unwrap()),
+        username: "sub_mgr".to_string(),
+        email: None,
+        roles: vec![],
+        permissions: BTreeSet::new(),
+        auth_method: crate::auth::AuthMethod::Session,
+        api_key_id: None,
+        session_token_hash: None,
+        session_provider: None,
+        session_subject: None,
+        credential_expires_at: None,
+        auth_epoch: 0,
+    };
+    let denied = subs
+        .fix_subtitle_issue(
+            &actor_no_perm,
+            issue_id,
+            super::FixSubtitleIssueInput {
+                action: "replace".to_string(),
+                language: Some("en".to_string()),
+                blocklist_current: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, crate::error::CoreError::Forbidden(_)));
+
+    // Grant requests.manage via user_permission_overrides.
+    pools
+        .write_tx(|tx| {
+            let uid = user_id.clone();
+            Box::pin(async move {
+                marquee_db::entities::user_permission_overrides::ActiveModel {
+                    user_id: Set(uid),
+                    permission: Set("requests.manage".to_string()),
+                    effect: Set("grant".to_string()),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let res = subs
+        .fix_subtitle_issue(
+            &actor_no_perm,
+            issue_id,
+            super::FixSubtitleIssueInput {
+                action: "replace".to_string(),
+                language: Some("en".to_string()),
+                blocklist_current: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.media_file_id.as_i64(), file_id);
+    assert!(res.job_id.is_some());
+
+    let iss_after = media_issues::Entity::find_by_id(issue_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(iss_after.status, "remediating");
+    assert_eq!(iss_after.remediation_kind.as_deref(), Some("fix_subtitles"));
+
+    pools.close_gracefully().await;
+}
