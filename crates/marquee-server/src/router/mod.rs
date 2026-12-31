@@ -93,6 +93,7 @@ impl Modify for SecurityAddon {
         (name = "Health", description = "Health and readiness probes"),
         (name = "Dashboard", description = "SQL-backed dashboard overview"),
         (name = "Auth", description = "Authentication, setup, and external providers"),
+        (name = "Mobile", description = "Native mobile companion handshake, URL resolver, and composite home summary"),
         (name = "IAM", description = "Users, roles, and RBAC overrides"),
         (name = "Security", description = "API keys, sessions, and audit logs"),
         (name = "Events", description = "Real-time Server-Sent Events stream"),
@@ -193,6 +194,7 @@ fn v1_openapi_router(
         .merge(routes::routing::router())
         .merge(routes::libraries::router())
         .merge(routes::media::router())
+        .merge(routes::mobile::router())
         .merge(routes::quality::router())
         .merge(routes::acquisition::router())
         .merge(routes::media_management::router())

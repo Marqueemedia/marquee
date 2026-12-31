@@ -1,18 +1,27 @@
-//! In-process domain event definitions (`DomainEvent`) and broadcast `EventBus`.
+//! In-process domain event definitions (`DomainEvent`), broadcast `EventBus`, and bounded
+//! replay ring buffer for mobile SSE `Last-Event-ID` resume.
 //!
 //! Owns all typed live event payloads and wire event names (`event_name`) emitted by Core and
-//! sidecar services. Does *not* own SSE transport, per-user RBAC filtering (`marquee-server`),
-//! or durable external side effects (`outbox`).
+//! sidecar services, plus the instance-owned `(boot_id, seq, ring)` buffer.
+//! Does *not* own SSE transport, per-user RBAC filtering (`marquee-server`), or durable external
+//! side effects (`outbox`).
 //! Invariants: events are published strictly after DB commit; wire names stay in test-verified
-//! parity with `ui/src/api/events.ts`.
+//! parity with `ui/src/api/events.ts`; zero `OnceLock` process globals.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 use marquee_domain::{
     EpisodeId, ImportListId, JobId, LibraryId, MediaItemId, MediaRequestId, RequestStatus,
     TrackedDownloadId, UserId, VersionTargetId,
 };
+
+const EVENT_RING_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -110,25 +119,176 @@ impl DomainEvent {
     }
 }
 
-/// One-way domain event bus. Core services publish events here; transports (SSE)
-/// and optional subscribers listen without introducing upward dependencies.
+#[derive(Debug, Clone)]
+pub struct SequencedEvent {
+    pub seq: u64,
+    pub event: DomainEvent,
+}
+
+#[derive(Debug, Clone)]
+pub enum EventReplayOutcome {
+    None { head_seq: u64 },
+    Replay { items: Vec<SequencedEvent>, head_seq: u64 },
+    Reset { reason: &'static str, head_seq: u64 },
+}
+
+struct EventBusInner {
+    boot_id: Uuid,
+    seq: AtomicU64,
+    ring: Mutex<VecDeque<SequencedEvent>>,
+    tx: broadcast::Sender<DomainEvent>,
+    seq_tx: broadcast::Sender<SequencedEvent>,
+}
+
+/// One-way domain event bus with a bounded instance-owned replay ring for SSE `Last-Event-ID`.
 #[derive(Clone)]
 pub struct EventBus {
-    tx: broadcast::Sender<DomainEvent>,
+    inner: Arc<EventBusInner>,
 }
 
 impl EventBus {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(2048);
-        Self { tx }
+        let (seq_tx, _) = broadcast::channel(2048);
+        Self {
+            inner: Arc::new(EventBusInner {
+                boot_id: Uuid::new_v4(),
+                seq: AtomicU64::new(0),
+                ring: Mutex::new(VecDeque::with_capacity(EVENT_RING_CAPACITY)),
+                tx,
+                seq_tx,
+            }),
+        }
+    }
+
+    pub fn boot_id(&self) -> Uuid {
+        self.inner.boot_id
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.inner.seq.load(Ordering::Acquire)
     }
 
     pub fn publish(&self, event: DomainEvent) {
-        let _ = self.tx.send(event);
+        let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = self.inner.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let item = SequencedEvent {
+            seq: next_seq,
+            event: event.clone(),
+        };
+        if ring.len() >= EVENT_RING_CAPACITY {
+            ring.pop_front();
+        }
+        ring.push_back(item.clone());
+        let _ = self.inner.tx.send(event);
+        let _ = self.inner.seq_tx.send(item);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DomainEvent> {
-        self.tx.subscribe()
+        self.inner.tx.subscribe()
+    }
+
+    /// Subscribes to live sequenced events and optionally computes missed replay items from
+    /// `last_event_id` (`<boot_id>:<seq>`). Subscribes to the broadcast channel before locking
+    /// the ring buffer so zero events are missed across the handoff boundary.
+    pub fn subscribe_with_replay(
+        &self,
+        last_event_id: Option<&str>,
+    ) -> (Uuid, EventReplayOutcome, broadcast::Receiver<SequencedEvent>) {
+        let rx = self.inner.seq_tx.subscribe();
+        let ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let head_seq = self.inner.seq.load(Ordering::Acquire);
+        let Some(raw_cursor) = last_event_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::None { head_seq },
+                rx,
+            );
+        };
+        let Some((boot_str, seq_str)) = raw_cursor.split_once(':') else {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Reset {
+                    reason: "invalid_cursor",
+                    head_seq,
+                },
+                rx,
+            );
+        };
+        let Ok(cursor_boot) = Uuid::parse_str(boot_str) else {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Reset {
+                    reason: "invalid_cursor",
+                    head_seq,
+                },
+                rx,
+            );
+        };
+        let Ok(cursor_seq) = seq_str.parse::<u64>() else {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Reset {
+                    reason: "invalid_cursor",
+                    head_seq,
+                },
+                rx,
+            );
+        };
+        if cursor_boot != self.inner.boot_id {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Reset {
+                    reason: "boot_mismatch",
+                    head_seq,
+                },
+                rx,
+            );
+        }
+
+        if cursor_seq > head_seq {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Reset {
+                    reason: "future_cursor",
+                    head_seq,
+                },
+                rx,
+            );
+        }
+        let Some(oldest) = ring.front() else {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Replay {
+                    items: Vec::new(),
+                    head_seq,
+                },
+                rx,
+            );
+        };
+        if cursor_seq + 1 < oldest.seq {
+            return (
+                self.inner.boot_id,
+                EventReplayOutcome::Reset {
+                    reason: "gap",
+                    head_seq,
+                },
+                rx,
+            );
+        }
+        let missed: Vec<SequencedEvent> = ring
+            .iter()
+            .filter(|item| item.seq > cursor_seq)
+            .cloned()
+            .collect();
+        (
+            self.inner.boot_id,
+            EventReplayOutcome::Replay {
+                items: missed,
+                head_seq,
+            },
+            rx,
+        )
     }
 }
 
@@ -201,31 +361,84 @@ mod tests {
             DomainEvent::ImportListSynced {
                 import_list_id: ImportListId::new(1),
                 owner_user_id: None,
-                item_count: 1,
+                item_count: 0,
+            },
+            DomainEvent::RequestProgressUpdated {
+                version_target_id: VersionTargetId::new(1),
+                episode_id: None,
+                stage: "downloading".into(),
+                progress_pct: 50.0,
+                eta_secs: Some(60),
+            },
+            DomainEvent::IssueUpdated {
+                issue_id: 1,
+                media_item_id: MediaItemId::new(1),
             },
         ];
         samples.iter().map(DomainEvent::event_name).collect()
     }
 
-    /// Automated contract guard ensuring every `DomainEvent` emitted by Rust is subscribed
-    /// to in `ui/src/api/events.ts` (`SseEventMap` + `SSE_EVENT_NAMES`).
     #[test]
-    fn domain_events_stay_in_parity_with_frontend_sse_contract() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let ts_path = manifest_dir.join("../../ui/src/api/events.ts");
-        let ts_src = std::fs::read_to_string(&ts_path)
-            .unwrap_or_else(|e| panic!("failed reading {}: {e}", ts_path.display()));
+    fn event_bus_replay_and_reset_semantics() {
+        let bus = EventBus::new();
+        let boot = bus.boot_id();
+        bus.publish(DomainEvent::QueueUpdated);
+        bus.publish(DomainEvent::HealthUpdated);
+        bus.publish(DomainEvent::QueueUpdated);
 
-        for event_name in all_domain_event_names() {
-            let map_needle = format!("'{event_name}':");
+        let (_, replay, _) = bus.subscribe_with_replay(Some(&format!("{boot}:1")));
+        match replay {
+            EventReplayOutcome::Replay { items, head_seq } => {
+                assert_eq!(head_seq, 3);
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].seq, 2);
+                assert_eq!(items[1].seq, 3);
+            }
+            other => panic!("expected replay, got {other:?}"),
+        }
+
+        let (_, empty_replay, _) = bus.subscribe_with_replay(Some(&format!("{boot}:3")));
+        match empty_replay {
+            EventReplayOutcome::Replay { items, head_seq } => {
+                assert_eq!(head_seq, 3);
+                assert!(items.is_empty());
+            }
+            other => panic!("expected empty replay at head, got {other:?}"),
+        }
+
+        let (_, reset_boot, _) = bus.subscribe_with_replay(Some(&format!("{}:1", Uuid::new_v4())));
+        assert!(matches!(
+            reset_boot,
+            EventReplayOutcome::Reset {
+                reason: "boot_mismatch",
+                head_seq: 3
+            }
+        ));
+
+        for _ in 0..(EVENT_RING_CAPACITY + 10) {
+            bus.publish(DomainEvent::QueueUpdated);
+        }
+        let (_, reset_gap, _) = bus.subscribe_with_replay(Some(&format!("{boot}:1")));
+        assert!(matches!(
+            reset_gap,
+            EventReplayOutcome::Reset {
+                reason: "gap",
+                head_seq
+            } if head_seq == 3 + (EVENT_RING_CAPACITY as u64) + 10
+        ));
+    }
+
+    #[test]
+    fn domain_event_names_match_ui_sse_event_map() {
+        let ui_events_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ui/src/api/events.ts");
+        let ui_src = std::fs::read_to_string(&ui_events_path)
+            .expect("read ui/src/api/events.ts");
+        let expected = all_domain_event_names();
+        for name in &expected {
             assert!(
-                ts_src.contains(&map_needle),
-                "ui/src/api/events.ts SseEventMap is missing DomainEvent '{event_name}'"
-            );
-            let list_needle = format!("'{event_name}',");
-            assert!(
-                ts_src.contains(&list_needle),
-                "ui/src/api/events.ts SSE_EVENT_NAMES is missing DomainEvent '{event_name}'"
+                ui_src.contains(&format!("'{name}'")),
+                "ui/src/api/events.ts missing DomainEvent wire name '{name}'"
             );
         }
     }

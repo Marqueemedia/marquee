@@ -404,6 +404,214 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/device/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_code_approve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_claim"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_code_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/jellyfin/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_jellyfin_login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_logout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_oidc_callback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/oidc/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_oidc_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_pair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/plex/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_plex_poll"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/plex/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_plex_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_code_poll"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/device/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["device_refresh"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/forward": {
         parameters: {
             query?: never;
@@ -2958,6 +3166,54 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["create_target"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/handshake": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["mobile_handshake"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/home": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["mobile_home"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/resolve-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["mobile_resolve_url"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6312,6 +6568,87 @@ export interface components {
             /** Format: int64 */
             deleted: number;
         };
+        DeviceAuthResponse: {
+            /** Format: date-time */
+            access_expires_at: string;
+            access_token: string;
+            principal: components["schemas"]["PrincipalResponse"];
+            /** Format: date-time */
+            refresh_expires_at: string;
+            refresh_token: string;
+            session_id: components["schemas"]["SessionId"];
+        };
+        DeviceCodeApproveBody: {
+            approve?: boolean;
+            user_code: string;
+        };
+        DeviceCodePollBody: {
+            device_code_secret: string;
+        };
+        DeviceCodePollResponse: {
+            auth?: components["schemas"]["DeviceAuthResponse"] | null;
+            /** @description One of `pending`, `approved`, `expired`, or `denied`. */
+            status: string;
+        };
+        DeviceCodeStartBody: components["schemas"]["DeviceMetaBody"];
+        DeviceCodeStartResponse: {
+            device_code_secret: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: int32 */
+            poll_interval_secs: number;
+            user_code: string;
+        };
+        DeviceLoginBody: components["schemas"]["DeviceMetaBody"] & {
+            password: string;
+            username: string;
+        };
+        DeviceMetaBody: {
+            app_version?: string | null;
+            device_model?: string | null;
+            device_name: string;
+            /** @description Target mobile OS (`ios` or `android`). */
+            platform: string;
+        };
+        DeviceOidcCallbackBody: components["schemas"]["DeviceMetaBody"] & {
+            code: string;
+            handshake_nonce: string;
+            state: string;
+        };
+        DeviceOidcStartDto: {
+            authorize_url: string;
+            handshake_nonce: string;
+            state: string;
+        };
+        DevicePairClaimBody: components["schemas"]["DeviceMetaBody"] & {
+            code: string;
+        };
+        DevicePairQrResponse: {
+            code: string;
+            /** Format: date-time */
+            expires_at: string;
+            qr_payload: string;
+        };
+        DevicePlexPollBody: components["schemas"]["DeviceMetaBody"] & {
+            /** Format: int64 */
+            pin_id: number;
+            poll_nonce: string;
+        };
+        DevicePlexPollDto: {
+            auth?: components["schemas"]["DeviceAuthResponse"] | null;
+            authorized: boolean;
+        };
+        DevicePlexStartDto: {
+            auth_url: string;
+            code: string;
+            /** Format: int64 */
+            pin_id: number;
+            poll_nonce: string;
+        };
+        DeviceRefreshBody: {
+            app_version?: string | null;
+            refresh_token: string;
+        };
         DirectImportBody: {
             /** @description `"profilarr"` or `"trash"` */
             kind: string;
@@ -7962,6 +8299,92 @@ export interface components {
             language: string;
             /** Format: int32 */
             min_score: number;
+        };
+        MobileAdminSummaryDto: {
+            /** Format: int64 */
+            dead_outbox_count?: number | null;
+            /** Format: int64 */
+            health_warning_count?: number | null;
+            /** Format: int64 */
+            open_issues_count?: number | null;
+            /** Format: int64 */
+            pending_requests_count?: number | null;
+            /** Format: int64 */
+            queue_active_count?: number | null;
+            /** Format: int64 */
+            queue_failed_count?: number | null;
+        };
+        MobileHandshakeResponse: {
+            /** Format: int32 */
+            api_version: number;
+            auth_providers: components["schemas"]["AuthProvidersResponse"];
+            initialized: boolean;
+            instance_id: string;
+            instance_name: string;
+            min_android_version: string;
+            min_ios_version: string;
+            mounted_base_path: string;
+            public_url?: string | null;
+            push: components["schemas"]["MobilePushCapabilitiesDto"];
+            server_version: string;
+        };
+        MobileHomeDto: {
+            admin_summary?: components["schemas"]["MobileAdminSummaryDto"] | null;
+            in_flight_requests: components["schemas"]["MobileInFlightRequestDto"][];
+            leaving_soon: components["schemas"]["MobileLeavingSoonDto"][];
+            /** Format: int64 */
+            unread_notifications_count: number;
+            upcoming_calendar: components["schemas"]["CalendarEntryResponse"][];
+        };
+        MobileInFlightRequestDto: {
+            id: string;
+            media_item_id?: string | null;
+            media_type: string;
+            poster_url?: string | null;
+            status: string;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        MobileLeavingSoonDto: {
+            id: string;
+            media_item_id: string;
+            poster_url?: string | null;
+            /** Format: date-time */
+            scheduled_action_at: string;
+            title: string;
+            version_target_id: string;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        MobilePushCapabilitiesDto: {
+            inbox_enabled: boolean;
+            relay_configured: boolean;
+            relay_enabled: boolean;
+            unified_push_enabled: boolean;
+        };
+        MobileResolvedUrlDto: {
+            /** Format: int32 */
+            anilist_id?: number | null;
+            imdb_id?: string | null;
+            in_library: boolean;
+            matched: boolean;
+            media_item_id?: string | null;
+            media_type?: string | null;
+            poster_url?: string | null;
+            request_status?: string | null;
+            source?: string | null;
+            /** Format: int64 */
+            targets_count: number;
+            title?: string | null;
+            /** Format: int32 */
+            tmdb_id?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: int32 */
+            year?: number | null;
         };
         /** @enum {string} */
         MonitorNewItems: "all" | "none";
@@ -9913,14 +10336,22 @@ export interface components {
          */
         SessionId: string;
         SessionResponse: {
+            app_version?: string | null;
             auth_provider?: string | null;
+            client_kind: string;
             /** Format: date-time */
             created_at: string;
+            device_model?: string | null;
+            device_name?: string | null;
             /** Format: date-time */
             expires_at: string;
             id: components["schemas"]["SessionId"];
             ip_address?: string | null;
             is_current: boolean;
+            /** Format: date-time */
+            last_seen_at?: string | null;
+            /** Format: date-time */
+            refresh_expires_at?: string | null;
             user_agent?: string | null;
             user_id: components["schemas"]["UserId"];
         };
@@ -13021,6 +13452,568 @@ export interface operations {
             };
             /** @description Session authentication required */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_code_approve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceCodeApproveBody"];
+            };
+        };
+        responses: {
+            /** @description Device pairing code approved or denied */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Device code not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Device code expired or already handled */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_claim: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DevicePairClaimBody"];
+            };
+        };
+        responses: {
+            /** @description Pairing code claimed; device session issued */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invalid or expired pairing code */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_code_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceCodeStartBody"];
+            };
+        };
+        responses: {
+            /** @description Device-initiated pairing code created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceCodeStartResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_jellyfin_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginBody"];
+            };
+        };
+        responses: {
+            /** @description Authenticated device session created via Jellyfin/Emby */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthResponse"];
+                };
+            };
+            /** @description Invalid credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Jellyfin authentication is disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginBody"];
+            };
+        };
+        responses: {
+            /** @description Authenticated device session created */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthResponse"];
+                };
+            };
+            /** @description Invalid credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Local authentication is disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_logout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Device session revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_oidc_callback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceOidcCallbackBody"];
+            };
+        };
+        responses: {
+            /** @description Mobile OIDC login completed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthResponse"];
+                };
+            };
+            /** @description Invalid or expired OIDC handshake */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_oidc_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mobile OIDC PKCE authorization URL */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceOidcStartDto"];
+                };
+            };
+            /** @description OIDC disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_pair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Single-use QR pairing code created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DevicePairQrResponse"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many active pairing codes */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_plex_poll: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DevicePlexPollBody"];
+            };
+        };
+        responses: {
+            /** @description Mobile Plex PIN poll result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DevicePlexPollDto"];
+                };
+            };
+            /** @description Invalid or expired PIN/nonce */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_plex_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mobile Plex PIN created */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DevicePlexStartDto"];
+                };
+            };
+            /** @description Plex auth disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_code_poll: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceCodePollBody"];
+            };
+        };
+        responses: {
+            /** @description Device pairing poll status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceCodePollResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    device_refresh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceRefreshBody"];
+            };
+        };
+        responses: {
+            /** @description Rotated device session tokens */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthResponse"];
+                };
+            };
+            /** @description Invalid, expired, or replayed refresh token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16667,6 +17660,8 @@ export interface operations {
             query?: {
                 /** @description Optional comma-separated list of event names to subscribe to (e.g. `download.imported,media.updated`). */
                 events?: string | null;
+                /** @description Optional fallback for `Last-Event-ID` header (`<boot_id>:<seq>`) for clients that cannot set headers. */
+                last_event_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -23331,6 +24326,105 @@ export interface operations {
             };
             /** @description Rate limit exceeded */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    mobile_handshake: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server capabilities, instance identity, and auth options */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileHandshakeResponse"];
+                };
+            };
+        };
+    };
+    mobile_home: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Permission-filtered composite mobile home summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileHomeDto"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    mobile_resolve_url: {
+        parameters: {
+            query: {
+                /** @description External media URL (IMDb, TMDB, TVDB, AniList, MAL, Trakt, Letterboxd) or `marquee://media/{id}`. */
+                url: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resolved media entity metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileResolvedUrlDto"];
+                };
+            };
+            /** @description Invalid URL parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing library.view permission */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

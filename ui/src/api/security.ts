@@ -11,6 +11,7 @@ export type SessionResponse = Schema<'SessionResponse'>;
 export type RevokeSessionsResponse = Schema<'RevokeSessionsResponse'>;
 export type AuditLogResponse = Schema<'AuditLogResponse'>;
 export type AuditLogPageDto = Schema<'AuditLogPageDto'>;
+export type DevicePairQrResponse = Schema<'DevicePairQrResponse'>;
 
 export type AuditLogQuery = NonNullable<QueryParams<Operation<'/api/v1/security/audit-logs', 'get'>>>;
 
@@ -46,4 +47,14 @@ export function revokeOtherSessions(): Promise<RevokeSessionsResponse> {
 
 export function listAuditLogs(query?: AuditLogQuery, signal?: AbortSignal): Promise<AuditLogPageDto> {
   return api.get('/api/v1/security/audit-logs', { query, signal });
+}
+
+/** Mints a single-use QR pairing code for linking a native iOS/Android companion device. */
+export function createDevicePair(): Promise<DevicePairQrResponse> {
+  return api.post('/api/v1/auth/device/pair');
+}
+
+/** Approves or declines a phone-initiated 6-character device pairing code. */
+export async function approveDeviceCode(userCode: string, approve = true): Promise<void> {
+  await api.post('/api/v1/auth/device/approve', { body: { user_code: userCode, approve } });
 }

@@ -2155,6 +2155,660 @@
         ]
       }
     },
+    "/api/v1/auth/device/approve": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_code_approve",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceCodeApproveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Device pairing code approved or denied"
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Device code not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Device code expired or already handled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/device/claim": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevicePairClaimBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pairing code claimed; device session issued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired pairing code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/code": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_code_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceCodeStartBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Device-initiated pairing code created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceCodeStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/jellyfin/login": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_jellyfin_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated device session created via Jellyfin/Emby",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Jellyfin authentication is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/login": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated device session created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Local authentication is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/logout": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_logout",
+        "responses": {
+          "204": {
+            "description": "Device session revoked"
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/device/oidc/callback": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_oidc_callback",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceOidcCallbackBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Mobile OIDC login completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired OIDC handshake",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/oidc/start": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_oidc_start",
+        "responses": {
+          "200": {
+            "description": "Mobile OIDC PKCE authorization URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOidcStartDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "OIDC disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/pair": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_pair",
+        "responses": {
+          "201": {
+            "description": "Single-use QR pairing code created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicePairQrResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many active pairing codes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/device/plex/poll": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_plex_poll",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevicePlexPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Mobile Plex PIN poll result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicePlexPollDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired PIN/nonce",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/plex/start": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_plex_start",
+        "responses": {
+          "200": {
+            "description": "Mobile Plex PIN created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicePlexStartDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Plex auth disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/poll": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_code_poll",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceCodePollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Device pairing poll status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceCodePollResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/device/refresh": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "device_refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceRefreshBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated device session tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid, expired, or replayed refresh token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/forward": {
       "post": {
         "tags": [
@@ -7308,6 +7962,18 @@
             "name": "events",
             "in": "query",
             "description": "Optional comma-separated list of event names to subscribe to (e.g. `download.imported,media.updated`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "last_event_id",
+            "in": "query",
+            "description": "Optional fallback for `Last-Event-ID` header (`<boot_id>:<seq>`) for clients that cannot set headers.",
             "required": false,
             "schema": {
               "type": [
@@ -17274,6 +17940,139 @@
           },
           "429": {
             "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/mobile/handshake": {
+      "get": {
+        "tags": [
+          "Mobile"
+        ],
+        "operationId": "mobile_handshake",
+        "responses": {
+          "200": {
+            "description": "Server capabilities, instance identity, and auth options",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileHandshakeResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mobile/home": {
+      "get": {
+        "tags": [
+          "Mobile"
+        ],
+        "operationId": "mobile_home",
+        "responses": {
+          "200": {
+            "description": "Permission-filtered composite mobile home summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileHomeDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/mobile/resolve-url": {
+      "get": {
+        "tags": [
+          "Mobile"
+        ],
+        "operationId": "mobile_resolve_url",
+        "parameters": [
+          {
+            "name": "url",
+            "in": "query",
+            "description": "External media URL (IMDb, TMDB, TVDB, AniList, MAL, Trakt, Letterboxd) or `marquee://media/{id}`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resolved media entity metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileResolvedUrlDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid URL parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing library.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -33840,6 +34639,337 @@
           }
         }
       },
+      "DeviceAuthResponse": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "access_token",
+          "refresh_token",
+          "access_expires_at",
+          "refresh_expires_at",
+          "principal"
+        ],
+        "properties": {
+          "access_expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "access_token": {
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalResponse"
+          },
+          "refresh_expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "refresh_token": {
+            "type": "string"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/SessionId"
+          }
+        }
+      },
+      "DeviceCodeApproveBody": {
+        "type": "object",
+        "required": [
+          "user_code"
+        ],
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "user_code": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceCodePollBody": {
+        "type": "object",
+        "required": [
+          "device_code_secret"
+        ],
+        "properties": {
+          "device_code_secret": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceCodePollResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "auth": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeviceAuthResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "One of `pending`, `approved`, `expired`, or `denied`."
+          }
+        }
+      },
+      "DeviceCodeStartBody": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DeviceMetaBody"
+          }
+        ]
+      },
+      "DeviceCodeStartResponse": {
+        "type": "object",
+        "required": [
+          "device_code_secret",
+          "user_code",
+          "expires_at",
+          "poll_interval_secs"
+        ],
+        "properties": {
+          "device_code_secret": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "poll_interval_secs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "user_code": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceLoginBody": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DeviceMetaBody"
+          },
+          {
+            "type": "object",
+            "required": [
+              "username",
+              "password"
+            ],
+            "properties": {
+              "password": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "DeviceMetaBody": {
+        "type": "object",
+        "required": [
+          "platform",
+          "device_name"
+        ],
+        "properties": {
+          "app_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string",
+            "description": "Target mobile OS (`ios` or `android`)."
+          }
+        }
+      },
+      "DeviceOidcCallbackBody": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DeviceMetaBody"
+          },
+          {
+            "type": "object",
+            "required": [
+              "state",
+              "handshake_nonce",
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "handshake_nonce": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "DeviceOidcStartDto": {
+        "type": "object",
+        "required": [
+          "authorize_url",
+          "state",
+          "handshake_nonce"
+        ],
+        "properties": {
+          "authorize_url": {
+            "type": "string"
+          },
+          "handshake_nonce": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "DevicePairClaimBody": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DeviceMetaBody"
+          },
+          {
+            "type": "object",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "DevicePairQrResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "qr_payload",
+          "expires_at"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "qr_payload": {
+            "type": "string"
+          }
+        }
+      },
+      "DevicePlexPollBody": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DeviceMetaBody"
+          },
+          {
+            "type": "object",
+            "required": [
+              "pin_id",
+              "poll_nonce"
+            ],
+            "properties": {
+              "pin_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "poll_nonce": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "DevicePlexPollDto": {
+        "type": "object",
+        "required": [
+          "authorized"
+        ],
+        "properties": {
+          "auth": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeviceAuthResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "authorized": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DevicePlexStartDto": {
+        "type": "object",
+        "required": [
+          "pin_id",
+          "code",
+          "auth_url",
+          "poll_nonce"
+        ],
+        "properties": {
+          "auth_url": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "pin_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "poll_nonce": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceRefreshBody": {
+        "type": "object",
+        "required": [
+          "refresh_token"
+        ],
+        "properties": {
+          "app_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refresh_token": {
+            "type": "string"
+          }
+        }
+      },
       "DirectImportBody": {
         "type": "object",
         "required": [
@@ -40185,6 +41315,360 @@
           },
           "min_score": {
             "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "MobileAdminSummaryDto": {
+        "type": "object",
+        "properties": {
+          "dead_outbox_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "health_warning_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "open_issues_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_requests_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "queue_active_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "queue_failed_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MobileHandshakeResponse": {
+        "type": "object",
+        "required": [
+          "instance_id",
+          "instance_name",
+          "server_version",
+          "api_version",
+          "min_ios_version",
+          "min_android_version",
+          "mounted_base_path",
+          "initialized",
+          "auth_providers",
+          "push"
+        ],
+        "properties": {
+          "api_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "auth_providers": {
+            "$ref": "#/components/schemas/AuthProvidersResponse"
+          },
+          "initialized": {
+            "type": "boolean"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "instance_name": {
+            "type": "string"
+          },
+          "min_android_version": {
+            "type": "string"
+          },
+          "min_ios_version": {
+            "type": "string"
+          },
+          "mounted_base_path": {
+            "type": "string"
+          },
+          "public_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "push": {
+            "$ref": "#/components/schemas/MobilePushCapabilitiesDto"
+          },
+          "server_version": {
+            "type": "string"
+          }
+        }
+      },
+      "MobileHomeDto": {
+        "type": "object",
+        "required": [
+          "in_flight_requests",
+          "leaving_soon",
+          "upcoming_calendar",
+          "unread_notifications_count"
+        ],
+        "properties": {
+          "admin_summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MobileAdminSummaryDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "in_flight_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MobileInFlightRequestDto"
+            }
+          },
+          "leaving_soon": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MobileLeavingSoonDto"
+            }
+          },
+          "unread_notifications_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "upcoming_calendar": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CalendarEntryResponse"
+            }
+          }
+        }
+      },
+      "MobileInFlightRequestDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "media_type",
+          "title",
+          "status",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "media_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "MobileLeavingSoonDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "media_item_id",
+          "version_target_id",
+          "title",
+          "scheduled_action_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "media_item_id": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduled_action_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "title": {
+            "type": "string"
+          },
+          "version_target_id": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "MobilePushCapabilitiesDto": {
+        "type": "object",
+        "required": [
+          "inbox_enabled",
+          "unified_push_enabled",
+          "relay_enabled",
+          "relay_configured"
+        ],
+        "properties": {
+          "inbox_enabled": {
+            "type": "boolean"
+          },
+          "relay_configured": {
+            "type": "boolean"
+          },
+          "relay_enabled": {
+            "type": "boolean"
+          },
+          "unified_push_enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MobileResolvedUrlDto": {
+        "type": "object",
+        "required": [
+          "matched",
+          "in_library",
+          "targets_count"
+        ],
+        "properties": {
+          "anilist_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "imdb_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_library": {
+            "type": "boolean"
+          },
+          "matched": {
+            "type": "boolean"
+          },
+          "media_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targets_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           }
         }
@@ -47991,20 +49475,42 @@
         "required": [
           "id",
           "user_id",
+          "client_kind",
           "expires_at",
           "created_at",
           "is_current"
         ],
         "properties": {
+          "app_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "auth_provider": {
             "type": [
               "string",
               "null"
             ]
           },
+          "client_kind": {
+            "type": "string"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "device_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "expires_at": {
             "type": "string",
@@ -48021,6 +49527,20 @@
           },
           "is_current": {
             "type": "boolean"
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "refresh_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "user_agent": {
             "type": [
@@ -54048,6 +55568,10 @@
     {
       "name": "Auth",
       "description": "Authentication, setup, and external providers"
+    },
+    {
+      "name": "Mobile",
+      "description": "Native mobile companion handshake, URL resolver, and composite home summary"
     },
     {
       "name": "IAM",

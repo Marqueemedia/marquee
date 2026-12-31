@@ -27,6 +27,7 @@ mod calendar;
 mod dashboard;
 mod discover;
 mod lookup;
+mod mobile;
 mod people;
 mod taste;
 mod types;
@@ -37,6 +38,10 @@ pub(super) const MAX_PAGE_NUMBER: u64 = 10_000;
 
 pub use analytics::{
     AnalyticsBucket, AnalyticsOutlierRow, LibraryAnalyticsView, LibraryStorageSummary,
+};
+pub use mobile::{
+    MobileAdminSummaryView, MobileHomeView, MobileInFlightRequestView, MobileLeavingSoonView,
+    MobileResolvedUrlView,
 };
 pub use taste::{PersonalTasteResponseView, PersonalTasteShelfView, TasteShelfKind};
 pub use types::{

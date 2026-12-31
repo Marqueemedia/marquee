@@ -13,6 +13,7 @@ import { CheckCircle2, Mail, Palette } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import MyListsSection from '@/components/account/MyListsSection.vue';
+import PairDeviceModal from '@/components/account/PairDeviceModal.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
@@ -41,6 +42,7 @@ const feedbackMsg = ref('');
 const pendingDeleteKey = ref<ApiKeyResponse | null>(null);
 const pendingRevokeSession = ref<SessionResponse | null>(null);
 const confirmRevokeOthers = ref(false);
+const showPairDeviceModal = ref(false);
 const modalError = ref<string | null>(null);
 const busyAction = ref(false);
 
@@ -310,8 +312,15 @@ onMounted(() => {
       :sessions="sessions"
       :other-sessions-count="otherSessionsCount"
       :loading="loading"
+      @pair-device="showPairDeviceModal = true"
       @revoke="(s) => { modalError = null; pendingRevokeSession = s; }"
       @revoke-others="modalError = null; confirmRevokeOthers = true"
+    />
+
+    <PairDeviceModal
+      :open="showPairDeviceModal"
+      @close="showPairDeviceModal = false; void loadProfileSecurity()"
+      @paired="(msg) => { feedbackMsg = msg; errorMsg = ''; void loadProfileSecurity(); }"
     />
 
     <ConfirmModal

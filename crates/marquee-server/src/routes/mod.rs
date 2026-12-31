@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod libraries;
 pub mod media;
 pub mod media_management;
+pub mod mobile;
 pub mod quality;
 pub mod requests;
 pub mod retention;

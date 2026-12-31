@@ -8,26 +8,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
     extract::{Query, State},
-    http::{HeaderName, HeaderValue, header},
+    http::{HeaderMap, HeaderName, HeaderValue, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
 };
-use futures::{StreamExt as _, future, stream::Stream};
+use futures::{StreamExt as _, future, stream::{self, Stream}};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use utoipa::IntoParams;
 
-use marquee_core::events::DomainEvent;
-use marquee_core::{AuthInvalidation, AuthMethod};
+use marquee_core::events::{DomainEvent, EventReplayOutcome};
+use marquee_core::AuthInvalidation;
 use marquee_domain::UserId;
 
 use crate::error::{ApiError, ErrorEnvelope};
@@ -106,6 +105,8 @@ fn event_allowed_for_principal(
 pub struct SseEventsQuery {
     /// Optional comma-separated list of event names to subscribe to (e.g. `download.imported,media.updated`).
     pub events: Option<String>,
+    /// Optional fallback for `Last-Event-ID` header (`<boot_id>:<seq>`) for clients that cannot set headers.
+    pub last_event_id: Option<String>,
 }
 
 fn sse_too_many_requests(message: &str) -> Response {
@@ -160,6 +161,7 @@ fn sanitize_event_for_principal(
 pub async fn sse_events(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
+    headers: HeaderMap,
     Query(q): Query<SseEventsQuery>,
 ) -> Result<Response, ApiError> {
     let can_view_library = principal.has_permission("library.view");
@@ -170,7 +172,7 @@ pub async fn sse_events(
     let can_create_requests = principal.has_permission("requests.create");
     let can_manage_requests = principal.has_permission("requests.manage");
     let can_manage_personal_lists = principal.has_permission("lists.personal");
-    let is_interactive_session = matches!(principal.auth_method, AuthMethod::Session);
+    let is_interactive_session = principal.auth_method.is_interactive_session();
     if !(can_view_library
         || can_view_system
         || can_view_queue
@@ -235,8 +237,17 @@ pub async fn sse_events(
     };
 
     let keep_guards = Arc::new((permit, user_guard));
-    let event_seq = Arc::new(AtomicU64::new(1));
-    let rx = state.runtime.events.subscribe();
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(q.last_event_id);
+    let (boot_id, replay_outcome, rx) = state
+        .runtime
+        .events
+        .subscribe_with_replay(last_event_id.as_deref());
     let mut inv_rx = state.runtime.auth.sessions().subscribe_invalidations();
     // Close the subscribe-after-auth TOCTOU window: if any revocation occurred between
     // `AuthUser` extraction and `subscribe_invalidations()`, re-verify live on `ReadDb`.
@@ -306,58 +317,109 @@ pub async fn sse_events(
         }
     };
 
+    let mut prefix_events: Vec<Result<Event, Infallible>> = Vec::new();
+    let min_live_seq: u64 = match replay_outcome {
+        EventReplayOutcome::None { head_seq } => head_seq,
+        EventReplayOutcome::Replay { items, head_seq } => {
+            let mut max_seq = head_seq;
+            for item in items {
+                max_seq = max_seq.max(item.seq);
+                if !event_allowed_for_principal(
+                    &item.event,
+                    principal_user_id,
+                    is_interactive_session,
+                    can_view_library,
+                    can_view_system,
+                    can_view_queue,
+                    can_create_requests,
+                    can_manage_requests,
+                    can_manage_personal_lists,
+                ) {
+                    continue;
+                }
+                let name = item.event.event_name();
+                if let Some(ref set) = *allowed_names
+                    && !set.contains(name)
+                {
+                    continue;
+                }
+                let sanitized = sanitize_event_for_principal(
+                    &item.event,
+                    can_manage_library,
+                    can_manage_queue,
+                    can_view_system,
+                );
+                let emitted = sanitized.as_ref().unwrap_or(&item.event);
+                let payload =
+                    serde_json::to_string(emitted).unwrap_or_else(|_| "{}".to_string());
+                let id = format!("{boot_id}:{}", item.seq);
+                prefix_events.push(Ok(Event::default().id(id).event(name).data(payload)));
+            }
+            max_seq
+        }
+        EventReplayOutcome::Reset { reason, head_seq } => {
+            let payload = json!({ "resync": true, "reason": reason }).to_string();
+            prefix_events.push(Ok(Event::default()
+                .id(format!("{boot_id}:{head_seq}"))
+                .event("system.resync")
+                .data(payload)));
+            head_seq
+        }
+    };
+
+    let events_bus = state.runtime.events.clone();
+    let live_guards = Arc::clone(&keep_guards);
+    let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
+        let _keep = Arc::clone(&live_guards);
+        let filter = Arc::clone(&allowed_names);
+        future::ready(match msg {
+            Ok(item) if item.seq > min_live_seq => {
+                if !event_allowed_for_principal(
+                    &item.event,
+                    principal_user_id,
+                    is_interactive_session,
+                    can_view_library,
+                    can_view_system,
+                    can_view_queue,
+                    can_create_requests,
+                    can_manage_requests,
+                    can_manage_personal_lists,
+                ) {
+                    return future::ready(None);
+                }
+                let name = item.event.event_name();
+                if let Some(ref set) = *filter
+                    && !set.contains(name)
+                {
+                    return future::ready(None);
+                }
+                let id = format!("{boot_id}:{}", item.seq);
+                let sanitized = sanitize_event_for_principal(
+                    &item.event,
+                    can_manage_library,
+                    can_manage_queue,
+                    can_view_system,
+                );
+                let emitted = sanitized.as_ref().unwrap_or(&item.event);
+                let payload =
+                    serde_json::to_string(emitted).unwrap_or_else(|_| "{}".to_string());
+                Some(Ok(Event::default().id(id).event(name).data(payload)))
+            }
+            Ok(_) => None,
+            Err(BroadcastStreamRecvError::Lagged(_missed)) => {
+                let payload = json!({ "resync": true, "reason": "lagged" }).to_string();
+                Some(Ok(Event::default()
+                    .id(format!("{boot_id}:{}", events_bus.current_seq()))
+                    .event("system.resync")
+                    .data(payload)))
+            }
+        })
+    });
+
+    // Apply `take_until(stop_signal)` across the entire chained stream so revocations, expiry,
+    // and shutdown interrupt draining `prefix_events` immediately.
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(
-            BroadcastStream::new(rx)
-                .take_until(stop_signal)
-                .filter_map(move |msg| {
-                    let _keep = Arc::clone(&keep_guards);
-                    let seq = Arc::clone(&event_seq);
-                    let filter = Arc::clone(&allowed_names);
-                    future::ready(match msg {
-                        Ok(event)
-                            if event_allowed_for_principal(
-                                &event,
-                                principal_user_id,
-                                is_interactive_session,
-                                can_view_library,
-                                can_view_system,
-                                can_view_queue,
-                                can_create_requests,
-                                can_manage_requests,
-                                can_manage_personal_lists,
-                            ) =>
-                        {
-                            let name = event.event_name();
-                            if let Some(ref set) = *filter
-                                && !set.contains(name)
-                            {
-                                return future::ready(None);
-                            }
-                            let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
-                            let sanitized = sanitize_event_for_principal(
-                                &event,
-                                can_manage_library,
-                                can_manage_queue,
-                                can_view_system,
-                            );
-                            let emitted = sanitized.as_ref().unwrap_or(&event);
-                            let payload =
-                                serde_json::to_string(emitted).unwrap_or_else(|_| "{}".to_string());
-                            Some(Ok(Event::default().id(id).event(name).data(payload)))
-                        }
-                        Ok(_) => None,
-                        Err(BroadcastStreamRecvError::Lagged(_missed)) => {
-                            let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
-                            let payload = json!({ "resync": true }).to_string();
-                            Some(Ok(Event::default()
-                                .id(id)
-                                .event("system.resync")
-                                .data(payload)))
-                        }
-                    })
-                }),
-        );
+        Box::pin(stream::iter(prefix_events).chain(live_stream).take_until(stop_signal));
 
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
     let headers = [
