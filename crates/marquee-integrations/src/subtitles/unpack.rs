@@ -99,7 +99,10 @@ pub fn extract_subtitle_payload(
             if entry.is_dir() {
                 continue;
             }
-            let raw_name = entry.name().to_string();
+            let raw_name = entry
+                .name()
+                .map_err(|e| SubtitleProviderError::Upstream(format!("ZIP entry name error: {e}")))?
+                .into_owned();
             if raw_name.contains("__MACOSX") || raw_name.starts_with('.') {
                 continue;
             }
