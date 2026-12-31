@@ -196,6 +196,9 @@ export const routes: RouteRecordRaw[] = [
   settings('retention', 'retention', () =>
     import('@/views/settings/RetentionSettingsView.vue'),
   ),
+  settings('subtitles', 'subtitles', () =>
+    import('@/views/settings/SubtitlesSettingsView.vue'),
+  ),
   settings('quality', 'quality', () => import('@/views/settings/QualitySettingsView.vue')),
   settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('indexers', 'indexers', () => import('@/views/settings/IndexersSettingsView.vue')),

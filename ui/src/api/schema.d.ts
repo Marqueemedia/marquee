@@ -4379,7 +4379,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_assignments"];
+        get: operations["list_subtitle_assignments"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4395,7 +4395,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_blocklist"];
+        get: operations["list_subtitle_blocklist"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4414,7 +4414,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        delete: operations["remove_blocklist"];
+        delete: operations["remove_subtitle_blocklist"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4491,7 +4491,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_history"];
+        get: operations["list_subtitle_history"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4525,7 +4525,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post: operations["run_backfill_job"];
+        post: operations["run_subtitle_backfill_job"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4557,7 +4557,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post: operations["run_sweep_job"];
+        post: operations["run_subtitle_sweep_job"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4619,9 +4619,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_profiles"];
+        get: operations["list_subtitle_profiles"];
         put?: never;
-        post: operations["create_profile"];
+        post: operations["create_subtitle_profile"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4636,9 +4636,9 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put: operations["update_profile"];
+        put: operations["update_subtitle_profile"];
         post?: never;
-        delete: operations["delete_profile"];
+        delete: operations["delete_subtitle_profile"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4651,9 +4651,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_providers"];
+        get: operations["list_subtitle_providers"];
         put?: never;
-        post: operations["create_provider"];
+        post: operations["create_subtitle_provider"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4669,7 +4669,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post: operations["test_provider"];
+        post: operations["test_subtitle_provider"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4684,9 +4684,9 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put: operations["update_provider"];
+        put: operations["update_subtitle_provider"];
         post?: never;
-        delete: operations["delete_provider"];
+        delete: operations["delete_subtitle_provider"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4731,7 +4731,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_wanted"];
+        get: operations["list_wanted_subtitles"];
         put?: never;
         post?: never;
         delete?: never;
@@ -28960,7 +28960,7 @@ export interface operations {
             };
         };
     };
-    list_assignments: {
+    list_subtitle_assignments: {
         parameters: {
             query?: {
                 library_id?: components["schemas"]["LibraryId"] | null;
@@ -28991,7 +28991,7 @@ export interface operations {
             };
         };
     };
-    list_blocklist: {
+    list_subtitle_blocklist: {
         parameters: {
             query?: {
                 media_file_id?: components["schemas"]["MediaFileId"] | null;
@@ -29021,7 +29021,7 @@ export interface operations {
             };
         };
     };
-    remove_blocklist: {
+    remove_subtitle_blocklist: {
         parameters: {
             query?: never;
             header?: never;
@@ -29221,7 +29221,7 @@ export interface operations {
             };
         };
     };
-    list_history: {
+    list_subtitle_history: {
         parameters: {
             query?: {
                 media_item_id?: components["schemas"]["MediaItemId"] | null;
@@ -29302,7 +29302,7 @@ export interface operations {
             };
         };
     };
-    run_backfill_job: {
+    run_subtitle_backfill_job: {
         parameters: {
             query?: never;
             header?: never;
@@ -29372,7 +29372,7 @@ export interface operations {
             };
         };
     };
-    run_sweep_job: {
+    run_subtitle_sweep_job: {
         parameters: {
             query?: never;
             header?: never;
@@ -29513,7 +29513,7 @@ export interface operations {
             };
         };
     };
-    list_profiles: {
+    list_subtitle_profiles: {
         parameters: {
             query?: never;
             header?: never;
@@ -29548,7 +29548,7 @@ export interface operations {
             };
         };
     };
-    create_profile: {
+    create_subtitle_profile: {
         parameters: {
             query?: never;
             header?: never;
@@ -29587,7 +29587,7 @@ export interface operations {
             };
         };
     };
-    update_profile: {
+    update_subtitle_profile: {
         parameters: {
             query?: never;
             header?: never;
@@ -29629,7 +29629,7 @@ export interface operations {
             };
         };
     };
-    delete_profile: {
+    delete_subtitle_profile: {
         parameters: {
             query?: never;
             header?: never;
@@ -29657,7 +29657,7 @@ export interface operations {
             };
         };
     };
-    list_providers: {
+    list_subtitle_providers: {
         parameters: {
             query?: never;
             header?: never;
@@ -29692,7 +29692,7 @@ export interface operations {
             };
         };
     };
-    create_provider: {
+    create_subtitle_provider: {
         parameters: {
             query?: never;
             header?: never;
@@ -29739,7 +29739,7 @@ export interface operations {
             };
         };
     };
-    test_provider: {
+    test_subtitle_provider: {
         parameters: {
             query?: never;
             header?: never;
@@ -29778,7 +29778,7 @@ export interface operations {
             };
         };
     };
-    update_provider: {
+    update_subtitle_provider: {
         parameters: {
             query?: never;
             header?: never;
@@ -29828,7 +29828,7 @@ export interface operations {
             };
         };
     };
-    delete_provider: {
+    delete_subtitle_provider: {
         parameters: {
             query?: never;
             header?: never;
@@ -29945,7 +29945,7 @@ export interface operations {
             };
         };
     };
-    list_wanted: {
+    list_wanted_subtitles: {
         parameters: {
             query?: {
                 library_id?: components["schemas"]["LibraryId"] | null;

@@ -55,7 +55,7 @@ const MAX_SEARCH_WANTED_FILES: usize = 100;
 
 #[utoipa::path(get, path = "/subtitles/providers", tag = "Subtitles",
     responses((status = 200, body = [SubtitleProviderResponse]), (status = 401, body = ErrorEnvelope), (status = 403, body = ErrorEnvelope)))]
-async fn list_providers(
+async fn list_subtitle_providers(
     RequireSystemSettings(_principal): RequireSystemSettings,
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<Vec<SubtitleProviderResponse>>, ApiError> {
@@ -66,7 +66,7 @@ async fn list_providers(
 #[utoipa::path(post, path = "/subtitles/providers", tag = "Subtitles",
     request_body = SaveSubtitleProviderBody,
     responses((status = 201, body = SubtitleProviderResponse), (status = 400, body = ErrorEnvelope), (status = 403, body = ErrorEnvelope), (status = 409, body = ErrorEnvelope)))]
-async fn create_provider(
+async fn create_subtitle_provider(
     SessionSystemSettings(principal): SessionSystemSettings,
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -92,7 +92,7 @@ async fn create_provider(
     params(("id" = i64, Path, description = "Subtitle provider ID")),
     request_body = SaveSubtitleProviderBody,
     responses((status = 200, body = SubtitleProviderResponse), (status = 400, body = ErrorEnvelope), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope)))]
-async fn update_provider(
+async fn update_subtitle_provider(
     SessionSystemSettings(principal): SessionSystemSettings,
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -122,7 +122,7 @@ async fn update_provider(
 #[utoipa::path(delete, path = "/subtitles/providers/{id}", tag = "Subtitles",
     params(("id" = i64, Path, description = "Subtitle provider ID")),
     responses((status = 204), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope)))]
-async fn delete_provider(
+async fn delete_subtitle_provider(
     SessionSystemSettings(principal): SessionSystemSettings,
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -147,7 +147,7 @@ async fn delete_provider(
 #[utoipa::path(post, path = "/subtitles/providers/test", tag = "Subtitles",
     request_body = TestSubtitleProviderBody,
     responses((status = 200, body = SubtitleProviderTestResponse), (status = 400, body = ErrorEnvelope), (status = 403, body = ErrorEnvelope)))]
-async fn test_provider(
+async fn test_subtitle_provider(
     SessionSystemSettings(principal): SessionSystemSettings,
     State(state): State<Arc<ServerState>>,
     JsonObject(body): JsonObject<TestSubtitleProviderBody>,
@@ -161,7 +161,7 @@ async fn test_provider(
 
 #[utoipa::path(get, path = "/subtitles/profiles", tag = "Subtitles",
     responses((status = 200, body = [SubtitleProfileResponse]), (status = 401, body = ErrorEnvelope), (status = 403, body = ErrorEnvelope)))]
-async fn list_profiles(
+async fn list_subtitle_profiles(
     RequireLibraryView(_principal): RequireLibraryView,
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<Vec<SubtitleProfileResponse>>, ApiError> {
@@ -172,7 +172,7 @@ async fn list_profiles(
 #[utoipa::path(post, path = "/subtitles/profiles", tag = "Subtitles",
     request_body = SaveSubtitleProfileBody,
     responses((status = 201, body = SubtitleProfileResponse), (status = 400, body = ErrorEnvelope), (status = 409, body = ErrorEnvelope)))]
-async fn create_profile(
+async fn create_subtitle_profile(
     RequireSystemSettings(principal): RequireSystemSettings,
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -195,7 +195,7 @@ async fn create_profile(
     params(("id" = i64, Path, description = "Subtitle profile ID")),
     request_body = SaveSubtitleProfileBody,
     responses((status = 200, body = SubtitleProfileResponse), (status = 400, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope)))]
-async fn update_profile(
+async fn update_subtitle_profile(
     RequireSystemSettings(principal): RequireSystemSettings,
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -222,7 +222,7 @@ async fn update_profile(
 #[utoipa::path(delete, path = "/subtitles/profiles/{id}", tag = "Subtitles",
     params(("id" = i64, Path, description = "Subtitle profile ID")),
     responses((status = 204), (status = 404, body = ErrorEnvelope)))]
-async fn delete_profile(
+async fn delete_subtitle_profile(
     RequireSystemSettings(principal): RequireSystemSettings,
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -244,7 +244,7 @@ async fn delete_profile(
 #[utoipa::path(get, path = "/subtitles/assignments", tag = "Subtitles",
     params(SubtitleAssignmentsQuery),
     responses((status = 200, body = [SubtitleAssignmentResponse]), (status = 403, body = ErrorEnvelope)))]
-async fn list_assignments(
+async fn list_subtitle_assignments(
     RequireLibraryView(_principal): RequireLibraryView,
     State(state): State<Arc<ServerState>>,
     Query(q): Query<SubtitleAssignmentsQuery>,
@@ -362,7 +362,7 @@ async fn get_file_subtitles(
 #[utoipa::path(get, path = "/subtitles/wanted", tag = "Subtitles",
     params(SubtitleWantedParams),
     responses((status = 200, body = SubtitleWantedPageResponse), (status = 400, body = ErrorEnvelope)))]
-async fn list_wanted(
+async fn list_wanted_subtitles(
     RequireLibraryView(_principal): RequireLibraryView,
     State(state): State<Arc<ServerState>>,
     Query(p): Query<SubtitleWantedParams>,
@@ -384,7 +384,7 @@ async fn list_wanted(
 #[utoipa::path(get, path = "/subtitles/history", tag = "Subtitles",
     params(SubtitleHistoryParams),
     responses((status = 200, body = [SubtitleHistoryResponse]), (status = 403, body = ErrorEnvelope)))]
-async fn list_history(
+async fn list_subtitle_history(
     RequireLibraryView(_principal): RequireLibraryView,
     State(state): State<Arc<ServerState>>,
     Query(p): Query<SubtitleHistoryParams>,
@@ -400,7 +400,7 @@ async fn list_history(
 #[utoipa::path(get, path = "/subtitles/blocklist", tag = "Subtitles",
     params(SubtitleBlocklistParams),
     responses((status = 200, body = [SubtitleBlocklistResponse]), (status = 403, body = ErrorEnvelope)))]
-async fn list_blocklist(
+async fn list_subtitle_blocklist(
     RequireLibraryView(_principal): RequireLibraryView,
     State(state): State<Arc<ServerState>>,
     Query(p): Query<SubtitleBlocklistParams>,
@@ -416,7 +416,7 @@ async fn list_blocklist(
 #[utoipa::path(delete, path = "/subtitles/blocklist/{id}", tag = "Subtitles",
     params(("id" = i64, Path, description = "Blocklist entry ID")),
     responses((status = 204), (status = 404, body = ErrorEnvelope)))]
-async fn remove_blocklist(
+async fn remove_subtitle_blocklist(
     RequireLibraryManage(_principal): RequireLibraryManage,
     State(state): State<Arc<ServerState>>,
     Path(id): Path<i64>,
@@ -586,7 +586,7 @@ async fn fix_subtitle_issue(
 
 #[utoipa::path(post, path = "/subtitles/jobs/sweep", tag = "Subtitles",
     responses((status = 202, body = SubtitleJobQueuedResponse), (status = 403, body = ErrorEnvelope)))]
-async fn run_sweep_job(
+async fn run_subtitle_sweep_job(
     RequireSystemSettings(principal): RequireSystemSettings,
     State(state): State<Arc<ServerState>>,
 ) -> Result<(StatusCode, Json<SubtitleJobQueuedResponse>), ApiError> {
@@ -617,7 +617,7 @@ async fn run_sweep_job(
 #[utoipa::path(post, path = "/subtitles/jobs/backfill", tag = "Subtitles",
     request_body = SubtitleBackfillBody,
     responses((status = 202, body = SubtitleJobQueuedResponse), (status = 403, body = ErrorEnvelope)))]
-async fn run_backfill_job(
+async fn run_subtitle_backfill_job(
     RequireSystemSettings(principal): RequireSystemSettings,
     State(state): State<Arc<ServerState>>,
     JsonObject(body): JsonObject<SubtitleBackfillBody>,
@@ -709,22 +709,22 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES));
 
     OpenApiRouter::new()
-        .routes(routes!(list_providers, create_provider))
-        .routes(routes!(update_provider, delete_provider))
-        .routes(routes!(test_provider))
-        .routes(routes!(list_profiles, create_profile))
-        .routes(routes!(update_profile, delete_profile))
-        .routes(routes!(list_assignments))
+        .routes(routes!(list_subtitle_providers, create_subtitle_provider))
+        .routes(routes!(update_subtitle_provider, delete_subtitle_provider))
+        .routes(routes!(test_subtitle_provider))
+        .routes(routes!(list_subtitle_profiles, create_subtitle_profile))
+        .routes(routes!(update_subtitle_profile, delete_subtitle_profile))
+        .routes(routes!(list_subtitle_assignments))
         .routes(routes!(set_library_assignment))
         .routes(routes!(set_media_assignment))
         .routes(routes!(set_target_assignment))
         .routes(routes!(bulk_set_target_assignments))
         .routes(routes!(get_media_subtitles))
         .routes(routes!(get_file_subtitles))
-        .routes(routes!(list_wanted))
-        .routes(routes!(list_history))
-        .routes(routes!(list_blocklist))
-        .routes(routes!(remove_blocklist))
+        .routes(routes!(list_wanted_subtitles))
+        .routes(routes!(list_subtitle_history))
+        .routes(routes!(list_subtitle_blocklist))
+        .routes(routes!(remove_subtitle_blocklist))
         .routes(routes!(search_file_subtitles))
         .routes(routes!(download_subtitle))
         .merge(upload_router)
@@ -732,7 +732,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(delete_subtitle))
         .routes(routes!(blocklist_replace_subtitle))
         .routes(routes!(fix_subtitle_issue))
-        .routes(routes!(run_sweep_job))
-        .routes(routes!(run_backfill_job))
+        .routes(routes!(run_subtitle_sweep_job))
+        .routes(routes!(run_subtitle_backfill_job))
         .routes(routes!(search_wanted_batch))
 }

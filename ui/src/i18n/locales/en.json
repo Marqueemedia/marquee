@@ -85,6 +85,10 @@
         "label": "Retention & Cleanup",
         "desc": "Automated lifecycle rules, 4K → 1080p downgrades, dry-run safety gates, and watch-sync health."
       },
+      "subtitles": {
+        "label": "Subtitles",
+        "desc": "Native subtitle providers, language profiles, timing sync, backlog sweep, and inventory backfill."
+      },
       "quality": {
         "label": "Quality & Profiles",
         "desc": "Quality profiles, custom formats, size limits, release & delay profiles, and TRaSH/Profilarr sync."
@@ -494,5 +498,26 @@
       "dueNow": "Due now",
       "keptToast": "Tagged 'keep' and removed from Leaving Soon"
     }
+  },
+  "subtitles": {
+    "title": "Subtitles",
+    "subtitle": "Configure community subtitle providers, language profiles, library defaults, and maintenance.",
+    "tabs": {
+      "providers": "Providers",
+      "profiles": "Profiles",
+      "libraries": "Libraries & Jobs",
+      "history": "History & Blocklist"
+    },
+    "addProvider": "Add Provider",
+    "addProfile": "Add Profile",
+    "runSweep": "Run Backlog Sweep",
+    "runBackfill": "Run Inventory Backfill",
+    "emptyProviders": "No subtitle providers configured yet.",
+    "emptyProfiles": "No subtitle profiles configured yet.",
+    "emptyHistory": "No subtitle activity recorded yet.",
+    "emptyBlocklist": "No blocklisted subtitles.",
+    "jaOnlyBadge": "ja only",
+    "quotaExhausted": "Quota exhausted",
+    "sessionHint": "Adding, editing, deleting, or testing subtitle providers requires an interactive session with system.settings."
   }
 }

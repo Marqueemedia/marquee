@@ -200,6 +200,7 @@ export function healthSourceToSettingsRoute(source: string): string {
     return '/settings/downloads';
   }
   if (s.includes('mediaserver')) return '/settings/media-servers';
+  if (s.includes('subtitle')) return '/settings/subtitles';
   if (s.includes('notification') || s.includes('outbox')) return '/settings/notifications';
   if (s.includes('metadata') || s.includes('tmdb') || s.includes('tvdb') || s.includes('anime')) {
     return '/settings/metadata';

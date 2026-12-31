@@ -168,6 +168,18 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         actionPrefixes: ['/settings/retention'],
       },
       {
+        id: 'subtitles',
+        to: '/settings/subtitles',
+        labelKey: 'nav.settingsPages.subtitles.label',
+        descKey: 'nav.settingsPages.subtitles.desc',
+        keywords: [
+          'subtitles', 'bazarr', 'opensubtitles', 'subdl', 'subsource', 'subvault',
+          'animetosho', 'jimaku', 'forced', 'sdh', 'sync', 'srt', 'ass',
+        ],
+        permissions: ['system.settings'],
+        actionPrefixes: ['/settings/subtitles'],
+      },
+      {
         id: 'quality',
         to: '/settings/quality',
         labelKey: 'nav.settingsPages.quality.label',

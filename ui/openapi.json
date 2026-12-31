@@ -25368,7 +25368,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "list_assignments",
+        "operationId": "list_subtitle_assignments",
         "parameters": [
           {
             "name": "library_id",
@@ -25446,7 +25446,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "list_blocklist",
+        "operationId": "list_subtitle_blocklist",
         "parameters": [
           {
             "name": "media_file_id",
@@ -25504,7 +25504,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "remove_blocklist",
+        "operationId": "remove_subtitle_blocklist",
         "parameters": [
           {
             "name": "id",
@@ -25770,7 +25770,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "list_history",
+        "operationId": "list_subtitle_history",
         "parameters": [
           {
             "name": "media_item_id",
@@ -25911,7 +25911,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "run_backfill_job",
+        "operationId": "run_subtitle_backfill_job",
         "requestBody": {
           "content": {
             "application/json": {
@@ -25996,7 +25996,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "run_sweep_job",
+        "operationId": "run_subtitle_sweep_job",
         "responses": {
           "202": {
             "content": {
@@ -26196,7 +26196,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "list_profiles",
+        "operationId": "list_subtitle_profiles",
         "responses": {
           "200": {
             "content": {
@@ -26234,7 +26234,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "create_profile",
+        "operationId": "create_subtitle_profile",
         "requestBody": {
           "content": {
             "application/json": {
@@ -26281,7 +26281,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "update_profile",
+        "operationId": "update_subtitle_profile",
         "parameters": [
           {
             "name": "id",
@@ -26338,7 +26338,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "delete_profile",
+        "operationId": "delete_subtitle_profile",
         "parameters": [
           {
             "name": "id",
@@ -26370,7 +26370,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "list_providers",
+        "operationId": "list_subtitle_providers",
         "responses": {
           "200": {
             "content": {
@@ -26408,7 +26408,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "create_provider",
+        "operationId": "create_subtitle_provider",
         "requestBody": {
           "content": {
             "application/json": {
@@ -26464,7 +26464,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "test_provider",
+        "operationId": "test_subtitle_provider",
         "requestBody": {
           "content": {
             "application/json": {
@@ -26511,7 +26511,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "update_provider",
+        "operationId": "update_subtitle_provider",
         "parameters": [
           {
             "name": "id",
@@ -26577,7 +26577,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "delete_provider",
+        "operationId": "delete_subtitle_provider",
         "parameters": [
           {
             "name": "id",
@@ -26730,7 +26730,7 @@
         "tags": [
           "Subtitles"
         ],
-        "operationId": "list_wanted",
+        "operationId": "list_wanted_subtitles",
         "parameters": [
           {
             "name": "library_id",
