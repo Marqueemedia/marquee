@@ -708,3 +708,322 @@ async fn subtitle_issue_hook_auto_resolves_only_subtitle_issues() {
 
     pools.close_gracefully().await;
 }
+
+#[tokio::test]
+async fn profiles_inheritance_bulk_validation_and_wanted_missing_work_end_to_end() {
+    use marquee_domain::enums::{HearingImpairedPolicy, HiTagStyle, SubtitleAssignmentScope};
+    use marquee_domain::{LibraryId, MediaItemId};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sub_prof.sqlite");
+    let pools = crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    let (subs, _, _) = build_test_subtitle_service(pools.clone(), dir.path());
+
+    // Duplicate (lang, forced) rejected.
+    let dup_err = subs
+        .create_profile(super::SaveSubtitleProfileInput {
+            name: "Bad".to_string(),
+            ignore_embedded_pgs: true,
+            auto_sync_timing: true,
+            strip_sdh_when_standard: false,
+            upgrade_until_score: 100,
+            upgrade_window_days: 30,
+            hi_tag_style: HiTagStyle::Sdh,
+            mark_default_flag: false,
+            utf8_bom: false,
+            items: vec![
+                super::SaveSubtitleProfileItemInput {
+                    language: "eng".to_string(),
+                    forced: false,
+                    hearing_impaired: HearingImpairedPolicy::Exclude,
+                    only_when_audio_mismatch: true,
+                    min_score: 70,
+                },
+                super::SaveSubtitleProfileItemInput {
+                    language: "en".to_string(),
+                    forced: false,
+                    hearing_impaired: HearingImpairedPolicy::Any,
+                    only_when_audio_mismatch: false,
+                    min_score: 70,
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, crate::error::CoreError::Validation { .. }));
+
+    let prof_lib = subs
+        .create_profile(super::SaveSubtitleProfileInput {
+            name: "English-Mismatch".to_string(),
+            ignore_embedded_pgs: true,
+            auto_sync_timing: true,
+            strip_sdh_when_standard: false,
+            upgrade_until_score: 100,
+            upgrade_window_days: 30,
+            hi_tag_style: HiTagStyle::Sdh,
+            mark_default_flag: false,
+            utf8_bom: false,
+            items: vec![super::SaveSubtitleProfileItemInput {
+                language: "en".to_string(),
+                forced: false,
+                hearing_impaired: HearingImpairedPolicy::Exclude,
+                only_when_audio_mismatch: true,
+                min_score: 70,
+            }],
+        })
+        .await
+        .unwrap();
+    let prof_item = subs
+        .create_profile(super::SaveSubtitleProfileInput {
+            name: "Spanish-Only".to_string(),
+            ignore_embedded_pgs: true,
+            auto_sync_timing: true,
+            strip_sdh_when_standard: false,
+            upgrade_until_score: 100,
+            upgrade_window_days: 30,
+            hi_tag_style: HiTagStyle::Sdh,
+            mark_default_flag: false,
+            utf8_bom: false,
+            items: vec![super::SaveSubtitleProfileItemInput {
+                language: "es".to_string(),
+                forced: false,
+                hearing_impaired: HearingImpairedPolicy::Any,
+                only_when_audio_mismatch: false,
+                min_score: 70,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let (lib_id, item_id, vt_id, file_id) =
+        seed_movie_fixture(&pools, "Parasite", Some("ko"), None).await;
+    let (_, _, vt_en_id, file_en_id) =
+        seed_movie_fixture(&pools, "EnglishFilm", Some("en"), None).await;
+
+    // Library-level assignment applies to Parasite; Korean audio != English -> missing `en`.
+    subs.set_library_assignment(
+        LibraryId::new(lib_id),
+        super::SetSubtitleAssignmentInput {
+            subtitle_profile_id: Some(prof_lib.id),
+            disabled: false,
+            clear: false,
+        },
+    )
+    .await
+    .unwrap();
+    // PGS embedded track must be ignored when ignore_embedded_pgs = true.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_subtitles::ActiveModel {
+                    media_file_id: Set(file_id),
+                    source: Set("embedded".to_string()),
+                    stream_index: Set(Some(2)),
+                    relative_path: Set(None),
+                    language: Set("en".to_string()),
+                    format: Set("pgs".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    is_upgradeable: Set(false),
+                    timing_synced: Set(false),
+                    discovered_at: Set(Utc::now().fixed_offset()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let wanted = subs
+        .list_wanted_missing(super::SubtitleWantedQuery {
+            page: 1,
+            page_size: 25,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wanted.total, 1);
+    assert_eq!(wanted.items[0].media_file_id.as_i64(), file_id);
+    assert_eq!(wanted.items[0].missing_slots[0].language, "en");
+
+    // Item-level override supersedes library-level.
+    subs.set_media_item_assignment(
+        MediaItemId::new(item_id),
+        super::SetSubtitleAssignmentInput {
+            subtitle_profile_id: Some(prof_item.id),
+            disabled: false,
+            clear: false,
+        },
+    )
+    .await
+    .unwrap();
+    let f_view = subs.get_file_subtitles(MediaFileId::new(file_id)).await.unwrap();
+    assert_eq!(
+        f_view.effective_profile.source_scope,
+        Some(SubtitleAssignmentScope::MediaItem)
+    );
+    assert_eq!(
+        f_view.effective_profile.profile.as_ref().unwrap().name,
+        "Spanish-Only"
+    );
+
+    // Explicit target-level `disabled` blocks parent inheritance.
+    subs.set_target_assignment(
+        VersionTargetId::new(vt_id),
+        super::SetSubtitleAssignmentInput {
+            subtitle_profile_id: None,
+            disabled: true,
+            clear: false,
+        },
+    )
+    .await
+    .unwrap();
+    let wanted_disabled = subs
+        .list_wanted_missing(super::SubtitleWantedQuery {
+            page: 1,
+            page_size: 25,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wanted_disabled.total, 0);
+
+    // 4-case bulk target assignment validation: empty, duplicate, non-existent, valid.
+    assert!(matches!(
+        subs.bulk_set_target_assignments(super::BulkSetSubtitleAssignmentInput {
+            target_ids: vec![],
+            subtitle_profile_id: Some(prof_lib.id),
+            disabled: false,
+            clear: false,
+        })
+        .await,
+        Err(crate::error::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        subs.bulk_set_target_assignments(super::BulkSetSubtitleAssignmentInput {
+            target_ids: vec![VersionTargetId::new(vt_id), VersionTargetId::new(vt_id)],
+            subtitle_profile_id: Some(prof_lib.id),
+            disabled: false,
+            clear: false,
+        })
+        .await,
+        Err(crate::error::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        subs.bulk_set_target_assignments(super::BulkSetSubtitleAssignmentInput {
+            target_ids: vec![VersionTargetId::new(999_999_999)],
+            subtitle_profile_id: Some(prof_lib.id),
+            disabled: false,
+            clear: false,
+        })
+        .await,
+        Err(crate::error::CoreError::NotFound(_))
+    ));
+    let bulk_ok = subs
+        .bulk_set_target_assignments(super::BulkSetSubtitleAssignmentInput {
+            target_ids: vec![VersionTargetId::new(vt_en_id)],
+            subtitle_profile_id: Some(prof_lib.id),
+            disabled: false,
+            clear: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bulk_ok.updated_count, 1);
+
+    // EnglishFilm already has `en` audio -> `only_when_audio_mismatch` skips `en` slot!
+    let wanted_en = subs
+        .list_wanted_missing(super::SubtitleWantedQuery {
+            page: 1,
+            page_size: 25,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!wanted_en.items.iter().any(|i| i.media_file_id.as_i64() == file_en_id));
+
+    pools.close_gracefully().await;
+}
+
+#[test]
+fn embedded_hi_track_does_not_satisfy_exclude_slot_even_with_strip_sdh() {
+    use marquee_domain::enums::{HearingImpairedPolicy, HiTagStyle};
+
+    let now = Utc::now().fixed_offset();
+    let file = media_files::Model {
+        id: 1,
+        version_target_id: 1,
+        relative_path: "Movie.mkv".to_string(),
+        size_bytes: 1_000_000,
+        part_number: None,
+        resolution: None,
+        video_codec: None,
+        hdr_format: None,
+        audio_codec: None,
+        audio_channels: None,
+        audio_languages: Some("ko".to_string()),
+        subtitle_languages: None,
+        release_group: None,
+        quality_source: None,
+        quality_tier: None,
+        custom_format_score: None,
+        edition: None,
+        original_filename: None,
+        indexer_flags_json: None,
+        revision: None,
+        media_info_json: None,
+        discovered_at: now,
+    };
+    let profile = super::SubtitleProfileView {
+        id: 1,
+        name: "No-HI".to_string(),
+        ignore_embedded_pgs: true,
+        auto_sync_timing: true,
+        strip_sdh_when_standard: true,
+        upgrade_until_score: 100,
+        upgrade_window_days: 30,
+        hi_tag_style: HiTagStyle::Sdh,
+        mark_default_flag: false,
+        utf8_bom: false,
+        items: vec![super::SubtitleProfileItemView {
+            id: 1,
+            language: "en".to_string(),
+            forced: false,
+            hearing_impaired: HearingImpairedPolicy::Exclude,
+            only_when_audio_mismatch: true,
+            min_score: 70,
+        }],
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let hi_sub = media_subtitles::Model {
+        id: 1,
+        media_file_id: 1,
+        source: "embedded".to_string(),
+        stream_index: Some(2),
+        relative_path: None,
+        language: "en".to_string(),
+        format: "srt".to_string(),
+        forced: false,
+        hearing_impaired: true,
+        provider_type: None,
+        provider_sub_id: None,
+        match_score: None,
+        is_upgradeable: false,
+        timing_synced: false,
+        discovered_at: now,
+    };
+    let missing = super::SubtitleService::evaluate_missing_slots(
+        &file,
+        &profile,
+        &[hi_sub],
+        Utc::now(),
+    );
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].language, "en");
+    assert!(!missing[0].is_upgrade);
+}

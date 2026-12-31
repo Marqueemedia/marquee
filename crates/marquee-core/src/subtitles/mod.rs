@@ -7,6 +7,7 @@
 //! Invariants: strictly 1-way sidecar (plugs into Core via `FileLifecycleHook`); zero blocking
 //! `std::fs` inside `async fn`; every provider secret uses AAD `subtitle_provider:{id}`.
 
+mod assignments_queries;
 mod inventory;
 mod providers_profiles;
 #[cfg(test)]
