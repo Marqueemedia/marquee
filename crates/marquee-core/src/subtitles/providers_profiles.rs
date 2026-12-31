@@ -616,6 +616,7 @@ impl SubtitleService {
                     id: p.id,
                     name: p.name,
                     ignore_embedded_pgs: p.ignore_embedded_pgs,
+                    skip_hardcoded_subs: p.skip_hardcoded_subs,
                     auto_sync_timing: p.auto_sync_timing,
                     strip_sdh_when_standard: p.strip_sdh_when_standard,
                     upgrade_until_score: p.upgrade_until_score,
@@ -717,6 +718,7 @@ impl SubtitleService {
                     let profile = subtitle_profiles::ActiveModel {
                         name: Set(name),
                         ignore_embedded_pgs: Set(input.ignore_embedded_pgs),
+                        skip_hardcoded_subs: Set(input.skip_hardcoded_subs),
                         auto_sync_timing: Set(input.auto_sync_timing),
                         strip_sdh_when_standard: Set(input.strip_sdh_when_standard),
                         upgrade_until_score: Set(input.upgrade_until_score),
@@ -788,6 +790,7 @@ impl SubtitleService {
                     let mut am: subtitle_profiles::ActiveModel = existing.into();
                     am.name = Set(name);
                     am.ignore_embedded_pgs = Set(input.ignore_embedded_pgs);
+                    am.skip_hardcoded_subs = Set(input.skip_hardcoded_subs);
                     am.auto_sync_timing = Set(input.auto_sync_timing);
                     am.strip_sdh_when_standard = Set(input.strip_sdh_when_standard);
                     am.upgrade_until_score = Set(input.upgrade_until_score);

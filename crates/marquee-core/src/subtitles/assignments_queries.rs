@@ -3,7 +3,7 @@
 //!
 //! Owns precedence resolution (`version_target` -> `media_item` -> `library`, honoring explicit
 //! `disabled`), 4-case ID-array validation for bulk assignments, `ReadDb`-only wanted evaluation
-//! (`only_when_audio_mismatch`, `ignore_embedded_pgs`, upgrade window), and history/blocklist reads.
+//! (`only_when_audio_mismatch`, `ignore_embedded_pgs`, `skip_hardcoded_subs`, upgrade window), and history/blocklist reads.
 //! Does *not* own provider/profile CRUD (`providers_profiles.rs`) or search/sync (`engine.rs`).
 //! Invariants: all `list_*` / `get_*` reads use `ReadDb`; `bulk_set_target_assignments` locks
 //! `version_targets` in ascending ID order inside `write_tx_retry`.
@@ -28,8 +28,8 @@ use marquee_domain::enums::{
     SubtitleProviderType, SubtitleSource,
 };
 use marquee_domain::subtitles::{
-    SubtitleProfileItemRule, canonicalize_subtitle_language, is_subtitle_upgradeable,
-    should_skip_slot_for_audio, subtitle_languages_match,
+    SubtitleProfileItemRule, canonicalize_subtitle_language, has_hardcoded_subtitle_tag,
+    is_subtitle_upgradeable, should_skip_slot_for_audio, subtitle_languages_match,
 };
 use marquee_domain::{LibraryId, MediaFileId, MediaItemId, VersionTargetId};
 use marquee_integrations::mediainfo::ProbedMediaInfo;
@@ -638,12 +638,24 @@ impl SubtitleService {
             .and_then(canonicalize_subtitle_language)
     }
 
+    /// Returns `true` when either `original_filename` (survives rename) or the leaf of
+    /// `relative_path` carries a hardcoded/burned-in subtitle tag.
+    pub(super) fn file_has_hardcoded_subtitles(file: &media_files::Model) -> bool {
+        file.original_filename
+            .as_deref()
+            .is_some_and(has_hardcoded_subtitle_tag)
+            || has_hardcoded_subtitle_tag(&file.relative_path)
+    }
+
     pub(super) fn evaluate_missing_slots(
         file: &media_files::Model,
         profile: &SubtitleProfileView,
         existing_subs: &[media_subtitles::Model],
         now: chrono::DateTime<Utc>,
     ) -> Vec<MissingSubtitleSlotView> {
+        if profile.skip_hardcoded_subs && Self::file_has_hardcoded_subtitles(file) {
+            return Vec::new();
+        }
         let primary_audio = Self::extract_primary_audio_language(file);
         let file_age_days = (now - file.discovered_at.with_timezone(&Utc)).num_days().max(0);
         let within_upgrade_window =

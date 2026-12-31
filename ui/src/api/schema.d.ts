@@ -9760,6 +9760,7 @@ export interface components {
             items: components["schemas"]["SaveSubtitleProfileItemBody"][];
             mark_default_flag?: boolean;
             name: string;
+            skip_hardcoded_subs?: boolean;
             strip_sdh_when_standard?: boolean;
             /** Format: int32 */
             upgrade_until_score?: number;
@@ -10155,6 +10156,7 @@ export interface components {
             items: components["schemas"]["SubtitleProfileItemResponse"][];
             mark_default_flag: boolean;
             name: string;
+            skip_hardcoded_subs: boolean;
             strip_sdh_when_standard: boolean;
             /** Format: date-time */
             updated_at: string;

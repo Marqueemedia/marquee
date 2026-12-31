@@ -146,6 +146,7 @@ pub struct SubtitleProfileView {
     pub id: i64,
     pub name: String,
     pub ignore_embedded_pgs: bool,
+    pub skip_hardcoded_subs: bool,
     pub auto_sync_timing: bool,
     pub strip_sdh_when_standard: bool,
     pub upgrade_until_score: i32,
@@ -171,6 +172,7 @@ pub struct SaveSubtitleProfileItemInput {
 pub struct SaveSubtitleProfileInput {
     pub name: String,
     pub ignore_embedded_pgs: bool,
+    pub skip_hardcoded_subs: bool,
     pub auto_sync_timing: bool,
     pub strip_sdh_when_standard: bool,
     pub upgrade_until_score: i32,

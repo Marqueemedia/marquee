@@ -3650,14 +3650,140 @@ async fn migration_000038_subtitles_tables_constraints_and_down_up_parity() {
 
     pools.close_gracefully().await;
 
+    let steps_to_0038 = (marquee_db::migration::Migrator::migrations().len() - 37) as u32;
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        1,
+        steps_to_0038,
         &[
             ("libraries", 1),
             ("media_items", 1),
             ("version_targets", 1),
             ("media_files", 1),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn migration_000039_subtitle_skip_hardcoded_down_up_parity() {
+    use marquee_db::entities::{
+        libraries, subtitle_profile_assignments, subtitle_profile_items, subtitle_profiles,
+    };
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0039_subtitle_skip_hardcoded.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    let (default_id, disabled_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies m0039".to_string()),
+                    media_type: Set("movie".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let default_prof = subtitle_profiles::ActiveModel {
+                    name: Set("Default Skip HC".to_string()),
+                    ignore_embedded_pgs: Set(true),
+                    auto_sync_timing: Set(true),
+                    strip_sdh_when_standard: Set(false),
+                    upgrade_until_score: Set(100),
+                    upgrade_window_days: Set(30),
+                    hi_tag_style: Set("sdh".to_string()),
+                    mark_default_flag: Set(false),
+                    utf8_bom: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let disabled_prof = subtitle_profiles::ActiveModel {
+                    name: Set("Allow HC".to_string()),
+                    ignore_embedded_pgs: Set(true),
+                    skip_hardcoded_subs: Set(false),
+                    auto_sync_timing: Set(true),
+                    strip_sdh_when_standard: Set(false),
+                    upgrade_until_score: Set(100),
+                    upgrade_window_days: Set(30),
+                    hi_tag_style: Set("sdh".to_string()),
+                    mark_default_flag: Set(false),
+                    utf8_bom: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                subtitle_profile_items::ActiveModel {
+                    profile_id: Set(default_prof.id),
+                    language: Set("en".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set("exclude".to_string()),
+                    only_when_audio_mismatch: Set(false),
+                    min_score: Set(70),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                subtitle_profile_assignments::ActiveModel {
+                    scope_type: Set("library".to_string()),
+                    library_id: Set(Some(lib.id)),
+                    subtitle_profile_id: Set(Some(default_prof.id)),
+                    disabled: Set(false),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                Ok::<_, sea_orm::DbErr>((default_prof.id, disabled_prof.id))
+            })
+        })
+        .await
+        .expect("seed m0039 subtitle profiles and children");
+
+    let read_default = subtitle_profiles::Entity::find_by_id(default_id)
+        .one(pools.read().conn())
+        .await
+        .expect("read default profile")
+        .expect("default profile exists");
+    let read_disabled = subtitle_profiles::Entity::find_by_id(disabled_id)
+        .one(pools.read().conn())
+        .await
+        .expect("read disabled profile")
+        .expect("disabled profile exists");
+    assert!(read_default.skip_hardcoded_subs, "DB default must be true");
+    assert!(!read_disabled.skip_hardcoded_subs, "explicit false must persist");
+
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("subtitle_profiles", 2),
+            ("subtitle_profile_items", 1),
+            ("subtitle_profile_assignments", 1),
         ],
     )
     .await;

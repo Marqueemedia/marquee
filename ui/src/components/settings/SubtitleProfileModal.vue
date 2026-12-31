@@ -38,6 +38,7 @@ const emit = defineEmits<{
 const form = reactive({
   name: '',
   ignore_embedded_pgs: true,
+  skip_hardcoded_subs: true,
   auto_sync_timing: true,
   strip_sdh_when_standard: false,
   upgrade_until_score: 100,
@@ -57,6 +58,7 @@ watch(
     if (props.profile) {
       form.name = props.profile.name;
       form.ignore_embedded_pgs = props.profile.ignore_embedded_pgs;
+      form.skip_hardcoded_subs = props.profile.skip_hardcoded_subs;
       form.auto_sync_timing = props.profile.auto_sync_timing;
       form.strip_sdh_when_standard = props.profile.strip_sdh_when_standard;
       form.upgrade_until_score = props.profile.upgrade_until_score;
@@ -74,6 +76,7 @@ watch(
     } else {
       form.name = '';
       form.ignore_embedded_pgs = true;
+      form.skip_hardcoded_subs = true;
       form.auto_sync_timing = true;
       form.strip_sdh_when_standard = false;
       form.upgrade_until_score = 100;
@@ -128,6 +131,7 @@ function submit(): void {
   emit('save', {
     name: form.name.trim(),
     ignore_embedded_pgs: form.ignore_embedded_pgs,
+    skip_hardcoded_subs: form.skip_hardcoded_subs,
     auto_sync_timing: form.auto_sync_timing,
     strip_sdh_when_standard: form.strip_sdh_when_standard,
     upgrade_until_score: finiteOr(form.upgrade_until_score, 100),
@@ -217,6 +221,10 @@ function submit(): void {
         <label class="inline-flex items-center gap-2 cursor-pointer">
           <input v-model="form.ignore_embedded_pgs" type="checkbox" class="rounded border-border" />
           <span>Ignore embedded image subs (PGS/VobSub)</span>
+        </label>
+        <label class="inline-flex items-center gap-2 cursor-pointer">
+          <input v-model="form.skip_hardcoded_subs" type="checkbox" class="rounded border-border" />
+          <span>Skip hardcoded-sub releases (HC / Hardsub / KORSUB)</span>
         </label>
         <label class="inline-flex items-center gap-2 cursor-pointer">
           <input v-model="form.auto_sync_timing" type="checkbox" class="rounded border-border" />

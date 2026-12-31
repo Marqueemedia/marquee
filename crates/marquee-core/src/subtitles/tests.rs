@@ -726,6 +726,7 @@ async fn profiles_inheritance_bulk_validation_and_wanted_missing_work_end_to_end
         .create_profile(super::SaveSubtitleProfileInput {
             name: "Bad".to_string(),
             ignore_embedded_pgs: true,
+            skip_hardcoded_subs: true,
             auto_sync_timing: true,
             strip_sdh_when_standard: false,
             upgrade_until_score: 100,
@@ -758,6 +759,7 @@ async fn profiles_inheritance_bulk_validation_and_wanted_missing_work_end_to_end
         .create_profile(super::SaveSubtitleProfileInput {
             name: "English-Mismatch".to_string(),
             ignore_embedded_pgs: true,
+            skip_hardcoded_subs: true,
             auto_sync_timing: true,
             strip_sdh_when_standard: false,
             upgrade_until_score: 100,
@@ -779,6 +781,7 @@ async fn profiles_inheritance_bulk_validation_and_wanted_missing_work_end_to_end
         .create_profile(super::SaveSubtitleProfileInput {
             name: "Spanish-Only".to_string(),
             ignore_embedded_pgs: true,
+            skip_hardcoded_subs: true,
             auto_sync_timing: true,
             strip_sdh_when_standard: false,
             upgrade_until_score: 100,
@@ -982,6 +985,7 @@ fn embedded_hi_track_does_not_satisfy_exclude_slot_even_with_strip_sdh() {
         id: 1,
         name: "No-HI".to_string(),
         ignore_embedded_pgs: true,
+        skip_hardcoded_subs: true,
         auto_sync_timing: true,
         strip_sdh_when_standard: true,
         upgrade_until_score: 100,
@@ -1026,6 +1030,202 @@ fn embedded_hi_track_does_not_satisfy_exclude_slot_even_with_strip_sdh() {
     assert_eq!(missing.len(), 1);
     assert_eq!(missing[0].language, "en");
     assert!(!missing[0].is_upgrade);
+}
+
+#[test]
+fn skip_hardcoded_subs_gates_renamed_korsub_but_not_title_hc() {
+    use marquee_domain::enums::{HearingImpairedPolicy, HiTagStyle};
+
+    let now = Utc::now().fixed_offset();
+    let renamed_korsub = media_files::Model {
+        id: 1,
+        version_target_id: 1,
+        relative_path: "Parasite (2019)/Parasite (2019) - 1080p.mkv".to_string(),
+        size_bytes: 1_000_000,
+        part_number: None,
+        resolution: None,
+        video_codec: None,
+        hdr_format: None,
+        audio_codec: None,
+        audio_channels: None,
+        audio_languages: Some("ko".to_string()),
+        subtitle_languages: None,
+        release_group: None,
+        quality_source: None,
+        quality_tier: None,
+        custom_format_score: None,
+        edition: None,
+        original_filename: Some("Parasite.2019.1080p.KORSUB.HDRip.x264.mkv".to_string()),
+        indexer_flags_json: None,
+        revision: None,
+        media_info_json: None,
+        discovered_at: now,
+    };
+    let clean_hc_title = media_files::Model {
+        id: 2,
+        relative_path: "The HC Story (2024)/The HC Story (2024).mkv".to_string(),
+        original_filename: Some("The.HC.Story.2024.1080p.WEB-DL.mkv".to_string()),
+        ..renamed_korsub.clone()
+    };
+    let mut profile = super::SubtitleProfileView {
+        id: 1,
+        name: "Skip HC".to_string(),
+        ignore_embedded_pgs: true,
+        skip_hardcoded_subs: true,
+        auto_sync_timing: true,
+        strip_sdh_when_standard: false,
+        upgrade_until_score: 100,
+        upgrade_window_days: 30,
+        hi_tag_style: HiTagStyle::Sdh,
+        mark_default_flag: false,
+        utf8_bom: false,
+        items: vec![super::SubtitleProfileItemView {
+            id: 1,
+            language: "en".to_string(),
+            forced: false,
+            hearing_impaired: HearingImpairedPolicy::Exclude,
+            only_when_audio_mismatch: true,
+            min_score: 70,
+        }],
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    assert!(
+        super::SubtitleService::evaluate_missing_slots(&renamed_korsub, &profile, &[], Utc::now())
+            .is_empty(),
+        "renamed KORSUB release must be skipped when skip_hardcoded_subs=true"
+    );
+    assert_eq!(
+        super::SubtitleService::evaluate_missing_slots(&clean_hc_title, &profile, &[], Utc::now())
+            .len(),
+        1,
+        "title containing HC before year must not be skipped"
+    );
+
+    profile.skip_hardcoded_subs = false;
+    let missing_when_disabled =
+        super::SubtitleService::evaluate_missing_slots(&renamed_korsub, &profile, &[], Utc::now());
+    assert_eq!(missing_when_disabled.len(), 1);
+    assert_eq!(missing_when_disabled[0].language, "en");
+}
+
+#[tokio::test]
+async fn skip_hardcoded_subs_profile_roundtrip_and_wanted_filter() {
+    use marquee_domain::LibraryId;
+    use marquee_domain::enums::{HearingImpairedPolicy, HiTagStyle};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sub_skip_hc.sqlite");
+    let pools =
+        crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+            .await
+            .unwrap();
+    let (subs, _, _) = build_test_subtitle_service(pools.clone(), dir.path());
+
+    let profile = subs
+        .create_profile(super::SaveSubtitleProfileInput {
+            name: "English HC Toggle".to_string(),
+            ignore_embedded_pgs: true,
+            skip_hardcoded_subs: true,
+            auto_sync_timing: true,
+            strip_sdh_when_standard: false,
+            upgrade_until_score: 100,
+            upgrade_window_days: 30,
+            hi_tag_style: HiTagStyle::Sdh,
+            mark_default_flag: false,
+            utf8_bom: false,
+            items: vec![super::SaveSubtitleProfileItemInput {
+                language: "en".to_string(),
+                forced: false,
+                hearing_impaired: HearingImpairedPolicy::Exclude,
+                only_when_audio_mismatch: true,
+                min_score: 70,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(profile.skip_hardcoded_subs);
+
+    let (lib_id, _, _, file_id) =
+        seed_movie_fixture(&pools, "HardsubMovie", Some("ko"), None).await;
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let f = media_files::Entity::find_by_id(file_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: media_files::ActiveModel = f.into();
+                am.original_filename =
+                    Set(Some("Hardsub.Movie.2024.1080p.KORSUB.HDRip.mkv".to_string()));
+                am.update(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    subs.set_library_assignment(
+        LibraryId::new(lib_id),
+        super::SetSubtitleAssignmentInput {
+            subtitle_profile_id: Some(profile.id),
+            disabled: false,
+            clear: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let wanted_skipped = subs
+        .list_wanted_missing(super::SubtitleWantedQuery {
+            page: 1,
+            page_size: 25,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wanted_skipped.total, 0);
+
+    let updated = subs
+        .update_profile(
+            profile.id,
+            super::SaveSubtitleProfileInput {
+                name: "English HC Toggle".to_string(),
+                ignore_embedded_pgs: true,
+                skip_hardcoded_subs: false,
+                auto_sync_timing: true,
+                strip_sdh_when_standard: false,
+                upgrade_until_score: 100,
+                upgrade_window_days: 30,
+                hi_tag_style: HiTagStyle::Sdh,
+                mark_default_flag: false,
+                utf8_bom: false,
+                items: vec![super::SaveSubtitleProfileItemInput {
+                    language: "en".to_string(),
+                    forced: false,
+                    hearing_impaired: HearingImpairedPolicy::Exclude,
+                    only_when_audio_mismatch: true,
+                    min_score: 70,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!updated.skip_hardcoded_subs);
+
+    let wanted_included = subs
+        .list_wanted_missing(super::SubtitleWantedQuery {
+            page: 1,
+            page_size: 25,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wanted_included.total, 1);
+    assert_eq!(wanted_included.items[0].media_file_id.as_i64(), file_id);
+
+    pools.close_gracefully().await;
 }
 
 async fn seed_movie_fixture_with_root(

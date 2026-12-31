@@ -35,5 +35,6 @@ pub use self::scrubber::{
 };
 pub use self::scorer::{
     SubtitleCandidateMeta, SubtitleProfileItemRule, SubtitleScoreResult, SubtitleTargetContext,
-    is_subtitle_upgradeable, score_subtitle_candidate, should_skip_slot_for_audio,
+    has_hardcoded_subtitle_tag, is_subtitle_upgradeable, score_subtitle_candidate,
+    should_skip_slot_for_audio,
 };

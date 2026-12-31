@@ -279,3 +279,43 @@ fn aligner_sorts_unsorted_ass_cues_and_keeps_unsplit_global_segment() {
     let mapped_late = res.map_cue(0, unsorted_tgt[0].start_ms, unsorted_tgt[0].end_ms);
     assert!((mapped_late.0 - reference.last().unwrap().start_ms).abs() <= 150);
 }
+
+#[test]
+fn hardcoded_subtitle_tag_detector_true_positives_and_negatives() {
+    use super::has_hardcoded_subtitle_tag;
+
+    for sample in [
+        "Parasite.2019.KORSUB.1080p.HDRip.mkv",
+        "Dune.2024.1080p.HC.WEB-DL.mkv",
+        "Movie.Name.HC.HDRip.XviD.mkv",
+        "Show.S01E02.HC.1080p.mkv",
+        "Movie (2024) [HC].mkv",
+        "Anime - 01 [Hardsub].mkv",
+        "Film.2024.Hard-Sub.1080p.mkv",
+        "Film.2024.HC-Subs.720p.mkv",
+        "Film.2024.1080p.Hardcoded.Subs.mkv",
+        "Film.2024.1080p.Burned-In.mkv",
+        "Movie.Hardcoded.Sub.mkv",
+    ] {
+        assert!(
+            has_hardcoded_subtitle_tag(sample),
+            "expected hardcoded-sub tag match for {sample:?}"
+        );
+    }
+
+    for clean in [
+        "Dune.2024.1080p.WEB-DL.DDP5.1.H264-GRP.mkv",
+        "The.HC.Story.2024.1080p.WEB-DL.mkv",
+        "HC.2024.1080p.WEB-DL.mkv",
+        "Hardcoded (2024) 1080p WEB-DL.mkv",
+        "Burned in Hell (2020) 1080p.mkv",
+        "HC/Dune (2024).mkv",
+        r"Hardsub Archive\Dune (2024).mkv",
+        "",
+    ] {
+        assert!(
+            !has_hardcoded_subtitle_tag(clean),
+            "unexpected hardcoded-sub tag false positive for {clean:?}"
+        );
+    }
+}

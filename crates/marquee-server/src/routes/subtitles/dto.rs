@@ -254,6 +254,7 @@ pub struct SubtitleProfileResponse {
     pub id: i64,
     pub name: String,
     pub ignore_embedded_pgs: bool,
+    pub skip_hardcoded_subs: bool,
     pub auto_sync_timing: bool,
     pub strip_sdh_when_standard: bool,
     pub upgrade_until_score: i32,
@@ -272,6 +273,7 @@ impl From<SubtitleProfileView> for SubtitleProfileResponse {
             id: v.id,
             name: v.name,
             ignore_embedded_pgs: v.ignore_embedded_pgs,
+            skip_hardcoded_subs: v.skip_hardcoded_subs,
             auto_sync_timing: v.auto_sync_timing,
             strip_sdh_when_standard: v.strip_sdh_when_standard,
             upgrade_until_score: v.upgrade_until_score,
@@ -305,6 +307,8 @@ pub struct SaveSubtitleProfileBody {
     #[serde(default = "default_true")]
     pub ignore_embedded_pgs: bool,
     #[serde(default = "default_true")]
+    pub skip_hardcoded_subs: bool,
+    #[serde(default = "default_true")]
     pub auto_sync_timing: bool,
     #[serde(default)]
     pub strip_sdh_when_standard: bool,
@@ -326,6 +330,7 @@ impl From<SaveSubtitleProfileBody> for SaveSubtitleProfileInput {
         Self {
             name: b.name,
             ignore_embedded_pgs: b.ignore_embedded_pgs,
+            skip_hardcoded_subs: b.skip_hardcoded_subs,
             auto_sync_timing: b.auto_sync_timing,
             strip_sdh_when_standard: b.strip_sdh_when_standard,
             upgrade_until_score: b.upgrade_until_score,

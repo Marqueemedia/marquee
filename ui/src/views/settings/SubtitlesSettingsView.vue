@@ -426,6 +426,7 @@ async function handleUnblock(id: number): Promise<void> {
           <div class="flex flex-wrap gap-2 text-[11px] text-muted">
             <span v-if="prof.auto_sync_timing">Auto-Sync</span>
             <span v-if="prof.ignore_embedded_pgs">Ignore PGS</span>
+            <span v-if="prof.skip_hardcoded_subs">Skip Hardcoded</span>
             <span v-if="prof.strip_sdh_when_standard">Strip SDH</span>
             <span>Cutoff {{ prof.upgrade_until_score }} / {{ prof.upgrade_window_days }}d</span>
             <span v-if="prof.utf8_bom">UTF-8 BOM</span>

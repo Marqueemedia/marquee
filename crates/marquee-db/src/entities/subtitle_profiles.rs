@@ -9,6 +9,7 @@ pub struct Model {
     #[sea_orm(unique)]
     pub name: String,
     pub ignore_embedded_pgs: bool,
+    pub skip_hardcoded_subs: bool,
     pub auto_sync_timing: bool,
     pub strip_sdh_when_standard: bool,
     pub upgrade_until_score: i32,

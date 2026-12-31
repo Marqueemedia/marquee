@@ -2089,6 +2089,10 @@ impl SubtitleService {
                 summary.skipped_reason = Some("no_profile".to_string());
                 return Ok(summary);
             };
+            if profile.skip_hardcoded_subs && Self::file_has_hardcoded_subtitles(&ctx.file) {
+                summary.skipped_reason = Some("hardcoded_subtitles".to_string());
+                return Ok(summary);
+            }
             Self::evaluate_missing_slots(&ctx.file, profile, &refreshed_subs, Utc::now())
         };
         if missing.is_empty() {

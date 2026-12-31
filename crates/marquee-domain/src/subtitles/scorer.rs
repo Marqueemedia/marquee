@@ -284,3 +284,166 @@ pub fn is_subtitle_upgradeable(
         None => true,
     }
 }
+
+fn is_hc_neighbor_release_tag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "HDRIP"
+            | "WEBRIP"
+            | "WEB"
+            | "WEBDL"
+            | "BLURAY"
+            | "BDRIP"
+            | "BRRIP"
+            | "DVDRIP"
+            | "DVDSCR"
+            | "HDCAM"
+            | "CAM"
+            | "HDTS"
+            | "TS"
+            | "TELESYNC"
+            | "HDTC"
+            | "TC"
+            | "1080P"
+            | "720P"
+            | "2160P"
+            | "480P"
+            | "X264"
+            | "X265"
+            | "H264"
+            | "H265"
+            | "HEVC"
+            | "AVC"
+            | "XVID"
+            | "DIVX"
+            | "AC3"
+            | "AAC"
+            | "KORSUB"
+    )
+}
+
+/// Returns `true` when the leaf filename of `raw_filename` carries a hardcoded/burned-in
+/// subtitle release tag (`KORSUB`, `HARDSUB`, `HC-SUB`, `HARD-SUB`, `HARDCODED`, `BURNED-IN`,
+/// bracketed `[HC]`/`(HC)`, or post-title/release-tag-adjacent `HC`).
+///
+/// Directory segments are ignored so folder names like `HC/Dune (2024).mkv` do not trigger false
+/// positives, and ambiguous `HC`/`HARDCODED` tokens in title position stay `false`.
+pub fn has_hardcoded_subtitle_tag(raw_filename: &str) -> bool {
+    let leaf = raw_filename
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .trim();
+    if leaf.is_empty() {
+        return false;
+    }
+
+    let upper = leaf.to_ascii_uppercase();
+
+    // 1. Unambiguous compound tokens anywhere in the leaf filename.
+    if upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|tok| {
+            matches!(
+                tok,
+                "KORSUB"
+                    | "HARDSUB"
+                    | "HARDSUBS"
+                    | "HARDSUBBED"
+                    | "HC-SUB"
+                    | "HC-SUBS"
+                    | "HCSUB"
+                    | "HCSUBS"
+                    | "HARD-SUB"
+                    | "HARD-SUBS"
+                    | "HARD-SUBBED"
+            )
+        })
+    {
+        return true;
+    }
+
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.iter().any(|tok| {
+        matches!(
+            *tok,
+            "KORSUB" | "HARDSUB" | "HARDSUBS" | "HARDSUBBED" | "HCSUB" | "HCSUBS"
+        )
+    }) {
+        return true;
+    }
+    if tokens.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            ("HARD", "SUB" | "SUBS" | "SUBBED")
+                | ("HC", "SUB" | "SUBS" | "SUBBED")
+                | ("HARDCODED", "SUB" | "SUBS" | "SUBBED")
+        )
+    }) {
+        return true;
+    }
+
+    // 2. Explicitly bracketed release tags anywhere in the leaf filename.
+    if [
+        "[HC]",
+        "(HC)",
+        "[HARDCODED]",
+        "(HARDCODED)",
+        "[BURNED-IN]",
+        "(BURNED-IN)",
+        "[BURNEDIN]",
+        "(BURNEDIN)",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+    {
+        return true;
+    }
+
+    // 3. Post-title metadata region for ambiguous standalone tags.
+    let meta_upper = crate::quality::simple::rules::post_title_metadata_region(leaf)
+        .to_ascii_uppercase();
+    if !meta_upper.is_empty() {
+        if meta_upper
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|tok| matches!(tok, "HC" | "HARDCODED" | "BURNED-IN" | "BURNEDIN"))
+        {
+            return true;
+        }
+        let meta_tokens: Vec<&str> = meta_upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if meta_tokens
+            .iter()
+            .any(|tok| matches!(*tok, "HC" | "HARDCODED" | "BURNEDIN"))
+            || meta_tokens
+                .windows(2)
+                .any(|w| matches!((w[0], w[1]), ("BURNED", "IN")))
+        {
+            return true;
+        }
+    }
+
+    // 4. Yearless release-tag neighbor fallback for `HC` (e.g. `Movie.Name.HC.HDRip.XviD.mkv`).
+    // Deliberately excludes bare years and `i == 0` so `HC.2024.1080p.mkv` stays false.
+    for (i, tok) in tokens.iter().enumerate() {
+        if i == 0 || *tok != "HC" {
+            continue;
+        }
+        let prev_is_tag = tokens
+            .get(i - 1)
+            .is_some_and(|t| is_hc_neighbor_release_tag(t));
+        let next_is_tag = tokens
+            .get(i + 1)
+            .is_some_and(|t| is_hc_neighbor_release_tag(t));
+        if prev_is_tag || next_is_tag {
+            return true;
+        }
+    }
+
+    false
+}

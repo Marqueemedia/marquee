@@ -47371,6 +47371,9 @@
           "name": {
             "type": "string"
           },
+          "skip_hardcoded_subs": {
+            "type": "boolean"
+          },
           "strip_sdh_when_standard": {
             "type": "boolean"
           },
@@ -48850,6 +48853,7 @@
           "id",
           "name",
           "ignore_embedded_pgs",
+          "skip_hardcoded_subs",
           "auto_sync_timing",
           "strip_sdh_when_standard",
           "upgrade_until_score",
@@ -48890,6 +48894,9 @@
           },
           "name": {
             "type": "string"
+          },
+          "skip_hardcoded_subs": {
+            "type": "boolean"
           },
           "strip_sdh_when_standard": {
             "type": "boolean"

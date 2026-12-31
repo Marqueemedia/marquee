@@ -209,6 +209,7 @@ vi.mock('@/api/subtitles', async (importOriginal) => {
         id: 1,
         name: 'English Default',
         ignore_embedded_pgs: true,
+        skip_hardcoded_subs: true,
         auto_sync_timing: true,
         strip_sdh_when_standard: false,
         upgrade_until_score: 100,
@@ -246,6 +247,7 @@ vi.mock('@/api/subtitles', async (importOriginal) => {
           id: 1,
           name: 'English Default',
           ignore_embedded_pgs: true,
+          skip_hardcoded_subs: true,
           auto_sync_timing: true,
           strip_sdh_when_standard: false,
           upgrade_until_score: 100,
@@ -354,6 +356,7 @@ describe('SubtitlesSettingsView', () => {
     await flushPromises();
     expect(wrapper.findAll('[data-subtitle-profile-row]').length).toBe(1);
     expect(wrapper.text()).toContain('English Default');
+    expect(wrapper.text()).toContain('Skip Hardcoded');
 
     await wrapper.findAll('button').find((b) => b.text() === 'Libraries & Jobs')!.trigger('click');
     await flushPromises();
@@ -664,6 +667,7 @@ describe('Audit hardening UI regressions', () => {
           id: 5,
           name: 'Zero Config',
           ignore_embedded_pgs: true,
+          skip_hardcoded_subs: true,
           auto_sync_timing: true,
           strip_sdh_when_standard: false,
           upgrade_until_score: 0,
@@ -701,6 +705,35 @@ describe('Audit hardening UI regressions', () => {
     expect(payload.upgrade_window_days).toBe(0);
     expect(payload.items[0]!.language).toBe('nb');
     expect(payload.items[0]!.min_score).toBe(0);
+  });
+
+  it('SubtitleProfileModal defaults skip_hardcoded_subs to true and emits false when toggled', async () => {
+    const { default: SubtitleProfileModal } = await import(
+      '@/components/settings/SubtitleProfileModal.vue'
+    );
+    const wrapper = mount(SubtitleProfileModal, {
+      props: {
+        open: true,
+        profile: null,
+        saving: false,
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    await wrapper.find('#sub-prof-name').setValue('Custom Profile');
+    const skipCheckbox = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Skip hardcoded-sub releases'))!
+      .find('input[type="checkbox"]');
+    expect((skipCheckbox.element as HTMLInputElement).checked).toBe(true);
+
+    await skipCheckbox.setValue(false);
+    await wrapper.findAll('button').find((b) => b.text() === 'Save Profile')!.trigger('click');
+    const emitted = wrapper.emitted('save');
+    expect(emitted).toBeTruthy();
+    const payload = emitted![0]![0] as { skip_hardcoded_subs: boolean };
+    expect(payload.skip_hardcoded_subs).toBe(false);
   });
 
   it('SubtitlesSettingsView hides Unblock when user has system.settings without library.manage', async () => {
