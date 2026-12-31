@@ -4,6 +4,7 @@ use chrono::Utc;
 use marquee_db::entities::{libraries, media_items, roles, root_folders, version_targets};
 use marquee_db::pools::DbPools;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set, Statement};
+use sea_orm_migration::MigratorTrait;
 use tempfile::TempDir;
 
 use crate::common::open_sqlite_temp;
@@ -2981,7 +2982,7 @@ async fn migration_000034_down_up_preserves_tracked_downloads_and_children() {
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        4,
+        (marquee_db::migration::Migrator::migrations().len() - 33) as u32,
         &[
             ("download_clients", 1),
             ("seasons", 1),
@@ -3105,7 +3106,7 @@ async fn migration_000035_down_up_preserves_notification_channels_and_media_item
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        3,
+        (marquee_db::migration::Migrator::migrations().len() - 34) as u32,
         &[("users", 1), ("media_items", 1), ("notification_channels", 1)],
     )
     .await;
@@ -3290,7 +3291,7 @@ async fn migration_000036_down_up_preserves_parent_tables() {
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        2,
+        (marquee_db::migration::Migrator::migrations().len() - 35) as u32,
         &[
             ("users", 1),
             ("media_servers", 1),
@@ -3384,8 +3385,280 @@ async fn migration_000037_allows_archived_request_status_and_preserves_fks() {
 
     crate::common::assert_sqlite_migration_down_up_preserves_tables(
         &url,
-        1,
+        (marquee_db::migration::Migrator::migrations().len() - 36) as u32,
         &[("media_requests", 1), ("media_request_seasons", 1)],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn migration_000038_subtitles_tables_constraints_and_down_up_parity() {
+    use marquee_db::entities::{
+        libraries, media_files, media_items, media_subtitles, root_folders, subtitle_blocklist,
+        subtitle_history, subtitle_profile_assignments, subtitle_profile_items, subtitle_profiles,
+        subtitle_providers, version_targets,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("m0038_subtitles.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    let (lib_id, item_id, target_id, file_id, profile_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Sub Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/sub-movies".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Arrival".to_string()),
+                    sort_title: Set("arrival".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set("Arrival (2016)".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let file = media_files::ActiveModel {
+                    version_target_id: Set(target.id),
+                    relative_path: Set("Arrival (2016).mkv".to_string()),
+                    size_bytes: Set(1024),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                subtitle_providers::ActiveModel {
+                    name: Set("OpenSubtitles Primary".to_string()),
+                    provider_type: Set("opensubtitles".to_string()),
+                    enabled: Set(true),
+                    priority: Set(10),
+                    base_url: Set("https://api.opensubtitles.com/api/v1".to_string()),
+                    config_json: Set("{}".to_string()),
+                    secret_enc: Set(Some("v2:dummy".to_string())),
+                    allow_insecure_tls: Set(false),
+                    consecutive_failures: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let profile = subtitle_profiles::ActiveModel {
+                    name: Set("English + Forced".to_string()),
+                    ignore_embedded_pgs: Set(true),
+                    auto_sync_timing: Set(true),
+                    strip_sdh_when_standard: Set(false),
+                    upgrade_until_score: Set(100),
+                    upgrade_window_days: Set(30),
+                    hi_tag_style: Set("sdh".to_string()),
+                    mark_default_flag: Set(false),
+                    utf8_bom: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                subtitle_profile_items::ActiveModel {
+                    profile_id: Set(profile.id),
+                    language: Set("en".to_string()),
+                    forced: Set(true),
+                    hearing_impaired: Set("exclude".to_string()),
+                    only_when_audio_mismatch: Set(false),
+                    min_score: Set(70),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                subtitle_profile_assignments::ActiveModel {
+                    scope_type: Set("library".to_string()),
+                    library_id: Set(Some(lib.id)),
+                    subtitle_profile_id: Set(Some(profile.id)),
+                    disabled: Set(false),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_subtitles::ActiveModel {
+                    media_file_id: Set(file.id),
+                    source: Set("embedded".to_string()),
+                    stream_index: Set(Some(2)),
+                    language: Set("en".to_string()),
+                    format: Set("srt".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    is_upgradeable: Set(false),
+                    timing_synced: Set(false),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                subtitle_history::ActiveModel {
+                    media_file_id: Set(Some(file.id)),
+                    media_item_id: Set(Some(item.id)),
+                    action: Set("extracted".to_string()),
+                    language: Set("en".to_string()),
+                    forced: Set(true),
+                    hearing_impaired: Set(false),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                subtitle_blocklist::ActiveModel {
+                    media_file_id: Set(file.id),
+                    provider_type: Set("subsource".to_string()),
+                    provider_sub_id: Set("sub-42".to_string()),
+                    language: Set("en".to_string()),
+                    reason: Set(Some("out of sync".to_string())),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((lib.id, item.id, target.id, file.id, profile.id))
+            })
+        })
+        .await
+        .expect("seed all 7 subtitle tables");
+
+    // Verify CHECK & UNIQUE rejections on invalid enum / XOR / disabled / duplicate rows.
+    let bad_provider = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                subtitle_providers::ActiveModel {
+                    name: Set("Legacy Podnapisi".to_string()),
+                    provider_type: Set("podnapisi".to_string()),
+                    base_url: Set("https://www.podnapisi.net".to_string()),
+                    config_json: Set("{}".to_string()),
+                    enabled: Set(true),
+                    priority: Set(50),
+                    allow_insecure_tls: Set(false),
+                    consecutive_failures: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad_provider.is_err(), "podnapisi must be rejected by CHECK");
+
+    let bad_assign_xor = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                subtitle_profile_assignments::ActiveModel {
+                    scope_type: Set("media_item".to_string()),
+                    library_id: Set(Some(lib_id)),
+                    media_item_id: Set(Some(item_id)),
+                    subtitle_profile_id: Set(Some(profile_id)),
+                    disabled: Set(false),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad_assign_xor.is_err(), "XOR constraint must reject two scopes");
+
+    let bad_assign_disabled = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                subtitle_profile_assignments::ActiveModel {
+                    scope_type: Set("version_target".to_string()),
+                    version_target_id: Set(Some(target_id)),
+                    subtitle_profile_id: Set(Some(profile_id)),
+                    disabled: Set(true),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad_assign_disabled.is_err(), "disabled must require NULL profile");
+
+    let dup_block = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                subtitle_blocklist::ActiveModel {
+                    media_file_id: Set(file_id),
+                    provider_type: Set("subsource".to_string()),
+                    provider_sub_id: Set("sub-42".to_string()),
+                    language: Set("en".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_block.is_err(), "duplicate blocklist entry must fail");
+
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("libraries", 1),
+            ("media_items", 1),
+            ("version_targets", 1),
+            ("media_files", 1),
+        ],
     )
     .await;
 }

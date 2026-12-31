@@ -1,7 +1,7 @@
 //! Offline atomic database secret-key rotation (`marquee rotate-key`).
 //!
 //! Owns [`KeyRotationSummary`] and [`rotate_database_secret_key`], re-encrypting every
-//! ChaCha20-Poly1305 ciphertext column across all 11 encrypted tables in a single write transaction.
+//! ChaCha20-Poly1305 ciphertext column across all 12 encrypted tables in a single write transaction.
 //! Does *not* own JSON config backups (`backups/archive.rs`) or key-file loading (`crypto.rs`).
 //! Invariants: serializes concurrent writers on PostgreSQL via dedicated advisory lock +
 //! `FOR UPDATE` row locks ordered deterministically by primary key; reuses canonical AAD constants.
@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use marquee_db::entities::{
     download_clients, import_lists, indexers, media_servers, notification_channels,
-    pending_delayed_grabs, settings, user_calendar_tokens, user_identities, user_invites,
-    user_watchlist_links,
+    pending_delayed_grabs, settings, subtitle_providers, user_calendar_tokens, user_identities,
+    user_invites, user_watchlist_links,
 };
 use marquee_db::{DbPools, PgLockExt, acquire_tx_advisory_lock_key};
 
@@ -46,6 +46,7 @@ pub struct KeyRotationSummary {
     pub user_invites: usize,
     pub import_lists: usize,
     pub user_calendar_tokens: usize,
+    pub subtitle_providers: usize,
 }
 
 impl KeyRotationSummary {
@@ -61,6 +62,7 @@ impl KeyRotationSummary {
             + self.user_invites
             + self.import_lists
             + self.user_calendar_tokens
+            + self.subtitle_providers
     }
 }
 
@@ -390,6 +392,26 @@ pub async fn rotate_database_secret_key(
                     am.token_enc = Set(reenc);
                     am.update(tx).await?;
                     summary.user_calendar_tokens += 1;
+                }
+            }
+
+            // 12. subtitle_providers (secret_enc)
+            let sp_rows = subtitle_providers::Entity::find()
+                .order_by_asc(subtitle_providers::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in sp_rows {
+                if let Some(ref ct) = row.secret_enc
+                    && !ct.trim().is_empty()
+                {
+                    let aad = crate::subtitles::aad_subtitle_provider(row.id);
+                    let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
+                    let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
+                    let mut am: subtitle_providers::ActiveModel = row.into();
+                    am.secret_enc = Set(Some(reenc));
+                    am.update(tx).await?;
+                    summary.subtitle_providers += 1;
                 }
             }
 

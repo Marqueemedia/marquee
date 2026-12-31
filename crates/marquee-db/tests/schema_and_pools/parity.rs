@@ -18,7 +18,7 @@ use sea_orm::{
 use crate::common::{EXPECTED_TABLES, assert_rejected_sql, open_sqlite_temp};
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 97);
+    assert_eq!(EXPECTED_TABLES.len(), 104);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.

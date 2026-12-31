@@ -262,3 +262,110 @@ fn clamps_extreme_duration_and_classifies_signal_kill_as_io() {
         ));
     }
 }
+
+#[test]
+fn parses_rich_audio_and_subtitle_streams_with_mkv_stats_and_legacy_json_compat() {
+    use super::forced_extract::{
+        count_srt_cues, detect_unflagged_forced_subtitle_candidates,
+        select_sparse_forced_by_cue_counts,
+    };
+    use super::ProbedMediaInfo;
+
+    // Legacy JSON without `audio_streams` / `subtitle_streams` must still deserialize cleanly.
+    let legacy = r#"{"resolution":"1080p","video_codec":"HEVC","hdr_format":null,"audio_codec":"AC3","audio_channels":"5.1","runtime_secs":3600,"audio_languages":["eng"],"subtitle_languages":["eng"]}"#;
+    let legacy_info: ProbedMediaInfo = serde_json::from_str(legacy).expect("legacy json");
+    assert!(legacy_info.audio_streams.is_empty());
+    assert!(legacy_info.subtitle_streams.is_empty());
+
+    let rich = r#"{
+        "format": { "duration": "7200.0" },
+        "streams": [
+            { "index": 0, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080 },
+            {
+                "index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 2, "channel_layout": "stereo",
+                "disposition": { "comment": 1 },
+                "tags": { "language": "eng", "title": "Director Commentary" }
+            },
+            {
+                "index": 2, "codec_type": "audio", "codec_name": "eac3", "channels": 6, "channel_layout": "5.1",
+                "disposition": { "default": 1 },
+                "tags": { "language": "eng", "title": "Main 5.1" }
+            },
+            {
+                "index": 3, "codec_type": "subtitle", "codec_name": "subrip",
+                "disposition": { "default": 1 },
+                "tags": { "language": "eng", "title": "English Full", "NUMBER_OF_FRAMES-eng": "1000", "NUMBER_OF_BYTES-eng": "50000" }
+            },
+            {
+                "index": 4, "codec_type": "subtitle", "codec_name": "subrip",
+                "tags": { "language": "eng", "title": "English", "NUMBER_OF_FRAMES-eng": "45", "NUMBER_OF_BYTES-eng": "1800" }
+            },
+            {
+                "index": 5, "codec_type": "subtitle", "codec_name": "ass",
+                "tags": { "language": "eng", "title": "Signs & Songs", "NUMBER_OF_FRAMES-eng": "30" }
+            },
+            {
+                "index": 6, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle",
+                "disposition": { "hearing_impaired": 1 },
+                "tags": { "language": "eng", "title": "SDH" }
+            },
+            {
+                "index": 7, "codec_type": "subtitle", "codec_name": "subrip",
+                "disposition": { "forced": 1 },
+                "tags": { "language": "fra", "NUMBER_OF_FRAMES": "20" }
+            },
+            {
+                "index": 8, "codec_type": "subtitle", "codec_name": "subrip",
+                "tags": { "language": "fra", "NUMBER_OF_FRAMES": "900" }
+            }
+        ]
+    }"#;
+    let info = parse_ffprobe_json(rich.as_bytes()).expect("rich json");
+    assert_eq!(info.audio_streams.len(), 2);
+    assert!(info.audio_streams[0].is_commentary);
+    assert!(!info.audio_streams[0].is_primary);
+    assert!(info.audio_streams[1].is_primary);
+    assert_eq!(info.audio_streams[1].audio_index, 1);
+
+    assert_eq!(info.subtitle_streams.len(), 6);
+    assert_eq!(info.subtitle_streams[0].subtitle_index, 0);
+    assert_eq!(info.subtitle_streams[0].mkv_frame_count, Some(1000));
+    assert_eq!(info.subtitle_streams[0].mkv_byte_count, Some(50000));
+    assert!(info.subtitle_streams[0].is_text);
+    assert!(!info.subtitle_streams[3].is_text);
+    assert_eq!(info.subtitle_streams[3].format, "pgs");
+    assert!(info.subtitle_streams[3].is_hearing_impaired);
+    assert!(info.subtitle_streams[4].is_forced);
+
+    // Sparse forced detector selects ONLY stream 4 (45/1000 = 4.5%), skipping Signs & Songs (5)
+    // and skipping French (7/8) because stream 7 is already flagged forced.
+    let cands = detect_unflagged_forced_subtitle_candidates(&info.subtitle_streams);
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].stream_index, 4);
+    assert_eq!(cands[0].subtitle_index, 1);
+    assert!(!cands[0].needs_content_verify);
+
+    // Cue-count fallback selects sparse stream when MKV stats tags are absent.
+    let full_srt: String = (1..=200)
+        .map(|i| format!("{i}\n00:00:01,000 --> 00:00:02,000\nHello {i}\n\n"))
+        .collect();
+    let forced_srt: String = (1..=10)
+        .map(|i| format!("{i}\n00:00:01,000 --> 00:00:02,000\nBonjour {i}\n\n"))
+        .collect();
+    assert_eq!(count_srt_cues(&full_srt), 200);
+    assert_eq!(count_srt_cues(&forced_srt), 10);
+    let mut s_full = info.subtitle_streams[0].clone();
+    s_full.mkv_frame_count = None;
+    s_full.mkv_byte_count = None;
+    let mut s_forced = info.subtitle_streams[1].clone();
+    s_forced.mkv_frame_count = None;
+    s_forced.mkv_byte_count = None;
+    let verify_cands = detect_unflagged_forced_subtitle_candidates(&[s_full.clone(), s_forced.clone()]);
+    assert_eq!(verify_cands.len(), 2);
+    assert!(verify_cands.iter().all(|c| c.needs_content_verify));
+    let (winner, _srt, ratio) =
+        select_sparse_forced_by_cue_counts(&[(s_full, full_srt), (s_forced, forced_srt)])
+            .expect("should detect sparse forced via cues");
+    assert_eq!(winner.stream_index, 4);
+    assert!((ratio - 0.05).abs() < 1e-6);
+}

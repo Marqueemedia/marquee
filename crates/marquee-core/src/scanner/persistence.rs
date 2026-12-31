@@ -62,7 +62,7 @@ pub(super) async fn upsert_target_media_files_in_tx(
     target_row_id: i64,
     pending_upserts: Vec<PendingScanFile>,
     now: chrono::DateTime<chrono::FixedOffset>,
-) -> Result<(), CoreError> {
+) -> Result<Vec<i64>, CoreError> {
     let pending_upserts: Vec<PendingScanFile> = pending_upserts
         .into_iter()
         .filter(|p| {
@@ -79,7 +79,7 @@ pub(super) async fn upsert_target_media_files_in_tx(
         })
         .collect();
     if pending_upserts.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ep_by_rel: HashMap<String, Vec<i64>> = pending_upserts
         .iter()
@@ -152,11 +152,13 @@ pub(super) async fn upsert_target_media_files_in_tx(
         .filter(media_files::Column::VersionTargetId.eq(target_row_id))
         .all(tx)
         .await?;
-    let touched_ids: Vec<i64> = all_target_files
+    let mut touched_ids: Vec<i64> = all_target_files
         .iter()
         .filter(|f| ep_by_rel.contains_key(&f.relative_path))
         .map(|f| f.id)
         .collect();
+    touched_ids.sort_unstable();
+    touched_ids.dedup();
     for chunk in touched_ids.chunks(SCAN_DB_BATCH_CHUNK) {
         media_file_episodes::Entity::delete_many()
             .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
@@ -179,7 +181,7 @@ pub(super) async fn upsert_target_media_files_in_tx(
             .exec(tx)
             .await?;
     }
-    Ok(())
+    Ok(touched_ids)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -29,7 +29,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SIDECAR_DIRS: &[&str] = &["requests", "invites", "watchlist", "import_lists", "retention"];
+const SIDECAR_DIRS: &[&str] = &[
+    "requests",
+    "invites",
+    "watchlist",
+    "import_lists",
+    "retention",
+    "subtitles",
+];
 
 const SIDECAR_MODULES: &[&str] = &[
     "crate::requests",
@@ -37,6 +44,7 @@ const SIDECAR_MODULES: &[&str] = &[
     "crate::watchlist",
     "crate::import_lists",
     "crate::retention",
+    "crate::subtitles",
 ];
 
 const SIDECAR_ENTITIES: &[&str] = &[
@@ -50,6 +58,13 @@ const SIDECAR_ENTITIES: &[&str] = &[
     "retention_rules",
     "retention_candidates",
     "retention_history",
+    "subtitle_providers",
+    "subtitle_profiles",
+    "subtitle_profile_items",
+    "subtitle_profile_assignments",
+    "media_subtitles",
+    "subtitle_history",
+    "subtitle_blocklist",
     "role_request_profile_grants",
     "user_request_profile_grants",
     "role_request_quotas",

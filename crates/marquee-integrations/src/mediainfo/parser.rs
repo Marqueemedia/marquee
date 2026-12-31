@@ -1,4 +1,4 @@
-//! Pure `ffprobe` JSON wire models and stream/HDR/audio/language classifiers.
+//! Pure `ffprobe` JSON wire models and stream/HDR/audio/subtitle/language classifiers.
 //!
 //! Owns `parse_ffprobe_json`, `frame_json_has_hdr10_plus`, and stream classification helpers.
 //! Performs zero filesystem or subprocess I/O (see `mediainfo::prober`).
@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 
-use super::ProbedMediaInfo;
+use super::{ProbedAudioStream, ProbedMediaInfo, ProbedSubtitleStream};
 
 const MAX_RUNTIME_SECS: f64 = 86_400.0 * 365.0;
 
@@ -35,10 +35,16 @@ struct FfprobeDisposition {
     visual_impaired: Option<i32>,
     #[serde(default)]
     descriptions: Option<i32>,
+    #[serde(default)]
+    forced: Option<i32>,
+    #[serde(default)]
+    hearing_impaired: Option<i32>,
 }
 
 #[derive(Deserialize)]
 struct FfprobeStream {
+    #[serde(default)]
+    index: Option<i32>,
     codec_type: Option<String>,
     codec_name: Option<String>,
     profile: Option<String>,
@@ -74,10 +80,14 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
     }
 
     let mut best_audio_score: Option<i32> = None;
+    let mut best_audio_vec_idx: Option<usize> = None;
     let mut primary_video_stream: Option<&FfprobeStream> = None;
     let mut secondary_video_streams: Vec<&FfprobeStream> = Vec::new();
+    let mut audio_idx: i32 = 0;
+    let mut sub_idx: i32 = 0;
 
-    for stream in &parsed.streams {
+    for (pos, stream) in parsed.streams.iter().enumerate() {
+        let stream_index = stream.index.unwrap_or(pos as i32);
         match stream.codec_type.as_deref() {
             Some("video") => {
                 // Skip attached cover art streams (disposition.attached_pic or still-image codecs)
@@ -109,27 +119,90 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
                 );
                 let channels =
                     classify_audio_channels(stream.channels, stream.channel_layout.as_deref());
+                let lang = get_stream_language(stream.tags.as_ref());
+                let title = get_tag_ci(stream.tags.as_ref(), &["title"]).map(str::to_string);
+                let disp = stream.disposition.as_ref();
+                let is_default = disp.and_then(|d| d.default) == Some(1);
+                let is_visual_impaired = disp.and_then(|d| d.visual_impaired) == Some(1)
+                    || disp.and_then(|d| d.descriptions) == Some(1)
+                    || title.as_deref().is_some_and(|t| {
+                        let lower = t.to_ascii_lowercase();
+                        lower.contains("audio description") || lower.contains("descriptive")
+                    });
+                let is_commentary = disp.and_then(|d| d.comment) == Some(1)
+                    || title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("commentary"));
+
                 let score = score_audio_stream(stream, codec.as_deref());
+                let vec_idx = info.audio_streams.len();
                 if best_audio_score.is_none_or(|best| score > best) {
                     best_audio_score = Some(score);
-                    info.audio_codec = codec;
-                    info.audio_channels = channels;
+                    best_audio_vec_idx = Some(vec_idx);
+                    info.audio_codec = codec.clone();
+                    info.audio_channels = channels.clone();
                 }
-                if let Some(lang) = get_stream_language(stream.tags.as_ref())
-                    && !info.audio_languages.contains(&lang)
+                if let Some(ref l) = lang
+                    && !info.audio_languages.contains(l)
                 {
-                    info.audio_languages.push(lang);
+                    info.audio_languages.push(l.clone());
                 }
+                info.audio_streams.push(ProbedAudioStream {
+                    stream_index,
+                    audio_index: audio_idx,
+                    codec,
+                    channels,
+                    language: lang,
+                    title,
+                    is_default,
+                    is_commentary,
+                    is_visual_impaired,
+                    is_primary: false,
+                });
+                audio_idx += 1;
             }
             Some("subtitle") => {
-                if let Some(lang) = get_stream_language(stream.tags.as_ref())
-                    && !info.subtitle_languages.contains(&lang)
+                let lang = get_stream_language(stream.tags.as_ref());
+                let title = get_tag_ci(stream.tags.as_ref(), &["title"]).map(str::to_string);
+                let disp = stream.disposition.as_ref();
+                let format = classify_subtitle_format(stream.codec_name.as_deref());
+                let is_text = matches!(format, "srt" | "ass" | "vtt");
+                let is_default = disp.and_then(|d| d.default) == Some(1);
+                let is_forced = classify_subtitle_forced(disp, title.as_deref());
+                let is_hearing_impaired =
+                    classify_subtitle_hearing_impaired(disp, title.as_deref());
+                let mkv_frame_count = parse_mkv_stat_u64(stream.tags.as_ref(), "number_of_frames");
+                let mkv_byte_count = parse_mkv_stat_u64(stream.tags.as_ref(), "number_of_bytes");
+
+                if let Some(ref l) = lang
+                    && !info.subtitle_languages.contains(l)
                 {
-                    info.subtitle_languages.push(lang);
+                    info.subtitle_languages.push(l.clone());
                 }
+                info.subtitle_streams.push(ProbedSubtitleStream {
+                    stream_index,
+                    subtitle_index: sub_idx,
+                    format: format.to_string(),
+                    raw_codec: stream.codec_name.clone(),
+                    language: lang,
+                    title,
+                    is_default,
+                    is_forced,
+                    is_hearing_impaired,
+                    is_text,
+                    mkv_frame_count,
+                    mkv_byte_count,
+                });
+                sub_idx += 1;
             }
             _ => {}
         }
+    }
+
+    if let Some(idx) = best_audio_vec_idx
+        && let Some(primary) = info.audio_streams.get_mut(idx)
+    {
+        primary.is_primary = true;
     }
 
     if let Some(video) = primary_video_stream {
@@ -137,6 +210,88 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
     }
 
     Some(info)
+}
+
+fn classify_subtitle_format(codec: Option<&str>) -> &'static str {
+    match codec.unwrap_or("").to_ascii_lowercase().as_str() {
+        "subrip" | "srt" | "mov_text" | "tx3g" => "srt",
+        "ass" | "ssa" => "ass",
+        "webvtt" => "vtt",
+        "hdmv_pgs_subtitle" => "pgs",
+        "dvd_subtitle" => "vobsub",
+        "eia_608" | "eia_708" => "cc",
+        _ => "other",
+    }
+}
+
+fn has_whole_word_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case(needle))
+}
+
+fn classify_subtitle_forced(disp: Option<&FfprobeDisposition>, title: Option<&str>) -> bool {
+    if disp.and_then(|d| d.forced) == Some(1) {
+        return true;
+    }
+    let Some(t) = title else {
+        return false;
+    };
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("commentary") || lower.contains("sdh") || lower.contains("hearing impaired") {
+        return false;
+    }
+    lower.contains("forced")
+        || lower.contains("foreign parts")
+        || lower.contains("non-english")
+        || lower.contains("non english")
+}
+
+fn classify_subtitle_hearing_impaired(
+    disp: Option<&FfprobeDisposition>,
+    title: Option<&str>,
+) -> bool {
+    if disp.and_then(|d| d.hearing_impaired) == Some(1) {
+        return true;
+    }
+    let Some(t) = title else {
+        return false;
+    };
+    let lower = t.to_ascii_lowercase();
+    lower.contains("sdh")
+        || lower.contains("hearing impaired")
+        || lower.contains("closed caption")
+        || has_whole_word_ci(t, "cc")
+}
+
+fn parse_mkv_stat_u64(
+    tags: Option<&serde_json::Map<String, serde_json::Value>>,
+    base_key_lower: &str,
+) -> Option<u64> {
+    let map = tags?;
+    let prefix = format!("{base_key_lower}-");
+    let mut suffixed_match: Option<u64> = None;
+    for (k, v) in map {
+        let kl = k.to_ascii_lowercase();
+        let is_exact = kl == base_key_lower;
+        let is_suffixed = kl.starts_with(&prefix);
+        if !is_exact && !is_suffixed {
+            continue;
+        }
+        let parsed = v
+            .as_str()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| v.as_u64());
+        if let Some(num) = parsed {
+            if is_exact {
+                return Some(num);
+            }
+            if suffixed_match.is_none() {
+                suffixed_match = Some(num);
+            }
+        }
+    }
+    suffixed_match
 }
 
 fn get_tag_ci<'a>(

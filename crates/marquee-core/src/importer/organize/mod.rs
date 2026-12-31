@@ -106,14 +106,20 @@ impl ImportService {
                 )
                 .await;
 
-            if let Err(err) = db_res {
-                let rollback_moves = build_reverse_rollback_moves(&planned_moves);
-                let rollback_failures = tokio::task::spawn_blocking(move || {
-                    rollback_two_phase(&rollback_moves)
-                })
-                .await
-                .unwrap_or_else(|join_err| vec![format!("rollback task panicked: {join_err}")]);
-                return Err(append_rollback_warning(err, &rollback_failures));
+            let hook_events = match db_res {
+                Ok(evs) => evs,
+                Err(err) => {
+                    let rollback_moves = build_reverse_rollback_moves(&planned_moves);
+                    let rollback_failures = tokio::task::spawn_blocking(move || {
+                        rollback_two_phase(&rollback_moves)
+                    })
+                    .await
+                    .unwrap_or_else(|join_err| vec![format!("rollback task panicked: {join_err}")]);
+                    return Err(append_rollback_warning(err, &rollback_failures));
+                }
+            };
+            for ev in hook_events {
+                self.events.publish(ev);
             }
 
             renamed_count = planned_moves.len();
@@ -237,7 +243,7 @@ impl ImportService {
         updated_standalone_folder_path: Option<&str>,
         enqueue_media_server_refresh: bool,
         bulk_refresh_root: Option<&str>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<DomainEvent>, CoreError> {
         let now = Utc::now().fixed_offset();
         let mut moves_for_tx = planned_moves.to_vec();
         moves_for_tx.sort_by_key(|mv| mv.media_file_id);
@@ -270,7 +276,9 @@ impl ImportService {
                 let standalone_path = standalone_path.clone();
                 let title_owned = title_owned.clone();
                 let refresh_entries = refresh_entries_pre.clone();
+                let file_hooks = self.file_hooks.clone();
                 Box::pin(async move {
+                    let mut hook_events = Vec::new();
                     if !refresh_entries.is_empty() {
                         let lock_keys: Vec<String> = refresh_entries
                             .iter()
@@ -387,6 +395,17 @@ impl ImportService {
                             tx, hist.id, &ep_ids,
                         )
                         .await?;
+                        for hook in &file_hooks {
+                            hook_events.extend(
+                                hook.on_file_relocated_tx(
+                                    tx,
+                                    MediaFileId::new(file_id_i64),
+                                    &mv.old_rel,
+                                    &mv.new_rel,
+                                )
+                                .await?,
+                            );
+                        }
                     }
 
                     if enqueue_media_server_refresh || !refresh_entries.is_empty() {
@@ -438,7 +457,7 @@ impl ImportService {
                         active.updated_at = Set(now);
                         active.update(tx).await?;
                     }
-                    Ok::<(), CoreError>(())
+                    Ok::<Vec<DomainEvent>, CoreError>(hook_events)
                 })
             })
             .await

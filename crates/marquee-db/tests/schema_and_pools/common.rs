@@ -102,6 +102,13 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "import_list_managed_targets",
     "import_list_tags",
     "user_import_list_preferences",
+    "subtitle_providers",
+    "subtitle_profiles",
+    "subtitle_profile_items",
+    "subtitle_profile_assignments",
+    "media_subtitles",
+    "subtitle_history",
+    "subtitle_blocklist",
 ];
 
 

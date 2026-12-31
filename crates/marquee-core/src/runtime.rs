@@ -79,6 +79,7 @@ use crate::retention::{
     RetentionEvaluateJobHandler, RetentionExecuteJobHandler, RetentionService,
     RetentionTargetLifecycleHook, WatchActivitySyncJobHandler,
 };
+use crate::subtitles::SubtitleFileLifecycleHook;
 use crate::watchlist::{
     JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC,
     MdbListWatchlistSyncJobHandler, PlexWatchlistSyncJobHandler, TraktWatchlistSyncJobHandler,
@@ -251,6 +252,7 @@ impl AppRuntime {
             .with_target_hook(request_target_hook.clone())
             .with_target_hook(import_list_target_hook.clone())
             .with_target_hook(retention_target_hook.clone());
+        let subtitle_file_hook = Arc::new(SubtitleFileLifecycleHook::new());
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),
@@ -263,7 +265,8 @@ impl AppRuntime {
         .with_target_locks(target_locks.clone())
         .with_target_hook(request_target_hook.clone())
         .with_target_hook(import_list_target_hook.clone())
-        .with_target_hook(retention_target_hook.clone());
+        .with_target_hook(retention_target_hook.clone())
+        .with_file_hook(subtitle_file_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let scanner = ScannerService::new(
@@ -279,7 +282,8 @@ impl AppRuntime {
         .with_target_locks(target_locks.clone())
         .with_target_hook(request_target_hook.clone())
         .with_target_hook(import_list_target_hook.clone())
-        .with_target_hook(retention_target_hook.clone());
+        .with_target_hook(retention_target_hook.clone())
+        .with_file_hook(subtitle_file_hook.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -294,7 +298,8 @@ impl AppRuntime {
         .with_target_hook(request_target_hook)
         .with_target_hook(import_list_target_hook)
         .with_target_hook(retention_target_hook)
-        .with_file_hook(Arc::new(RequestFileLifecycleHook));
+        .with_file_hook(Arc::new(RequestFileLifecycleHook))
+        .with_file_hook(subtitle_file_hook);
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),

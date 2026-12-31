@@ -227,6 +227,15 @@ pub trait FileLifecycleHook: Send + Sync {
         Ok(Vec::new())
     }
 
+    async fn on_file_discovered_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _version_target_id: VersionTargetId,
+        _media_file_id: MediaFileId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
     async fn on_file_relocated_tx(
         &self,
         _tx: &DatabaseTransaction,

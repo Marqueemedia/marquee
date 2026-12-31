@@ -1428,7 +1428,56 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
         .expect("restore multi-subsystem backup");
     assert!(restored.settings_restored >= 6);
 
-    // 3. Atomic secret key rotation from old_key -> new_key; verify fresh runtime with ONLY new_key decrypts everything.
+    // 3. Seed an encrypted subtitle_providers row to verify key rotation coverage for Wave S1.
+    let sub_prov_id = {
+        use marquee_db::entities::subtitle_providers;
+        use sea_orm::{ActiveModelTrait, Set};
+        let now = chrono::Utc::now().fixed_offset();
+        let inserted = runtime
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    subtitle_providers::ActiveModel {
+                        name: Set("Rotation OpenSubtitles".to_string()),
+                        provider_type: Set("opensubtitles".to_string()),
+                        enabled: Set(true),
+                        priority: Set(10),
+                        base_url: Set("https://api.opensubtitles.com/api/v1".to_string()),
+                        config_json: Set("{}".to_string()),
+                        secret_enc: Set(None),
+                        allow_insecure_tls: Set(false),
+                        consecutive_failures: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                })
+            })
+            .await
+            .expect("insert subtitle provider");
+        let aad = marquee_core::aad_subtitle_provider(inserted.id);
+        let enc = runtime
+            .secret_key
+            .encrypt_with_aad("os-api-key-rotate-me", &aad)
+            .expect("encrypt subtitle provider secret");
+        runtime
+            .db
+            .write_tx(|tx| {
+                let inserted = inserted.clone();
+                Box::pin(async move {
+                    let mut am: subtitle_providers::ActiveModel = inserted.into();
+                    am.secret_enc = Set(Some(enc));
+                    am.update(tx).await
+                })
+            })
+            .await
+            .expect("store encrypted subtitle provider secret");
+        inserted.id
+    };
+
+    // 4. Atomic secret key rotation from old_key -> new_key; verify fresh runtime with ONLY new_key decrypts everything.
     let new_key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
     let rot = marquee_core::rotate_database_secret_key(
         &runtime.db,
@@ -1442,6 +1491,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert_eq!(rot.notification_channels, 1);
     assert_eq!(rot.user_watchlist_links, 1);
     assert_eq!(rot.import_lists, 1);
+    assert_eq!(rot.subtitle_providers, 1);
 
     let rotated_runtime = AppRuntime::new(runtime.db.clone(), new_key);
     let meta = rotated_runtime
@@ -1469,6 +1519,22 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert!(ms_view.has_api_token);
     let ch_view = rotated_runtime.notifications.get(ch.id).await.unwrap();
     assert!(ch_view.has_signing_secret);
+    {
+        use marquee_db::entities::subtitle_providers;
+        use sea_orm::EntityTrait;
+        use secrecy::ExposeSecret;
+        let sp = subtitle_providers::Entity::find_by_id(sub_prov_id)
+            .one(rotated_runtime.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let aad = marquee_core::aad_subtitle_provider(sub_prov_id);
+        let decrypted = rotated_runtime
+            .secret_key
+            .decrypt_with_aad(sp.secret_enc.as_deref().unwrap(), &aad)
+            .expect("decrypt rotated subtitle provider secret");
+        assert_eq!(decrypted.expose_secret(), "os-api-key-rotate-me");
+    }
 }
 
 #[tokio::test]

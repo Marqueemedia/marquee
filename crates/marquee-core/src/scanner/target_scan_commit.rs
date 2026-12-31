@@ -221,12 +221,29 @@ impl ScannerService {
                         }
                     }
 
+                    let mut hook_events = Vec::new();
                     if !filtered_upserts.is_empty() {
-                        upsert_target_media_files_in_tx(tx, target_row.id, filtered_upserts, now)
-                            .await?;
+                        let touched_ids = upsert_target_media_files_in_tx(
+                            tx,
+                            target_row.id,
+                            filtered_upserts,
+                            now,
+                        )
+                        .await?;
+                        for fid in touched_ids {
+                            for hook in &file_hooks {
+                                hook_events.extend(
+                                    hook.on_file_discovered_tx(
+                                        tx,
+                                        target_id,
+                                        marquee_domain::MediaFileId::new(fid),
+                                    )
+                                    .await?,
+                                );
+                            }
+                        }
                     }
 
-                    let mut hook_events = Vec::new();
                     if !pruned_ids.is_empty() {
                         hook_events.extend(
                             prune_target_media_files_in_tx(

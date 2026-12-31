@@ -38,6 +38,7 @@ pub mod routing;
 pub mod runtime;
 pub mod scanner;
 pub mod settings;
+pub mod subtitles;
 pub mod system;
 pub mod tags;
 pub mod targets;
@@ -239,6 +240,12 @@ pub use retention::{
     RetentionExecRunSummary, RetentionExecuteJobHandler, RetentionHistoryView,
     RetentionPreviewReport, RetentionRuleView, RetentionService, RetentionTargetLifecycleHook,
     SafetyGateStatus, SaveRetentionRuleInput, WatchSyncCursorView, WatchSyncSummary,
+};
+pub use subtitles::{
+    DiscoveredSidecarSubtitle, ParsedSidecarTags, SubtitleFileLifecycleHook,
+    aad_subtitle_provider, discover_sidecar_subtitles_for_video,
+    extract_unflagged_forced_subtitles_for_file, parse_sidecar_subtitle_tags,
+    rewrite_sidecar_rel_path_for_move, sync_media_file_subtitles_tx, write_subtitle_atomic,
 };
 pub use watchlist::{
     AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,
