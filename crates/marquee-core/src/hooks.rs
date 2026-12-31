@@ -253,6 +253,66 @@ pub trait FileLifecycleHook: Send + Sync {
     ) -> Result<Vec<DomainEvent>, CoreError> {
         Ok(Vec::new())
     }
+
+    /// Optional post-commit notification invoked strictly outside any DB write transaction after
+    /// a media file import commits cleanly (e.g. enqueueing `subtitle_post_import`).
+    async fn after_file_imported(
+        &self,
+        _version_target_id: VersionTargetId,
+        _media_file_id: MediaFileId,
+        _is_upgrade: bool,
+    ) {
+    }
+}
+
+/// Narrow read-only health finding returned by [`SubtitleHealthLookup`].
+#[derive(Debug, Clone)]
+pub struct SubtitleProviderHealthIssue {
+    pub provider_name: String,
+    pub is_error: bool,
+    pub message: String,
+}
+
+/// Narrow read-only contract allowing `system/health.rs` to surface subtitle provider quota and
+/// backoff warnings without importing `subtitles/` entities directly.
+#[async_trait]
+pub trait SubtitleHealthLookup: Send + Sync {
+    async fn subtitle_health_issues(&self) -> Result<Vec<SubtitleProviderHealthIssue>, CoreError>;
+}
+
+/// Resolved media target and file attached to an open/remediating `subtitle` media issue.
+#[derive(Debug, Clone)]
+pub struct SubtitleIssueTarget {
+    pub issue_id: i64,
+    pub media_item_id: MediaItemId,
+    pub version_target_id: VersionTargetId,
+    pub episode_id: Option<i64>,
+    pub media_file_id: MediaFileId,
+}
+
+/// Narrow contract allowing `subtitles/` to remediate and auto-resolve `subtitle`-category
+/// `media_issues` rows without importing `requests/` modules or tables directly.
+#[async_trait]
+pub trait SubtitleIssueHook: Send + Sync {
+    async fn load_subtitle_issue_target(
+        &self,
+        issue_id: i64,
+    ) -> Result<SubtitleIssueTarget, CoreError>;
+
+    async fn mark_subtitle_issue_remediating_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        issue_id: i64,
+        note: &str,
+    ) -> Result<Option<DomainEvent>, CoreError>;
+
+    async fn auto_resolve_subtitle_issues_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_file_id: MediaFileId,
+        version_target_id: VersionTargetId,
+        resolution_note: &str,
+    ) -> Result<Vec<DomainEvent>, CoreError>;
 }
 
 /// Narrow read-only contract allowing `retention/` to check watchlist membership without

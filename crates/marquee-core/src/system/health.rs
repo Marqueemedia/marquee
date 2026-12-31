@@ -221,6 +221,21 @@ impl SystemService {
             }
         }
 
+        // 9. Native subtitle provider quota & backoff alerts (via narrow sidecar hook)
+        if let Some(ref lookup) = self.subtitle_health_lookup {
+            for issue in lookup.subtitle_health_issues().await? {
+                checks.push(HealthCheckItem {
+                    source: "SubtitleProviderCheck".to_string(),
+                    severity: if issue.is_error {
+                        HealthSeverity::Error
+                    } else {
+                        HealthSeverity::Warning
+                    },
+                    message: redact_secrets_in_text(&issue.message),
+                });
+            }
+        }
+
         Ok(checks)
     }
 

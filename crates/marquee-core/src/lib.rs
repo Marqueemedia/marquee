@@ -105,8 +105,9 @@ pub use external_auth::{
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
 pub use hooks::{
-    FileLifecycleHook, IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook,
-    UserPrivilegeGuard,
+    FileLifecycleHook, IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard,
+    SubtitleHealthLookup, SubtitleIssueHook, SubtitleIssueTarget, SubtitleProviderHealthIssue,
+    TargetLifecycleHook, UserPrivilegeGuard,
 };
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
@@ -242,7 +243,17 @@ pub use retention::{
     SafetyGateStatus, SaveRetentionRuleInput, WatchSyncCursorView, WatchSyncSummary,
 };
 pub use subtitles::{
-    DiscoveredSidecarSubtitle, ParsedSidecarTags, SubtitleFileLifecycleHook,
+    BlocklistReplaceSubtitleInput, BulkSetSubtitleAssignmentInput,
+    BulkSetSubtitleAssignmentResult, DiscoveredSidecarSubtitle, DownloadSubtitleInput,
+    EffectiveSubtitleProfileView, FixSubtitleIssueInput, FixSubtitleIssueResult,
+    ManualUploadSubtitleInput, MediaFileSubtitlesView, MediaSubtitleView, MissingSubtitleSlotView,
+    ParsedSidecarTags, SaveSubtitleProfileInput, SaveSubtitleProfileItemInput,
+    SaveSubtitleProviderInput, SetSubtitleAssignmentInput, SubtitleAssignmentView,
+    SubtitleBackfillSummary, SubtitleBlocklistView, SubtitleFileLifecycleHook, SubtitleHistoryView,
+    SubtitlePostImportSummary, SubtitleProfileItemView, SubtitleProfileView,
+    SubtitleProviderCapabilitiesView, SubtitleProviderTestResult, SubtitleProviderView,
+    SubtitleSearchCandidateView, SubtitleService, SubtitleSweepSummary, SubtitleWantedItemView,
+    SubtitleWantedPage, SubtitleWantedQuery, SyncSubtitleResult, TestSubtitleProviderInput,
     aad_subtitle_provider, discover_sidecar_subtitles_for_video,
     extract_unflagged_forced_subtitles_for_file, parse_sidecar_subtitle_tags,
     rewrite_sidecar_rel_path_for_move, sync_media_file_subtitles_tx, write_subtitle_atomic,

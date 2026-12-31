@@ -358,3 +358,353 @@ fn write_subtitle_atomic_respects_noreplace_and_refuses_symlinks() {
         assert!(sym_err.is_err());
     }
 }
+
+fn build_test_subtitle_service(
+    pools: marquee_db::DbPools,
+    data_dir: &std::path::Path,
+) -> (
+    super::SubtitleService,
+    crate::system::SystemService,
+    crate::requests::RequestService,
+) {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+    let cfg = crate::config_store::ConfigStore::new(pools.clone(), key.clone());
+    let events = crate::events::EventBus::new();
+    let http_factory = marquee_integrations::http::HttpClientFactory::new_default();
+    let resilience = marquee_integrations::resilience::HttpResilience::new();
+    let settings = crate::settings::SettingsService::new(cfg.clone(), http_factory.clone());
+    let jobs = crate::jobs::JobEngine::new(pools.clone(), events.clone());
+    let quality = crate::quality::QualityService::new(pools.clone())
+        .with_jobs(jobs.clone())
+        .with_config_store(cfg.clone());
+    let routing = crate::routing::RoutingService::new(pools.clone(), cfg.clone(), quality.clone());
+    let catalog = crate::catalog::CatalogService::new(pools.clone(), events.clone());
+    let targets = crate::targets::TargetService::new(
+        pools.clone(),
+        quality,
+        cfg.clone(),
+        events.clone(),
+    );
+    let requests = crate::requests::RequestService::new(
+        pools.clone(),
+        cfg.clone(),
+        catalog,
+        targets,
+        routing,
+        settings.clone(),
+        jobs.clone(),
+        events.clone(),
+    );
+    let subs = super::SubtitleService::new(
+        pools.clone(),
+        key,
+        cfg.clone(),
+        http_factory,
+        resilience,
+        events,
+        Arc::new(Semaphore::new(2)),
+    )
+    .with_jobs(jobs)
+    .with_issue_hook(Arc::new(requests.clone()));
+
+    let sys = crate::system::SystemService::new(
+        pools,
+        cfg,
+        settings,
+        Utc::now(),
+        crate::crypto::SecretKeySource::Ephemeral,
+        data_dir.to_path_buf(),
+    )
+    .with_subtitle_health_lookup(Arc::new(subs.clone()));
+    (subs, sys, requests)
+}
+
+async fn seed_movie_fixture(
+    pools: &marquee_db::DbPools,
+    title: &str,
+    audio_languages: Option<&str>,
+    media_info_json: Option<&str>,
+) -> (i64, i64, i64, i64) {
+    let now = Utc::now().fixed_offset();
+    let title = title.to_string();
+    let audio_languages = audio_languages.map(str::to_string);
+    let media_info_json = media_info_json.map(str::to_string);
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set(format!("Movies-{title}")),
+                    media_type: Set("movie".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(format!("/tmp/marquee-sub-test-{title}")),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set(title.clone()),
+                    sort_title: Set(title.to_lowercase()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set(title.clone()),
+                    monitored: Set(true),
+                    minimum_availability: Set("released".to_string()),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set(format!("{title}.mkv")),
+                    size_bytes: Set(1_000_000),
+                    audio_languages: Set(audio_languages),
+                    media_info_json: Set(media_info_json),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((lib.id, item.id, vt.id, mf.id))
+            })
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn provider_crud_enforces_aad_and_origin_bound_secret_anti_exfiltration() {
+    use marquee_domain::enums::SubtitleProviderType;
+    use secrecy::SecretString;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sub_prov.sqlite");
+    let pools = crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    let (subs, sys, _) = build_test_subtitle_service(pools.clone(), dir.path());
+
+    // Requires API key for OpenSubtitles.
+    let err = subs
+        .create_provider(super::SaveSubtitleProviderInput {
+            name: "OS-Main".to_string(),
+            provider_type: SubtitleProviderType::OpenSubtitles,
+            enabled: true,
+            priority: 10,
+            base_url: Some("https://api.opensubtitles.com/api/v1".to_string()),
+            username: Some("alice".to_string()),
+            api_key: None,
+            password: None,
+            clear_api_key: false,
+            clear_password: false,
+            allow_insecure_tls: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::error::CoreError::Validation { .. }));
+
+    let created = subs
+        .create_provider(super::SaveSubtitleProviderInput {
+            name: "OS-Main".to_string(),
+            provider_type: SubtitleProviderType::OpenSubtitles,
+            enabled: true,
+            priority: 10,
+            base_url: Some("https://api.opensubtitles.com/api/v1".to_string()),
+            username: Some("alice".to_string()),
+            api_key: Some(SecretString::from("super-secret-key")),
+            password: Some(SecretString::from("super-secret-pw")),
+            clear_api_key: false,
+            clear_password: false,
+            allow_insecure_tls: false,
+        })
+        .await
+        .unwrap();
+    assert!(created.has_api_key);
+    assert!(created.has_password);
+
+    // Changing origin without re-entering credentials must fail.
+    let origin_err = subs
+        .update_provider(
+            created.id,
+            super::SaveSubtitleProviderInput {
+                name: "OS-Main".to_string(),
+                provider_type: SubtitleProviderType::OpenSubtitles,
+                enabled: true,
+                priority: 10,
+                base_url: Some("https://evil.example/api/v1".to_string()),
+                username: Some("alice".to_string()),
+                api_key: None,
+                password: None,
+                clear_api_key: false,
+                clear_password: false,
+                allow_insecure_tls: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(origin_err, crate::error::CoreError::Validation { .. }));
+
+    // Downgrading allow_insecure_tls without re-entering credentials must fail.
+    let tls_err = subs
+        .test_provider(super::TestSubtitleProviderInput {
+            provider_id: Some(created.id),
+            provider_type: SubtitleProviderType::OpenSubtitles,
+            base_url: Some("https://api.opensubtitles.com/api/v1".to_string()),
+            username: None,
+            api_key: None,
+            password: None,
+            clear_api_key: false,
+            clear_password: false,
+            allow_insecure_tls: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(tls_err, crate::error::CoreError::Validation { .. }));
+
+    // Simulate quota exhaustion & check SystemService::health() reports SubtitleProviderCheck.
+    let future = (Utc::now() + chrono::Duration::hours(4)).fixed_offset();
+    let created_id = created.id;
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = marquee_db::entities::subtitle_providers::Entity::find_by_id(created_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: marquee_db::entities::subtitle_providers::ActiveModel = row.into();
+                am.quota_remaining = Set(Some(0));
+                am.quota_reset_at = Set(Some(future));
+                am.update(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let health = sys.health().await.unwrap();
+    assert!(health.iter().any(|h| {
+        h.source == "SubtitleProviderCheck" && h.message.contains("OS-Main") && h.message.contains("quota")
+    }));
+
+    subs.delete_provider(created.id).await.unwrap();
+    assert!(subs.list_providers().await.unwrap().is_empty());
+    pools.close_gracefully().await;
+}
+
+#[tokio::test]
+async fn subtitle_issue_hook_auto_resolves_only_subtitle_issues() {
+    use crate::hooks::SubtitleIssueHook;
+    use marquee_db::entities::media_issues;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sub_issues.sqlite");
+    let pools = crate::connect_migrate_and_bootstrap(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    let (_, _, requests) = build_test_subtitle_service(pools.clone(), dir.path());
+    let (_, item_id, vt_id, file_id) =
+        seed_movie_fixture(&pools, "IssueFilm", Some("en"), None).await;
+    let now = Utc::now().fixed_offset();
+
+    let (sub_issue, video_issue) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let s = media_issues::ActiveModel {
+                    media_item_id: Set(item_id),
+                    version_target_id: Set(Some(vt_id)),
+                    media_file_id: Set(Some(file_id)),
+                    category: Set("subtitle".to_string()),
+                    status: Set("open".to_string()),
+                    description: Set("Out of sync".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let v = media_issues::ActiveModel {
+                    media_item_id: Set(item_id),
+                    version_target_id: Set(Some(vt_id)),
+                    media_file_id: Set(Some(file_id)),
+                    category: Set("video".to_string()),
+                    status: Set("open".to_string()),
+                    description: Set("Macroblocking".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((s, v))
+            })
+        })
+        .await
+        .unwrap();
+
+    let events = pools
+        .write_tx_retry(|tx| {
+            let requests = requests.clone();
+            Box::pin(async move {
+                requests
+                    .auto_resolve_subtitle_issues_tx(
+                        tx,
+                        MediaFileId::new(file_id),
+                        VersionTargetId::new(vt_id),
+                        "Subtitle replaced",
+                    )
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+
+    let sub_after = media_issues::Entity::find_by_id(sub_issue.id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let vid_after = media_issues::Entity::find_by_id(video_issue.id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sub_after.status, "resolved");
+    assert_eq!(vid_after.status, "open");
+
+    pools.close_gracefully().await;
+}

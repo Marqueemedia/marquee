@@ -8,14 +8,29 @@
 //! `std::fs` inside `async fn`; every provider secret uses AAD `subtitle_provider:{id}`.
 
 mod inventory;
+mod providers_profiles;
 #[cfg(test)]
 mod tests;
+mod types;
 
 pub use self::inventory::{
     DiscoveredSidecarSubtitle, ParsedSidecarTags, SubtitleFileLifecycleHook,
     discover_sidecar_subtitles_for_video, extract_unflagged_forced_subtitles_for_file,
     parse_sidecar_subtitle_tags, rewrite_sidecar_rel_path_for_move, sync_media_file_subtitles_tx,
     write_subtitle_atomic,
+};
+pub use self::providers_profiles::SubtitleService;
+pub use self::types::{
+    BlocklistReplaceSubtitleInput, BulkSetSubtitleAssignmentInput,
+    BulkSetSubtitleAssignmentResult, DownloadSubtitleInput, EffectiveSubtitleProfileView,
+    FixSubtitleIssueInput, FixSubtitleIssueResult, ManualUploadSubtitleInput,
+    MediaFileSubtitlesView, MediaSubtitleView, MissingSubtitleSlotView, SaveSubtitleProfileInput,
+    SaveSubtitleProfileItemInput, SaveSubtitleProviderInput, SetSubtitleAssignmentInput,
+    SubtitleAssignmentView, SubtitleBackfillSummary, SubtitleBlocklistView, SubtitleHistoryView,
+    SubtitlePostImportSummary, SubtitleProfileItemView, SubtitleProfileView,
+    SubtitleProviderCapabilitiesView, SubtitleProviderTestResult, SubtitleProviderView,
+    SubtitleSearchCandidateView, SubtitleSweepSummary, SubtitleWantedItemView, SubtitleWantedPage,
+    SubtitleWantedQuery, SyncSubtitleResult, TestSubtitleProviderInput,
 };
 
 /// Canonical ChaCha20-Poly1305 AAD binding for `subtitle_providers.secret_enc`.

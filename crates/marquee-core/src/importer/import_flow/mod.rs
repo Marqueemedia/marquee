@@ -13,7 +13,7 @@ mod validation;
 use std::path::PathBuf;
 
 use marquee_domain::hygiene::CompiledHygienePolicy;
-use marquee_domain::{EpisodeId, QualityProfileId, TrackedDownloadId, VersionTargetId};
+use marquee_domain::{EpisodeId, MediaFileId, QualityProfileId, TrackedDownloadId, VersionTargetId};
 use sea_orm::EntityTrait;
 
 use self::commit::ImportCommitInput;
@@ -486,6 +486,11 @@ impl ImportService {
         );
         for ev in reconciled_requests {
             self.events.publish(ev);
+        }
+        let imported_file_id = MediaFileId::new(saved_row.id);
+        for hook in &self.file_hooks {
+            hook.after_file_imported(req.version_target_id, imported_file_id, is_upgrade)
+                .await;
         }
 
         let media_file = model_to_media_file_view(

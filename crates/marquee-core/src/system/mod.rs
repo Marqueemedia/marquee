@@ -149,6 +149,7 @@ pub struct SystemService {
     pub(super) events: Option<EventBus>,
     pub(super) sessions: Option<SessionStore>,
     pub(super) orphan_report_cache: Option<crate::acquisition::OrphanReportCache>,
+    pub(super) subtitle_health_lookup: Option<Arc<dyn crate::hooks::SubtitleHealthLookup>>,
     pub(super) iam_lifecycle_hooks: Vec<Arc<dyn crate::hooks::IamLifecycleHook>>,
 }
 
@@ -182,6 +183,7 @@ impl SystemService {
             events: None,
             sessions: None,
             orphan_report_cache: None,
+            subtitle_health_lookup: None,
             iam_lifecycle_hooks: Vec::new(),
         }
     }
@@ -209,6 +211,14 @@ impl SystemService {
         cache: crate::acquisition::OrphanReportCache,
     ) -> Self {
         self.orphan_report_cache = Some(cache);
+        self
+    }
+
+    pub fn with_subtitle_health_lookup(
+        mut self,
+        lookup: Arc<dyn crate::hooks::SubtitleHealthLookup>,
+    ) -> Self {
+        self.subtitle_health_lookup = Some(lookup);
         self
     }
 

@@ -24,7 +24,7 @@ use serde_json::json;
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
-use crate::hooks::FileLifecycleHook;
+use crate::hooks::{FileLifecycleHook, SubtitleIssueHook, SubtitleIssueTarget};
 use crate::iam::IamService;
 use crate::jobs::{EnqueueJobRequest, target_search_scoped_dedup_key};
 use crate::outbox::{
@@ -625,5 +625,252 @@ impl RequestService {
             .into_iter()
             .next()
             .ok_or_else(|| CoreError::Internal(anyhow::anyhow!("Resolved issue vanished")))
+    }
+}
+
+#[async_trait]
+impl SubtitleIssueHook for RequestService {
+    async fn load_subtitle_issue_target(
+        &self,
+        issue_id: i64,
+    ) -> Result<SubtitleIssueTarget, CoreError> {
+        let conn = self.db.read().conn();
+        let issue = media_issues::Entity::find_by_id(issue_id)
+            .one(conn)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))?;
+        if issue.category != "subtitle" {
+            return Err(CoreError::validation(
+                "Only subtitle-category issues support Fix Subtitles remediation",
+                Some("issue_id"),
+            ));
+        }
+        if !matches!(issue.status.as_str(), "open" | "remediating") {
+            return Err(CoreError::Conflict(
+                "Only open or remediating issues can be remediated".to_string(),
+            ));
+        }
+
+        let target_id = if let Some(vt) = issue.version_target_id {
+            vt
+        } else if let Some(fid) = issue.media_file_id {
+            media_files::Entity::find_by_id(fid)
+                .one(conn)
+                .await?
+                .map(|f| f.version_target_id)
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "Issue references a media file that no longer exists",
+                        Some("media_file_id"),
+                    )
+                })?
+        } else {
+            let targets = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(issue.media_item_id))
+                .order_by_asc(version_targets::Column::Id)
+                .all(conn)
+                .await?;
+            if targets.len() == 1 {
+                targets[0].id
+            } else {
+                return Err(CoreError::validation(
+                    "Issue has no version target or media file attached",
+                    Some("version_target_id"),
+                ));
+            }
+        };
+
+        let media_file_id = if let Some(fid) = issue.media_file_id {
+            if let Some(mf) = media_files::Entity::find_by_id(fid).one(conn).await? {
+                if mf.version_target_id != target_id {
+                    return Err(CoreError::validation(
+                        "Issue media file does not belong to the resolved version target",
+                        Some("media_file_id"),
+                    ));
+                }
+                mf.id
+            } else {
+                return Err(CoreError::validation(
+                    "No media file found on disk for this subtitle issue",
+                    Some("media_file_id"),
+                ));
+            }
+        } else {
+            let target_files = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(target_id))
+                .order_by_asc(media_files::Column::Id)
+                .all(conn)
+                .await?;
+            if let Some(ep_id) = issue.episode_id {
+                let tf_ids: Vec<i64> = target_files.iter().map(|f| f.id).collect();
+                if tf_ids.is_empty() {
+                    return Err(CoreError::validation(
+                        "No media file found on disk for this subtitle issue",
+                        Some("media_file_id"),
+                    ));
+                }
+                media_file_episodes::Entity::find()
+                    .filter(media_file_episodes::Column::EpisodeId.eq(ep_id))
+                    .filter(media_file_episodes::Column::MediaFileId.is_in(tf_ids))
+                    .one(conn)
+                    .await?
+                    .map(|j| j.media_file_id)
+                    .ok_or_else(|| {
+                        CoreError::validation(
+                            "No media file found for the reported episode",
+                            Some("media_file_id"),
+                        )
+                    })?
+            } else {
+                target_files.into_iter().next().map(|f| f.id).ok_or_else(|| {
+                    CoreError::validation(
+                        "No media file found on disk for this subtitle issue",
+                        Some("media_file_id"),
+                    )
+                })?
+            }
+        };
+
+        Ok(SubtitleIssueTarget {
+            issue_id: issue.id,
+            media_item_id: MediaItemId::new(issue.media_item_id),
+            version_target_id: VersionTargetId::new(target_id),
+            episode_id: issue.episode_id,
+            media_file_id: MediaFileId::new(media_file_id),
+        })
+    }
+
+    async fn mark_subtitle_issue_remediating_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        issue_id: i64,
+        note: &str,
+    ) -> Result<Option<DomainEvent>, CoreError> {
+        let issue = media_issues::Entity::find_by_id(issue_id)
+            .lock_exclusive_pg(tx)
+            .one(tx)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("Issue {issue_id} not found")))?;
+        if issue.category != "subtitle" {
+            return Err(CoreError::validation(
+                "Only subtitle-category issues support Fix Subtitles remediation",
+                Some("issue_id"),
+            ));
+        }
+        if !matches!(issue.status.as_str(), "open" | "remediating") {
+            return Err(CoreError::Conflict(
+                "Only open or remediating issues can be remediated".to_string(),
+            ));
+        }
+
+        let now = Utc::now().fixed_offset();
+        let media_item_id = issue.media_item_id;
+        let mut am: media_issues::ActiveModel = issue.into();
+        am.status = Set(MediaIssueStatus::Remediating.as_str().to_string());
+        am.remediation_kind = Set(Some("fix_subtitles".to_string()));
+        am.updated_at = Set(now);
+        am.update(tx).await?;
+
+        media_issue_comments::ActiveModel {
+            issue_id: Set(issue_id),
+            author_user_id: Set(None),
+            is_staff_only: Set(false),
+            is_staff_author: Set(true),
+            body: Set(note.to_string()),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(tx)
+        .await?;
+
+        Ok(Some(DomainEvent::IssueUpdated {
+            issue_id,
+            media_item_id: MediaItemId::new(media_item_id),
+        }))
+    }
+
+    async fn auto_resolve_subtitle_issues_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_file_id: MediaFileId,
+        version_target_id: VersionTargetId,
+        resolution_note: &str,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let fid = media_file_id.as_i64();
+        let vtid = version_target_id.as_i64();
+        let candidates = media_issues::Entity::find()
+            .filter(media_issues::Column::Category.eq("subtitle"))
+            .filter(media_issues::Column::Status.is_in(["open", "remediating"]))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(media_issues::Column::MediaFileId.eq(fid))
+                    .add(media_issues::Column::VersionTargetId.eq(vtid)),
+            )
+            .order_by_asc(media_issues::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let file_ep_ids: HashSet<i64> = media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.eq(fid))
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|j| j.episode_id)
+            .collect();
+
+        let now = Utc::now().fixed_offset();
+        let mut events = Vec::new();
+        for issue in candidates {
+            let matches_file = issue.media_file_id == Some(fid);
+            let matches_target = issue.version_target_id == Some(vtid)
+                && match issue.episode_id {
+                    Some(ep_id) => file_ep_ids.contains(&ep_id),
+                    None => true,
+                };
+            if !matches_file && !matches_target {
+                continue;
+            }
+            let title = media_items::Entity::find_by_id(issue.media_item_id)
+                .one(tx)
+                .await?
+                .map(|m| m.title)
+                .unwrap_or_else(|| format!("Media #{}", issue.media_item_id));
+            let mut am: media_issues::ActiveModel = issue.clone().into();
+            am.status = Set(MediaIssueStatus::Resolved.as_str().to_string());
+            am.resolution_note = Set(Some(resolution_note.to_string()));
+            am.resolved_at = Set(Some(now));
+            am.updated_at = Set(now);
+            am.update(tx).await?;
+
+            media_issue_comments::ActiveModel {
+                issue_id: Set(issue.id),
+                author_user_id: Set(None),
+                is_staff_only: Set(false),
+                is_staff_author: Set(true),
+                body: Set(resolution_note.to_string()),
+                created_at: Set(now),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?;
+
+            enqueue_issue_resolved_outbox_tx(
+                tx,
+                issue.id,
+                issue.media_item_id,
+                &title,
+                Some(resolution_note),
+            )
+            .await?;
+            events.push(DomainEvent::IssueUpdated {
+                issue_id: issue.id,
+                media_item_id: MediaItemId::new(issue.media_item_id),
+            });
+        }
+        Ok(events)
     }
 }
