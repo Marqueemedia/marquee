@@ -14,6 +14,11 @@ import { bulkAutoSearch } from '@/api/acquisition';
 import type { RootFolderResponse } from '@/api/libraries';
 import { applyOrganizeBulk } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import {
+  bulkSetSubtitleAssignments,
+  listSubtitleProfiles,
+  type SubtitleProfileResponse,
+} from '@/api/subtitles';
 import { listTags, type TagResponse } from '@/api/tags';
 import {
   bulkEditTargets,
@@ -73,6 +78,7 @@ const emit = defineEmits<{
 }>();
 
 const fetchedProfiles = ref<QualityProfileResponse[]>([]);
+const fetchedSubtitleProfiles = ref<SubtitleProfileResponse[]>([]);
 const fetchedTags = ref<TagResponse[]>([]);
 
 const rawProfiles = computed(() =>
@@ -139,6 +145,7 @@ const monitorPreset = ref<'' | MonitorPreset>('');
 const monitorNewItems = ref<'' | MonitorNewItems>('');
 const useSeasonFoldersChoice = ref<'unchanged' | 'true' | 'false'>('unchanged');
 const profileId = ref<string>('');
+const subtitleProfileChoice = ref<string>('');
 const minAvailability = ref<'' | MinimumAvailability>('');
 const rootFolderId = ref<string>('');
 const addTagId = ref<string>('');
@@ -161,6 +168,7 @@ const labelSuggestions = computed(() => {
 const jobsStore = useJobsStore();
 const workingTargetIds = ref<string[]>([]);
 const savedTargetIds = ref<Set<string>>(new Set());
+const savedSubtitleTargetIds = ref<Set<string>>(new Set());
 const pendingSavedCount = ref<number | null>(null);
 const saving = ref(false);
 const savingAction = ref<'apply' | 'applyAndSearch' | null>(null);
@@ -211,7 +219,7 @@ const isBusy = computed(
 );
 const tagConflict = computed(() => addTagId.value !== '' && addTagId.value === removeTagId.value);
 
-const hasChanges = computed(
+const hasNonSubtitleChanges = computed(
   () =>
     versionLabel.value.trim() !== '' ||
     monitoredChoice.value !== 'unchanged' ||
@@ -226,6 +234,10 @@ const hasChanges = computed(
     removeTagId.value !== '',
 );
 
+const hasSubtitleChanges = computed(() => subtitleProfileChoice.value !== '');
+
+const hasChanges = computed(() => hasNonSubtitleChanges.value || hasSubtitleChanges.value);
+
 function handleClose(): void {
   if (pendingSavedCount.value !== null) {
     const count = pendingSavedCount.value;
@@ -238,14 +250,15 @@ function handleClose(): void {
 async function loadOptions(): Promise<void> {
   const needProfiles = !props.profiles || props.profiles.length === 0;
   const needTags = !props.tags || props.tags.length === 0;
-  if (!needProfiles && !needTags) return;
   try {
-    const [p, t] = await Promise.all([
+    const [p, t, sp] = await Promise.all([
       needProfiles ? listQualityProfiles() : Promise.resolve(null),
       needTags ? listTags() : Promise.resolve(null),
+      listSubtitleProfiles().catch(() => null),
     ]);
     if (p) fetchedProfiles.value = p;
     if (t) fetchedTags.value = t;
+    if (sp) fetchedSubtitleProfiles.value = sp;
   } catch {
     // non-fatal
   }
@@ -259,48 +272,67 @@ async function applyBulk(andSearch = false): Promise<void> {
   saving.value = true;
   savingAction.value = andSearch ? 'applyAndSearch' : 'apply';
   errorMsg.value = '';
-  let savedAnyChunk = savedTargetIds.value.size > 0;
+  let savedAnyChunk = savedTargetIds.value.size > 0 || savedSubtitleTargetIds.value.size > 0;
   let savedAllEdits = false;
   try {
-    const qualityProfilePatch =
-      profileId.value === ''
-        ? undefined
-        : profileId.value === '__clear__'
-          ? null
-          : profileId.value;
-    const monitoredPatch =
-      monitoredChoice.value === 'unchanged' ? undefined : monitoredChoice.value === 'true';
-    const monitorPresetPatch =
-      hasEpisodic.value && monitorPreset.value ? monitorPreset.value : undefined;
-    const monitorNewItemsPatch =
-      hasEpisodic.value && monitorNewItems.value ? monitorNewItems.value : undefined;
-    const useSeasonFoldersPatch =
-      hasEpisodic.value && useSeasonFoldersChoice.value !== 'unchanged'
-        ? useSeasonFoldersChoice.value === 'true'
-        : undefined;
-    const minAvailabilityPatch =
-      hasMovies.value && minAvailability.value ? minAvailability.value : undefined;
-    const labelPatch = versionLabel.value.trim() || undefined;
-    const remainingIds = ids.filter((id) => !savedTargetIds.value.has(id));
-    saveProgress.value = { current: ids.length - remainingIds.length, total: ids.length };
-    for (let i = 0; i < remainingIds.length; i += BULK_EDIT_CHUNK_SIZE) {
-      const chunk = remainingIds.slice(i, i + BULK_EDIT_CHUNK_SIZE);
-      await bulkEditTargets({
-        target_ids: chunk,
-        label: labelPatch,
-        monitored: monitoredPatch,
-        monitor_preset: monitorPresetPatch,
-        monitor_new_items: monitorNewItemsPatch,
-        use_season_folders: useSeasonFoldersPatch,
-        quality_profile_id: qualityProfilePatch,
-        minimum_availability: minAvailabilityPatch,
-        root_folder_id: rootFolderId.value || undefined,
-        add_tag_ids: addTagId.value ? [addTagId.value] : undefined,
-        remove_tag_ids: removeTagId.value ? [removeTagId.value] : undefined,
-      });
-      for (const id of chunk) savedTargetIds.value.add(id);
-      savedAnyChunk = true;
-      saveProgress.value = { current: savedTargetIds.value.size, total: ids.length };
+    if (hasNonSubtitleChanges.value) {
+      const qualityProfilePatch =
+        profileId.value === ''
+          ? undefined
+          : profileId.value === '__clear__'
+            ? null
+            : profileId.value;
+      const monitoredPatch =
+        monitoredChoice.value === 'unchanged' ? undefined : monitoredChoice.value === 'true';
+      const monitorPresetPatch =
+        hasEpisodic.value && monitorPreset.value ? monitorPreset.value : undefined;
+      const monitorNewItemsPatch =
+        hasEpisodic.value && monitorNewItems.value ? monitorNewItems.value : undefined;
+      const useSeasonFoldersPatch =
+        hasEpisodic.value && useSeasonFoldersChoice.value !== 'unchanged'
+          ? useSeasonFoldersChoice.value === 'true'
+          : undefined;
+      const minAvailabilityPatch =
+        hasMovies.value && minAvailability.value ? minAvailability.value : undefined;
+      const labelPatch = versionLabel.value.trim() || undefined;
+      const remainingIds = ids.filter((id) => !savedTargetIds.value.has(id));
+      saveProgress.value = { current: ids.length - remainingIds.length, total: ids.length };
+      for (let i = 0; i < remainingIds.length; i += BULK_EDIT_CHUNK_SIZE) {
+        const chunk = remainingIds.slice(i, i + BULK_EDIT_CHUNK_SIZE);
+        await bulkEditTargets({
+          target_ids: chunk,
+          label: labelPatch,
+          monitored: monitoredPatch,
+          monitor_preset: monitorPresetPatch,
+          monitor_new_items: monitorNewItemsPatch,
+          use_season_folders: useSeasonFoldersPatch,
+          quality_profile_id: qualityProfilePatch,
+          minimum_availability: minAvailabilityPatch,
+          root_folder_id: rootFolderId.value || undefined,
+          add_tag_ids: addTagId.value ? [addTagId.value] : undefined,
+          remove_tag_ids: removeTagId.value ? [removeTagId.value] : undefined,
+        });
+        for (const id of chunk) savedTargetIds.value.add(id);
+        savedAnyChunk = true;
+        saveProgress.value = { current: savedTargetIds.value.size, total: ids.length };
+      }
+    }
+    if (hasSubtitleChanges.value) {
+      const subPayload =
+        subtitleProfileChoice.value === '__inherit__'
+          ? { clear: true }
+          : subtitleProfileChoice.value === '__disabled__'
+            ? { disabled: true }
+            : { subtitle_profile_id: Number(subtitleProfileChoice.value), disabled: false };
+      const remainingSubIds = ids.filter((id) => !savedSubtitleTargetIds.value.has(id));
+      saveProgress.value = { current: ids.length - remainingSubIds.length, total: ids.length };
+      for (let i = 0; i < remainingSubIds.length; i += BULK_EDIT_CHUNK_SIZE) {
+        const chunk = remainingSubIds.slice(i, i + BULK_EDIT_CHUNK_SIZE);
+        await bulkSetSubtitleAssignments({ target_ids: chunk, ...subPayload });
+        for (const id of chunk) savedSubtitleTargetIds.value.add(id);
+        savedAnyChunk = true;
+        saveProgress.value = { current: savedSubtitleTargetIds.value.size, total: ids.length };
+      }
     }
     savedAllEdits = true;
     const routingFieldsChanged =
@@ -333,7 +365,8 @@ async function applyBulk(andSearch = false): Promise<void> {
       errorMsg.value = `Changes were saved, but failed to queue search: ${msg}`;
     } else if (savedAnyChunk) {
       emit('saved');
-      errorMsg.value = `Saved ${savedTargetIds.value.size} of ${ids.length} target(s) before an error occurred: ${msg}`;
+      const count = Math.max(savedTargetIds.value.size, savedSubtitleTargetIds.value.size);
+      errorMsg.value = `Saved ${count} of ${ids.length} target(s) before an error occurred: ${msg}`;
     } else {
       errorMsg.value = msg;
     }
@@ -432,6 +465,7 @@ watch(
     monitorNewItems,
     useSeasonFoldersChoice,
     profileId,
+    subtitleProfileChoice,
     minAvailability,
     rootFolderId,
     addTagId,
@@ -440,6 +474,9 @@ watch(
   () => {
     if (savedTargetIds.value.size > 0) {
       savedTargetIds.value = new Set();
+    }
+    if (savedSubtitleTargetIds.value.size > 0) {
+      savedSubtitleTargetIds.value = new Set();
     }
   },
 );
@@ -450,11 +487,13 @@ watch(
     if (!isOpen) {
       workingTargetIds.value = [];
       savedTargetIds.value = new Set();
+      savedSubtitleTargetIds.value = new Set();
       pendingSavedCount.value = null;
       return;
     }
     workingTargetIds.value = [...props.targetIds];
     savedTargetIds.value = new Set();
+    savedSubtitleTargetIds.value = new Set();
     pendingSavedCount.value = null;
     errorMsg.value = '';
     statusMsg.value = '';
@@ -470,6 +509,7 @@ watch(
     monitorNewItems.value = '';
     useSeasonFoldersChoice.value = 'unchanged';
     profileId.value = '';
+    subtitleProfileChoice.value = '';
     minAvailability.value = '';
     rootFolderId.value = '';
     addTagId.value = '';
@@ -576,6 +616,23 @@ watch(
               <option value="__clear__">Clear (No Profile)</option>
               <option v-for="p in effectiveProfiles" :key="String(p.id)" :value="String(p.id)">
                 {{ formatProfileOption(p) }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label for="mass-edit-subtitle-profile" class="block micro-label">Subtitle Profile</label>
+            <select
+              id="mass-edit-subtitle-profile"
+              v-model="subtitleProfileChoice"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">No Change</option>
+              <option value="__inherit__">Inherit (Clear Override)</option>
+              <option value="__disabled__">Disable Subtitles</option>
+              <option v-for="sp in fetchedSubtitleProfiles" :key="sp.id" :value="String(sp.id)">
+                {{ sp.name }}
               </option>
             </select>
           </div>

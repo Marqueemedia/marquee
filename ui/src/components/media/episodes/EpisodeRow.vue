@@ -7,6 +7,7 @@ import {
   Bookmark,
   BookmarkCheck,
   Calendar,
+  Captions,
   Clock,
   Download,
   Link2,
@@ -54,6 +55,7 @@ const emit = defineEmits<{
   autoSearch: [];
   interactiveSearch: [];
   matchFile: [file: MediaFileResponse];
+  subtitlesFile: [file: MediaFileResponse];
   deleteFile: [file: MediaFileResponse];
 }>();
 
@@ -191,6 +193,17 @@ function stateForTarget(targetId: string): TargetEpisodeResponse | null {
                 class="flex shrink-0 items-center gap-1"
               >
                 <button
+                  v-if="canManage"
+                  type="button"
+                  data-episode-subtitles-btn
+                  class="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
+                  aria-label="Manage subtitles"
+                  title="Manage subtitles"
+                  @click="emit('subtitlesFile', f)"
+                >
+                  <Captions class="h-3 w-3" />
+                </button>
+                <button
                   v-if="canManage && hasAnyEpisodes"
                   type="button"
                   class="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
@@ -287,6 +300,17 @@ function stateForTarget(targetId: string): TargetEpisodeResponse | null {
             @click="emit('interactiveSearch')"
           >
             <Search class="h-3.5 w-3.5" />
+          </button>
+          <button
+            v-if="files.length === 1 && canManage"
+            type="button"
+            data-episode-subtitles-btn
+            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
+            aria-label="Manage subtitles"
+            title="Manage subtitles"
+            @click="emit('subtitlesFile', files[0]!)"
+          >
+            <Captions class="h-3.5 w-3.5" />
           </button>
           <button
             v-if="files.length === 1 && canManage && hasAnyEpisodes"

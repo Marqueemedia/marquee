@@ -52,6 +52,10 @@ const JOB_KIND_LABELS: Record<string, string> = {
   trakt_watchlist_sync: 'Trakt Watchlist Sync',
   import_list_sync: 'Import List Sync',
   import_list_sync_all: 'Import Lists Sweep',
+  subtitle_post_import: 'Subtitle Search',
+  subtitle_backlog_sweep: 'Subtitle Backlog Sweep',
+  subtitle_sync_timing: 'Subtitle Timing Sync',
+  subtitle_inventory_backfill: 'Subtitle Inventory Backfill',
 };
 
 export function formatJobKind(kind: string): string {
@@ -76,6 +80,8 @@ const INTERACTIVE_COMPLETION_JOB_KINDS = new Set<string>([
   'target_move',
   'backup_create',
   'bulk_search',
+  'subtitle_sync_timing',
+  'subtitle_inventory_backfill',
 ]);
 
 export function isQuietCompletionJobKind(kind: string): boolean {

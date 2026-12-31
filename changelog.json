@@ -4,6 +4,9 @@
     "date": "2026-12-29",
     "title": "Seeding Reaper, Cross-Seed Payload Safety & Storage Hygiene",
     "new": [
+      "Added Native Subtitles & Timing Sync (Bazarr replacement): 6 pure-Rust REST providers (OpenSubtitles.com, SubDL, SubSource, Subvault, AnimeTosho, Jimaku.cc ja-only), encrypted provider credentials with quota/backoff health alerts, and 3-level language profiles (library, title, version) supporting forced, HI, audio-mismatch, and upgrade-window policies",
+      "Added pure-Rust DP subtitle timing sync (sub-to-sub fast path with ffmpeg audio VAD fallback), post-import search, scheduled backlog sweep, throttled existing-library inventory backfill, and 2 MiB manual .srt/.ass/.vtt uploads",
+      "Added Subtitle Manager modal on Media Detail, Wanted → Missing Subtitles tab with bulk search and language filtering, Subtitle Profile assignment in Library Mass Edit, and 1-click Fix Subtitles remediation on Media Issues",
       "Added Library Codec, HDR, Resolution, Audio, Bitrate & Health Analytics dashboard (ReadDb-only) with outlier tables and per-library filtering",
       "Added Media Issue reporting with duplicate watcher coalescing, household 'Notify me when fixed' banner, staff Issues triage tab, 1-click zero-gap Release Replacement (with force_replace override), FileLifecycleHook auto-resolution, and live sanitized Time-to-Couch SSE progress pills",
       "Added cross-client dead-tracker reaping for ImportedSeeding torrents across qBittorrent, Transmission, Deluge, and rTorrent with configurable grace period (dead_tracker_grace_mins)",

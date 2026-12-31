@@ -22,6 +22,7 @@ import OwnedFilesLedger from '@/components/media/OwnedFilesLedger.vue';
 import ReportIssueModal from '@/components/media/ReportIssueModal.vue';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import SeasonEpisodeAccordion from '@/components/media/SeasonEpisodeAccordion.vue';
+import SubtitleManagerModal from '@/components/media/SubtitleManagerModal.vue';
 import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
 import DeleteMediaModal from '@/components/media/detail/DeleteMediaModal.vue';
 import FixMatchModal from '@/components/media/detail/FixMatchModal.vue';
@@ -34,7 +35,7 @@ import {
   type MediaIssueCreateResponse,
   type MediaIssueResponse,
 } from '@/api/issues';
-import type { MediaItemDetailResponse } from '@/api/media';
+import type { MediaFileResponse, MediaItemDetailResponse } from '@/api/media';
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import type { VersionTargetDetailResponse } from '@/api/targets';
 import { useMediaActions } from '@/composables/useMediaActions';
@@ -80,6 +81,7 @@ const moveInitialSuggestion = ref<RoutingSuggestionResponse | null>(null);
 const deleteMediaOpen = ref(false);
 const deletingMedia = ref(false);
 const removeTargetId = ref<string | null>(null);
+const subtitleTargetFile = ref<MediaFileResponse | null>(null);
 const seasonAccordionRef = ref<InstanceType<typeof SeasonEpisodeAccordion> | null>(null);
 
 let resetActionsFn: (() => void) | null = null;
@@ -130,6 +132,7 @@ const {
     moveModalOpen.value = false;
     deleteMediaOpen.value = false;
     removeTargetId.value = null;
+    subtitleTargetFile.value = null;
     manualImportOpen.value = false;
     reportIssueOpen.value = false;
     issuesLoadSeq += 1;
@@ -542,6 +545,7 @@ function openRequestModal(seasonNumber: number | null = null): void {
                 :read-only-mode="effectiveReadOnly"
                 :recycle-bin-path="effectiveRecycleBinPath"
                 @deleted="loadAll(String(target.summary.id))"
+                @subtitles="(file) => { subtitleTargetFile = file; }"
               />
               <OwnedFilesLedger
                 v-else-if="target.files.some((f) => f.episode_ids.length === 0)"
@@ -554,6 +558,7 @@ function openRequestModal(seasonNumber: number | null = null): void {
                 :recycle-bin-path="effectiveRecycleBinPath"
                 @deleted="loadAll(String(target.summary.id))"
                 @assign="(file) => seasonAccordionRef?.openMatchFile(file)"
+                @subtitles="(file) => { subtitleTargetFile = file; }"
               />
             </template>
           </VersionTargetStrip>
@@ -610,6 +615,7 @@ function openRequestModal(seasonNumber: number | null = null): void {
             @auto-search-scope="(scope) => handleAutoSearch(scope)"
             @interactive-search-scope="(scope) => openInteractiveSearch(scope)"
             @request-season="(sn) => openRequestModal(sn)"
+            @subtitles-file="(file) => { subtitleTargetFile = file; }"
           />
 
           <MediaCreditsStrip
@@ -656,6 +662,19 @@ function openRequestModal(seasonNumber: number | null = null): void {
         :can-grab="canGrab"
         @close="releasePickerOpen = false"
         @grabbed="handleReleaseGrabbed"
+      />
+
+      <SubtitleManagerModal
+        v-if="canManage"
+        :open="Boolean(subtitleTargetFile)"
+        :media-file-id="subtitleTargetFile ? String(subtitleTargetFile.id) : null"
+        :media-item-id="String(media.id)"
+        :version-target-id="subtitleTargetFile ? String(subtitleTargetFile.version_target_id) : activeTargetId"
+        :file-label="subtitleTargetFile?.relative_path ?? null"
+        :can-manage="canManage"
+        :read-only-mode="effectiveReadOnly"
+        @close="subtitleTargetFile = null"
+        @changed="loadAll()"
       />
 
       <OrganizeRenameDrawer

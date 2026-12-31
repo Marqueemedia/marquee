@@ -77,6 +77,7 @@ const emit = defineEmits<{
   autoSearchScope: [scope: { targetId: string; season?: number; episode?: number }];
   interactiveSearchScope: [scope: { targetId: string; season?: number; episode?: number; label: string }];
   requestSeason: [seasonNumber: number];
+  subtitlesFile: [file: MediaFileResponse];
 }>();
 
 const autoSearchDisabledReason = computed(() => {
@@ -579,6 +580,7 @@ async function confirmDeleteFile(): Promise<void> {
               })
           "
           @match-file="openMatchFile($event)"
+          @subtitles-file="emit('subtitlesFile', $event)"
           @delete-file="openDeleteFile($event)"
         />
       </div>

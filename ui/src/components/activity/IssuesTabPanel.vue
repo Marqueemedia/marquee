@@ -11,6 +11,7 @@ import {
   AlertCircle,
   Bell,
   BellRing,
+  Captions,
   CheckCircle2,
   Film,
   Flag,
@@ -36,10 +37,12 @@ import {
   type MediaIssueResponse,
   type MediaIssueStatus,
 } from '@/api/issues';
+import { COMMON_SUBTITLE_LANGUAGES, fixSubtitleIssue } from '@/api/subtitles';
 import { listTargets } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
 import { useToastStore } from '@/stores/toasts';
 
 const emit = defineEmits<{
@@ -47,10 +50,14 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
+const jobsStore = useJobsStore();
 const toasts = useToastStore();
 
 const canManage = computed(() => auth.canManageRequests);
 const canViewLibrary = computed(() => auth.hasPermission('library.view'));
+const canFixSubtitles = computed(
+  () => auth.canWrite && (auth.canManageRequests || auth.hasPermission('library.manage')),
+);
 const canReplaceRelease = computed(
   () =>
     auth.canManageRequests &&
@@ -84,6 +91,13 @@ const replacing = ref(false);
 const resolveTarget = ref<{ issue: MediaIssueResponse; status: 'resolved' | 'dismissed' } | null>(null);
 const resolutionNote = ref('');
 const resolving = ref(false);
+
+// Fix Subtitles modal state
+const fixSubtitleTarget = ref<MediaIssueResponse | null>(null);
+const fixSubtitleAction = ref<'replace' | 'sync'>('replace');
+const fixSubtitleBlocklist = ref(true);
+const fixSubtitleLanguage = ref('');
+const fixingSubtitles = ref(false);
 
 const STATUS_OPTIONS = [
   { value: 'active', label: 'Active (Open & Remediating)' },
@@ -337,6 +351,47 @@ async function confirmReplace(): Promise<void> {
   }
 }
 
+function openFixSubtitlesModal(issue: MediaIssueResponse): void {
+  fixSubtitleTarget.value = issue;
+  fixSubtitleAction.value = 'replace';
+  fixSubtitleBlocklist.value = true;
+  fixSubtitleLanguage.value = '';
+}
+
+async function confirmFixSubtitles(): Promise<void> {
+  if (!fixSubtitleTarget.value || fixingSubtitles.value) return;
+  const target = fixSubtitleTarget.value;
+  const action = fixSubtitleAction.value;
+  fixingSubtitles.value = true;
+  actionError.value = '';
+  try {
+    const res = await fixSubtitleIssue(target.id, {
+      action,
+      blocklist_current: action === 'replace' ? fixSubtitleBlocklist.value : false,
+      language: action === 'replace' && fixSubtitleLanguage.value ? fixSubtitleLanguage.value : null,
+    });
+    if (res.job_id) {
+      jobsStore.track(
+        String(res.job_id),
+        action === 'sync' ? 'subtitle_sync_timing' : 'subtitle_post_import',
+      );
+    }
+    fixSubtitleTarget.value = null;
+    toasts.success(
+      action === 'sync' ? 'Subtitle timing sync queued' : 'Subtitle replacement queued',
+      target.media_title,
+    );
+    emit('summaryChanged');
+    await loadIssues();
+  } catch (err) {
+    const msg = errorMessage(err, 'Failed to queue subtitle fix.');
+    actionError.value = msg;
+    toasts.error('Fix subtitles failed', msg);
+  } finally {
+    fixingSubtitles.value = false;
+  }
+}
+
 function openResolveModal(issue: MediaIssueResponse, status: 'resolved' | 'dismissed'): void {
   resolveTarget.value = { issue, status };
   resolutionNote.value = '';
@@ -498,6 +553,17 @@ async function confirmResolve(): Promise<void> {
           </div>
 
           <div class="flex flex-wrap items-center gap-2 shrink-0 sm:justify-end">
+            <button
+              v-if="canFixSubtitles && issue.category === 'subtitle' && (issue.status === 'open' || issue.status === 'remediating')"
+              type="button"
+              data-fix-subtitles-btn
+              class="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg hover:opacity-90 cursor-pointer"
+              @click="openFixSubtitlesModal(issue)"
+            >
+              <Captions class="h-3.5 w-3.5" />
+              <span>Fix Subtitles</span>
+            </button>
+
             <button
               v-if="canReplaceRelease && (issue.status === 'open' || issue.status === 'remediating')"
               type="button"
@@ -684,6 +750,108 @@ async function confirmResolve(): Promise<void> {
             <Loader2 v-if="replacing" class="h-4 w-4 animate-spin" />
             <RotateCcw v-else class="h-4 w-4" />
             <span>Start Replacement</span>
+          </button>
+        </div>
+      </template>
+    </ArchitecturalModal>
+
+    <!-- Fix Subtitles Modal -->
+    <ArchitecturalModal
+      :open="fixSubtitleTarget !== null"
+      title="Fix Subtitles"
+      :subtitle="fixSubtitleTarget?.media_title ?? null"
+      size="sm"
+      :busy="fixingSubtitles"
+      @close="fixSubtitleTarget = null"
+    >
+      <div class="space-y-3 text-xs text-fg/90">
+        <div class="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            data-fix-subtitles-mode-replace
+            class="rounded-md border px-3 py-2 text-xs font-medium cursor-pointer transition-colors"
+            :class="
+              fixSubtitleAction === 'replace'
+                ? 'border-accent bg-accent-soft text-accent'
+                : 'border-border bg-obi text-muted hover:text-fg'
+            "
+            @click="fixSubtitleAction = 'replace'"
+          >
+            Replace Subtitles
+          </button>
+          <button
+            type="button"
+            data-fix-subtitles-mode-sync
+            class="rounded-md border px-3 py-2 text-xs font-medium cursor-pointer transition-colors"
+            :class="
+              fixSubtitleAction === 'sync'
+                ? 'border-accent bg-accent-soft text-accent'
+                : 'border-border bg-obi text-muted hover:text-fg'
+            "
+            @click="fixSubtitleAction = 'sync'"
+          >
+            Re-Sync Timing
+          </button>
+        </div>
+
+        <template v-if="fixSubtitleAction === 'replace'">
+          <label class="flex items-start gap-2 rounded-md border border-border bg-obi/60 p-2.5 cursor-pointer">
+            <input
+              v-model="fixSubtitleBlocklist"
+              type="checkbox"
+              class="mt-0.5 rounded border-border"
+            />
+            <span class="space-y-0.5">
+              <span class="block font-medium text-fg">
+                Blocklist current subtitles before replacing
+              </span>
+              <span class="block text-[11px] text-muted">
+                Prevents re-downloading the broken subtitle track when searching providers.
+              </span>
+            </span>
+          </label>
+
+          <div class="space-y-1">
+            <label for="fix-subtitle-lang" class="block text-xs font-medium text-fg">
+              Language <span class="font-normal text-muted">(optional)</span>
+            </label>
+            <select
+              id="fix-subtitle-lang"
+              v-model="fixSubtitleLanguage"
+              class="w-full rounded-md border border-border bg-obi px-2.5 py-1.5 text-base sm:text-sm text-fg"
+            >
+              <option value="">All missing languages</option>
+              <option v-for="lang in COMMON_SUBTITLE_LANGUAGES" :key="lang.code" :value="lang.code">
+                {{ lang.label }}
+              </option>
+            </select>
+          </div>
+        </template>
+
+        <p v-else class="text-[11px] text-muted">
+          Aligns the current external subtitle track against embedded dialogue or audio timing.
+        </p>
+      </div>
+      <template #footer>
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="rounded-md border border-border bg-card px-3 py-1.5 text-sm text-fg hover:bg-obi cursor-pointer"
+            :disabled="fixingSubtitles"
+            @click="fixSubtitleTarget = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            data-fix-subtitles-confirm
+            class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-sm font-medium text-accent-fg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            :disabled="fixingSubtitles"
+            @click="confirmFixSubtitles"
+          >
+            <Loader2 v-if="fixingSubtitles" class="h-4 w-4 animate-spin" />
+            <Captions v-else class="h-4 w-4" />
+            <span>{{ fixSubtitleAction === 'sync' ? 'Queue Sync' : 'Queue Replacement' }}</span>
           </button>
         </div>
       </template>

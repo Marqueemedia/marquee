@@ -6,7 +6,7 @@
  * with `ConfirmModal` confirmation.
  */
 import { computed, ref } from 'vue';
-import { FileVideo, Info, Link2, Trash2 } from 'lucide-vue-next';
+import { Captions, FileVideo, Info, Link2, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import { deleteMediaFile, type MediaFileResponse } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
@@ -38,6 +38,7 @@ const effectiveCanDelete = computed(() => props.canDelete);
 const emit = defineEmits<{
   deleted: [];
   assign: [file: MediaFileResponse];
+  subtitles: [file: MediaFileResponse];
 }>();
 
 const fileToDelete = ref<MediaFileResponse | null>(null);
@@ -207,6 +208,18 @@ async function confirmDelete(): Promise<void> {
                 @click="toggleMediaInfo(String(file.id))"
               >
                 <Info class="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                v-if="canManage"
+                type="button"
+                data-file-subtitles-btn
+                class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-card text-muted hover:text-fg hover:bg-chip rounded-ui transition-colors cursor-pointer"
+                title="Manage subtitles"
+                aria-label="Manage subtitles"
+                @click="emit('subtitles', file)"
+              >
+                <Captions class="h-3.5 w-3.5" />
               </button>
 
               <button

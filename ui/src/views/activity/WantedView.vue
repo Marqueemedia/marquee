@@ -10,6 +10,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search, Zap } from 'lucide-vue-next';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
+import SubtitleManagerModal from '@/components/media/SubtitleManagerModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import { automaticSearch } from '@/api/acquisition';
@@ -19,14 +20,23 @@ import {
   type WantedItemResponse,
 } from '@/api/dashboard';
 import { getMedia, type EpisodeResponse } from '@/api/media';
+import {
+  COMMON_SUBTITLE_LANGUAGES,
+  getWantedSubtitles,
+  searchWantedSubtitles,
+  type SubtitleWantedItemResponse,
+} from '@/api/subtitles';
 import { ApiClientError } from '@/lib/api';
 import { episodeCode, formatDate } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
 const auth = useAuthStore();
+const jobsStore = useJobsStore();
 const shell = useShellStore();
 const canInteractiveSearch = computed(() => auth.hasPermission('library.manage'));
+const canManageSubtitles = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 const canSearchQueue = computed(
   () =>
     auth.hasPermission('library.manage') &&
@@ -34,24 +44,31 @@ const canSearchQueue = computed(
     auth.canWrite,
 );
 
-const activeTab = ref<'missing' | 'cutoff'>('missing');
+const activeTab = ref<'missing' | 'cutoff' | 'subtitles'>('missing');
 const mediaTypeFilter = ref<'all' | 'movie' | 'series' | 'anime'>('all');
 const libraryFilter = ref('all');
 const includeUnreleased = ref(false);
+const languageFilter = ref('');
 const page = ref(1);
 const pageSize = 25;
 
 const loading = ref(true);
 const error = ref('');
 const items = ref<WantedItemResponse[]>([]);
+const subtitleItems = ref<SubtitleWantedItemResponse[]>([]);
 const total = ref(0);
 const missingTotal = ref<number | null>(null);
 const cutoffTotal = ref<number | null>(null);
+const subtitlesTotal = ref<number | null>(null);
 
 const selectedKeys = ref<Set<string>>(new Set());
+const selectedSubtitleFileIds = ref<Set<string>>(new Set());
 const batchProgress = ref<{ current: number; total: number } | null>(null);
+const searchingSubtitles = ref(false);
 const rowSearchingKey = ref<string | null>(null);
+const rowSearchingSubFileId = ref<string | null>(null);
 const interactiveTarget = ref<WantedItemResponse | null>(null);
+const subtitleManagerTarget = ref<SubtitleWantedItemResponse | null>(null);
 const interactiveEpisodes = ref<EpisodeResponse[]>([]);
 let interactiveEpisodesSeq = 0;
 const feedback = ref('');
@@ -110,11 +127,18 @@ const allOnPageSelected = computed(
     filteredItems.value.every((item) => selectedKeys.value.has(itemKey(item))),
 );
 
+const allSubtitlesSelected = computed(
+  () =>
+    subtitleItems.value.length > 0 &&
+    subtitleItems.value.every((item) => selectedSubtitleFileIds.value.has(String(item.media_file_id))),
+);
+
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)));
 
 const tabs = computed(() => [
   { id: 'missing', label: 'Missing', count: missingTotal.value ?? undefined, tone: 'err' as const },
   { id: 'cutoff', label: 'Cutoff Unmet', count: cutoffTotal.value ?? undefined, tone: 'warn' as const },
+  { id: 'subtitles', label: 'Missing Subtitles', count: subtitlesTotal.value ?? undefined, tone: 'info' as const },
 ]);
 
 let loadSeq = 0;
@@ -125,6 +149,21 @@ async function loadPage(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
+    if (tab === 'subtitles') {
+      const res = await getWantedSubtitles({
+        page: page.value,
+        page_size: pageSize,
+        library_id: libraryFilter.value !== 'all' ? libraryFilter.value : undefined,
+        media_type: mediaTypeFilter.value !== 'all' ? mediaTypeFilter.value : undefined,
+        language: languageFilter.value || undefined,
+      });
+      if (seq !== loadSeq) return;
+      subtitleItems.value = res.items;
+      total.value = res.total;
+      subtitlesTotal.value = res.total;
+      selectedSubtitleFileIds.value = new Set();
+      return;
+    }
     const parsedLibId = libraryFilter.value !== 'all' ? Number(libraryFilter.value) : NaN;
     const query = {
       page: page.value,
@@ -161,6 +200,15 @@ watch([activeTab, libraryFilter, mediaTypeFilter, includeUnreleased], () => {
   void loadPage();
 });
 
+watch(languageFilter, () => {
+  if (activeTab.value !== 'subtitles') return;
+  if (page.value !== 1) {
+    page.value = 1;
+    return;
+  }
+  void loadPage();
+});
+
 watch(page, () => void loadPage());
 
 let isUnmounted = false;
@@ -170,12 +218,19 @@ onBeforeUnmount(() => {
 
 onMounted(() => {
   void loadPage();
-  // Seed the inactive tab's count in background without overwriting a newer filtered total.
+  // Seed the inactive tabs' counts in background without overwriting a newer filtered total.
   const seededAt = loadSeq;
   void getWantedCutoff({ page: 1, page_size: 1 })
     .then((r) => {
       if (!isUnmounted && seededAt === loadSeq && cutoffTotal.value === null) {
         cutoffTotal.value = r.total;
+      }
+    })
+    .catch(() => {});
+  void getWantedSubtitles({ page: 1, page_size: 1 })
+    .then((r) => {
+      if (!isUnmounted && seededAt === loadSeq && subtitlesTotal.value === null) {
+        subtitlesTotal.value = r.total;
       }
     })
     .catch(() => {});
@@ -195,6 +250,59 @@ function toggleOne(item: WantedItemResponse): void {
   if (next.has(key)) next.delete(key);
   else next.add(key);
   selectedKeys.value = next;
+}
+
+function toggleAllSubtitles(): void {
+  if (allSubtitlesSelected.value) {
+    selectedSubtitleFileIds.value = new Set();
+  } else {
+    selectedSubtitleFileIds.value = new Set(
+      subtitleItems.value.map((i) => String(i.media_file_id)),
+    );
+  }
+}
+
+function toggleOneSubtitle(fileId: string): void {
+  const next = new Set(selectedSubtitleFileIds.value);
+  if (next.has(fileId)) next.delete(fileId);
+  else next.add(fileId);
+  selectedSubtitleFileIds.value = next;
+}
+
+async function searchSingleSubtitle(item: SubtitleWantedItemResponse): Promise<void> {
+  if (!canManageSubtitles.value || rowSearchingSubFileId.value || searchingSubtitles.value) return;
+  const fid = String(item.media_file_id);
+  rowSearchingSubFileId.value = fid;
+  feedback.value = '';
+  error.value = '';
+  try {
+    const res = await searchWantedSubtitles([fid]);
+    for (const jid of res.job_ids) jobsStore.track(String(jid), 'subtitle_post_import');
+    feedback.value = `Queued subtitle search for "${item.title}".`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Subtitle search failed.';
+  } finally {
+    rowSearchingSubFileId.value = null;
+  }
+}
+
+async function searchSelectedSubtitles(): Promise<void> {
+  if (!canManageSubtitles.value || searchingSubtitles.value) return;
+  const fileIds = Array.from(selectedSubtitleFileIds.value);
+  if (fileIds.length === 0) return;
+  searchingSubtitles.value = true;
+  feedback.value = '';
+  error.value = '';
+  try {
+    const res = await searchWantedSubtitles(fileIds);
+    for (const jid of res.job_ids) jobsStore.track(String(jid), 'subtitle_post_import');
+    selectedSubtitleFileIds.value = new Set();
+    feedback.value = `Queued subtitle search for ${res.job_ids.length} file(s).`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to queue subtitle searches.';
+  } finally {
+    searchingSubtitles.value = false;
+  }
 }
 
 async function searchSingle(item: WantedItemResponse): Promise<void> {
@@ -279,7 +387,20 @@ async function searchSelected(): Promise<void> {
     <CommandBar :metrics="[{ label: `${total} items` }]">
       <template #actions>
         <button
-          v-if="canSearchQueue"
+          v-if="activeTab === 'subtitles' && canManageSubtitles"
+          type="button"
+          data-wanted-subtitles-bulk-btn
+          class="btn btn-primary"
+          :disabled="selectedSubtitleFileIds.size === 0 || searchingSubtitles"
+          @click="searchSelectedSubtitles"
+        >
+          <Loader2 v-if="searchingSubtitles" class="h-3.5 w-3.5 animate-spin" />
+          <Zap v-else class="h-3.5 w-3.5" />
+          <span>Search Missing ({{ selectedSubtitleFileIds.size }})</span>
+        </button>
+
+        <button
+          v-else-if="activeTab !== 'subtitles' && canSearchQueue"
           type="button"
           class="btn btn-primary"
           :disabled="selectedKeys.size === 0 || Boolean(batchProgress)"
@@ -323,7 +444,20 @@ async function searchSelected(): Promise<void> {
       </div>
 
       <div class="flex flex-wrap items-center gap-3">
-        <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+        <select
+          v-if="activeTab === 'subtitles'"
+          v-model="languageFilter"
+          data-wanted-subtitles-lang
+          class="field w-auto max-w-full min-w-0 text-base sm:text-sm"
+          aria-label="Filter by subtitle language"
+        >
+          <option value="">All Languages</option>
+          <option v-for="lang in COMMON_SUBTITLE_LANGUAGES" :key="lang.code" :value="lang.code">
+            {{ lang.label }}
+          </option>
+        </select>
+
+        <label v-else class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="includeUnreleased" type="checkbox" class="accent-[var(--accent)]" />
           <span>Include Unreleased</span>
         </label>
@@ -344,9 +478,152 @@ async function searchSelected(): Promise<void> {
     <p v-if="feedback" class="alert alert-ok font-mono text-xs" role="status">{{ feedback }}</p>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
+    <!-- Missing Subtitles Ledger -->
+    <template v-if="activeTab === 'subtitles'">
+      <div
+        v-if="!loading && subtitleItems.length === 0"
+        class="border border-dashed border-border rounded-ui py-12 text-center text-sm text-muted"
+      >
+        No missing subtitles for the current filters.
+      </div>
+
+      <div v-else class="border border-border rounded-ui bg-card overflow-hidden">
+        <div class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2 text-xs">
+          <label
+            v-if="canManageSubtitles"
+            class="inline-flex items-center gap-2 cursor-pointer font-mono text-muted"
+          >
+            <input
+              type="checkbox"
+              class="accent-[var(--accent)]"
+              :checked="allSubtitlesSelected"
+              @change="toggleAllSubtitles"
+            />
+            <span>Select All on Page</span>
+          </label>
+          <span v-else class="font-mono text-muted">{{ subtitleItems.length }} on page</span>
+          <span class="font-mono text-[11px] tabular-nums text-muted">
+            Page {{ page }} / {{ totalPages }}
+          </span>
+        </div>
+
+        <ul class="divide-y divide-border">
+          <li
+            v-for="item in subtitleItems"
+            :key="String(item.media_file_id)"
+            data-wanted-subtitle-row
+            class="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 hover:bg-obi/50"
+          >
+            <div class="flex items-start gap-2.5 min-w-0 flex-1">
+              <input
+                v-if="canManageSubtitles"
+                type="checkbox"
+                class="mt-1 accent-[var(--accent)] shrink-0"
+                :aria-label="`Select ${item.title}`"
+                :checked="selectedSubtitleFileIds.has(String(item.media_file_id))"
+                @change="toggleOneSubtitle(String(item.media_file_id))"
+              />
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <RouterLink
+                    :to="`/media/${item.media_item_id}?target=${item.version_target_id}`"
+                    class="text-sm font-medium text-fg hover:text-accent truncate"
+                  >
+                    {{ item.title }}
+                  </RouterLink>
+                  <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-bg text-muted rounded-chip">
+                    {{ item.media_type }}
+                  </span>
+                  <span
+                    v-if="item.season_number != null && item.episode_number != null"
+                    class="font-mono text-xs text-muted"
+                  >
+                    {{ episodeCode(item.season_number, item.episode_number) }}
+                  </span>
+                </div>
+                <div class="font-mono text-[11px] text-muted break-all">
+                  {{ item.relative_path }}
+                </div>
+                <div class="flex flex-wrap items-center gap-1">
+                  <span
+                    v-for="(slot, idx) in item.missing_slots"
+                    :key="`${item.media_file_id}-${slot.language}-${slot.forced}-${idx}`"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] rounded-chip border"
+                    :class="
+                      slot.is_upgrade
+                        ? 'border-warn/40 bg-warn-soft text-warn'
+                        : 'border-info/40 bg-info-soft text-info'
+                    "
+                  >
+                    <span>{{ slot.language }}</span>
+                    <span v-if="slot.forced">(forced)</span>
+                    <span v-if="slot.is_upgrade">(upgrade)</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-end gap-1.5 shrink-0 pl-6 sm:pl-0">
+              <button
+                v-if="canManageSubtitles"
+                type="button"
+                class="btn btn-sm"
+                :disabled="rowSearchingSubFileId === String(item.media_file_id) || searchingSubtitles"
+                @click="searchSingleSubtitle(item)"
+              >
+                <Loader2
+                  v-if="rowSearchingSubFileId === String(item.media_file_id)"
+                  class="h-3.5 w-3.5 animate-spin"
+                />
+                <Zap v-else class="h-3.5 w-3.5" />
+                <span>Auto</span>
+              </button>
+              <button
+                v-if="canInteractiveSearch"
+                type="button"
+                class="btn btn-sm"
+                :aria-label="`Interactive subtitles for ${item.title}`"
+                @click="subtitleManagerTarget = item"
+              >
+                <Search class="h-3.5 w-3.5" />
+                <span>Interactive</span>
+              </button>
+            </div>
+          </li>
+        </ul>
+
+        <footer
+          v-if="totalPages > 1"
+          class="flex items-center justify-between gap-2 border-t border-border bg-obi px-3.5 py-2"
+        >
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="page <= 1 || loading"
+            @click="page -= 1"
+          >
+            <ChevronLeft class="h-3.5 w-3.5" />
+            <span>Previous</span>
+          </button>
+          <span class="font-mono text-xs tabular-nums text-muted">
+            {{ page }} / {{ totalPages }} ({{ total }} total)
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="page >= totalPages || loading"
+            @click="page += 1"
+          >
+            <span>Next</span>
+            <ChevronRight class="h-3.5 w-3.5" />
+          </button>
+        </footer>
+      </div>
+    </template>
+
     <!-- Multi-Select Ledger -->
     <div
-      v-if="!loading && filteredItems.length === 0"
+      v-else-if="!loading && filteredItems.length === 0"
       class="border border-dashed border-border rounded-ui py-12 text-center text-sm text-muted"
     >
       Nothing {{ activeTab === 'missing' ? 'missing' : 'below cutoff' }} for the current filters.
@@ -486,6 +763,18 @@ async function searchSelected(): Promise<void> {
       :can-grab="canSearchQueue"
       @close="closeInteractiveSearch"
       @grabbed="handleInteractiveGrabbed"
+    />
+
+    <SubtitleManagerModal
+      :open="Boolean(subtitleManagerTarget)"
+      :media-file-id="subtitleManagerTarget ? String(subtitleManagerTarget.media_file_id) : null"
+      :media-item-id="subtitleManagerTarget ? String(subtitleManagerTarget.media_item_id) : null"
+      :version-target-id="subtitleManagerTarget ? String(subtitleManagerTarget.version_target_id) : null"
+      :file-label="subtitleManagerTarget ? `${subtitleManagerTarget.title} — ${subtitleManagerTarget.relative_path}` : null"
+      :can-manage="canInteractiveSearch"
+      :read-only-mode="!auth.canWrite"
+      @close="subtitleManagerTarget = null"
+      @changed="loadPage()"
     />
   </div>
 </template>
