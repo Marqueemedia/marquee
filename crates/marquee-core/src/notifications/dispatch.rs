@@ -633,6 +633,7 @@ mod tests {
                 "version_target_id": 888888,
                 "tag_ids": [tag_x],
             })),
+            deep_link: None,
             timestamp: Utc::now(),
         };
         assert!(
@@ -650,6 +651,7 @@ mod tests {
                 "version_target_id": 888888,
                 "tag_ids": [tag_y],
             })),
+            deep_link: None,
             timestamp: Utc::now(),
         };
         assert!(

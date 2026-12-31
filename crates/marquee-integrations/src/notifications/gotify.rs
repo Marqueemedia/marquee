@@ -93,11 +93,21 @@ impl NotificationChannel for GotifyChannel {
             .get_or_build_no_redirects(self.allow_insecure_tls, None)
             .await?;
 
-        let body = json!({
+        let mut body = json!({
             "title": payload.title,
             "message": format_plain_message(&payload.message, payload.details.as_ref()),
             "priority": self.public_config.priority.unwrap_or(5).clamp(0, 10),
         });
+        if self.public_config.include_mobile_deep_links
+            && let Some(ref link) = payload.deep_link
+            && crate::mobile_push::validate_mobile_deep_link(link).is_ok()
+        {
+            body["extras"] = json!({
+                "client::notification": {
+                    "click": { "url": link.trim() }
+                }
+            });
+        }
 
         let res = client
             .post(url)

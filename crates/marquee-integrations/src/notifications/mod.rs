@@ -195,4 +195,154 @@ mod tests {
         assert!(script.supports_script_timeout);
         assert!(!script.requires_url);
     }
+
+    #[tokio::test]
+    async fn ntfy_pushover_gotify_attach_marquee_deep_link_only_when_opted_in() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/1/messages.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": 1 })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/message"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&srv)
+            .await;
+
+        let http = HttpClientFactory::new_default();
+        let payload_valid = NotificationPayload::new(
+            NotificationEvent::RequestPending,
+            "New Request",
+            "Dune",
+            None,
+        )
+        .with_deep_link(Some("marquee://request/42".to_string()));
+        let payload_bad = NotificationPayload::new(
+            NotificationEvent::RequestPending,
+            "Bad Link",
+            "Dune",
+            None,
+        )
+        .with_deep_link(Some("https://evil.example/phish".to_string()));
+
+        // Opt-out (default): omits deep link
+        NtfyChannel::new(
+            http.clone(),
+            ChannelPublicConfig {
+                url: Some(format!("{}/alerts", srv.uri())),
+                ..Default::default()
+            },
+            ChannelSecretConfig::default(),
+            false,
+        )
+        .send(&payload_valid)
+        .await
+        .unwrap();
+
+        // Opt-in with valid marquee:// deep link
+        NtfyChannel::new(
+            http.clone(),
+            ChannelPublicConfig {
+                url: Some(format!("{}/alerts", srv.uri())),
+                include_mobile_deep_links: true,
+                ..Default::default()
+            },
+            ChannelSecretConfig::default(),
+            false,
+        )
+        .send(&payload_valid)
+        .await
+        .unwrap();
+        // Opt-in with non-marquee:// link must ignore it
+        NtfyChannel::new(
+            http.clone(),
+            ChannelPublicConfig {
+                url: Some(format!("{}/alerts", srv.uri())),
+                include_mobile_deep_links: true,
+                ..Default::default()
+            },
+            ChannelSecretConfig::default(),
+            false,
+        )
+        .send(&payload_bad)
+        .await
+        .unwrap();
+
+        let mut po_secret = ChannelSecretConfig::default();
+        po_secret.token = Some("tok".to_string());
+        po_secret.user_key = Some("usr".to_string());
+        PushoverChannel::new(
+            http.clone(),
+            ChannelPublicConfig {
+                url: Some(format!("{}/1/messages.json", srv.uri())),
+                include_mobile_deep_links: true,
+                ..Default::default()
+            },
+            po_secret,
+            false,
+        )
+        .send(&payload_valid)
+        .await
+        .unwrap();
+
+        let mut go_secret = ChannelSecretConfig::default();
+        go_secret.token = Some("got-tok".to_string());
+        GotifyChannel::new(
+            http,
+            ChannelPublicConfig {
+                url: Some(srv.uri()),
+                include_mobile_deep_links: true,
+                ..Default::default()
+            },
+            go_secret,
+            false,
+        )
+        .send(&payload_valid)
+        .await
+        .unwrap();
+
+        let reqs = srv.received_requests().await.unwrap();
+        let ntfy_reqs: Vec<serde_json::Value> = reqs
+            .iter()
+            .filter(|r| r.url.path() == "/")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(ntfy_reqs.len(), 3);
+        assert!(ntfy_reqs[0].get("click").is_none());
+        assert_eq!(ntfy_reqs[1]["click"], "marquee://request/42");
+        assert!(ntfy_reqs[2].get("click").is_none());
+
+        let po: serde_json::Value = serde_json::from_slice(
+            &reqs
+                .iter()
+                .find(|r| r.url.path() == "/1/messages.json")
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        assert_eq!(po["url"], "marquee://request/42");
+        assert_eq!(po["url_title"], "Open in Marquee");
+
+        let go: serde_json::Value = serde_json::from_slice(
+            &reqs
+                .iter()
+                .find(|r| r.url.path() == "/message")
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        assert_eq!(
+            go["extras"]["client::notification"]["click"]["url"],
+            "marquee://request/42"
+        );
+    }
 }

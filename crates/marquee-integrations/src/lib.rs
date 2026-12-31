@@ -18,6 +18,7 @@ pub mod lists;
 pub mod media_servers;
 pub mod mediainfo;
 pub mod metadata;
+pub mod mobile_push;
 pub mod notifications;
 pub mod quality_sync;
 pub mod resilience;
@@ -118,6 +119,15 @@ pub use metadata::{
     bcp47_to_tvdb_lang, iso2_to_tvdb_country,
     XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes, episode_group_type_label,
     normalize_episode_ordering,
+};
+pub use mobile_push::{
+    ApnsAlertRelayRequest, ApnsEnvironment, ApnsLiveActivityEvent, ApnsLiveActivityRelayRequest,
+    FcmDataRelayRequest, LiveActivityContentState, LiveActivityStage, MAX_PUSH_CIPHERTEXT_BYTES,
+    MAX_PUSH_PLAINTEXT_BYTES, MAX_RELAY_BODY_BYTES, MobilePushError, PushDeliveryOutcome,
+    PushEnvelope, PushPriority, PushRelayClient, PushRelayProvidersStatus, PushRelayStatusResponse,
+    RelaySendPayload, UnifiedPushClient, encrypt_web_push, normalize_allowed_origin,
+    validate_auth_secret, validate_mobile_deep_link, validate_p256dh_public_key,
+    validate_unified_push_endpoint, validate_unified_push_endpoint_live,
 };
 pub use notifications::{
     AppriseChannel, ChannelPublicConfig, ChannelSecretConfig, CustomScriptChannel, DiscordChannel,

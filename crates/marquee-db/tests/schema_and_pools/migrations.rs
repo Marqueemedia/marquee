@@ -3933,6 +3933,287 @@ async fn migration_000040_mobile_device_sessions_constraints_and_down_up_parity(
     reopened.close_gracefully().await;
 }
 
+#[tokio::test]
+async fn migration_000041_mobile_push_and_inbox_constraints_and_down_up_parity() {
+    use marquee_db::entities::{
+        libraries, media_items, quality_profiles, root_folders, sessions, user_live_activities,
+        user_notifications, user_push_devices, user_push_preferences, users, version_targets,
+    };
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0041_mobile_push.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+    let uid = uuid::Uuid::new_v4().to_string();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let sid_cascade = uuid::Uuid::new_v4().to_string();
+
+    let (dev_id, target_id) = pools
+        .write_tx(|tx| {
+            let uid = uid.clone();
+            let sid = sid.clone();
+            let sid_cascade = sid_cascade.clone();
+            Box::pin(async move {
+                users::ActiveModel {
+                    id: Set(uid.clone()),
+                    username: Set("m0041_user".to_string()),
+                    email: Set(None),
+                    password_hash: Set(None),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+
+                for s_id in [&sid, &sid_cascade] {
+                    sessions::ActiveModel {
+                        id: Set(s_id.clone()),
+                        user_id: Set(uid.clone()),
+                        token_hash: Set(format!("tok_{s_id}")),
+                        client_kind: Set("mobile_ios".to_string()),
+                        expires_at: Set(now + chrono::Duration::hours(24)),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+
+                let lib = libraries::ActiveModel {
+                    name: Set("M0041 Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/m0041".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("M0041 Profile".to_string()),
+                    media_type: Set("movie".to_string()),
+                    mode: Set("simple".to_string()),
+                    cutoff_quality: Set("webdl_1080p".to_string()),
+                    upgrade_allowed: Set(false),
+                    min_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("M0041 Film".to_string()),
+                    sort_title: Set("m0041 film".to_string()),
+                    year: Set(Some(2025)),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    quality_profile_id: Set(Some(qp.id)),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set("/tmp/m0041".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let dev = user_push_devices::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    session_id: Set(sid.clone()),
+                    platform: Set("ios".to_string()),
+                    transport: Set("relay".to_string()),
+                    push_provider: Set("apns".to_string()),
+                    apns_environment: Set("production".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let dev_cascade = user_push_devices::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    session_id: Set(sid_cascade.clone()),
+                    platform: Set("android".to_string()),
+                    transport: Set("unified_push".to_string()),
+                    push_provider: Set("unified_push".to_string()),
+                    apns_environment: Set("production".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                user_push_preferences::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    enabled: Set(true),
+                    categories_json: Set("{}".to_string()),
+                    quiet_hours_start_min: Set(Some(1320)),
+                    quiet_hours_end_min: Set(Some(420)),
+                    quiet_hours_tz: Set(Some("America/New_York".to_string())),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+
+                user_live_activities::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    device_id: Set(dev_cascade.id),
+                    version_target_id: Set(target.id),
+                    episode_id: Set(None),
+                    push_token_enc: Set("enc_tok".to_string()),
+                    last_stage: Set(Some("downloading".to_string())),
+                    last_progress_pct: Set(Some(45)),
+                    last_pushed_at: Set(Some(now)),
+                    expires_at: Set(now + chrono::Duration::hours(6)),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                user_notifications::ActiveModel {
+                    user_id: Set(uid),
+                    category: Set("request_pending".to_string()),
+                    title: Set("New Request".to_string()),
+                    body: Set("Requested by Alex".to_string()),
+                    deep_link: Set(Some("marquee://request/1".to_string())),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                Ok::<(i64, i64), sea_orm::DbErr>((dev.id, target.id))
+            })
+        })
+        .await
+        .expect("seed m0041 rows");
+
+    // CHECK constraint rejections
+    for (sql, label) in [
+        (
+            format!(
+                "INSERT INTO user_push_devices (user_id, session_id, platform, transport, push_provider, apns_environment, created_at, updated_at) \
+                 VALUES ('{uid}', '{sid}', 'windows', 'direct_poll', 'none', 'production', '{now}', '{now}')"
+            ),
+            "invalid platform",
+        ),
+        (
+            format!(
+                "INSERT INTO user_push_devices (user_id, session_id, platform, transport, push_provider, apns_environment, created_at, updated_at) \
+                 VALUES ('{uid}', '{sid}', 'ios', 'sms', 'none', 'production', '{now}', '{now}')"
+            ),
+            "invalid transport",
+        ),
+        (
+            format!(
+                "INSERT INTO user_push_devices (user_id, session_id, platform, transport, push_provider, apns_environment, created_at, updated_at) \
+                 VALUES ('{uid}', '{sid}', 'ios', 'relay', 'webpush', 'production', '{now}', '{now}')"
+            ),
+            "invalid push_provider",
+        ),
+        (
+            format!(
+                "INSERT INTO user_push_devices (user_id, session_id, platform, transport, push_provider, apns_environment, created_at, updated_at) \
+                 VALUES ('{uid}', '{sid}', 'ios', 'relay', 'apns', 'staging', '{now}', '{now}')"
+            ),
+            "invalid apns_environment",
+        ),
+        (
+            format!(
+                "INSERT INTO user_live_activities (user_id, device_id, version_target_id, push_token_enc, last_stage, expires_at, created_at) \
+                 VALUES ('{uid}', {dev_id}, {target_id}, 'enc', 'paused', '{now}', '{now}')"
+            ),
+            "invalid last_stage",
+        ),
+        (
+            format!(
+                "INSERT INTO user_live_activities (user_id, device_id, version_target_id, push_token_enc, last_progress_pct, expires_at, created_at) \
+                 VALUES ('{uid}', {dev_id}, {target_id}, 'enc', 101, '{now}', '{now}')"
+            ),
+            "invalid last_progress_pct",
+        ),
+    ] {
+        crate::common::assert_rejected_sql(&pools, &sql, label).await;
+    }
+
+    let bad_quiet = format!(
+        "UPDATE user_push_preferences SET quiet_hours_start_min = 1440 WHERE user_id = '{uid}'"
+    );
+    crate::common::assert_rejected_sql(&pools, &bad_quiet, "invalid quiet_hours_start_min").await;
+
+    // Deleting a session must cascade its user_push_devices AND user_live_activities.
+    pools
+        .write_tx(|tx| {
+            let sid_cascade = sid_cascade.clone();
+            Box::pin(async move {
+                sessions::Entity::delete_by_id(&sid_cascade).exec(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete cascade session");
+    let remaining_devices = user_push_devices::Entity::find()
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    let remaining_activities = user_live_activities::Entity::find()
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(remaining_devices.len(), 1);
+    assert!(remaining_activities.is_empty());
+
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[("users", 1), ("sessions", 1)],
+    )
+    .await;
+}
+
 
 
 

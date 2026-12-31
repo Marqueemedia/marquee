@@ -79,6 +79,8 @@ pub struct NotificationPayload {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_link: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -94,8 +96,14 @@ impl NotificationPayload {
             title: title.into(),
             message: message.into(),
             details,
+            deep_link: None,
             timestamp: Utc::now(),
         }
+    }
+
+    pub fn with_deep_link(mut self, deep_link: Option<String>) -> Self {
+        self.deep_link = deep_link;
+        self
     }
 }
 
@@ -132,6 +140,9 @@ pub struct ChannelPublicConfig {
     /// Recipient email addresses for `email` notification channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipients: Option<Vec<String>>,
+    /// Opt-in flag attaching `marquee://` native mobile deep links on ntfy/Pushover/Gotify.
+    #[serde(default)]
+    pub include_mobile_deep_links: bool,
 }
 
 impl std::fmt::Debug for ChannelPublicConfig {
@@ -147,6 +158,7 @@ impl std::fmt::Debug for ChannelPublicConfig {
             .field("script_args", &self.script_args)
             .field("timeout_secs", &self.timeout_secs)
             .field("recipients", &self.recipients)
+            .field("include_mobile_deep_links", &self.include_mobile_deep_links)
             .finish()
     }
 }

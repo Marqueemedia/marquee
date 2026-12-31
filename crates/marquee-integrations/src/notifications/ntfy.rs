@@ -117,6 +117,12 @@ impl NotificationChannel for NtfyChannel {
         if let Some(prio) = self.public_config.priority {
             body["priority"] = json!(prio.clamp(1, 5));
         }
+        if self.public_config.include_mobile_deep_links
+            && let Some(ref link) = payload.deep_link
+            && crate::mobile_push::validate_mobile_deep_link(link).is_ok()
+        {
+            body["click"] = json!(link.trim());
+        }
         let mut req = client.post(root.as_str()).json(&body);
 
         let username = self

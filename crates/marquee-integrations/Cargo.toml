@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 marquee-domain.workspace = true
 
+aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
@@ -18,12 +19,15 @@ flate2.workspace = true
 futures.workspace = true
 governor.workspace = true
 hex.workspace = true
+hkdf.workspace = true
 hmac.workspace = true
 image.workspace = true
 lettre.workspace = true
 lzma-rust2.workspace = true
 moka.workspace = true
+p256.workspace = true
 quick-xml.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

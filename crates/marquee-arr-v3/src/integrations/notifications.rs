@@ -150,6 +150,7 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         script_args,
         timeout_secs: field_i32(obj, "timeoutSecs").and_then(|v| u64::try_from(v).ok()),
         recipients,
+        include_mobile_deep_links: false,
     };
     let webhook_url = field_str(obj, "webHookUrl")
         .or_else(|| field_str(obj, "webhookUrl"))

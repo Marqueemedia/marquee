@@ -95,13 +95,20 @@ impl NotificationChannel for PushoverChannel {
             )
             .into());
         }
-        let body = json!({
+        let mut body = json!({
             "token": token,
             "user": user_key,
             "title": pushover_title,
             "message": pushover_msg,
             "priority": self.public_config.priority.unwrap_or(0).clamp(-2, 1),
         });
+        if self.public_config.include_mobile_deep_links
+            && let Some(ref link) = payload.deep_link
+            && crate::mobile_push::validate_mobile_deep_link(link).is_ok()
+        {
+            body["url"] = json!(link.trim());
+            body["url_title"] = json!("Open in Marquee");
+        }
 
         let res = client
             .post(url)
