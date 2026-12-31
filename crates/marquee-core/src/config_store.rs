@@ -28,6 +28,10 @@ use crate::error::CoreError;
 /// (shared across Plex `X-Plex-Client-Identifier` and Jellyfin/Emby `DeviceId` headers).
 pub const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
 
+/// Canonical `settings` key storing this Marquee instance's persistent UUIDv4 identity
+/// (surfaced by `GET /api/v1/mobile/handshake` so mobile apps isolate caches across servers).
+pub const SYSTEM_INSTANCE_ID_SETTING_KEY: &str = "system.instance_id";
+
 #[derive(Clone, Debug)]
 struct CachedSetting {
     schema_version: i32,
@@ -343,6 +347,18 @@ impl ConfigStore {
             }
         }
         get_or_create_instance_client_id_db(&self.db, Some(self)).await
+    }
+
+    /// Returns this instance's persistent UUIDv4 identifier (`system.instance_id`),
+    /// strictly read-only (`ReadDb`) for HTTP `GET` handlers.
+    pub async fn get_instance_id(&self) -> Result<String, CoreError> {
+        if let Some(raw) = self.get_raw(SYSTEM_INSTANCE_ID_SETTING_KEY).await? {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+        Ok(uuid::Uuid::nil().to_string())
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), CoreError> {

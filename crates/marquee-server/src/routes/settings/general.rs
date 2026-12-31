@@ -288,7 +288,7 @@ async fn update_general(
             next_settings,
             Some(principal.user_id),
             Some(&principal.permissions),
-            matches!(principal.auth_method, marquee_core::AuthMethod::Session),
+            principal.auth_method.is_interactive_session(),
             principal.api_key_id.is_some(),
             proxy_snap.has_env_trusted_proxies(),
         )

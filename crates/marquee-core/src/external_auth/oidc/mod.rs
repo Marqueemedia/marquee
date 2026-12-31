@@ -13,6 +13,7 @@ mod jwt;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use url::Url;
 
 use marquee_integrations::auth_providers::{
@@ -31,10 +32,13 @@ use super::{
 };
 use self::jwt::OidcClaims;
 
+pub const MOBILE_OIDC_REDIRECT_URI: &str = "marquee://auth/oidc/callback";
+
 #[derive(Clone)]
 pub(in super::super) struct PendingOidcState {
     code_verifier: SecretString,
     nonce: String,
+    handshake_nonce: Option<String>,
     redirect_uri: String,
     client_id: String,
     expected_issuer: String,
@@ -257,6 +261,32 @@ impl ExternalAuthService {
 
     pub async fn oidc_start(&self, redirect_uri: &str) -> Result<OidcStartResponse, CoreError> {
         let redirect_uri = validate_redirect_uri(redirect_uri)?;
+        let (res, _) = self.oidc_start_inner(redirect_uri, None).await?;
+        Ok(res)
+    }
+
+    /// Starts an OIDC Authorization Code + PKCE flow for native mobile apps using the strictly
+    /// allowlisted `marquee://auth/oidc/callback` redirect URI and a JSON `handshake_nonce`
+    /// instead of a browser cookie.
+    pub async fn oidc_start_device(
+        &self,
+    ) -> Result<super::DeviceOidcStartResponse, CoreError> {
+        let handshake_nonce = generate_opaque_token();
+        let (res, returned_nonce) = self
+            .oidc_start_inner(MOBILE_OIDC_REDIRECT_URI.to_string(), Some(handshake_nonce))
+            .await?;
+        Ok(super::DeviceOidcStartResponse {
+            authorize_url: res.authorize_url,
+            state: res.state,
+            handshake_nonce: returned_nonce.unwrap_or_default(),
+        })
+    }
+
+    async fn oidc_start_inner(
+        &self,
+        redirect_uri: String,
+        handshake_nonce: Option<String>,
+    ) -> Result<(OidcStartResponse, Option<String>), CoreError> {
         let cfg = self.settings.get_auth_public().await?;
         if !cfg.oidc.enabled {
             return Err(CoreError::Forbidden(
@@ -305,6 +335,7 @@ impl ExternalAuthService {
                 PendingOidcState {
                     code_verifier: SecretString::from(code_verifier),
                     nonce,
+                    handshake_nonce: handshake_nonce.clone(),
                     redirect_uri,
                     client_id: client_id.to_string(),
                     expected_issuer: discovery.expected_issuer,
@@ -318,10 +349,13 @@ impl ExternalAuthService {
             )
             .await;
 
-        Ok(OidcStartResponse {
-            authorize_url: auth_url.to_string(),
-            state,
-        })
+        Ok((
+            OidcStartResponse {
+                authorize_url: auth_url.to_string(),
+                state,
+            },
+            handshake_nonce,
+        ))
     }
 
     pub async fn oidc_callback(
@@ -333,6 +367,54 @@ impl ExternalAuthService {
         self.oidc_callback_with_prev(state, code, audit, None).await
     }
 
+    pub async fn oidc_callback_device(
+        &self,
+        state: &str,
+        handshake_nonce: &str,
+        code: &str,
+        meta: crate::auth::DeviceSessionMeta,
+        audit: AuditContext,
+    ) -> Result<(AuthPrincipal, crate::auth::DeviceSessionTokens), CoreError> {
+        meta.validate()?;
+        let Some(peek) = self.oidc_states.get(state).await else {
+            self.record_login_failure("oidc", None, &audit, "invalid_or_expired_state")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid or expired OIDC state".into(),
+            ));
+        };
+        let Some(ref expected_nonce) = peek.handshake_nonce else {
+            self.record_login_failure("oidc", None, &audit, "not_device_oidc_state")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid OIDC device handshake".into(),
+            ));
+        };
+        let supplied = handshake_nonce.trim();
+        let matches: bool = !supplied.is_empty()
+            && expected_nonce.as_bytes().ct_eq(supplied.as_bytes()).into();
+        if !matches {
+            self.record_login_failure("oidc", None, &audit, "handshake_nonce_mismatch")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid OIDC handshake nonce".into(),
+            ));
+        }
+        let (user_id, subject) = self
+            .authenticate_oidc_callback(state, code, true, &audit)
+            .await?;
+        self.auth
+            .issue_device_session_for_user(
+                user_id,
+                "oidc",
+                Some(subject),
+                meta,
+                audit.ip_address,
+                audit.user_agent,
+            )
+            .await
+    }
+
     pub async fn oidc_callback_with_prev(
         &self,
         state: &str,
@@ -340,8 +422,46 @@ impl ExternalAuthService {
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        let cfg = self.settings.get_auth_public().await?;
+        let (user_id, subject) = self
+            .authenticate_oidc_callback(state, code, false, &audit)
+            .await?;
+        self.auth
+            .issue_session_for_user_with_options(
+                user_id,
+                "oidc",
+                Some(subject),
+                audit.ip_address,
+                audit.user_agent,
+                Some(cfg.session_lifetime_days),
+                previous_session_token,
+            )
+            .await
+    }
+
+    async fn authenticate_oidc_callback(
+        &self,
+        state: &str,
+        code: &str,
+        expected_device: bool,
+        audit: &AuditContext,
+    ) -> Result<(marquee_domain::UserId, String), CoreError> {
+        let Some(peek) = self.oidc_states.get(state).await else {
+            self.record_login_failure("oidc", None, audit, "invalid_or_expired_state")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid or expired OIDC state".into(),
+            ));
+        };
+        if peek.handshake_nonce.is_some() != expected_device {
+            self.record_login_failure("oidc", None, audit, "oidc_flow_mismatch")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid or expired OIDC state".into(),
+            ));
+        }
         let Some(pending) = self.oidc_states.remove(state).await else {
-            self.record_login_failure("oidc", None, &audit, "invalid_or_expired_state")
+            self.record_login_failure("oidc", None, audit, "invalid_or_expired_state")
                 .await;
             return Err(CoreError::Unauthorized(
                 "Invalid or expired OIDC state".into(),
@@ -362,7 +482,7 @@ impl ExternalAuthService {
             || cfg.oidc.client_id.trim() != pending.client_id
             || cfg.oidc.allow_insecure_tls != pending.allow_insecure_tls
         {
-            self.record_login_failure("oidc", None, &audit, "oidc_config_changed")
+            self.record_login_failure("oidc", None, audit, "oidc_config_changed")
                 .await;
             return Err(CoreError::Unauthorized(
                 "OIDC configuration changed during login; please try again".into(),
@@ -388,7 +508,7 @@ impl ExternalAuthService {
         {
             Ok(tok) => tok,
             Err(OidcHttpError::Unauthorized(msg)) => {
-                self.record_login_failure("oidc", None, &audit, "token_endpoint_rejected")
+                self.record_login_failure("oidc", None, audit, "token_endpoint_rejected")
                     .await;
                 return Err(CoreError::Unauthorized(msg));
             }
@@ -398,7 +518,7 @@ impl ExternalAuthService {
         // Per OpenID Connect Core 1.0 §3.1.3.3, an id_token is required in the Authorization Code
         // flow and must be cryptographically verified (JWKS signature, iss, aud, azp, exp, iat, nbf, nonce).
         let Some(id_tok) = non_empty_trimmed(token.id_token.as_deref()) else {
-            self.record_login_failure("oidc", None, &audit, "missing_id_token")
+            self.record_login_failure("oidc", None, audit, "missing_id_token")
                 .await;
             return Err(CoreError::Unauthorized(
                 "OIDC provider did not return an id_token".into(),
@@ -419,7 +539,7 @@ impl ExternalAuthService {
         {
             Ok(claims) => claims,
             Err(err) => {
-                self.record_login_failure("oidc", None, &audit, "id_token_verification_failed")
+                self.record_login_failure("oidc", None, audit, "id_token_verification_failed")
                     .await;
                 return Err(err);
             }
@@ -456,7 +576,7 @@ impl ExternalAuthService {
                             self.record_login_failure(
                                 "oidc",
                                 None,
-                                &audit,
+                                audit,
                                 "userinfo_subject_mismatch",
                             )
                             .await;
@@ -490,12 +610,12 @@ impl ExternalAuthService {
                         ui_claims
                     }
                     Err(OidcHttpError::SsrfBlocked(msg)) => {
-                        self.record_login_failure("oidc", None, &audit, "userinfo_ssrf_blocked")
+                        self.record_login_failure("oidc", None, audit, "userinfo_ssrf_blocked")
                             .await;
                         return Err(CoreError::External(msg));
                     }
                     Err(OidcHttpError::Unauthorized(msg)) => {
-                        self.record_login_failure("oidc", None, &audit, "userinfo_rejected")
+                        self.record_login_failure("oidc", None, audit, "userinfo_rejected")
                             .await;
                         return Err(CoreError::Unauthorized(msg));
                     }
@@ -503,7 +623,7 @@ impl ExternalAuthService {
                         self.record_login_failure(
                             "oidc",
                             None,
-                            &audit,
+                            audit,
                             "userinfo_required_for_groups_failed",
                         )
                         .await;
@@ -525,7 +645,7 @@ impl ExternalAuthService {
                 self.record_login_failure(
                     "oidc",
                     None,
-                    &audit,
+                    audit,
                     "userinfo_missing_access_token_for_groups",
                 )
                 .await;
@@ -570,21 +690,11 @@ impl ExternalAuthService {
                 email: verified_email,
                 auto_provision: cfg.oidc.auto_provision,
                 roles: resolved_roles,
-                audit: &audit,
+                audit,
             })
             .await?;
 
-        self.auth
-            .issue_session_for_user_with_options(
-                user_id,
-                "oidc",
-                Some(subject.to_string()),
-                audit.ip_address,
-                audit.user_agent,
-                Some(cfg.session_lifetime_days),
-                previous_session_token,
-            )
-            .await
+        Ok((user_id, subject.to_string()))
     }
 
     pub async fn test_oidc_discovery(

@@ -42,6 +42,7 @@ pub(super) struct PendingPlexLoginPin {
     poll_nonce: String,
     client_identifier: String,
     api_base_url: String,
+    is_device: bool,
 }
 
 /// Verifies a client-supplied Plex PIN cookie nonce against the server-stored value in constant time.
@@ -153,6 +154,10 @@ pub(crate) async fn verify_plex_server_access(
 
 impl ExternalAuthService {
     pub async fn plex_start(&self) -> Result<PlexLoginPinResponse, CoreError> {
+        self.plex_start_inner(false).await
+    }
+
+    async fn plex_start_inner(&self, is_device: bool) -> Result<PlexLoginPinResponse, CoreError> {
         let cfg = self.settings.get_auth().await?.settings;
         if !cfg.plex.enabled {
             return Err(CoreError::Forbidden(
@@ -172,6 +177,7 @@ impl ExternalAuthService {
                     poll_nonce: poll_nonce.clone(),
                     client_identifier,
                     api_base_url: base,
+                    is_device,
                 },
             )
             .await;
@@ -194,6 +200,56 @@ impl ExternalAuthService {
             .await
     }
 
+    pub async fn plex_start_device(
+        &self,
+    ) -> Result<super::DevicePlexStartResponse, CoreError> {
+        let pin = self.plex_start_inner(true).await?;
+        let poll_nonce = pin.poll_nonce.ok_or_else(|| {
+            CoreError::Internal(anyhow::anyhow!("Missing poll_nonce for device Plex PIN"))
+        })?;
+        Ok(super::DevicePlexStartResponse {
+            pin_id: pin.pin_id,
+            code: pin.code,
+            auth_url: pin.auth_url,
+            poll_nonce,
+        })
+    }
+
+    pub async fn plex_poll_device(
+        &self,
+        pin_id: i64,
+        poll_nonce: &str,
+        meta: crate::auth::DeviceSessionMeta,
+        audit: AuditContext,
+    ) -> Result<super::DevicePlexPollResponse, CoreError> {
+        meta.validate()?;
+        let Some((user_id, subject)) =
+            self.authenticate_plex_pin(pin_id, poll_nonce, true, &audit).await?
+        else {
+            return Ok(super::DevicePlexPollResponse {
+                authorized: false,
+                principal: None,
+                tokens: None,
+            });
+        };
+        let (principal, tokens) = self
+            .auth
+            .issue_device_session_for_user(
+                user_id,
+                "plex",
+                Some(subject),
+                meta,
+                audit.ip_address,
+                audit.user_agent,
+            )
+            .await?;
+        Ok(super::DevicePlexPollResponse {
+            authorized: true,
+            principal: Some(principal),
+            tokens: Some(tokens),
+        })
+    }
+
     pub async fn plex_poll_with_prev(
         &self,
         pin_id: i64,
@@ -201,6 +257,47 @@ impl ExternalAuthService {
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
+        let cfg = self.settings.get_auth().await?.settings;
+        let Some((user_id, subject)) =
+            self.authenticate_plex_pin(pin_id, poll_nonce, false, &audit).await?
+        else {
+            return Ok((
+                PlexLoginPollResponse {
+                    authorized: false,
+                    principal: None,
+                },
+                None,
+            ));
+        };
+        let (principal, session_token) = self
+            .auth
+            .issue_session_for_user_with_options(
+                user_id,
+                "plex",
+                Some(subject),
+                audit.ip_address,
+                audit.user_agent,
+                Some(cfg.session_lifetime_days),
+                previous_session_token,
+            )
+            .await?;
+
+        Ok((
+            PlexLoginPollResponse {
+                authorized: true,
+                principal: Some(principal),
+            },
+            Some(session_token),
+        ))
+    }
+
+    async fn authenticate_plex_pin(
+        &self,
+        pin_id: i64,
+        poll_nonce: &str,
+        expected_device: bool,
+        audit: &AuditContext,
+    ) -> Result<Option<(UserId, String)>, CoreError> {
         let cfg = self.settings.get_auth().await?.settings;
         if !cfg.plex.enabled {
             return Err(CoreError::Forbidden(
@@ -212,8 +309,15 @@ impl ExternalAuthService {
                 "Plex login PIN is unknown or expired".into(),
             ));
         };
+        if pending.is_device != expected_device {
+            self.record_login_failure("plex", None, audit, "pin_flow_mismatch")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid or expired Plex login PIN".into(),
+            ));
+        }
         if !verify_poll_nonce(&pending.poll_nonce, poll_nonce) {
-            self.record_login_failure("plex", None, &audit, "pin_nonce_mismatch")
+            self.record_login_failure("plex", None, audit, "pin_nonce_mismatch")
                 .await;
             return Err(CoreError::Unauthorized(
                 "Missing or mismatched Plex PIN cookie".into(),
@@ -228,13 +332,7 @@ impl ExternalAuthService {
         )
         .await?
         else {
-            return Ok((
-                PlexLoginPollResponse {
-                    authorized: false,
-                    principal: None,
-                },
-                None,
-            ));
+            return Ok(None);
         };
 
         // Atomically consume the authorized PIN so concurrent polls cannot mint duplicate sessions.
@@ -254,7 +352,7 @@ impl ExternalAuthService {
         )
         .await
         {
-            self.record_login_failure("plex", None, &audit, reason)
+            self.record_login_failure("plex", None, audit, reason)
                 .await;
             return Err(err);
         }
@@ -270,7 +368,7 @@ impl ExternalAuthService {
             Ok(user) => user,
             Err(err) => {
                 if matches!(err, CoreError::Unauthorized(_)) {
-                    self.record_login_failure("plex", None, &audit, "user_endpoint_rejected")
+                    self.record_login_failure("plex", None, audit, "user_endpoint_rejected")
                         .await;
                 }
                 return Err(err);
@@ -294,7 +392,7 @@ impl ExternalAuthService {
                 email: non_empty_trimmed(plex_user.email.as_deref()),
                 auto_provision: cfg.plex.auto_provision,
                 roles: ResolvedRoles::default_only(&cfg.plex.default_role),
-                audit: &audit,
+                audit,
             })
             .await?;
 
@@ -308,26 +406,7 @@ impl ExternalAuthService {
         )
         .await?;
 
-        let (principal, session_token) = self
-            .auth
-            .issue_session_for_user_with_options(
-                user_id,
-                "plex",
-                Some(subject),
-                audit.ip_address,
-                audit.user_agent,
-                Some(cfg.session_lifetime_days),
-                previous_session_token,
-            )
-            .await?;
-
-        Ok((
-            PlexLoginPollResponse {
-                authorized: true,
-                principal: Some(principal),
-            },
-            Some(session_token),
-        ))
+        Ok(Some((user_id, subject)))
     }
 
     async fn persist_plex_token_for_identity(

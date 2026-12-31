@@ -39,7 +39,7 @@ pub(super) async fn update_my_preferences(
     SessionUser(principal): SessionUser,
     Json(prefs): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    if principal.auth_method != AuthMethod::Session {
+    if !principal.auth_method.is_interactive_session() {
         return Err(ApiError::Forbidden(
             "User preferences can only be updated from an interactive session".to_string(),
         ));
@@ -97,7 +97,7 @@ pub(super) async fn change_password(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     jar: CookieJar,
-    SessionUser(principal): SessionUser,
+    WebSessionUser(principal): WebSessionUser,
     Json(body): Json<ChangePasswordBody>,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     let keep_token = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());

@@ -33,12 +33,20 @@ use super::{API_KEY_HEADER_NAME, SESSION_COOKIE_NAME, ServerState};
 pub struct AuthUser(pub AuthPrincipal);
 
 /// Authenticated principal extractor requiring an interactive `AuthMethod::Session` cookie
-/// (rejecting API keys with `403 Forbidden`).
+/// or paired mobile `AuthMethod::DeviceSession` (rejecting API keys with `403 Forbidden`).
 pub struct SessionUser(pub AuthPrincipal);
 
-/// Authenticated principal extractor requiring an interactive `AuthMethod::Session` cookie
-/// held by an active effective system `Admin` (rejecting API keys and non-Admins with `403`).
+/// Authenticated principal extractor requiring an interactive session held by an active effective
+/// system `Admin` (rejecting API keys and non-Admins with `403`).
 pub struct AdminSessionUser(pub AuthPrincipal);
+
+/// Authenticated principal extractor requiring strictly a browser-cookie `AuthMethod::Session`
+/// (rejecting both API keys and mobile `AuthMethod::DeviceSession` Bearer tokens).
+pub struct WebSessionUser(pub AuthPrincipal);
+
+/// Authenticated principal extractor requiring a browser-cookie `AuthMethod::Session` held by an
+/// active effective system `Admin` (used for destructive server recovery endpoints).
+pub struct AdminWebSessionUser(pub AuthPrincipal);
 
 fn finalize_auth(parts: &Parts, principal: AuthPrincipal) -> AuthUser {
     tracing::Span::current().record("user_id", tracing::field::display(&principal.user_id));
@@ -219,6 +227,37 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                 )
                 .await);
             };
+            if token.starts_with(marquee_core::DEVICE_ACCESS_TOKEN_PREFIX) {
+                match state.runtime.auth.authenticate_device_session(token).await {
+                    Ok(principal) => return Ok(finalize_auth(parts, principal)),
+                    Err(marquee_core::CoreError::Unauthorized(msg)) => {
+                        tracing::warn!(auth_source = "bearer_device", "device session auth failed");
+                        return Err(check_failed_credential_rate_limit(
+                            state,
+                            req_ctx.as_ref(),
+                            "bearer",
+                            &req_path,
+                            ApiError::Unauthorized(msg),
+                        )
+                        .await);
+                    }
+                    Err(marquee_core::CoreError::Forbidden(msg)) => {
+                        tracing::warn!(auth_source = "bearer_device", "device session auth forbidden");
+                        return Err(check_failed_credential_rate_limit(
+                            state,
+                            req_ctx.as_ref(),
+                            "bearer",
+                            &req_path,
+                            ApiError::Forbidden(msg),
+                        )
+                        .await);
+                    }
+                    Err(err) => {
+                        tracing::warn!(auth_source = "bearer_device", "device session auth failed");
+                        return Err(err.into());
+                    }
+                }
+            }
             match state.runtime.auth.authenticate_api_key(token).await {
                 Ok(principal) => return Ok(finalize_auth(parts, principal)),
                 Err(marquee_core::CoreError::Unauthorized(msg)) => {
@@ -376,6 +415,32 @@ impl FromRequestParts<Arc<ServerState>> for AdminSessionUser {
     }
 }
 
+impl FromRequestParts<Arc<ServerState>> for WebSessionUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        principal.require_web_session()?;
+        Ok(Self(principal))
+    }
+}
+
+impl FromRequestParts<Arc<ServerState>> for AdminWebSessionUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        principal.require_admin_web_session()?;
+        Ok(Self(principal))
+    }
+}
+
 macro_rules! define_perm_extractor {
     (
         $(#[$meta:meta])*
@@ -529,6 +594,10 @@ define_perm_extractor!(
 define_perm_extractor!(
     /// Interactive effective-Admin session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
     pub struct AdminSessionSystemSettingsAndUsers(AdminSessionUser, ["system.settings", "system.users"]);
+);
+define_perm_extractor!(
+    /// Browser-cookie effective-Admin session principal with `system.settings` + `system.users`, rejecting API keys and mobile DeviceSessions.
+    pub struct AdminWebSessionSystemSettingsAndUsers(AdminWebSessionUser, ["system.settings", "system.users"]);
 );
 define_perm_extractor!(
     /// Authenticated principal with `queue.manage` + `system.settings`, enforced before JSON body extraction.

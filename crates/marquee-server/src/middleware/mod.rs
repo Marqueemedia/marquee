@@ -23,16 +23,17 @@ use crate::proxy::{ProxyConfigHandle, RequestContext};
 pub use self::csrf::csrf_guard_middleware;
 pub(crate) use self::csrf::{extract_forward_auth_headers, has_bearer_authorization_header};
 pub use self::extractors::{
-    AdminSessionSystemSettingsAndUsers, AdminSessionUser, AuthUser, RequireCalendarView,
-    RequireDiscoverView, RequireLibraryDelete, RequireLibraryManage,
-    RequireLibraryManageAndSystemSettings, RequireLibraryManageOrRequestsManage,
-    RequireLibraryManageOrSystemSettings, RequireLibraryView, RequireLibraryViewAndSystemSettings, RequireLibraryViewOrRequestsManage,
+    AdminSessionSystemSettingsAndUsers, AdminSessionUser, AdminWebSessionSystemSettingsAndUsers,
+    AdminWebSessionUser, AuthUser, RequireCalendarView, RequireDiscoverView, RequireLibraryDelete,
+    RequireLibraryManage, RequireLibraryManageAndSystemSettings,
+    RequireLibraryManageOrRequestsManage, RequireLibraryManageOrSystemSettings, RequireLibraryView,
+    RequireLibraryViewAndSystemSettings, RequireLibraryViewOrRequestsManage,
     RequireManualImportPerms, RequireQueueManage, RequireQueueManageAndSystemSettings,
     RequireQueueView, RequireRequestsManage, RequireSystemSettings, SessionCalendarView,
     SessionPersonalLists, SessionQueueManageAndLibraryDelete,
     SessionRequestsManageLibraryDeleteQueueManage, SessionSystemSettings,
     SessionSystemSettingsAndLibraryDelete, SessionSystemSettingsAndUsers, SessionSystemUsers,
-    SessionUser,
+    SessionUser, WebSessionUser,
     check_failed_credential_rate_limit, reject_if_credential_rate_limited,
 };
 pub use self::headers_audit::{

@@ -3,8 +3,8 @@
 //!
 //! Delegates validated backup/restore operations to `marquee-core::system` and reloads runtime
 //! proxy/auth settings after JSON restores.
-//! Invariants: live restore and staged DB restore mutations require interactive Admin sessions
-//! (`AdminSessionSystemSettingsAndUsers`, rejecting API keys); restore-upload enforces a
+//! Invariants: live restore and staged DB restore mutations require interactive web-cookie Admin
+//! sessions (`AdminWebSessionSystemSettingsAndUsers`, rejecting API keys and mobile tokens); restore-upload enforces a
 //! dedicated 24 MiB `DefaultBodyLimit`; downloads stream directly from disk via `ReaderStream`.
 
 use std::sync::Arc;
@@ -33,7 +33,8 @@ use marquee_domain::QueueClass;
 use super::safe_attachment_disposition;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
-    AdminSessionSystemSettingsAndUsers, AuthUser, RequireSystemSettings, ServerState,
+    AdminSessionSystemSettingsAndUsers, AdminWebSessionSystemSettingsAndUsers, AuthUser,
+    RequireSystemSettings, ServerState,
 };
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -157,7 +158,7 @@ pub(super) async fn trigger_backup(
         }
     }
     // Non-Admin or non-session callers cannot trigger or prune full SQLite DB backups.
-    let is_sqlite_admin = matches!(principal.auth_method, marquee_core::AuthMethod::Session)
+    let is_sqlite_admin = principal.auth_method.is_interactive_session()
         && principal.is_effective_admin()
         && principal.has_permission("system.settings")
         && principal.has_permission("system.users");
@@ -243,7 +244,7 @@ async fn reload_runtime_after_restore_locked(state: &ServerState) {
 pub(super) async fn restore_backup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    AdminWebSessionSystemSettingsAndUsers(principal): AdminWebSessionSystemSettingsAndUsers,
     Path(filename): Path<String>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -378,7 +379,7 @@ pub(super) async fn download_backup(
 pub(super) async fn restore_backup_upload(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    AdminWebSessionSystemSettingsAndUsers(principal): AdminWebSessionSystemSettingsAndUsers,
     Json(body): Json<RestoreBackupUploadBody>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -481,7 +482,7 @@ pub(super) async fn get_staged_db_restore(
 pub(super) async fn stage_db_restore(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    AdminWebSessionSystemSettingsAndUsers(principal): AdminWebSessionSystemSettingsAndUsers,
     Path(filename): Path<String>,
 ) -> Result<Json<StagedDbRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -515,7 +516,7 @@ pub(super) async fn stage_db_restore(
 pub(super) async fn cancel_staged_db_restore(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    AdminWebSessionSystemSettingsAndUsers(principal): AdminWebSessionSystemSettingsAndUsers,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;

@@ -49,6 +49,27 @@ impl ExternalAuthService {
             .await
     }
 
+    pub async fn jellyfin_login_device(
+        &self,
+        username: &str,
+        password: &SecretString,
+        meta: crate::auth::DeviceSessionMeta,
+        audit: AuditContext,
+    ) -> Result<(AuthPrincipal, crate::auth::DeviceSessionTokens), CoreError> {
+        meta.validate()?;
+        let (user_id, subject) = self.authenticate_jellyfin_identity(username, password, &audit).await?;
+        self.auth
+            .issue_device_session_for_user(
+                user_id,
+                "jellyfin",
+                Some(subject),
+                meta,
+                audit.ip_address,
+                audit.user_agent,
+            )
+            .await
+    }
+
     pub async fn jellyfin_login_with_prev(
         &self,
         username: &str,
@@ -56,6 +77,27 @@ impl ExternalAuthService {
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        let cfg = self.settings.get_auth_public().await?;
+        let (user_id, subject) = self.authenticate_jellyfin_identity(username, password, &audit).await?;
+        self.auth
+            .issue_session_for_user_with_options(
+                user_id,
+                "jellyfin",
+                Some(subject),
+                audit.ip_address,
+                audit.user_agent,
+                Some(cfg.session_lifetime_days),
+                previous_session_token,
+            )
+            .await
+    }
+
+    async fn authenticate_jellyfin_identity(
+        &self,
+        username: &str,
+        password: &SecretString,
+        audit: &AuditContext,
+    ) -> Result<(marquee_domain::UserId, String), CoreError> {
         let cfg = self.settings.get_auth_public().await?;
         let label = if cfg.jellyfin.server_type.eq_ignore_ascii_case("emby") {
             "Emby"
@@ -76,7 +118,7 @@ impl ExternalAuthService {
         }
         // Reject blank passwords so passwordless Jellyfin accounts cannot log in unauthenticated (MED-3).
         if password.expose_secret().is_empty() {
-            self.record_login_failure("jellyfin", None, &audit, "empty_password")
+            self.record_login_failure("jellyfin", None, audit, "empty_password")
                 .await;
             return Err(CoreError::Unauthorized(format!(
                 "Invalid {label} username or password"
@@ -109,7 +151,7 @@ impl ExternalAuthService {
         {
             Ok(user) => user,
             Err(JellyfinAuthError::InvalidCredentials) => {
-                self.record_login_failure("jellyfin", None, &audit, "invalid_credentials")
+                self.record_login_failure("jellyfin", None, audit, "invalid_credentials")
                     .await;
                 return Err(CoreError::Unauthorized(format!(
                     "Invalid {label} username or password"
@@ -122,7 +164,7 @@ impl ExternalAuthService {
         };
 
         if jf_user.is_disabled {
-            self.record_login_failure("jellyfin", None, &audit, "remote_account_disabled")
+            self.record_login_failure("jellyfin", None, audit, "remote_account_disabled")
                 .await;
             return Err(CoreError::Unauthorized(format!(
                 "This {label} account is disabled"
@@ -138,20 +180,10 @@ impl ExternalAuthService {
                 email: None,
                 auto_provision: cfg.jellyfin.auto_provision,
                 roles: ResolvedRoles::default_only(&cfg.jellyfin.default_role),
-                audit: &audit,
+                audit,
             })
             .await?;
 
-        self.auth
-            .issue_session_for_user_with_options(
-                user_id,
-                "jellyfin",
-                Some(jf_user.id),
-                audit.ip_address,
-                audit.user_agent,
-                Some(cfg.session_lifetime_days),
-                previous_session_token,
-            )
-            .await
+        Ok((user_id, jf_user.id))
     }
 }

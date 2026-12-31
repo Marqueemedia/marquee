@@ -4,6 +4,7 @@
 //! Does *not* own backup I/O (`backups/mod.rs`), semantic validation (`backups/validation.rs`),
 //! or key rotation (`backups/key_rotation.rs`).
 
+use crate::config_store::SYSTEM_INSTANCE_ID_SETTING_KEY;
 use crate::auth::CONFIG_KEY_CALENDAR_FEED_TOKEN;
 use crate::bootstrap::KEY_PERSONAL_LISTS_PERM_BACKFILLED;
 use crate::import_lists::CONFIG_KEY_IMPORT_LISTS_SETTINGS;
@@ -173,6 +174,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
     },
     SettingDescriptor {
         key: KEY_PLEX_CLIENT_ID,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: SYSTEM_INSTANCE_ID_SETTING_KEY,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
         triggers_schedule_resync: false,

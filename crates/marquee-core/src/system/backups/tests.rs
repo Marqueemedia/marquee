@@ -166,6 +166,20 @@ fn validate_known_setting_json_enforces_allowlist_and_strict_semantic_validation
     assert_eq!(normalized_val["sync_indexers"], true);
     assert!(normalized_val.get("sync_download_clients").is_none());
     assert!(normalized_val.get("synced_download_client_ids").is_none());
+
+    // system.instance_id rejects nil/invalid UUIDs and canonicalizes padded/uppercase UUIDs.
+    let sys_id_key = crate::config_store::SYSTEM_INSTANCE_ID_SETTING_KEY;
+    assert!(validate_known_setting_json(sys_id_key, "not-a-uuid").is_err());
+    assert!(
+        validate_known_setting_json(sys_id_key, "00000000-0000-0000-0000-000000000000").is_err()
+    );
+    let norm_uuid = validate_known_setting_json(
+        sys_id_key,
+        "  0195F3C8-7A2E-7B31-9D4F-8E2C1A0B3C4D  ",
+    )
+    .expect("valid UUID must pass")
+    .expect("UUID must be canonicalized");
+    assert_eq!(norm_uuid, "0195f3c8-7a2e-7b31-9d4f-8e2c1a0b3c4d");
 }
 
 #[cfg(unix)]

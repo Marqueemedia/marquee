@@ -2,10 +2,17 @@
 //! rate-limited OpenAPI router wiring external providers and self-service/invite flows.
 
 mod account_invites;
+mod device;
 mod external;
 
 pub use account_invites::{
     AcceptLocalInviteBody, ChangePasswordBody, PublicInvitePreviewResponse, PublicInviteStatusDto,
+};
+pub use device::{
+    DeviceAuthResponse, DeviceCodeApproveBody, DeviceCodePollBody, DeviceCodePollResponse,
+    DeviceCodeStartBody, DeviceCodeStartResponse, DeviceLoginBody, DeviceMetaBody,
+    DeviceOidcCallbackBody, DeviceOidcStartDto, DevicePairClaimBody, DevicePairQrResponse,
+    DevicePlexPollBody, DevicePlexPollDto, DevicePlexStartDto, DeviceRefreshBody,
 };
 pub use external::{
     AuthProvidersResponse, OidcCallbackBody, OidcStartBody, OidcStartDto, PlexLoginPinDto,
@@ -30,7 +37,7 @@ pub(super) use utoipa::ToSchema;
 pub(super) use utoipa_axum::{router::OpenApiRouter, routes};
 
 pub(super) use marquee_core::{
-    AcceptLocalInviteInput, AuthMethod, AuthPrincipal, AuthProvidersSummary, InviteStatus,
+    AcceptLocalInviteInput, AuthPrincipal, AuthProvidersSummary, InviteStatus,
     MAX_PREFERENCES_JSON_BYTES, OidcStartResponse, PlexLoginPinResponse, PlexLoginPollResponse,
     PublicInvitePreview, SetupRequest,
 };
@@ -39,7 +46,7 @@ pub(super) use url::Url;
 
 pub(super) use crate::error::{ApiError, ErrorEnvelope};
 pub(super) use crate::middleware::{
-    AuthRateLimiter, AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser,
+    AuthRateLimiter, AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser, WebSessionUser,
     auth_rate_limit_middleware,
 };
 pub(super) use crate::proxy::{ProxyConfig, RequestContext};
@@ -87,7 +94,7 @@ impl fmt::Debug for LoginBody {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PrincipalResponse {
     pub user_id: UserId,
     pub username: String,
@@ -401,6 +408,16 @@ pub fn router(
         .routes(routes!(account_invites::accept_local_invite))
         .routes(routes!(account_invites::plex_invite_start))
         .routes(routes!(account_invites::plex_invite_poll))
+        .routes(routes!(device::device_claim))
+        .routes(routes!(device::device_code_start))
+        .routes(routes!(device::device_code_poll))
+        .routes(routes!(device::device_login))
+        .routes(routes!(device::device_jellyfin_login))
+        .routes(routes!(device::device_oidc_start))
+        .routes(routes!(device::device_oidc_callback))
+        .routes(routes!(device::device_plex_start))
+        .routes(routes!(device::device_plex_poll))
+        .routes(routes!(device::device_refresh))
         .route_layer(middleware::from_fn_with_state(
             (rate_limiter, audit_state),
             auth_rate_limit_middleware,
@@ -411,6 +428,9 @@ pub fn router(
         .routes(routes!(external::auth_providers))
         .routes(routes!(logout))
         .routes(routes!(me))
+        .routes(routes!(device::device_pair))
+        .routes(routes!(device::device_code_approve))
+        .routes(routes!(device::device_logout))
         .routes(routes!(
             account_invites::get_my_preferences,
             account_invites::update_my_preferences

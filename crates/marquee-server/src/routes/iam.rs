@@ -575,28 +575,29 @@ async fn list_user_sessions_admin(
         .list_user_sessions_for_actor(target_uid, &principal)
         .await?;
     let current_sid = if target_uid == principal.user_id {
-        match jar.get(SESSION_COOKIE_NAME) {
-            Some(cookie) => state
+        if let Some(ref hash) = principal.session_token_hash {
+            state
+                .runtime
+                .iam
+                .session_id_for_token_hash(hash)
+                .await?
+        } else if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
+            state
                 .runtime
                 .iam
                 .session_id_for_token(cookie.value())
-                .await?,
-            None => None,
+                .await?
+        } else {
+            None
         }
     } else {
         None
     };
     Ok(Json(
         rows.into_iter()
-            .map(|s| SessionResponse {
-                is_current: current_sid == Some(s.id),
-                id: s.id,
-                user_id: s.user_id,
-                ip_address: s.ip_address,
-                user_agent: s.user_agent,
-                auth_provider: s.auth_provider,
-                expires_at: s.expires_at,
-                created_at: s.created_at,
+            .map(|s| {
+                let is_current = current_sid == Some(s.id);
+                SessionResponse::from_view(s, is_current)
             })
             .collect(),
     ))

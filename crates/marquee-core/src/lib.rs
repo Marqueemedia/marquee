@@ -73,7 +73,9 @@ pub use artwork::{
 pub use auth::{
     ALL_PERMISSIONS, ActorContext, ApiKeySummary, AuditContext, AuthInvalidation, AuthMethod,
     AuthPolicy, AuthPrincipal, AuthService, CONFIG_KEY_CALENDAR_FEED_TOKEN,
-    LOGIN_IDENTITY_PROVIDERS, Permission, ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER,
+    DEVICE_ACCESS_TOKEN_PREFIX, DEVICE_REFRESH_TOKEN_PREFIX, DeviceCodePollOutcome,
+    DeviceCodeResult, DeviceSessionMeta, DeviceSessionTokens, LOGIN_IDENTITY_PROVIDERS,
+    PairingQrResult, Permission, ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER,
     ROLE_VIEWER, SetupRequest, is_login_identity_provider,
 };
 pub use bootstrap::{
@@ -94,12 +96,13 @@ pub use catalog::{
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
     UpsertSeasonInput, UpsertSeriesInput,
 };
-pub use config_store::ConfigStore;
+pub use config_store::{ConfigStore, SYSTEM_INSTANCE_ID_SETTING_KEY};
 pub use crypto::{SecretKey, SecretKeySource};
 pub use error::CoreError;
-pub use events::{DomainEvent, EventBus};
+pub use events::{DomainEvent, EventBus, EventReplayOutcome, SequencedEvent};
 pub use external_auth::{
-    AuthProvidersSummary, ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView,
+    AuthProvidersSummary, DeviceOidcStartResponse, DevicePlexPollResponse,
+    DevicePlexStartResponse, ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView,
     ExternalServerUserView, GrantExternalUserInput, JellyfinConnectionTestResult,
     MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
@@ -177,7 +180,9 @@ pub use read_models::{
     CalendarEntryView, DashboardRecentActivity, DashboardSummary, DiscoverCreditView,
     DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView, DiscoverShelfCatalogEntry,
     FacetBucket, LibraryAnalyticsView, LibraryBrowseQuery, LibraryBrowseResponse,
-    LibraryStorageSummary, LocalPersonSummaryView, LookupResultView, PersonCreditItemView,
+    LibraryStorageSummary, LocalPersonSummaryView, LookupResultView, MobileAdminSummaryView,
+    MobileHomeView, MobileInFlightRequestView, MobileLeavingSoonView, MobileResolvedUrlView,
+    PersonCreditItemView,
     PersonDetailView, PersonSearchResultView, PersonalTasteResponseView, PersonalTasteShelfView,
     ReadModelService, SaveVirtualLibraryInput, ScrubberBucket, SortDirection, TasteShelfKind,
     TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,

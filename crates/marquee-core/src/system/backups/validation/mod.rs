@@ -237,6 +237,21 @@ pub(super) fn validate_known_setting_json(
             }
             Ok(None)
         }
+        crate::config_store::SYSTEM_INSTANCE_ID_SETTING_KEY => {
+            let parsed = uuid::Uuid::parse_str(json_text.trim()).map_err(|_| {
+                CoreError::validation(
+                    "system.instance_id in backup must be a valid UUID",
+                    Some("content"),
+                )
+            })?;
+            if parsed.is_nil() {
+                return Err(CoreError::validation(
+                    "system.instance_id in backup must not be the nil UUID",
+                    Some("content"),
+                ));
+            }
+            Ok(Some(parsed.to_string()))
+        }
         CONFIG_KEY_CALENDAR_FEED_TOKEN => {
             if json_text.trim().is_empty()
                 || json_text.chars().any(char::is_control)

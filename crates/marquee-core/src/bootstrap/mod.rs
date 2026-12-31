@@ -133,6 +133,7 @@ pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
                 seed_roles_tx(tx).await?;
                 backfill_personal_lists_permission_tx(tx).await?;
                 seed_instance_client_id_tx(tx).await?;
+                seed_system_instance_id_tx(tx).await?;
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
                 seed_builtin_quality_tx(tx).await?;
@@ -239,6 +240,44 @@ async fn seed_instance_client_id_tx(tx: &DatabaseTransaction) -> Result<()> {
         return Ok(());
     }
     let generated = format!("marquee-auth-{}", uuid::Uuid::new_v4());
+    match settings::Entity::insert(settings::ActiveModel {
+        key: Set(key.to_string()),
+        schema_version: Set(1),
+        value_text: Set(generated),
+        encrypted: Set(false),
+        updated_at: Set(now),
+    })
+    .on_conflict(
+        OnConflict::column(settings::Column::Key)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec(tx)
+    .await
+    {
+        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn seed_system_instance_id_tx(tx: &DatabaseTransaction) -> Result<()> {
+    let key = crate::config_store::SYSTEM_INSTANCE_ID_SETTING_KEY;
+    let now = Utc::now().fixed_offset();
+    if let Some(existing) = settings::Entity::find_by_id(key).one(tx).await? {
+        if !existing.encrypted
+            && existing.value_text == existing.value_text.trim()
+            && uuid::Uuid::parse_str(&existing.value_text).is_ok_and(|u| !u.is_nil())
+        {
+            return Ok(());
+        }
+        let mut am: settings::ActiveModel = existing.into();
+        am.value_text = Set(uuid::Uuid::new_v4().to_string());
+        am.encrypted = Set(false);
+        am.updated_at = Set(now);
+        am.update(tx).await?;
+        return Ok(());
+    }
+    let generated = uuid::Uuid::new_v4().to_string();
     match settings::Entity::insert(settings::ActiveModel {
         key: Set(key.to_string()),
         schema_version: Set(1),

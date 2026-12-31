@@ -199,6 +199,19 @@ fn is_session_only_mutation_path(method: &Method, raw_path: &str) -> bool {
             | "/auth/change-password"
             | "/auth/me/preferences"
             | "/auth/jellyfin/login"
+            | "/auth/device/pair"
+            | "/auth/device/approve"
+            | "/auth/device/logout"
+            | "/auth/device/claim"
+            | "/auth/device/code"
+            | "/auth/device/poll"
+            | "/auth/device/login"
+            | "/auth/device/jellyfin/login"
+            | "/auth/device/oidc/start"
+            | "/auth/device/oidc/callback"
+            | "/auth/device/plex/start"
+            | "/auth/device/plex/poll"
+            | "/auth/device/refresh"
             | "/auth/plex/start"
             | "/auth/plex/poll"
             | "/auth/oidc/start"
@@ -271,6 +284,32 @@ pub async fn csrf_guard_middleware(
         .unwrap_or_else(|| inner_path.clone());
     let req_ctx = req.extensions().get::<RequestContext>().cloned();
     let is_cookie_only_auth_endpoint = is_session_only_mutation_path(req.method(), &inner_path);
+
+    // Native mobile device sessions (`Authorization: Bearer mqd_...`) and public mobile auth
+    // endpoints that never touch cookies are exempt from cookie CSRF checks when no browser
+    // `Origin`/`Referer` headers are attached.
+    let is_public_device_auth = matches!(
+        inner_path.strip_prefix("/api/v1").unwrap_or(&inner_path),
+        "/auth/device/claim"
+            | "/auth/device/code"
+            | "/auth/device/poll"
+            | "/auth/device/login"
+            | "/auth/device/jellyfin/login"
+            | "/auth/device/oidc/start"
+            | "/auth/device/oidc/callback"
+            | "/auth/device/plex/start"
+            | "/auth/device/plex/poll"
+            | "/auth/device/refresh"
+    );
+    let has_no_browser_origin = req.headers().get(header::ORIGIN).is_none()
+        && req.headers().get(header::REFERER).is_none();
+    if has_no_browser_origin
+        && (is_public_device_auth
+            || extract_bearer_token(req.headers())
+                .is_some_and(|t| t.starts_with(marquee_core::DEVICE_ACCESS_TOKEN_PREFIX)))
+    {
+        return next.run(req).await;
+    }
 
     if !is_cookie_only_auth_endpoint
         && (extract_api_key_header(req.headers()).is_some()

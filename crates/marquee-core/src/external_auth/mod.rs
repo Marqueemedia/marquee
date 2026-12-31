@@ -116,6 +116,49 @@ pub struct OidcStartResponse {
     pub state: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeviceOidcStartResponse {
+    pub authorize_url: String,
+    pub state: String,
+    pub handshake_nonce: String,
+}
+
+impl std::fmt::Debug for DeviceOidcStartResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceOidcStartResponse")
+            .field("authorize_url", &self.authorize_url)
+            .field("state", &"[REDACTED]")
+            .field("handshake_nonce", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DevicePlexStartResponse {
+    pub pin_id: i64,
+    pub code: String,
+    pub auth_url: String,
+    pub poll_nonce: String,
+}
+
+impl std::fmt::Debug for DevicePlexStartResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevicePlexStartResponse")
+            .field("pin_id", &self.pin_id)
+            .field("code", &self.code)
+            .field("auth_url", &self.auth_url)
+            .field("poll_nonce", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DevicePlexPollResponse {
+    pub authorized: bool,
+    pub principal: Option<AuthPrincipal>,
+    pub tokens: Option<crate::auth::DeviceSessionTokens>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OidcDiscoveryTestResult {
     pub issuer: String,

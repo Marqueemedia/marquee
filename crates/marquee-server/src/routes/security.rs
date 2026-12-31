@@ -248,9 +248,36 @@ pub struct SessionResponse {
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
     pub auth_provider: Option<String>,
+    pub client_kind: String,
+    pub device_name: Option<String>,
+    pub device_model: Option<String>,
+    pub app_version: Option<String>,
+    pub last_seen_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+    pub refresh_expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub is_current: bool,
+}
+
+impl SessionResponse {
+    pub fn from_view(s: marquee_core::SessionView, is_current: bool) -> Self {
+        Self {
+            id: s.id,
+            user_id: s.user_id,
+            ip_address: s.ip_address,
+            user_agent: s.user_agent,
+            auth_provider: s.auth_provider,
+            client_kind: s.client_kind,
+            device_name: s.device_name,
+            device_model: s.device_model,
+            app_version: s.app_version,
+            last_seen_at: s.last_seen_at,
+            expires_at: s.expires_at,
+            refresh_expires_at: s.refresh_expires_at,
+            created_at: s.created_at,
+            is_current,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -334,25 +361,26 @@ async fn list_sessions(
         .iam
         .list_user_sessions(principal.user_id)
         .await?;
-    let current_sid = match jar.get(SESSION_COOKIE_NAME) {
-        Some(cookie) => state
+    let current_sid = if let Some(ref hash) = principal.session_token_hash {
+        state
+            .runtime
+            .iam
+            .session_id_for_token_hash(hash)
+            .await?
+    } else if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
+        state
             .runtime
             .iam
             .session_id_for_token(cookie.value())
-            .await?,
-        None => None,
+            .await?
+    } else {
+        None
     };
     Ok(Json(
         rows.into_iter()
-            .map(|s| SessionResponse {
-                is_current: current_sid == Some(s.id),
-                id: s.id,
-                user_id: s.user_id,
-                ip_address: s.ip_address,
-                user_agent: s.user_agent,
-                auth_provider: s.auth_provider,
-                expires_at: s.expires_at,
-                created_at: s.created_at,
+            .map(|s| {
+                let is_current = current_sid == Some(s.id);
+                SessionResponse::from_view(s, is_current)
             })
             .collect(),
     ))
@@ -374,13 +402,20 @@ async fn revoke_other_sessions(
     jar: CookieJar,
     SessionUser(principal): SessionUser,
 ) -> Result<Json<RevokeSessionsResponse>, ApiError> {
-    let current_sid = match jar.get(SESSION_COOKIE_NAME) {
-        Some(cookie) => state
+    let current_sid = if let Some(ref hash) = principal.session_token_hash {
+        state
+            .runtime
+            .iam
+            .session_id_for_token_hash(hash)
+            .await?
+    } else if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
+        state
             .runtime
             .iam
             .session_id_for_token(cookie.value())
-            .await?,
-        None => None,
+            .await?
+    } else {
+        None
     };
     let revoked = state
         .runtime

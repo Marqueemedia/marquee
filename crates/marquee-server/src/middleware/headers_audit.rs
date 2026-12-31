@@ -76,6 +76,7 @@ pub async fn security_audit_middleware(
         if let Some(actor) = actor {
             let auth_method = match actor.auth_method {
                 AuthMethod::Session => "session",
+                AuthMethod::DeviceSession => "device_session",
                 AuthMethod::ApiKey { scoped: true } => "api_key_scoped",
                 AuthMethod::ApiKey { scoped: false } => "api_key",
             };
