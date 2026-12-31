@@ -646,3 +646,18 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
    - **Transmission 4.1+:** Add full JSON-RPC 2.0 (`snake_case`) request/response mode when Transmission drops legacy RPC.
    - **Plex:** Coalesce bursty partial scans; test `includeGuids=1` / batched `/library/metadata/{k1},{k2}` on Discover.
    - **MDBList / GitHub:** Adopt MDBList batch `/tmdb/...` lookup and GitHub `/git/trees?recursive=1` for faster syncs.
+
+---
+
+## 9. Community Subtitle Providers (`v3.0-M4`)
+
+All 6 adapters live in `crates/marquee-integrations/src/subtitles/` behind `SubtitleProvider` + `SubtitleProviderCapabilities`, using strict `get_or_build_public_only_no_redirects`, manual SSRF-checked redirects (stripping auth headers on cross-origin hops), bounded `10 MiB` downloads, pure-Rust `.zip`/`.xz` extraction (`zip`, `lzma-rust2`), and URL/header secret redaction (`api-key`, `x-api-key`, `authorization`).
+
+| Provider | Base URL & Auth | Key Endpoints & Quirks | Never Use |
+| :--- | :--- | :--- | :--- |
+| **OpenSubtitles.com REST v1** | `https://api.opensubtitles.com/api/v1` · `Api-Key` + `POST /login` JWT | Episodes MUST pass `parent_imdb_id` / `parent_tmdb_id`; VIP `base_url` bare host validated against `*.opensubtitles.com`; HTTP `406` / `429` mapped to `QuotaExhausted` | Retired XML-RPC `api.opensubtitles.org`; unauthenticated downloads expecting full quota |
+| **SubDL REST v1** | `https://api.subdl.com/api/v1` + `https://dl.subdl.com` · `api_key` / `x-api-key` | Search sends `unpack=1`, `hi=1\|0`; downloads send `x-api-key` header | Anonymous `dl.subdl.com` downloads without credentials |
+| **SubSource REST v1** | `https://api.subsource.net/api/v1` · `X-API-Key` | `GET /movies/search` (prefers `searchType=imdb`), `GET /subtitles?movieId=`, `GET /subtitles/{id}/download` (`60 RPM`) | Flaky legacy XML Podnapisi scraping |
+| **Subvault (ex-Gestdown)** | `https://api.subvault.tv` · Zero-key | `GET /shows/external/tvdb/{tvdb_id}` (7d cache), `GET /subtitles/get/{id}/{s}/{e}/{iso2b}`; HTTP `423` -> transient `RateLimited(15s)` | Deprecated `api.gestdown.info` default |
+| **AnimeTosho** | `https://feed.animetosho.org/json` · Zero-key | `GET ?aid={anidb_id}`, filters `attachments[]` (`type == "subtitle"`) by episode & language, pure-Rust `.xz` via `lzma-rust2` | `.7z` / `liblzma` C FFI extraction |
+| **Jimaku.cc (`ja`-only)** | `https://jimaku.cc/api` · `Authorization: <key>` | Strictly restricted to `languages: ["ja"]` (zero HTTP calls for non-`ja` queries); `GET /entries/search?anilist_id=`, skips `.rar`/`.7z` | Calling Jimaku for English/European subtitle searches (`25 RPM` waste) |

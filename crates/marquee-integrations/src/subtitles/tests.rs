@@ -1,8 +1,9 @@
-//! Unit and `wiremock` integration tests for `marquee-integrations::subtitles` (Wave S2b-1).
+//! Unit and `wiremock` integration tests for `marquee-integrations::subtitles`.
 //!
-//! Covers bounded archive extraction (`.zip`, `.xz`, `.rar`/`.7z`, `>64` entries),
-//! `ffmpeg silencedetect` parsing, and OpenSubtitles.com REST v1 (`parent_*` TV IDs, JWT login,
-//! `406` quota exhaustion). Remaining 5 provider tests arrive in Wave S2b-2.
+//! Covers all 6 REST providers (OpenSubtitles `parent_*` IDs + JWT + `406` quota, SubDL
+//! `x-api-key` download + season-pack `.zip`, SubSource `X-API-Key`, Subvault `tvdb_id` + `423`,
+//! AnimeTosho `?aid=` + `.xz` decompression, Jimaku `ja`-only short-circuit + `.rar` skip),
+//! bounded archive guards (`.rar`/`.7z`, `>64` entries), and `silencedetect` parsing.
 
 use std::io::{Cursor, Write};
 
@@ -185,4 +186,242 @@ async fn opensubtitles_uses_parent_tv_ids_jwt_login_and_maps_406_to_quota_exhaus
 
     let err = provider.download(&hits[0], Some(1), Some(1)).await.unwrap_err();
     assert!(matches!(err, SubtitleProviderError::QuotaExhausted { remaining: Some(0), .. }));
+}
+
+#[tokio::test]
+async fn subdl_subsource_subvault_animetosho_and_jimaku_contracts_work_end_to_end() {
+    let server = MockServer::start().await;
+    let factory = HttpClientFactory::new_default();
+    let resilience = HttpResilience::default();
+
+    // 1. SubDL search + authenticated zip download
+    let subdl_zip = make_zip(&[("Movie.S01E03.srt", b"1\n00:00:01,000 --> 00:00:02,000\nSubDL\n")]);
+    Mock::given(method("GET"))
+        .and(path("/subtitles"))
+        .and(query_param("unpack", "1"))
+        .and(query_param("api_key", "sdl-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "subtitles": [{
+                "release_name": "Movie.S01E03.1080p.WEB-DL",
+                "lang": "EN",
+                "url": "/dl/movie.zip",
+                "n_id": 55
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/movie.zip"))
+        .and(header("x-api-key", "sdl-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(subdl_zip))
+        .mount(&server)
+        .await;
+    let subdl = build_subtitle_provider(
+        test_cfg(SubtitleProviderType::SubDl, server.uri(), Some("sdl-key")),
+        factory.clone(),
+        resilience.clone(),
+    )
+    .unwrap();
+    let sh = subdl
+        .search(&SubtitleSearchQuery {
+            media_type: Some(MediaType::Series),
+            imdb_id: Some("tt1234567".to_string()),
+            season: Some(1),
+            episode: Some(3),
+            languages: vec!["en".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sh.len(), 1);
+    let sdl_dl = subdl.download(&sh[0], Some(1), Some(3)).await.unwrap();
+    assert!(String::from_utf8(sdl_dl.raw_bytes).unwrap().contains("SubDL"));
+
+    // SubDL must NOT leak `x-api-key` to an unrelated third-party download host.
+    let third_party = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ext.srt"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"1\n00:00:01,000 --> 00:00:02,000\nExt\n".as_slice()))
+        .mount(&third_party)
+        .await;
+    let mut ext_hit = sh[0].clone();
+    ext_hit.download_token = format!("{}/ext.srt", third_party.uri());
+    let _ = subdl.download(&ext_hit, Some(1), Some(3)).await.unwrap();
+    let ext_reqs = third_party.received_requests().await.unwrap();
+    assert_eq!(ext_reqs.len(), 1);
+    assert!(
+        ext_reqs[0].headers.get("x-api-key").is_none(),
+        "x-api-key must not be sent to third-party download origins"
+    );
+
+    // 2. SubSource X-API-Key movie lookup + list
+    Mock::given(method("GET"))
+        .and(path("/movies/search"))
+        .and(header("x-api-key", "ss-key"))
+        .and(query_param("searchType", "imdb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": 99, "title": "Dune", "releaseYear": 2021 }]
+        })))
+        .mount(&server)
+        .await;
+    let ss_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/movies/search"))
+        .and(header("x-api-key", "ss-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": 99, "title": "Dune", "releaseYear": 2021 }]
+        })))
+        .mount(&ss_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subtitles"))
+        .and(query_param("movieId", "99"))
+        .and(header("x-api-key", "ss-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "subtitleId": 404, "language": "english", "releaseInfo": ["Dune.2021.1080p.WEB-DL"] }]
+        })))
+        .mount(&ss_server)
+        .await;
+    let subsource = build_subtitle_provider(
+        test_cfg(SubtitleProviderType::SubSource, ss_server.uri(), Some("ss-key")),
+        factory.clone(),
+        resilience.clone(),
+    )
+    .unwrap();
+    let ss_hits = subsource
+        .search(&SubtitleSearchQuery {
+            media_type: Some(MediaType::Movie),
+            imdb_id: Some("tt1160419".to_string()),
+            languages: vec!["en".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ss_hits.len(), 1);
+
+    // 3. Subvault 423 Locked -> transient RateLimited(15s)
+    let sv_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/shows/external/tvdb/81189"))
+        .respond_with(ResponseTemplate::new(423))
+        .mount(&sv_server)
+        .await;
+    let subvault = build_subtitle_provider(
+        test_cfg(SubtitleProviderType::Subvault, sv_server.uri(), None),
+        factory.clone(),
+        resilience.clone(),
+    )
+    .unwrap();
+    let sv_err = subvault
+        .search(&SubtitleSearchQuery {
+            media_type: Some(MediaType::Series),
+            tvdb_id: Some(81189),
+            season: Some(1),
+            episode: Some(1),
+            languages: vec!["en".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(sv_err, SubtitleProviderError::RateLimited { retry_after_secs: 15 }));
+
+    // 4. AnimeTosho ?aid= + real .xz attachment decompression
+    let at_server = MockServer::start().await;
+    let xz_ass = make_xz(b"[Script Info]\nTitle: Tosho\n");
+    Mock::given(method("GET"))
+        .and(path("/json"))
+        .and(query_param("aid", "1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "title": "[SubsPlease] Frieren - 05 (1080p)",
+                "attachments": [{
+                    "id": 88,
+                    "name": "Frieren.05.ass.xz",
+                    "type": "subtitle",
+                    "lang": "en",
+                    "url": format!("{}/att/88.ass.xz", at_server.uri())
+                }]
+            }
+        ])))
+        .mount(&at_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/att/88.ass.xz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(xz_ass))
+        .mount(&at_server)
+        .await;
+    let tosho = build_subtitle_provider(
+        test_cfg(
+            SubtitleProviderType::AnimeTosho,
+            format!("{}/json", at_server.uri()),
+            None,
+        ),
+        factory.clone(),
+        resilience.clone(),
+    )
+    .unwrap();
+    let at_hits = tosho
+        .search(&SubtitleSearchQuery {
+            media_type: Some(MediaType::Anime),
+            anidb_id: Some(1234),
+            episode: Some(5),
+            languages: vec!["en".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(at_hits.len(), 1);
+    let at_dl = tosho.download(&at_hits[0], None, Some(5)).await.unwrap();
+    assert_eq!(at_dl.format, SubtitleFormat::Ass);
+    assert!(String::from_utf8(at_dl.raw_bytes).unwrap().contains("Tosho"));
+
+    // 5. Jimaku short-circuits English queries with ZERO HTTP calls, and skips .rar files on `ja`.
+    let jm_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/entries/search"))
+        .and(query_param("anilist_id", "154587"))
+        .and(header("authorization", "jm-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "id": 7 }])))
+        .mount(&jm_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/entries/7/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "name": "pack.rar", "url": format!("{}/pack.rar", jm_server.uri()) },
+            { "name": "ep01.ass", "url": format!("{}/ep01.ass", jm_server.uri()) }
+        ])))
+        .mount(&jm_server)
+        .await;
+    let jimaku = build_subtitle_provider(
+        test_cfg(SubtitleProviderType::Jimaku, jm_server.uri(), Some("jm-key")),
+        factory,
+        resilience,
+    )
+    .unwrap();
+    let en_skip = jimaku
+        .search(&SubtitleSearchQuery {
+            media_type: Some(MediaType::Anime),
+            anilist_id: Some(154587),
+            episode: Some(1),
+            languages: vec!["en".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(en_skip.is_empty());
+    assert!(jm_server.received_requests().await.unwrap().is_empty());
+
+    let ja_hits = jimaku
+        .search(&SubtitleSearchQuery {
+            media_type: Some(MediaType::Anime),
+            anilist_id: Some(154587),
+            episode: Some(1),
+            languages: vec!["ja".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ja_hits.len(), 1);
+    assert_eq!(ja_hits[0].release_name, "ep01.ass");
 }

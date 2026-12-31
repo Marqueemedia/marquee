@@ -137,11 +137,13 @@ pub use quality_sync::{
 };
 pub use resilience::{HttpResilience, is_transient_status};
 pub use subtitles::{
-    DownloadedSubtitle, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSED_BYTES, MAX_SUBTITLE_DOWNLOAD_BYTES,
-    MAX_SUBTITLE_JSON_BYTES, MAX_UNCOMPRESSED_BYTES, OpenSubtitlesProvider, ProviderSubtitleHit,
-    SubtitleProvider, SubtitleProviderCapabilities, SubtitleProviderConfig, SubtitleProviderError,
-    SubtitleSearchQuery, build_subtitle_provider, extract_audio_speech_spans,
-    extract_subtitle_payload, parse_silencedetect_to_speech_spans, subtitle_provider_capabilities,
+    AnimeToshoProvider, DownloadedSubtitle, JimakuProvider, MAX_ARCHIVE_ENTRIES,
+    MAX_COMPRESSED_BYTES, MAX_SUBTITLE_DOWNLOAD_BYTES, MAX_SUBTITLE_JSON_BYTES,
+    MAX_UNCOMPRESSED_BYTES, OpenSubtitlesProvider, ProviderSubtitleHit, SubDlProvider,
+    SubSourceProvider, SubtitleProvider, SubtitleProviderCapabilities, SubtitleProviderConfig,
+    SubtitleProviderError, SubtitleSearchQuery, SubvaultProvider, build_subtitle_provider,
+    extract_audio_speech_spans, extract_subtitle_payload, parse_silencedetect_to_speech_spans,
+    subtitle_provider_capabilities,
 };
 pub use update_check::{
     BranchUpdateFetchResult, BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE,

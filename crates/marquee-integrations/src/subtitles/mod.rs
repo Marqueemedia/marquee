@@ -8,8 +8,13 @@
 //! auth on origin change, 10 MiB download cap, zero `OnceLock` mutable globals, and URL secret
 //! redaction on every error path.
 
+pub mod animetosho;
 pub mod audio_vad;
+pub mod jimaku;
 pub mod opensubtitles;
+pub mod subdl;
+pub mod subsource;
+pub mod subvault;
 pub mod unpack;
 
 #[cfg(test)]
@@ -34,8 +39,13 @@ use crate::http::{
 };
 use crate::resilience::HttpResilience;
 
+pub use self::animetosho::AnimeToshoProvider;
 pub use self::audio_vad::{extract_audio_speech_spans, parse_silencedetect_to_speech_spans};
+pub use self::jimaku::JimakuProvider;
 pub use self::opensubtitles::OpenSubtitlesProvider;
+pub use self::subdl::SubDlProvider;
+pub use self::subsource::SubSourceProvider;
+pub use self::subvault::SubvaultProvider;
 pub use self::unpack::{
     MAX_ARCHIVE_ENTRIES, MAX_COMPRESSED_BYTES, MAX_UNCOMPRESSED_BYTES, extract_subtitle_payload,
 };
@@ -296,10 +306,21 @@ pub fn build_subtitle_provider(
         SubtitleProviderType::OpenSubtitles => {
             Ok(Box::new(OpenSubtitlesProvider::new(cfg, http_factory, resilience)?))
         }
-        other => Err(SubtitleProviderError::InvalidConfig(format!(
-            "Subtitle provider '{}' is not yet enabled",
-            other.as_str()
-        ))),
+        SubtitleProviderType::SubDl => {
+            Ok(Box::new(SubDlProvider::new(cfg, http_factory, resilience)?))
+        }
+        SubtitleProviderType::SubSource => {
+            Ok(Box::new(SubSourceProvider::new(cfg, http_factory, resilience)?))
+        }
+        SubtitleProviderType::Subvault => {
+            Ok(Box::new(SubvaultProvider::new(cfg, http_factory, resilience)?))
+        }
+        SubtitleProviderType::AnimeTosho => {
+            Ok(Box::new(AnimeToshoProvider::new(cfg, http_factory, resilience)?))
+        }
+        SubtitleProviderType::Jimaku => {
+            Ok(Box::new(JimakuProvider::new(cfg, http_factory, resilience)?))
+        }
     }
 }
 
@@ -384,7 +405,6 @@ pub(super) fn build_rate_limit_key(provider_type: SubtitleProviderType, base_url
     format!("subtitle:{}:{}", provider_type.as_str(), base_url.trim_end_matches('/'))
 }
 
-#[allow(dead_code)]
 pub(super) fn query_wants_language(query: &SubtitleSearchQuery, target_lang: &str) -> bool {
     query
         .languages
@@ -405,7 +425,6 @@ pub(super) fn strip_imdb_prefix(raw: &str) -> Option<String> {
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn ensure_tt_imdb(raw: &str) -> Option<String> {
     let digits = strip_imdb_prefix(raw)?;
     Some(format!("tt{digits}"))
@@ -594,7 +613,6 @@ pub(super) fn insert_bearer_auth(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(super) fn infer_subtitle_format_from_name(name: &str) -> Option<SubtitleFormat> {
     let lower = name.trim().to_ascii_lowercase();
     let base = lower
