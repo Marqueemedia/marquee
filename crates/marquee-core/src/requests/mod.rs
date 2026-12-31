@@ -12,6 +12,7 @@ pub mod issues;
 mod options;
 pub(crate) mod policy;
 pub(crate) mod reconcile;
+mod sequels;
 mod service;
 mod types;
 
@@ -29,7 +30,7 @@ pub(crate) use policy::{
 };
 pub use types::{
     ApproveRequestInput, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,
-    MediaRequestView, QuotaBucketUsage, RequestFilter, RequestOptionsView, RequestSeasonView,
+    MediaRequestView, MissingPrequelView, QuotaBucketUsage, RequestFilter, RequestOptionsView, RequestSeasonView,
     RequestSettings, RequestSummaryView, RoleRequestPolicyView, SeasonProfileStatus,
     SeasonRequestOption, SeasonRequestOptionStatus, UpdateRequestSettingsInput,
     UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,

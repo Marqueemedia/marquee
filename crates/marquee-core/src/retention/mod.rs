@@ -19,7 +19,7 @@ use marquee_db::DbPools;
 use crate::config_store::ConfigStore;
 use crate::events::EventBus;
 use crate::external_auth::ExternalAuthService;
-use crate::hooks::{RequestProvenanceLookup, WatchlistLookup};
+use crate::hooks::{RequestProvenanceLookup, WatchCompletionHook, WatchlistLookup};
 use crate::jobs::JobEngine;
 use crate::media_servers::MediaServerService;
 use crate::tags::TagService;
@@ -46,6 +46,7 @@ pub struct RetentionService {
     pub(super) events: EventBus,
     pub(super) watchlist_lookup: Option<Arc<dyn WatchlistLookup>>,
     pub(super) request_provenance: Option<Arc<dyn RequestProvenanceLookup>>,
+    pub(super) watch_completion_hook: Option<Arc<dyn WatchCompletionHook>>,
     pub(super) targets: Option<TargetService>,
     pub(super) tags: Option<TagService>,
     pub(super) jobs: Option<JobEngine>,
@@ -67,6 +68,7 @@ impl RetentionService {
             events,
             watchlist_lookup: None,
             request_provenance: None,
+            watch_completion_hook: None,
             targets: None,
             tags: None,
             jobs: None,
@@ -80,6 +82,11 @@ impl RetentionService {
 
     pub fn with_request_provenance(mut self, lookup: Arc<dyn RequestProvenanceLookup>) -> Self {
         self.request_provenance = Some(lookup);
+        self
+    }
+
+    pub fn with_watch_completion_hook(mut self, hook: Arc<dyn WatchCompletionHook>) -> Self {
+        self.watch_completion_hook = Some(hook);
         self
     }
 

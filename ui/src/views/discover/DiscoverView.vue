@@ -17,11 +17,16 @@ import {
   SlidersHorizontal,
 } from 'lucide-vue-next';
 import DiscoverShelfSection from '@/components/discover/DiscoverShelfSection.vue';
+import PersonalTasteShelves from '@/components/discover/PersonalTasteShelves.vue';
 import LeavingSoonShelf from '@/components/retention/LeavingSoonShelf.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import tmdbLogo from '@/assets/attributions/tmdb-blue-short.svg';
 import CommandBar from '@/components/primitives/CommandBar.vue';
-import type { DiscoverEntryResponse } from '@/api/dashboard';
+import {
+  getPersonalTasteShelves,
+  type DiscoverEntryResponse,
+  type PersonalTasteShelfResponse,
+} from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import { useDiscoverShelves } from '@/composables/useDiscoverShelves';
 import { useAuthStore } from '@/stores/auth';
@@ -33,6 +38,7 @@ const canManage = computed(() => auth.hasPermission('library.manage') && auth.ca
 const canCreateRequests = computed(() => auth.canCreateRequests);
 
 const customizeOpen = ref(false);
+const tasteShelves = ref<PersonalTasteShelfResponse[]>([]);
 const addModalOpen = ref(false);
 const addSeed = ref<{
   mediaType?: 'movie' | 'series' | 'anime';
@@ -119,8 +125,17 @@ function applyDeepLink(): void {
   }
 }
 
+async function loadTasteShelves(): Promise<void> {
+  try {
+    const res = await getPersonalTasteShelves();
+    tasteShelves.value = res.shelves ?? [];
+  } catch {
+    tasteShelves.value = [];
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([loadAll(), loadPlexStatus()]);
+  await Promise.all([loadAll(), loadPlexStatus(), loadTasteShelves()]);
   applyDeepLink();
 });
 
@@ -326,6 +341,15 @@ watch(
     <!-- Overview Mode: Horizontal Carousel Rails -->
     <div v-else class="space-y-4 sm:space-y-5">
       <LeavingSoonShelf v-if="auth.hasPermission('library.view')" />
+      <PersonalTasteShelves
+        :shelves="tasteShelves"
+        :hide-owned="hideOwned"
+        :filter-query="filterQuery"
+        :can-manage="canManage"
+        :can-create-requests="canCreateRequests"
+        @select="handleCardSelect"
+        @toggle-bookmark="toggleBookmark"
+      />
       <DiscoverShelfSection
         v-for="shelf in visibleShelves"
         :key="shelf.id"

@@ -69,6 +69,44 @@ impl RequestService {
             clean_opt_single_line(input.title.as_deref(), MAX_TITLE_CHARS, "title")?;
         let validated_note =
             clean_opt_multiline(input.note.as_deref(), MAX_NOTE_CHARS, "note")?;
+        let prequel_ids = if input.also_request_prequel_tmdb_ids.is_empty() {
+            Vec::new()
+        } else {
+            if !matches!(input.media_type, MediaType::Movie | MediaType::Anime) {
+                return Err(CoreError::validation(
+                    "also_request_prequel_tmdb_ids is only supported for movie and anime requests",
+                    Some("also_request_prequel_tmdb_ids"),
+                ));
+            }
+            if input.also_request_prequel_tmdb_ids.len() > 10 {
+                return Err(CoreError::validation(
+                    "also_request_prequel_tmdb_ids cannot exceed 10 items",
+                    Some("also_request_prequel_tmdb_ids"),
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for &pid in &input.also_request_prequel_tmdb_ids {
+                if pid <= 0 {
+                    return Err(CoreError::validation(
+                        "also_request_prequel_tmdb_ids entries must be positive integers",
+                        Some("also_request_prequel_tmdb_ids"),
+                    ));
+                }
+                if pid == input.tmdb_id {
+                    return Err(CoreError::validation(
+                        "also_request_prequel_tmdb_ids cannot include the primary tmdb_id",
+                        Some("also_request_prequel_tmdb_ids"),
+                    ));
+                }
+                if !seen.insert(pid) {
+                    return Err(CoreError::validation(
+                        "also_request_prequel_tmdb_ids contains duplicate IDs",
+                        Some("also_request_prequel_tmdb_ids"),
+                    ));
+                }
+            }
+            input.also_request_prequel_tmdb_ids.clone()
+        };
         let pre_seasons = match input.media_type {
             MediaType::Movie => Vec::new(),
             MediaType::Series | MediaType::Anime => normalize_seasons(&input.seasons)?,
@@ -118,10 +156,16 @@ impl RequestService {
             }
             let pre_quota = compute_user_quota_conn(conn, &pre_live, &settings, Utc::now()).await?;
             let (bucket, min_cost, label) = match input.media_type {
-                MediaType::Movie => (&pre_quota.movie, 1i32, "movie"),
+                MediaType::Movie => (
+                    &pre_quota.movie,
+                    1i32.saturating_add(i32::try_from(prequel_ids.len()).unwrap_or(0)),
+                    "movie",
+                ),
                 MediaType::Series | MediaType::Anime => {
                     let c = match settings.tv_quota_mode {
-                        TvQuotaMode::Series => 1i32,
+                        TvQuotaMode::Series => {
+                            1i32.saturating_add(i32::try_from(prequel_ids.len()).unwrap_or(0))
+                        }
                         TvQuotaMode::Season => {
                             i32::try_from(pre_seasons.len().max(1)).unwrap_or(i32::MAX)
                         }
@@ -197,6 +241,7 @@ impl RequestService {
             input.monitor_future_seasons
         };
         let requested_target_lib = input.target_library_id.map(LibraryId::as_i64);
+        let prequel_count_for_quota = i32::try_from(prequel_ids.len()).unwrap_or(0);
 
         let (request_id, auto_approve, actor_user_id) = self
             .db
@@ -275,10 +320,16 @@ impl RequestService {
                     let quota =
                         compute_user_quota_conn(tx, &live_principal, &settings, now_utc).await?;
                     let (bucket, cost, label) = match media_type {
-                        MediaType::Movie => (&quota.movie, 1i32, "movie"),
+                        MediaType::Movie => (
+                            &quota.movie,
+                            1i32.saturating_add(prequel_count_for_quota),
+                            "movie",
+                        ),
                         MediaType::Series | MediaType::Anime => {
                             let c = match settings.tv_quota_mode {
-                                TvQuotaMode::Series => 1i32,
+                                TvQuotaMode::Series => {
+                                    1i32.saturating_add(prequel_count_for_quota)
+                                }
                                 TvQuotaMode::Season => {
                                     i32::try_from(resolved_seasons.len()).unwrap_or(i32::MAX)
                                 }
@@ -378,6 +429,61 @@ impl RequestService {
             request_id,
             user_id: actor_user_id,
         });
+
+        // Batch-create opted-in missing prequels (best-effort lookup from local `collection_parts`
+        // first; swallow Conflict if a prequel raced into already-requested/available).
+        if !prequel_ids.is_empty() {
+            let local_parts: std::collections::HashMap<i32, (String, Option<i32>, Option<String>)> =
+                if media_type == MediaType::Movie {
+                    marquee_db::entities::collection_parts::Entity::find()
+                        .filter(
+                            marquee_db::entities::collection_parts::Column::TmdbMovieId
+                                .is_in(prequel_ids.clone()),
+                        )
+                        .all(self.db.read().conn())
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| (p.tmdb_movie_id, (p.title, p.year, p.poster_url)))
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+            for pid in prequel_ids {
+                let (p_title, p_year, p_poster) = match local_parts.get(&pid) {
+                    Some((t, y, p)) => (Some(t.clone()), *y, p.clone()),
+                    None => (None, None, None),
+                };
+                let prequel_input = CreateRequestInput {
+                    media_type,
+                    tmdb_id: pid,
+                    tvdb_id: None,
+                    imdb_id: None,
+                    title: p_title,
+                    year: p_year,
+                    poster_url: p_poster,
+                    quality_profile_id: profile_id,
+                    target_library_id: input.target_library_id,
+                    seasons: Vec::new(),
+                    all_seasons: media_type == MediaType::Anime,
+                    monitor_future_seasons: false,
+                    note: validated_note.clone(),
+                    source,
+                    also_request_prequel_tmdb_ids: Vec::new(),
+                };
+                match Box::pin(self.create_request(principal, prequel_input)).await {
+                    Ok(_) | Err(CoreError::Conflict(_)) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            primary_tmdb_id = tmdb_id,
+                            prequel_tmdb_id = pid,
+                            error = %err,
+                            "Prequel batch request skipped"
+                        );
+                    }
+                }
+            }
+        }
 
         if auto_approve {
             return self.fulfill_approved_request(request_id).await;

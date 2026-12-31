@@ -79,6 +79,10 @@ pub struct AutomationSettings {
     pub broadcast_pre_air_guard_enabled: bool,
     #[serde(default = "default_true")]
     pub warn_on_copy_fallback: bool,
+    /// Opt-in sequel warm-up: when incremental watch sync records a user completing movie N or
+    /// season N's finale, automatically monitor/request installment N+1 (default `false`).
+    #[serde(default)]
+    pub sequel_warmup_enabled: bool,
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
     #[serde(default)]
@@ -167,6 +171,7 @@ impl Default for AutomationSettings {
             propers_repacks_policy: PropersRepacksPolicy::default(),
             broadcast_pre_air_guard_enabled: true,
             warn_on_copy_fallback: true,
+            sequel_warmup_enabled: false,
             cross_seed_webhook_url: None,
             cross_seed_allow_insecure_tls: false,
         }

@@ -13,7 +13,7 @@ use chrono::{Duration, Utc};
 use marquee_db::entities::{
     episodes, media_external_ids, media_watch_state, media_watch_sync_cursors,
 };
-use marquee_domain::{MediaServerType, UserId};
+use marquee_domain::{MediaItemId, MediaServerType, UserId};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::media_servers::{WatchActivityItem, media_server_capabilities};
 use sea_orm::sea_query::OnConflict;
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
+use crate::hooks::WatchCompletionEvent;
 use crate::jobs::{JobContext, JobHandler};
 
 use super::RetentionService;
@@ -274,8 +275,10 @@ impl RetentionService {
             next_watermark.or(prev_watermark)
         };
         let count = to_upsert.len();
+        let emit_completions = prev_watermark.is_some() && !did_full_reconcile;
 
-        self.db
+        let newly_completed: Vec<WatchCompletionEvent> = self
+            .db
             .write_tx_retry(|tx| {
                 let rows = to_upsert.clone();
                 let sk = sk.clone();
@@ -306,7 +309,15 @@ impl RetentionService {
                         }
                     }
 
+                    let mut completions = Vec::new();
                     for mut row in rows {
+                        let prev_plays = existing_map
+                            .get(&(
+                                row.external_account_key.clone(),
+                                row.media_item_id,
+                                row.scope_key,
+                            ))
+                            .map_or(0, |ex| ex.play_count);
                         if let Some(ex) = existing_map.get(&(
                             row.external_account_key.clone(),
                             row.media_item_id,
@@ -321,6 +332,13 @@ impl RetentionService {
                             if row.user_id.is_none() {
                                 row.user_id = ex.user_id.clone();
                             }
+                        }
+                        if emit_completions && prev_plays == 0 && row.play_count > 0 {
+                            completions.push(WatchCompletionEvent {
+                                user_id: row.user_id.as_deref().and_then(|s| s.parse().ok()),
+                                media_item_id: MediaItemId::new(row.media_item_id),
+                                episode_id: row.episode_id,
+                            });
                         }
                         media_watch_state::Entity::insert(media_watch_state::ActiveModel {
                             server_id: Set(server_id),
@@ -383,10 +401,17 @@ impl RetentionService {
                         )
                         .exec_without_returning(tx)
                         .await?;
-                    Ok::<_, CoreError>(())
+                    Ok::<_, CoreError>(completions)
                 })
             })
             .await?;
+
+        // Invoke WatchCompletionHook strictly outside the DB write transaction.
+        if !newly_completed.is_empty()
+            && let Some(ref hook) = self.watch_completion_hook
+        {
+            hook.on_watch_completions(&newly_completed).await;
+        }
 
         Ok(count)
     }

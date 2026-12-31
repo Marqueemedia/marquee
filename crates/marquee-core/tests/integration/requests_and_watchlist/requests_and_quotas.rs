@@ -41,6 +41,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -93,6 +94,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -159,6 +161,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 monitor_future_seasons: false,
                 note: Some("Please get the 4K remaster".to_string()),
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -195,6 +198,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -332,6 +336,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -362,6 +367,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -399,6 +405,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -444,6 +451,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -474,6 +482,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -661,6 +670,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -715,6 +725,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -740,6 +751,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -933,6 +945,7 @@ async fn routing_rule_fulfilled_request_failure_retry_and_import_flow_reconcile(
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -1058,6 +1071,7 @@ async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
                 monitor_future_seasons: true,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -1108,6 +1122,7 @@ async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -1335,6 +1350,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -1365,6 +1381,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -1710,6 +1727,7 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -1733,6 +1751,7 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -1829,6 +1848,7 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await;
@@ -2276,6 +2296,7 @@ async fn wave6b_policy_moderation_settings_and_import_list_fks() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await
@@ -2315,6 +2336,7 @@ async fn wave6b_policy_moderation_settings_and_import_list_fks() {
                 monitor_future_seasons: false,
                 note: None,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
             },
         )
         .await

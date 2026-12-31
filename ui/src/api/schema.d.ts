@@ -852,6 +852,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/discover/taste": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_discover_taste"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/discover/{media_type}/{tmdb_id}": {
         parameters: {
             query?: never;
@@ -5619,6 +5635,7 @@ export interface components {
             seadex_enabled: boolean;
             /** Format: int32 */
             seadex_preferred_bonus: number;
+            sequel_warmup_enabled?: boolean;
             stalled_cleanup_enabled?: boolean;
             /** Format: int32 */
             stalled_max_progress_pct?: number;
@@ -6112,6 +6129,7 @@ export interface components {
         };
         CreateRequestBody: {
             all_seasons?: boolean;
+            also_request_prequel_tmdb_ids?: number[];
             imdb_id?: string | null;
             media_type: components["schemas"]["MediaType"];
             monitor_future_seasons?: boolean;
@@ -7926,6 +7944,17 @@ export interface components {
         };
         /** @enum {string} */
         MinimumAvailability: "announced" | "in_cinemas" | "released";
+        MissingPrequelResponse: {
+            collection_name?: string | null;
+            media_type: components["schemas"]["MediaType"];
+            poster_url?: string | null;
+            release_date?: string | null;
+            title: string;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: int32 */
+            year?: number | null;
+        };
         MissingSubtitleSlotResponse: {
             forced: boolean;
             hearing_impaired: components["schemas"]["HearingImpairedPolicy"];
@@ -8759,6 +8788,19 @@ export interface components {
             /** Format: int32 */
             tmdb_id: number;
         };
+        PersonalTasteResponse: {
+            has_watch_history: boolean;
+            shelves: components["schemas"]["PersonalTasteShelfResponse"][];
+        };
+        PersonalTasteShelfResponse: {
+            id: string;
+            items: components["schemas"]["DiscoverEntryResponse"][];
+            kind: components["schemas"]["TasteShelfKindResponse"];
+            seed_media_item_id?: components["schemas"]["MediaItemId"] | null;
+            seed_person_id?: components["schemas"]["PersonId"] | null;
+            subtitle?: string | null;
+            title: string;
+        };
         PlexAccountLinkPollResponseDto: {
             authorized: boolean;
             status?: components["schemas"]["PlexAccountLinkStatusResponse"] | null;
@@ -9255,6 +9297,7 @@ export interface components {
             is_daily_series?: boolean;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
             media_type: components["schemas"]["MediaType"];
+            missing_prequels?: components["schemas"]["MissingPrequelResponse"][];
             profiles: components["schemas"]["GrantedProfileOptionResponse"][];
             quota: components["schemas"]["UserQuotaStatusResponse"];
             requests_enabled: boolean;
@@ -10353,6 +10396,8 @@ export interface components {
             releases: components["schemas"]["EvaluatedReleaseResponse"][];
             version_target_id: components["schemas"]["VersionTargetId"];
         };
+        /** @enum {string} */
+        TasteShelfKindResponse: "because_you_watched" | "more_from_person" | "unwatched_server_gems";
         TestDownloadClientConfigBody: {
             base_url: string;
             client_type: components["schemas"]["DownloadClientType"];
@@ -10708,6 +10753,7 @@ export interface components {
             seadex_enabled: boolean;
             /** Format: int32 */
             seadex_preferred_bonus: number;
+            sequel_warmup_enabled?: boolean;
             stalled_cleanup_enabled?: boolean;
             /** Format: int32 */
             stalled_max_progress_pct?: number;
@@ -14444,6 +14490,53 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_discover_taste: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deterministic personalized Discover shelves for the current user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalTasteResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

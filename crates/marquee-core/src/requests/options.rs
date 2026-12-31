@@ -218,6 +218,11 @@ impl RequestService {
                 (Vec::new(), false)
             };
 
+        let missing_prequels = self
+            .find_missing_prequels(media_type, tmdb_id)
+            .await
+            .unwrap_or_default();
+
         Ok(RequestOptionsView {
             requests_enabled: settings.enabled,
             allow_requester_note: settings.allow_requester_note,
@@ -226,6 +231,7 @@ impl RequestService {
             in_library: media_item_id.is_some(),
             media_item_id,
             is_daily_series,
+            missing_prequels,
             profiles: profile_options,
             seasons: seasons_out,
             quota,

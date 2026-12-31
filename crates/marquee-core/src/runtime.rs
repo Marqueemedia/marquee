@@ -406,6 +406,7 @@ impl AppRuntime {
         let retention = retention
             .with_watchlist_lookup(Arc::new(watchlist.clone()))
             .with_request_provenance(Arc::new(requests.clone()))
+            .with_watch_completion_hook(Arc::new(requests.clone()))
             .with_targets(targets.clone())
             .with_tags(tags.clone())
             .with_jobs(jobs.clone());

@@ -262,6 +262,31 @@ impl From<SeasonRequestOption> for SeasonRequestOptionResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct MissingPrequelResponse {
+    pub media_type: MediaType,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub release_date: Option<String>,
+    pub poster_url: Option<String>,
+    pub collection_name: Option<String>,
+}
+
+impl From<marquee_core::MissingPrequelView> for MissingPrequelResponse {
+    fn from(v: marquee_core::MissingPrequelView) -> Self {
+        Self {
+            media_type: v.media_type,
+            tmdb_id: v.tmdb_id,
+            title: v.title,
+            year: v.year,
+            release_date: v.release_date,
+            poster_url: v.poster_url,
+            collection_name: v.collection_name,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct RequestOptionsResponse {
     pub requests_enabled: bool,
     pub allow_requester_note: bool,
@@ -271,6 +296,8 @@ pub struct RequestOptionsResponse {
     pub media_item_id: Option<MediaItemId>,
     #[serde(default)]
     pub is_daily_series: bool,
+    #[serde(default)]
+    pub missing_prequels: Vec<MissingPrequelResponse>,
     pub profiles: Vec<GrantedProfileOptionResponse>,
     pub seasons: Vec<SeasonRequestOptionResponse>,
     pub quota: UserQuotaStatusResponse,
@@ -286,6 +313,7 @@ impl From<RequestOptionsView> for RequestOptionsResponse {
             in_library: v.in_library,
             media_item_id: v.media_item_id,
             is_daily_series: v.is_daily_series,
+            missing_prequels: v.missing_prequels.into_iter().map(Into::into).collect(),
             profiles: v.profiles.into_iter().map(Into::into).collect(),
             seasons: v.seasons.into_iter().map(Into::into).collect(),
             quota: v.quota.into(),
@@ -329,6 +357,8 @@ pub struct CreateRequestBody {
     #[serde(default)]
     pub monitor_future_seasons: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub also_request_prequel_tmdb_ids: Vec<i32>,
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]

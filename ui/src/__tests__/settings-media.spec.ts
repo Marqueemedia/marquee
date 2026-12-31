@@ -63,6 +63,7 @@ vi.mock('@/api/settings', () => ({
     seadex_preferred_bonus: 1500,
     protocol_preference: 'none',
     broadcast_pre_air_guard_enabled: true,
+    sequel_warmup_enabled: false,
     sweep_batch_size: 25,
     sweep_cooldown_hours: 24,
     max_auto_grabs_per_hour: 10,

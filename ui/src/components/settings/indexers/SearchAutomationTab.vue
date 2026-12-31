@@ -13,6 +13,7 @@ export interface SearchAutoForm {
   propers_repacks_policy: 'prefer_and_upgrade' | 'do_not_upgrade' | 'do_not_prefer';
   auto_search_on_add: boolean;
   broadcast_pre_air_guard_enabled: boolean;
+  sequel_warmup_enabled: boolean;
 }
 
 defineProps<{
@@ -80,6 +81,10 @@ const emit = defineEmits<{
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="form.broadcast_pre_air_guard_enabled" type="checkbox" class="accent-[var(--accent)]" />
           <span>Guard against pre-air fake releases</span>
+        </label>
+        <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+          <input v-model="form.sequel_warmup_enabled" data-sequel-warmup-checkbox type="checkbox" class="accent-[var(--accent)]" />
+          <span>Auto-queue next franchise sequel or season when finished</span>
         </label>
       </div>
     </div>

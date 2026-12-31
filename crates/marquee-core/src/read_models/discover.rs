@@ -372,6 +372,18 @@ impl ReadModelService {
             }
         };
 
+        self.enrich_discover_entries_for_user(user_id, entries, shelf == "watchlist")
+            .await
+    }
+
+    /// Cross-references `TmdbDiscoverEntry` items against local library targets, per-user
+    /// watchlist membership, and active request status using `ReadDb` only.
+    pub(super) async fn enrich_discover_entries_for_user(
+        &self,
+        user_id: Option<UserId>,
+        entries: Vec<TmdbDiscoverEntry>,
+        assume_in_watchlist: bool,
+    ) -> Result<Vec<DiscoverEntryView>, CoreError> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -381,12 +393,14 @@ impl ReadModelService {
         // Cross-reference against local catalog external IDs & available targets.
         let tmdb_ids_str: Vec<String> = entries
             .iter()
+            .filter(|e| e.tmdb_id > 0)
             .map(|e| e.tmdb_id.to_string())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let tmdb_ids_i32: Vec<i32> = entries
             .iter()
+            .filter(|e| e.tmdb_id > 0)
             .map(|e| e.tmdb_id)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -433,7 +447,7 @@ impl ReadModelService {
         let mut watchlist_set: HashSet<(String, i32)> = HashSet::new();
         let mut request_status_map: HashMap<(String, i32), RequestStatus> = HashMap::new();
         if let Some(uid) = user_id {
-            if shelf == "watchlist" {
+            if assume_in_watchlist {
                 for e in &entries {
                     watchlist_set.insert((e.media_type.clone(), e.tmdb_id));
                 }

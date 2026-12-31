@@ -84,6 +84,7 @@ const searchAuto = reactive<SearchAutoForm>({
   propers_repacks_policy: 'prefer_and_upgrade',
   auto_search_on_add: true,
   broadcast_pre_air_guard_enabled: true,
+  sequel_warmup_enabled: false,
 });
 
 const tabs = computed(() => [
@@ -149,6 +150,7 @@ async function loadAll(): Promise<void> {
       searchAuto.propers_repacks_policy = (auto.propers_repacks_policy ?? 'prefer_and_upgrade') as SearchAutoForm['propers_repacks_policy'];
       searchAuto.auto_search_on_add = auto.auto_search_on_add;
       searchAuto.broadcast_pre_air_guard_enabled = auto.broadcast_pre_air_guard_enabled ?? true;
+      searchAuto.sequel_warmup_enabled = auto.sequel_warmup_enabled ?? false;
     } else {
       automationLoaded.value = false;
       automationLoadError.value =
@@ -184,6 +186,7 @@ async function handleSaveSearchAuto(): Promise<void> {
       propers_repacks_policy: searchAuto.propers_repacks_policy,
       auto_search_on_add: searchAuto.auto_search_on_add,
       broadcast_pre_air_guard_enabled: searchAuto.broadcast_pre_air_guard_enabled,
+      sequel_warmup_enabled: searchAuto.sequel_warmup_enabled,
       cross_seed_api_key: null,
     });
     searchAuto.rss_sync_interval_minutes = saved.rss_sync_interval_minutes;
@@ -194,6 +197,7 @@ async function handleSaveSearchAuto(): Promise<void> {
     searchAuto.propers_repacks_policy = (saved.propers_repacks_policy ?? 'prefer_and_upgrade') as SearchAutoForm['propers_repacks_policy'];
     searchAuto.auto_search_on_add = saved.auto_search_on_add;
     searchAuto.broadcast_pre_air_guard_enabled = saved.broadcast_pre_air_guard_enabled ?? true;
+    searchAuto.sequel_warmup_enabled = saved.sequel_warmup_enabled ?? false;
     feedback.value = 'Search & RSS automation settings saved.';
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save search automation settings.';

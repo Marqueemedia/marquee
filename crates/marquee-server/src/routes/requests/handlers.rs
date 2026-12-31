@@ -197,6 +197,12 @@ pub(super) async fn create_request(
             format!("seasons cannot exceed {MAX_SEASONS_INPUT} items"),
         ));
     }
+    if body.also_request_prequel_tmdb_ids.len() > 10 {
+        return Err(ApiError::validation(
+            "also_request_prequel_tmdb_ids",
+            "also_request_prequel_tmdb_ids cannot exceed 10 items",
+        ));
+    }
     let created = state
         .runtime
         .requests
@@ -217,6 +223,7 @@ pub(super) async fn create_request(
                 monitor_future_seasons: body.monitor_future_seasons,
                 note: body.note,
                 source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: body.also_request_prequel_tmdb_ids,
             },
         )
         .await?;

@@ -28,6 +28,7 @@ mod dashboard;
 mod discover;
 mod lookup;
 mod people;
+mod taste;
 mod types;
 mod wanted;
 
@@ -37,6 +38,7 @@ pub(super) const MAX_PAGE_NUMBER: u64 = 10_000;
 pub use analytics::{
     AnalyticsBucket, AnalyticsOutlierRow, LibraryAnalyticsView, LibraryStorageSummary,
 };
+pub use taste::{PersonalTasteResponseView, PersonalTasteShelfView, TasteShelfKind};
 pub use types::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
     DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
@@ -56,6 +58,7 @@ pub struct ReadModelService {
     pub(super) discover_detail_cache: Cache<String, DiscoverDetailView>,
     pub(super) person_search_cache: Cache<String, Vec<TmdbPersonSearchResult>>,
     pub(super) person_detail_cache: Cache<String, TmdbPersonDetails>,
+    pub(super) recommendations_cache: Cache<String, Vec<TmdbDiscoverEntry>>,
 }
 
 impl ReadModelService {
@@ -76,6 +79,10 @@ impl ReadModelService {
             .max_capacity(256)
             .time_to_live(Duration::from_secs(3600))
             .build();
+        let recommendations_cache = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(6 * 3600))
+            .build();
         Self {
             db,
             settings,
@@ -83,6 +90,7 @@ impl ReadModelService {
             discover_detail_cache,
             person_search_cache,
             person_detail_cache,
+            recommendations_cache,
         }
     }
 }

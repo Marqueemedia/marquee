@@ -277,3 +277,88 @@ pub(super) async fn get_discover_detail(
     Ok(Json(detail.into()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TasteShelfKindResponse {
+    BecauseYouWatched,
+    MoreFromPerson,
+    UnwatchedServerGems,
+}
+
+impl From<marquee_core::TasteShelfKind> for TasteShelfKindResponse {
+    fn from(v: marquee_core::TasteShelfKind) -> Self {
+        match v {
+            marquee_core::TasteShelfKind::BecauseYouWatched => Self::BecauseYouWatched,
+            marquee_core::TasteShelfKind::MoreFromPerson => Self::MoreFromPerson,
+            marquee_core::TasteShelfKind::UnwatchedServerGems => Self::UnwatchedServerGems,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PersonalTasteShelfResponse {
+    pub id: String,
+    pub kind: TasteShelfKindResponse,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub seed_media_item_id: Option<MediaItemId>,
+    pub seed_person_id: Option<PersonId>,
+    pub items: Vec<DiscoverEntryResponse>,
+}
+
+impl From<marquee_core::PersonalTasteShelfView> for PersonalTasteShelfResponse {
+    fn from(v: marquee_core::PersonalTasteShelfView) -> Self {
+        Self {
+            id: v.id,
+            kind: v.kind.into(),
+            title: v.title,
+            subtitle: v.subtitle,
+            seed_media_item_id: v.seed_media_item_id,
+            seed_person_id: v.seed_person_id,
+            items: v.items.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PersonalTasteResponse {
+    pub has_watch_history: bool,
+    pub shelves: Vec<PersonalTasteShelfResponse>,
+}
+
+impl From<marquee_core::PersonalTasteResponseView> for PersonalTasteResponse {
+    fn from(v: marquee_core::PersonalTasteResponseView) -> Self {
+        Self {
+            has_watch_history: v.has_watch_history,
+            shelves: v.shelves.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/discover/taste",
+    tag = "Discover",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Deterministic personalized Discover shelves for the current user", body = PersonalTasteResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn get_discover_taste(
+    State(state): State<Arc<ServerState>>,
+    RequireDiscoverView(principal): RequireDiscoverView,
+) -> Result<Json<PersonalTasteResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("discover.taste", principal.user_id)
+        .await?;
+    let res = state
+        .runtime
+        .read_models
+        .personal_taste_shelves_for_actor(&principal)
+        .await?;
+    Ok(Json(res.into()))
+}
+

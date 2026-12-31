@@ -193,6 +193,17 @@ pub struct SeasonRequestOption {
     pub profiles: Vec<SeasonProfileStatus>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingPrequelView {
+    pub media_type: MediaType,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub release_date: Option<String>,
+    pub poster_url: Option<String>,
+    pub collection_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOptionsView {
     pub requests_enabled: bool,
@@ -203,6 +214,8 @@ pub struct RequestOptionsView {
     pub media_item_id: Option<MediaItemId>,
     #[serde(default)]
     pub is_daily_series: bool,
+    #[serde(default)]
+    pub missing_prequels: Vec<MissingPrequelView>,
     pub profiles: Vec<GrantedProfileOption>,
     pub seasons: Vec<SeasonRequestOption>,
     pub quota: UserQuotaStatus,
@@ -238,6 +251,9 @@ pub struct CreateRequestInput {
     pub note: Option<String>,
     #[serde(default)]
     pub source: RequestSource,
+    /// Optional earlier franchise/prequel TMDB IDs requested atomically with the primary item.
+    #[serde(default)]
+    pub also_request_prequel_tmdb_ids: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

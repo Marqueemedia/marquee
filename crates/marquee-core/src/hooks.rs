@@ -358,3 +358,20 @@ pub trait RequestProvenanceLookup: Send + Sync {
         target_ids: &[VersionTargetId],
     ) -> Result<HashMap<VersionTargetId, TargetRequestProvenance>, CoreError>;
 }
+
+/// Transition event emitted after `retention::watch_sync` commits an incremental `0 -> >0`
+/// play-count completion so sibling sidecars (such as `requests`) can react without cross-sidecar
+/// imports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchCompletionEvent {
+    pub user_id: Option<UserId>,
+    pub media_item_id: MediaItemId,
+    pub episode_id: Option<i64>,
+}
+
+/// Post-commit hook invoked strictly outside DB write transactions when incremental watch sync
+/// records newly completed titles or episodes.
+#[async_trait]
+pub trait WatchCompletionHook: Send + Sync {
+    async fn on_watch_completions(&self, events: &[WatchCompletionEvent]);
+}

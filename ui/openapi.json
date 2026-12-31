@@ -4086,6 +4086,67 @@
         ]
       }
     },
+    "/api/v1/discover/taste": {
+      "get": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "get_discover_taste",
+        "responses": {
+          "200": {
+            "description": "Deterministic personalized Discover shelves for the current user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalTasteResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/discover/{media_type}/{tmdb_id}": {
       "get": {
         "tags": [
@@ -30968,6 +31029,9 @@
             "type": "integer",
             "format": "int32"
           },
+          "sequel_warmup_enabled": {
+            "type": "boolean"
+          },
           "stalled_cleanup_enabled": {
             "type": "boolean"
           },
@@ -33070,6 +33134,13 @@
         "properties": {
           "all_seasons": {
             "type": "boolean"
+          },
+          "also_request_prequel_tmdb_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
           },
           "imdb_id": {
             "type": [
@@ -40045,6 +40116,51 @@
           "released"
         ]
       },
+      "MissingPrequelResponse": {
+        "type": "object",
+        "required": [
+          "media_type",
+          "tmdb_id",
+          "title"
+        ],
+        "properties": {
+          "collection_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "MissingSubtitleSlotResponse": {
         "type": "object",
         "required": [
@@ -43497,6 +43613,76 @@
           }
         }
       },
+      "PersonalTasteResponse": {
+        "type": "object",
+        "required": [
+          "has_watch_history",
+          "shelves"
+        ],
+        "properties": {
+          "has_watch_history": {
+            "type": "boolean"
+          },
+          "shelves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersonalTasteShelfResponse"
+            }
+          }
+        }
+      },
+      "PersonalTasteShelfResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "items"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoverEntryResponse"
+            }
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TasteShelfKindResponse"
+          },
+          "seed_media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seed_person_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PersonId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subtitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "PlexAccountLinkPollResponseDto": {
         "type": "object",
         "required": [
@@ -45436,6 +45622,12 @@
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
+          },
+          "missing_prequels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingPrequelResponse"
+            }
           },
           "profiles": {
             "type": "array",
@@ -49605,6 +49797,14 @@
           }
         }
       },
+      "TasteShelfKindResponse": {
+        "type": "string",
+        "enum": [
+          "because_you_watched",
+          "more_from_person",
+          "unwatched_server_gems"
+        ]
+      },
       "TestDownloadClientConfigBody": {
         "type": "object",
         "required": [
@@ -50984,6 +51184,9 @@
           "seadex_preferred_bonus": {
             "type": "integer",
             "format": "int32"
+          },
+          "sequel_warmup_enabled": {
+            "type": "boolean"
           },
           "stalled_cleanup_enabled": {
             "type": "boolean"

@@ -105,6 +105,8 @@ pub struct AutomationSettingsDto {
     #[serde(default = "default_true_dto")]
     pub warn_on_copy_fallback: bool,
     #[serde(default)]
+    pub sequel_warmup_enabled: bool,
+    #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
     #[serde(default)]
     pub cross_seed_allow_insecure_tls: bool,
@@ -166,6 +168,8 @@ pub struct UpdateAutomationSettingsBody {
     #[serde(default = "default_true_dto")]
     pub warn_on_copy_fallback: bool,
     #[serde(default)]
+    pub sequel_warmup_enabled: bool,
+    #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
     #[serde(default)]
     pub cross_seed_allow_insecure_tls: bool,
@@ -223,6 +227,7 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             propers_repacks_policy: s.propers_repacks_policy,
             broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
             warn_on_copy_fallback: s.warn_on_copy_fallback,
+            sequel_warmup_enabled: s.sequel_warmup_enabled,
             cross_seed_webhook_url: s.cross_seed_webhook_url,
             cross_seed_allow_insecure_tls: s.cross_seed_allow_insecure_tls,
             has_cross_seed_api_key: v.has_cross_seed_api_key,
@@ -270,6 +275,7 @@ impl UpdateAutomationSettingsBody {
                 propers_repacks_policy: self.propers_repacks_policy,
                 broadcast_pre_air_guard_enabled: self.broadcast_pre_air_guard_enabled,
                 warn_on_copy_fallback: self.warn_on_copy_fallback,
+                sequel_warmup_enabled: self.sequel_warmup_enabled,
                 cross_seed_webhook_url: self.cross_seed_webhook_url,
                 cross_seed_allow_insecure_tls: self.cross_seed_allow_insecure_tls,
             },

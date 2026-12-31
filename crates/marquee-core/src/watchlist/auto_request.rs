@@ -197,6 +197,7 @@ impl WatchlistService {
                 monitor_future_seasons: is_tv,
                 note: note.map(ToString::to_string),
                 source,
+                also_request_prequel_tmdb_ids: Vec::new(),
             };
 
             match self.requests.create_request(&principal, input).await {

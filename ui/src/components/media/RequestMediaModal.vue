@@ -69,6 +69,7 @@ const selectedProfileId = ref<string>('');
 const selectedSeasons = ref<number[]>([]);
 const showSpecials = ref(false);
 const monitorFutureSeasons = ref(false);
+const includeMissingPrequels = ref(false);
 const note = ref('');
 const submitting = ref(false);
 const submitError = ref('');
@@ -117,13 +118,17 @@ const activeQuotaBucket = computed(() => {
   return isTv.value ? q.tv : q.movie;
 });
 
+const missingPrequels = computed(() => options.value?.missing_prequels ?? []);
+
 const requestCost = computed(() => {
-  if (!isTv.value) return 1;
+  if (!isTv.value) {
+    return 1 + (includeMissingPrequels.value ? missingPrequels.value.length : 0);
+  }
   const mode = options.value?.quota.tv_quota_mode ?? 'series';
   if (mode === 'season') {
     return Math.max(1, selectedSeasons.value.length);
   }
-  return 1;
+  return 1 + (props.mediaType === 'anime' && includeMissingPrequels.value ? missingPrequels.value.length : 0);
 });
 
 const quotaExceeded = computed(() => {
@@ -195,6 +200,7 @@ async function loadOptions(): Promise<void> {
   submitError.value = '';
   note.value = '';
   monitorFutureSeasons.value = false;
+  includeMissingPrequels.value = false;
   showSpecials.value = false;
   inWatchlist.value = props.initialInWatchlist;
   try {
@@ -325,6 +331,10 @@ async function handleSubmit(): Promise<void> {
       all_seasons: noKnownSeasons,
       monitor_future_seasons: isTv.value ? monitorFutureSeasons.value : false,
       note: note.value.trim() || null,
+      also_request_prequel_tmdb_ids:
+        includeMissingPrequels.value && missingPrequels.value.length > 0
+          ? missingPrequels.value.map((p) => p.tmdb_id)
+          : [],
     });
     void shell.refreshRequestsSummary();
     emit('requested', created);
@@ -443,6 +453,32 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
         </div>
 
         <!-- Quality profile selector -->
+        <div
+          v-if="missingPrequels.length > 0"
+          data-missing-prequels-banner
+          class="rounded-lg border border-warn/40 bg-warn-soft/70 p-3 space-y-2 text-xs"
+        >
+          <div class="text-fg leading-snug">
+            Earlier installments aren't on the server yet:
+            <strong class="font-semibold">
+              {{
+                missingPrequels
+                  .map((p) => (p.year ? `${p.title} (${p.year})` : p.title))
+                  .join(', ')
+              }}
+            </strong>
+          </div>
+          <label class="inline-flex items-center gap-2 text-fg cursor-pointer">
+            <input
+              v-model="includeMissingPrequels"
+              data-include-prequels-checkbox
+              type="checkbox"
+              class="accent-[var(--accent)]"
+            />
+            <span>Also request missing {{ missingPrequels.length === 1 ? 'prequel' : 'prequels' }} (+{{ missingPrequels.length }})</span>
+          </label>
+        </div>
+
         <div class="space-y-2">
           <div class="flex items-center justify-between">
             <label class="text-xs font-medium text-fg">Quality Profile</label>

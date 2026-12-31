@@ -20,7 +20,8 @@ pub use calendar_wanted::{
 };
 pub use discover::{
     DiscoverCreditResponse, DiscoverDetailResponse, DiscoverEntryResponse, DiscoverQueryParams,
-    DiscoverSeasonSummaryResponse, DiscoverShelfCatalogEntryResponse,
+    DiscoverSeasonSummaryResponse, DiscoverShelfCatalogEntryResponse, PersonalTasteResponse,
+    PersonalTasteShelfResponse, TasteShelfKindResponse,
 };
 pub use virtual_libraries::{
     SaveVirtualLibraryBody, VirtualLibraryResponse, VirtualLibraryRulesDto,
@@ -195,5 +196,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(calendar_wanted::get_calendar_ics))
         .routes(routes!(discover::get_discover_shelves_catalog))
         .routes(routes!(discover::get_discover_shelf))
+        .routes(routes!(discover::get_discover_taste))
         .routes(routes!(discover::get_discover_detail))
 }

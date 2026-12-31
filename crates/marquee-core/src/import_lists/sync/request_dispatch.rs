@@ -137,6 +137,7 @@ impl RequestDispatchContext {
             monitor_future_seasons: is_tv,
             note: Some(format!("Imported from list: {}", list.name)),
             source: RequestSource::ImportList,
+            also_request_prequel_tmdb_ids: Vec::new(),
         };
         match service
             .requests

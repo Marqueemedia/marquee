@@ -82,6 +82,7 @@ describe('Wave 5D IndexersSettingsView & IndexerFormModal hardening', () => {
       propers_repacks_policy: 'prefer_and_upgrade',
       auto_search_on_add: true,
       broadcast_pre_air_guard_enabled: true,
+      sequel_warmup_enabled: false,
       cross_seed_webhook_url: null,
       cross_seed_has_api_key: false,
     });
@@ -106,6 +107,7 @@ describe('Wave 5D IndexersSettingsView & IndexerFormModal hardening', () => {
       propers_repacks_policy: 'do_not_upgrade',
       auto_search_on_add: true,
       broadcast_pre_air_guard_enabled: true,
+      sequel_warmup_enabled: false,
       cross_seed_webhook_url: 'https://cross-seed.local/api/webhook',
       cross_seed_has_api_key: true,
     });

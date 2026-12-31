@@ -16,6 +16,9 @@ export type DiscoverShelfCatalogEntryResponse = Schema<'DiscoverShelfCatalogEntr
 export type DiscoverDetailResponse = Schema<'DiscoverDetailResponse'>;
 export type DiscoverCreditResponse = Schema<'DiscoverCreditResponse'>;
 export type DiscoverSeasonSummaryResponse = Schema<'DiscoverSeasonSummaryResponse'>;
+export type PersonalTasteResponse = Schema<'PersonalTasteResponse'>;
+export type PersonalTasteShelfResponse = Schema<'PersonalTasteShelfResponse'>;
+export type TasteShelfKindResponse = Schema<'TasteShelfKindResponse'>;
 export type TmdbDiscoverEntry = Schema<'TmdbDiscoverEntry'>;
 
 export type WantedQuery = NonNullable<QueryParams<Operation<'/api/v1/wanted/missing', 'get'>>>;
@@ -65,6 +68,10 @@ export function getDiscoverShelves(
   signal?: AbortSignal,
 ): Promise<DiscoverEntryResponse[]> {
   return api.get('/api/v1/discover/shelves', { query, signal });
+}
+
+export function getPersonalTasteShelves(signal?: AbortSignal): Promise<PersonalTasteResponse> {
+  return api.get('/api/v1/discover/taste', { signal });
 }
 
 export function getDiscoverDetail(
