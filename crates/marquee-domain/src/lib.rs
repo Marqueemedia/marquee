@@ -21,6 +21,7 @@ pub mod quality;
 pub mod requests;
 pub mod retention;
 pub mod routing;
+pub mod subtitles;
 
 pub use artwork::{
     ArtworkFormat, ArtworkKind, ArtworkVariant, ParsedMediaCoverFilename,
@@ -61,4 +62,16 @@ pub use routing::{
     RuleEvaluationTrace, SiblingTargetInfo, assess_target_collision, compile_edition_regex,
     evaluate_routing_rules, normalize_resolution_token, profile_strict_resolutions,
     resolve_proposed_label, sanitize_folder_segment,
+};
+pub use subtitles::{
+    AlignOptions, AlignmentResult, AlignmentSegment, OSDB_HASH_CHUNK_BYTES, OSDB_MIN_FILE_BYTES,
+    SubtitleCandidateMeta, SubtitleCue, SubtitleProfileItemRule, SubtitleScoreResult,
+    SubtitleTargetContext, TimeSpan, align_spans, apply_alignment_to_ass, apply_alignment_to_cues,
+    canonicalize_subtitle_language, compute_osdb_moviehash_from_chunks,
+    compute_osdb_moviehash_reader, decode_subtitle_to_utf8, format_subtitle_sidecar_filename,
+    is_subtitle_upgradeable, parse_ass_dialogue_spans, parse_srt, parse_vtt,
+    sanitize_subtitle_text, score_subtitle_candidate, serialize_srt, serialize_vtt,
+    shift_ass_timestamps, should_skip_slot_for_audio, subtitle_languages_match,
+    to_opensubtitles_lang_code, to_subdl_lang_code, to_subsource_lang_name,
+    to_subvault_iso639_2b, validate_subtitle_text,
 };

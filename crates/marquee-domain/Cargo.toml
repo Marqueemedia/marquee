@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+chardetng.workspace = true
+encoding_rs.workspace = true
 regex.workspace = true
 fancy-regex.workspace = true
 serde.workspace = true

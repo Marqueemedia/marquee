@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use marquee_db::DbPools;
 use marquee_db::entities::{media_files, media_subtitles, subtitle_history};
+use marquee_domain::subtitles::canonicalize_subtitle_language;
 use marquee_domain::{MediaFileId, MediaItemId, VersionTargetId};
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
 
@@ -75,89 +76,6 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&s[rest_idx..])
 }
 
-fn canonicalize_lang_token(raw: &str) -> Option<String> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.len() > 16 {
-        return None;
-    }
-    let mapped = match lower.as_str() {
-        "en" | "eng" | "english" => "en",
-        "es" | "spa" | "spanish" => "es",
-        "es-419" | "es-mx" | "es-la" | "lat" | "spl" => "es-419",
-        "es-es" => "es-ES",
-        "fr" | "fre" | "fra" | "french" => "fr",
-        "fr-ca" => "fr-CA",
-        "de" | "ger" | "deu" | "german" => "de",
-        "it" | "ita" | "italian" => "it",
-        "pt" | "por" | "portuguese" => "pt",
-        "pt-br" | "pb" | "pob" | "pobr" => "pt-BR",
-        "pt-pt" => "pt-PT",
-        "ja" | "jpn" | "japanese" => "ja",
-        "ko" | "kor" | "korean" => "ko",
-        "zh" | "chi" | "zho" | "chinese" => "zh",
-        "zh-cn" | "zh-hans" | "zh-sg" | "chs" | "sc" => "zh-Hans",
-        "zh-tw" | "zh-hant" | "zh-hk" | "cht" | "tc" => "zh-Hant",
-        "ru" | "rus" | "russian" => "ru",
-        "pl" | "pol" | "polish" => "pl",
-        "nl" | "dut" | "nld" | "dutch" => "nl",
-        "sv" | "swe" | "swedish" => "sv",
-        "nb" | "nob" | "nor" | "no" | "norwegian" => "nb",
-        "da" | "dan" | "danish" => "da",
-        "fi" | "fin" | "finnish" => "fi",
-        "ar" | "ara" | "arabic" => "ar",
-        "he" | "heb" | "iw" | "hebrew" => "he",
-        "hi" | "hin" | "hindi" => "hi",
-        "tr" | "tur" | "turkish" => "tr",
-        "uk" | "ukr" | "ukrainian" => "uk",
-        "cs" | "cze" | "ces" | "czech" => "cs",
-        "el" | "gre" | "ell" | "greek" => "el",
-        "ro" | "rum" | "ron" | "romanian" => "ro",
-        "hu" | "hun" | "hungarian" => "hu",
-        "vi" | "vie" | "vietnamese" => "vi",
-        "th" | "tha" | "thai" => "th",
-        "id" | "ind" | "indonesian" => "id",
-        "fa" | "per" | "fas" | "farsi" | "persian" => "fa",
-        "bg" | "bul" | "bulgarian" => "bg",
-        "hr" | "hrv" | "croatian" => "hr",
-        "sr" | "srp" | "serbian" => "sr",
-        "sk" | "slo" | "slk" | "slovak" => "sk",
-        "sl" | "slv" | "slovenian" => "sl",
-        "und" | "unk" => "und",
-        other => {
-            // Accept strict 2/3-letter ISO-639 or `ll-RR`/`ll-Ssss`/`ll-NNN` BCP-47 tags.
-            let mut parts = other.split('-');
-            let primary = parts.next()?;
-            let primary_ok =
-                (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_lowercase());
-            if !primary_ok {
-                return None;
-            }
-            if let Some(sub) = parts.next() {
-                if parts.next().is_some() {
-                    return None;
-                }
-                let sub_ok = (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_lowercase()))
-                    || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
-                    || (sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_lowercase()));
-                if !sub_ok {
-                    return None;
-                }
-                if sub.len() == 2 {
-                    return Some(format!("{primary}-{}", sub.to_ascii_uppercase()));
-                }
-                if sub.len() == 4 {
-                    let mut chars = sub.chars();
-                    let first = chars.next()?.to_ascii_uppercase();
-                    return Some(format!("{primary}-{first}{}", chars.as_str()));
-                }
-                return Some(format!("{primary}-{sub}"));
-            }
-            return Some(primary.to_string());
-        }
-    };
-    Some(mapped.to_string())
-}
-
 fn subtitle_format_from_ext(ext_lower: &str) -> Option<&'static str> {
     SUBTITLE_SIDECAR_EXTS
         .iter()
@@ -206,7 +124,7 @@ pub fn parse_sidecar_subtitle_tags(video_stem: &str, filename: &str) -> Option<P
                 }
                 _ => {
                     if language.is_none()
-                        && let Some(lang) = canonicalize_lang_token(raw_seg)
+                        && let Some(lang) = canonicalize_subtitle_language(raw_seg)
                     {
                         language = Some(lang);
                     } else {
@@ -370,7 +288,7 @@ pub async fn discover_sidecar_subtitles_for_video(
 }
 
 fn normalize_probed_sub_lang(raw: Option<&str>) -> String {
-    raw.and_then(canonicalize_lang_token)
+    raw.and_then(canonicalize_subtitle_language)
         .unwrap_or_else(|| "und".to_string())
 }
 

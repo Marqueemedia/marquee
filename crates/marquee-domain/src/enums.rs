@@ -527,6 +527,62 @@ define_str_enum!(QbitContentLayout, "qbit_content_layout" {
     NoSubfolder => "no_subfolder",
 });
 
+define_str_enum!(SubtitleProviderType, "subtitle_provider_type" {
+    OpenSubtitles => "opensubtitles",
+    SubDl => "subdl",
+    SubSource => "subsource",
+    Subvault => "subvault",
+    AnimeTosho => "animetosho",
+    Jimaku => "jimaku",
+});
+
+define_str_enum!(SubtitleFormat, "subtitle_format" {
+    Srt => "srt",
+    Ass => "ass",
+    Vtt => "vtt",
+    Pgs => "pgs",
+    Vobsub => "vobsub",
+    Cc => "cc",
+    Other => "other",
+});
+
+define_str_enum!(SubtitleSource, "subtitle_source" {
+    Embedded => "embedded",
+    Sidecar => "sidecar",
+    Provider => "provider",
+    Manual => "manual",
+    Extracted => "extracted",
+});
+
+define_str_enum!(HearingImpairedPolicy, "hearing_impaired_policy" {
+    Exclude => "exclude",
+    Prefer => "prefer",
+    Only => "only",
+    Any => "any",
+});
+
+define_str_enum!(HiTagStyle, "hi_tag_style" {
+    Sdh => "sdh",
+    Hi => "hi",
+    Cc => "cc",
+});
+
+define_str_enum!(SubtitleHistoryAction, "subtitle_history_action" {
+    Downloaded => "downloaded",
+    Upgraded => "upgraded",
+    Synced => "synced",
+    Extracted => "extracted",
+    Uploaded => "uploaded",
+    Deleted => "deleted",
+    Blocklisted => "blocklisted",
+});
+
+define_str_enum!(SubtitleAssignmentScope, "subtitle_assignment_scope" {
+    Library => "library",
+    MediaItem => "media_item",
+    VersionTarget => "version_target",
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,6 +850,51 @@ mod tests {
             QbitContentLayout::Original,
             QbitContentLayout::Subfolder,
             QbitContentLayout::NoSubfolder,
+        ]);
+        assert_roundtrip(&[
+            SubtitleProviderType::OpenSubtitles,
+            SubtitleProviderType::SubDl,
+            SubtitleProviderType::SubSource,
+            SubtitleProviderType::Subvault,
+            SubtitleProviderType::AnimeTosho,
+            SubtitleProviderType::Jimaku,
+        ]);
+        assert_roundtrip(&[
+            SubtitleFormat::Srt,
+            SubtitleFormat::Ass,
+            SubtitleFormat::Vtt,
+            SubtitleFormat::Pgs,
+            SubtitleFormat::Vobsub,
+            SubtitleFormat::Cc,
+            SubtitleFormat::Other,
+        ]);
+        assert_roundtrip(&[
+            SubtitleSource::Embedded,
+            SubtitleSource::Sidecar,
+            SubtitleSource::Provider,
+            SubtitleSource::Manual,
+            SubtitleSource::Extracted,
+        ]);
+        assert_roundtrip(&[
+            HearingImpairedPolicy::Exclude,
+            HearingImpairedPolicy::Prefer,
+            HearingImpairedPolicy::Only,
+            HearingImpairedPolicy::Any,
+        ]);
+        assert_roundtrip(&[HiTagStyle::Sdh, HiTagStyle::Hi, HiTagStyle::Cc]);
+        assert_roundtrip(&[
+            SubtitleHistoryAction::Downloaded,
+            SubtitleHistoryAction::Upgraded,
+            SubtitleHistoryAction::Synced,
+            SubtitleHistoryAction::Extracted,
+            SubtitleHistoryAction::Uploaded,
+            SubtitleHistoryAction::Deleted,
+            SubtitleHistoryAction::Blocklisted,
+        ]);
+        assert_roundtrip(&[
+            SubtitleAssignmentScope::Library,
+            SubtitleAssignmentScope::MediaItem,
+            SubtitleAssignmentScope::VersionTarget,
         ]);
     }
 }
