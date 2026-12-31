@@ -1316,7 +1316,6 @@ async fn manual_upload_delete_blocklist_replace_and_backfill_work_end_to_end() {
 async fn fix_subtitle_issue_enforces_perms_and_enqueues_remediation() {
     use marquee_db::entities::media_issues;
     use std::collections::BTreeSet;
-    use uuid::Uuid;
 
     let dir = TempDir::new().unwrap();
     let media_root = dir.path().join("media");
@@ -1330,20 +1329,25 @@ async fn fix_subtitle_issue_enforces_perms_and_enqueues_remediation() {
         seed_movie_fixture_with_root(&pools, "Arrival", &media_root, Some("en")).await;
     let now = Utc::now().fixed_offset();
 
-    let (user_id, issue_id) = pools
+    let auth = crate::auth::AuthService::new(pools.clone());
+    let iam = crate::iam::IamService::new(pools.clone(), auth);
+    let created_user = iam
+        .create_user(
+            crate::iam::CreateUserInput {
+                username: "sub_mgr".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!")),
+                role_ids: vec![],
+                disabled: false,
+            },
+            None,
+            crate::auth::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let issue_id = pools
         .write_tx(|tx| {
             Box::pin(async move {
-                let u = marquee_db::entities::users::ActiveModel {
-                    id: Set(Uuid::new_v4().to_string()),
-                    username: Set("sub_mgr".to_string()),
-                    password_hash: Set(Some("hash".to_string())),
-                    disabled: Set(false),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    ..Default::default()
-                }
-                .insert(tx)
-                .await?;
                 let iss = media_issues::ActiveModel {
                     media_item_id: Set(item_id),
                     version_target_id: Set(Some(vt_id)),
@@ -1357,14 +1361,14 @@ async fn fix_subtitle_issue_enforces_perms_and_enqueues_remediation() {
                 }
                 .insert(tx)
                 .await?;
-                Ok::<_, sea_orm::DbErr>((u.id, iss.id))
+                Ok::<_, sea_orm::DbErr>(iss.id)
             })
         })
         .await
         .unwrap();
 
     let actor_no_perm = crate::auth::AuthPrincipal {
-        user_id: marquee_domain::UserId::new(Uuid::parse_str(&user_id).unwrap()),
+        user_id: created_user.id,
         username: "sub_mgr".to_string(),
         email: None,
         roles: vec![],
@@ -1391,23 +1395,18 @@ async fn fix_subtitle_issue_enforces_perms_and_enqueues_remediation() {
         .unwrap_err();
     assert!(matches!(denied, crate::error::CoreError::Forbidden(_)));
 
-    // Grant requests.manage via user_permission_overrides.
-    pools
-        .write_tx(|tx| {
-            let uid = user_id.clone();
-            Box::pin(async move {
-                marquee_db::entities::user_permission_overrides::ActiveModel {
-                    user_id: Set(uid),
-                    permission: Set("requests.manage".to_string()),
-                    effect: Set("grant".to_string()),
-                }
-                .insert(tx)
-                .await?;
-                Ok::<_, sea_orm::DbErr>(())
-            })
-        })
-        .await
-        .unwrap();
+    // Grant requests.manage via Core IAM service contract (keeps sidecar boundary pure).
+    iam.set_user_permission_overrides(
+        created_user.id,
+        vec![crate::iam::PermissionOverrideInput {
+            permission: "requests.manage".to_string(),
+            effect: marquee_domain::PermissionEffect::Grant,
+        }],
+        None,
+        crate::auth::AuditContext::default(),
+    )
+    .await
+    .unwrap();
 
     let res = subs
         .fix_subtitle_issue(

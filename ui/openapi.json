@@ -25363,6 +25363,1613 @@
         ]
       }
     },
+    "/api/v1/subtitles/assignments": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "list_assignments",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LibraryId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "media_item_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "version_target_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/VersionTargetId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleAssignmentResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/blocklist": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "list_blocklist",
+        "parameters": [
+          {
+            "name": "media_file_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaFileId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleBlocklistResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/blocklist/{id}": {
+      "delete": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "remove_blocklist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Blocklist entry ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/files/{media_file_id}": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "get_file_subtitles",
+        "parameters": [
+          {
+            "name": "media_file_id",
+            "in": "path",
+            "description": "Media file ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaFileId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaFileSubtitlesResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/files/{media_file_id}/download": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "download_subtitle",
+        "parameters": [
+          {
+            "name": "media_file_id",
+            "in": "path",
+            "description": "Media file ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaFileId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSubtitleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaSubtitleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/files/{media_file_id}/search": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "search_file_subtitles",
+        "parameters": [
+          {
+            "name": "media_file_id",
+            "in": "path",
+            "description": "Media file ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaFileId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleSearchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleSearchCandidateResponse"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/files/{media_file_id}/upload": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "upload_subtitle",
+        "parameters": [
+          {
+            "name": "media_file_id",
+            "in": "path",
+            "description": "Media file ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaFileId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadSubtitleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaSubtitleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/history": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "list_history",
+        "parameters": [
+          {
+            "name": "media_item_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "media_file_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaFileId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleHistoryResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/issues/{issue_id}/fix": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "fix_subtitle_issue",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "description": "Media issue ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FixSubtitleIssueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FixSubtitleIssueResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/jobs/backfill": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "run_backfill_job",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleBackfillBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleJobQueuedResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/jobs/search-wanted": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "search_wanted_batch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchWantedSubtitlesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleJobsBatchQueuedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/jobs/sweep": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "run_sweep_job",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleJobQueuedResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/libraries/{library_id}/assignment": {
+      "put": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "set_library_assignment",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "description": "Library ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LibraryId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSubtitleAssignmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SubtitleAssignmentResponse"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/media/{media_item_id}": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "get_media_subtitles",
+        "parameters": [
+          {
+            "name": "media_item_id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MediaFileSubtitlesResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/media/{media_item_id}/assignment": {
+      "put": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "set_media_assignment",
+        "parameters": [
+          {
+            "name": "media_item_id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSubtitleAssignmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SubtitleAssignmentResponse"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/profiles": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "list_profiles",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleProfileResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "create_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveSubtitleProfileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/profiles/{id}": {
+      "put": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "update_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Subtitle profile ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveSubtitleProfileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "delete_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Subtitle profile ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/providers": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "list_providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleProviderResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "create_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveSubtitleProviderBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleProviderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/providers/test": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "test_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestSubtitleProviderBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleProviderTestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/providers/{id}": {
+      "put": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "update_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Subtitle provider ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveSubtitleProviderBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleProviderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "delete_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Subtitle provider ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/targets/bulk-assignment": {
+      "put": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "bulk_set_target_assignments",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkSetSubtitleAssignmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkSetSubtitleAssignmentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/targets/{version_target_id}/assignment": {
+      "put": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "set_target_assignment",
+        "parameters": [
+          {
+            "name": "version_target_id",
+            "in": "path",
+            "description": "Version target ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSubtitleAssignmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SubtitleAssignmentResponse"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/wanted": {
+      "get": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "list_wanted",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LibraryId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "media_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleWantedPageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/{id}": {
+      "delete": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "delete_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media subtitle ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/{id}/blocklist-replace": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "blocklist_replace_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media subtitle ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlocklistReplaceSubtitleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleJobQueuedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/{id}/sync": {
+      "post": {
+        "tags": [
+          "Subtitles"
+        ],
+        "operationId": "sync_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media subtitle ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleJobQueuedResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/system/artwork/cache": {
       "delete": {
         "tags": [
@@ -29515,6 +31122,20 @@
         "type": "string",
         "example": "1"
       },
+      "BlocklistReplaceSubtitleBody": {
+        "type": "object",
+        "properties": {
+          "enqueue_search": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "BrowseFacetsResponse": {
         "type": "object",
         "required": [
@@ -30138,6 +31759,45 @@
             "items": {
               "$ref": "#/components/schemas/VersionTargetId"
             }
+          }
+        }
+      },
+      "BulkSetSubtitleAssignmentBody": {
+        "type": "object",
+        "required": [
+          "target_ids"
+        ],
+        "properties": {
+          "clear": {
+            "type": "boolean"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "subtitle_profile_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "target_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          }
+        }
+      },
+      "BulkSetSubtitleAssignmentResponse": {
+        "type": "object",
+        "required": [
+          "updated_count"
+        ],
+        "properties": {
+          "updated_count": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -32805,6 +34465,59 @@
           "removed"
         ]
       },
+      "DownloadSubtitleBody": {
+        "type": "object",
+        "required": [
+          "provider_type",
+          "provider_sub_id",
+          "language",
+          "format",
+          "release_name",
+          "download_token"
+        ],
+        "properties": {
+          "auto_sync": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "download_token": {
+            "type": "string"
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "format": {
+            "$ref": "#/components/schemas/SubtitleFormat"
+          },
+          "hearing_impaired": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": "string"
+          },
+          "match_score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "moviehash_match": {
+            "type": "boolean"
+          },
+          "provider_sub_id": {
+            "type": "string"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/SubtitleProviderType"
+          },
+          "release_name": {
+            "type": "string"
+          }
+        }
+      },
       "DraftProfileBody": {
         "type": "object",
         "required": [
@@ -32876,6 +34589,37 @@
           },
           "upgrade_allowed": {
             "type": "boolean"
+          }
+        }
+      },
+      "EffectiveSubtitleProfileResponse": {
+        "type": "object",
+        "required": [
+          "disabled"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "profile": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SubtitleProfileResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SubtitleAssignmentScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -33775,6 +35519,53 @@
           }
         }
       },
+      "FixSubtitleIssueBody": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "blocklist_current": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FixSubtitleIssueResponse": {
+        "type": "object",
+        "required": [
+          "issue_id",
+          "media_file_id",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "job_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_file_id": {
+            "$ref": "#/components/schemas/MediaFileId"
+          }
+        }
+      },
       "FormatCondition": {
         "type": "object",
         "required": [
@@ -34245,6 +36036,23 @@
           "ok",
           "warning",
           "error"
+        ]
+      },
+      "HearingImpairedPolicy": {
+        "type": "string",
+        "enum": [
+          "exclude",
+          "prefer",
+          "only",
+          "any"
+        ]
+      },
+      "HiTagStyle": {
+        "type": "string",
+        "enum": [
+          "sdh",
+          "hi",
+          "cc"
         ]
       },
       "HygienePolicy": {
@@ -36616,6 +38424,46 @@
           }
         }
       },
+      "MediaFileSubtitlesResponse": {
+        "type": "object",
+        "required": [
+          "media_file_id",
+          "media_item_id",
+          "version_target_id",
+          "relative_path",
+          "effective_profile",
+          "subtitles"
+        ],
+        "properties": {
+          "audio_languages": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_profile": {
+            "$ref": "#/components/schemas/EffectiveSubtitleProfileResponse"
+          },
+          "media_file_id": {
+            "$ref": "#/components/schemas/MediaFileId"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "subtitles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaSubtitleResponse"
+            }
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
       "MediaIssueCategory": {
         "type": "string",
         "enum": [
@@ -37955,6 +39803,91 @@
           "silo"
         ]
       },
+      "MediaSubtitleResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "media_file_id",
+          "source",
+          "language",
+          "format",
+          "forced",
+          "hearing_impaired",
+          "is_upgradeable",
+          "timing_synced",
+          "discovered_at"
+        ],
+        "properties": {
+          "discovered_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "format": {
+            "$ref": "#/components/schemas/SubtitleFormat"
+          },
+          "hearing_impaired": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_upgradeable": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": "string"
+          },
+          "match_score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "media_file_id": {
+            "$ref": "#/components/schemas/MediaFileId"
+          },
+          "provider_sub_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SubtitleProviderType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "relative_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubtitleSource"
+          },
+          "stream_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "timing_synced": {
+            "type": "boolean"
+          }
+        }
+      },
       "MediaType": {
         "type": "string",
         "enum": [
@@ -38093,6 +40026,34 @@
           "in_cinemas",
           "released"
         ]
+      },
+      "MissingSubtitleSlotResponse": {
+        "type": "object",
+        "required": [
+          "language",
+          "forced",
+          "hearing_impaired",
+          "min_score",
+          "is_upgrade"
+        ],
+        "properties": {
+          "forced": {
+            "type": "boolean"
+          },
+          "hearing_impaired": {
+            "$ref": "#/components/schemas/HearingImpairedPolicy"
+          },
+          "is_upgrade": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": "string"
+          },
+          "min_score": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
       },
       "MonitorNewItems": {
         "type": "string",
@@ -45364,6 +47325,129 @@
           }
         }
       },
+      "SaveSubtitleProfileBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "items"
+        ],
+        "properties": {
+          "auto_sync_timing": {
+            "type": "boolean"
+          },
+          "hi_tag_style": {
+            "$ref": "#/components/schemas/HiTagStyle"
+          },
+          "ignore_embedded_pgs": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SaveSubtitleProfileItemBody"
+            }
+          },
+          "mark_default_flag": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "strip_sdh_when_standard": {
+            "type": "boolean"
+          },
+          "upgrade_until_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "upgrade_window_days": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "utf8_bom": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SaveSubtitleProfileItemBody": {
+        "type": "object",
+        "required": [
+          "language"
+        ],
+        "properties": {
+          "forced": {
+            "type": "boolean"
+          },
+          "hearing_impaired": {
+            "$ref": "#/components/schemas/HearingImpairedPolicy"
+          },
+          "language": {
+            "type": "string"
+          },
+          "min_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "only_when_audio_mismatch": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SaveSubtitleProviderBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "provider_type"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_api_key": {
+            "type": "boolean"
+          },
+          "clear_password": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/SubtitleProviderType"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "SaveVirtualLibraryBody": {
         "type": "object",
         "required": [
@@ -45491,6 +47575,20 @@
           },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "SearchWantedSubtitlesBody": {
+        "type": "object",
+        "required": [
+          "media_file_ids"
+        ],
+        "properties": {
+          "media_file_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaFileId"
+            }
           }
         }
       },
@@ -45766,6 +47864,24 @@
         "properties": {
           "monitored": {
             "type": "boolean"
+          }
+        }
+      },
+      "SetSubtitleAssignmentBody": {
+        "type": "object",
+        "properties": {
+          "clear": {
+            "type": "boolean"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "subtitle_profile_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -46414,6 +48530,735 @@
           }
         }
       },
+      "SubtitleAssignmentResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "scope",
+          "disabled",
+          "updated_at"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/SubtitleAssignmentScope"
+          },
+          "subtitle_profile_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version_target_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VersionTargetId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SubtitleAssignmentScope": {
+        "type": "string",
+        "enum": [
+          "library",
+          "media_item",
+          "version_target"
+        ]
+      },
+      "SubtitleBackfillBody": {
+        "type": "object",
+        "properties": {
+          "library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SubtitleBlocklistResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "media_file_id",
+          "provider_type",
+          "provider_sub_id",
+          "language",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "language": {
+            "type": "string"
+          },
+          "media_file_id": {
+            "$ref": "#/components/schemas/MediaFileId"
+          },
+          "provider_sub_id": {
+            "type": "string"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/SubtitleProviderType"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubtitleFormat": {
+        "type": "string",
+        "enum": [
+          "srt",
+          "ass",
+          "vtt",
+          "pgs",
+          "vobsub",
+          "cc",
+          "other"
+        ]
+      },
+      "SubtitleHistoryAction": {
+        "type": "string",
+        "enum": [
+          "downloaded",
+          "upgraded",
+          "synced",
+          "extracted",
+          "uploaded",
+          "deleted",
+          "blocklisted"
+        ]
+      },
+      "SubtitleHistoryResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "action",
+          "language",
+          "forced",
+          "hearing_impaired",
+          "details_json",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/SubtitleHistoryAction"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "details_json": {
+            "type": "string"
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "hearing_impaired": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "language": {
+            "type": "string"
+          },
+          "match_score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "media_file_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaFileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider_sub_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SubtitleProviderType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "release_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubtitleJobQueuedResponse": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SubtitleJobsBatchQueuedResponse": {
+        "type": "object",
+        "required": [
+          "job_ids"
+        ],
+        "properties": {
+          "job_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobId"
+            }
+          }
+        }
+      },
+      "SubtitleProfileItemResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "language",
+          "forced",
+          "hearing_impaired",
+          "only_when_audio_mismatch",
+          "min_score"
+        ],
+        "properties": {
+          "forced": {
+            "type": "boolean"
+          },
+          "hearing_impaired": {
+            "$ref": "#/components/schemas/HearingImpairedPolicy"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "language": {
+            "type": "string"
+          },
+          "min_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "only_when_audio_mismatch": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SubtitleProfileResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "ignore_embedded_pgs",
+          "auto_sync_timing",
+          "strip_sdh_when_standard",
+          "upgrade_until_score",
+          "upgrade_window_days",
+          "hi_tag_style",
+          "mark_default_flag",
+          "utf8_bom",
+          "items",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "auto_sync_timing": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "hi_tag_style": {
+            "$ref": "#/components/schemas/HiTagStyle"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ignore_embedded_pgs": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleProfileItemResponse"
+            }
+          },
+          "mark_default_flag": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "strip_sdh_when_standard": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "upgrade_until_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "upgrade_window_days": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "utf8_bom": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SubtitleProviderCapabilitiesResponse": {
+        "type": "object",
+        "required": [
+          "default_base_url",
+          "requires_api_key",
+          "supports_user_login",
+          "supports_movies",
+          "supports_tv",
+          "supports_anime",
+          "supports_moviehash",
+          "supports_forced",
+          "default_rps",
+          "restricted_languages"
+        ],
+        "properties": {
+          "default_base_url": {
+            "type": "string"
+          },
+          "default_rps": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "requires_api_key": {
+            "type": "boolean"
+          },
+          "restricted_languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supports_anime": {
+            "type": "boolean"
+          },
+          "supports_forced": {
+            "type": "boolean"
+          },
+          "supports_moviehash": {
+            "type": "boolean"
+          },
+          "supports_movies": {
+            "type": "boolean"
+          },
+          "supports_tv": {
+            "type": "boolean"
+          },
+          "supports_user_login": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SubtitleProviderResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "provider_type",
+          "enabled",
+          "priority",
+          "base_url",
+          "has_api_key",
+          "has_password",
+          "allow_insecure_tls",
+          "consecutive_failures",
+          "capabilities",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "backoff_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/SubtitleProviderCapabilitiesResponse"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_api_key": {
+            "type": "boolean"
+          },
+          "has_password": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/SubtitleProviderType"
+          },
+          "quota_remaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "quota_reset_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubtitleProviderTestResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "message",
+          "latency_ms"
+        ],
+        "properties": {
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SubtitleProviderType": {
+        "type": "string",
+        "enum": [
+          "opensubtitles",
+          "subdl",
+          "subsource",
+          "subvault",
+          "animetosho",
+          "jimaku"
+        ]
+      },
+      "SubtitleSearchBody": {
+        "type": "object",
+        "properties": {
+          "forced": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubtitleSearchCandidateResponse": {
+        "type": "object",
+        "required": [
+          "provider_type",
+          "provider_sub_id",
+          "language",
+          "format",
+          "release_name",
+          "forced",
+          "hearing_impaired",
+          "moviehash_match",
+          "download_token",
+          "score",
+          "meets_threshold",
+          "score_reasons"
+        ],
+        "properties": {
+          "download_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "download_token": {
+            "type": "string"
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "format": {
+            "$ref": "#/components/schemas/SubtitleFormat"
+          },
+          "hearing_impaired": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": "string"
+          },
+          "meets_threshold": {
+            "type": "boolean"
+          },
+          "moviehash_match": {
+            "type": "boolean"
+          },
+          "provider_sub_id": {
+            "type": "string"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/SubtitleProviderType"
+          },
+          "release_name": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "score_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "uploader": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubtitleSource": {
+        "type": "string",
+        "enum": [
+          "embedded",
+          "sidecar",
+          "provider",
+          "manual",
+          "extracted"
+        ]
+      },
+      "SubtitleWantedItemResponse": {
+        "type": "object",
+        "required": [
+          "media_file_id",
+          "media_item_id",
+          "version_target_id",
+          "library_id",
+          "title",
+          "media_type",
+          "relative_path",
+          "missing_slots"
+        ],
+        "properties": {
+          "episode_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "media_file_id": {
+            "$ref": "#/components/schemas/MediaFileId"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "missing_slots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingSubtitleSlotResponse"
+            }
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "season_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "SubtitleWantedPageResponse": {
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleWantedItemResponse"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "SyncEpisodesBody": {
         "type": "object",
         "required": [
@@ -46979,6 +49824,57 @@
           },
           "issuer": {
             "type": "string"
+          }
+        }
+      },
+      "TestSubtitleProviderBody": {
+        "type": "object",
+        "required": [
+          "provider_type"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_api_key": {
+            "type": "boolean"
+          },
+          "clear_password": {
+            "type": "boolean"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "provider_type": {
+            "$ref": "#/components/schemas/SubtitleProviderType"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -49380,6 +52276,37 @@
           }
         }
       },
+      "UploadSubtitleBody": {
+        "type": "object",
+        "required": [
+          "language",
+          "format",
+          "content_base64"
+        ],
+        "properties": {
+          "content_base64": {
+            "type": "string"
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "format": {
+            "$ref": "#/components/schemas/SubtitleFormat"
+          },
+          "hearing_impaired": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": "string"
+          }
+        }
+      },
       "UpsertCollectionBody": {
         "type": "object",
         "required": [
@@ -50969,6 +53896,10 @@
     {
       "name": "Retention",
       "description": "Lifecycle & storage retention rules, safety gates, and dry-run preview"
+    },
+    {
+      "name": "Subtitles",
+      "description": "Native subtitle providers, profiles, inventory, wanted queue, and timing sync"
     },
     {
       "name": "Import Lists",

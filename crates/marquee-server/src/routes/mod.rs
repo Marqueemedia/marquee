@@ -22,5 +22,6 @@ pub mod retention;
 pub mod routing;
 pub mod security;
 pub mod settings;
+pub mod subtitles;
 pub mod system;
 pub mod tags;

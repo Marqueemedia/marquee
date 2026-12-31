@@ -10,5 +10,6 @@ mod proxy_and_forward_auth;
 mod rbac_zero_escape_matrix;
 mod requests_and_watchlist_http;
 mod smoke;
+mod subtitles_http;
 mod vertical_slice;
 mod wave4_security_and_automation;

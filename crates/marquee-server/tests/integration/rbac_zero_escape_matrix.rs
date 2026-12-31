@@ -111,6 +111,10 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/account/lists/providers/trakt/browse"),
     ("PUT", "/api/v1/account/lists/shared/{id}/visibility"),
     ("POST", "/api/v1/import-lists/multi-user-sharing"),
+    ("POST", "/api/v1/subtitles/providers"),
+    ("PUT", "/api/v1/subtitles/providers/{id}"),
+    ("DELETE", "/api/v1/subtitles/providers/{id}"),
+    ("POST", "/api/v1/subtitles/providers/test"),
     ("GET", "/api/v1/import-lists/oauth/providers"),
     ("POST", "/api/v1/import-lists/providers/{provider}/oauth/start"),
     ("POST", "/api/v1/import-lists/providers/{provider}/oauth/poll"),
@@ -205,6 +209,10 @@ fn materialize_path(template: &str) -> String {
         .replace("{client_id}", "1")
         .replace("{target_id}", "999999")
         .replace("{media_item_id}", "999999")
+        .replace("{library_id}", "999999")
+        .replace("{version_target_id}", "999999")
+        .replace("{media_file_id}", "999999")
+        .replace("{issue_id}", "999999")
         .replace("{season_number}", "1")
         .replace("{kind}", "poster");
     assert!(

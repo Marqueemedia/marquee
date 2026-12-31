@@ -4372,6 +4372,422 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/subtitles/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assignments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/blocklist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_blocklist"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/blocklist/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["remove_blocklist"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/files/{media_file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_file_subtitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/files/{media_file_id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["download_subtitle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/files/{media_file_id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["search_file_subtitles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/files/{media_file_id}/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["upload_subtitle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/issues/{issue_id}/fix": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["fix_subtitle_issue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/jobs/backfill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["run_backfill_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/jobs/search-wanted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["search_wanted_batch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/jobs/sweep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["run_sweep_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/libraries/{library_id}/assignment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["set_library_assignment"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/media/{media_item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_media_subtitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/media/{media_item_id}/assignment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["set_media_assignment"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_profiles"];
+        put?: never;
+        post: operations["create_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_profile"];
+        post?: never;
+        delete: operations["delete_profile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_providers"];
+        put?: never;
+        post: operations["create_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/providers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/providers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_provider"];
+        post?: never;
+        delete: operations["delete_provider"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/targets/bulk-assignment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["bulk_set_target_assignments"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/targets/{version_target_id}/assignment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["set_target_assignment"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/wanted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_wanted"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_subtitle"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/{id}/blocklist-replace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["blocklist_replace_subtitle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subtitles/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_subtitle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/artwork/cache": {
         parameters: {
             query?: never;
@@ -5252,6 +5668,10 @@ export interface components {
         };
         /** @example 1 */
         BlocklistId: string;
+        BlocklistReplaceSubtitleBody: {
+            enqueue_search?: boolean;
+            reason?: string | null;
+        };
         BrowseFacetsResponse: {
             content_ratings: components["schemas"]["FacetBucketResponse"][];
             hdr_formats: components["schemas"]["FacetBucketResponse"][];
@@ -5387,6 +5807,16 @@ export interface components {
         };
         BulkSearchTargetsBody: {
             target_ids: components["schemas"]["VersionTargetId"][];
+        };
+        BulkSetSubtitleAssignmentBody: {
+            clear?: boolean;
+            disabled?: boolean;
+            /** Format: int64 */
+            subtitle_profile_id?: number | null;
+            target_ids: components["schemas"]["VersionTargetId"][];
+        };
+        BulkSetSubtitleAssignmentResponse: {
+            updated_count: number;
         };
         CalendarEntryResponse: {
             date: string;
@@ -6059,6 +6489,20 @@ export interface components {
         DownloadProtocol: "torrent" | "usenet";
         /** @enum {string} */
         DownloadState: "submitting" | "queued" | "downloading" | "relocating" | "importing" | "imported_seeding" | "imported" | "needs_manual_import" | "failed" | "removed";
+        DownloadSubtitleBody: {
+            auto_sync?: boolean | null;
+            download_token: string;
+            forced?: boolean;
+            format: components["schemas"]["SubtitleFormat"];
+            hearing_impaired?: boolean;
+            language: string;
+            /** Format: int32 */
+            match_score?: number | null;
+            moviehash_match?: boolean;
+            provider_sub_id: string;
+            provider_type: components["schemas"]["SubtitleProviderType"];
+            release_name: string;
+        };
         DraftProfileBody: {
             /** Format: int32 */
             cutoff_format_score?: number;
@@ -6077,6 +6521,11 @@ export interface components {
             qualities?: components["schemas"]["QualityTierConfig"][];
             simple_config?: components["schemas"]["SimpleProfileConfig"] | null;
             upgrade_allowed?: boolean;
+        };
+        EffectiveSubtitleProfileResponse: {
+            disabled: boolean;
+            profile?: components["schemas"]["SubtitleProfileResponse"] | null;
+            source_scope?: components["schemas"]["SubtitleAssignmentScope"] | null;
         };
         EmailSettingsResponse: {
             allow_insecure_tls: boolean;
@@ -6280,6 +6729,18 @@ export interface components {
             count: number;
             value: string;
         };
+        FixSubtitleIssueBody: {
+            action?: string;
+            blocklist_current?: boolean;
+            language?: string | null;
+        };
+        FixSubtitleIssueResponse: {
+            action: string;
+            /** Format: int64 */
+            issue_id: number;
+            job_id?: components["schemas"]["JobId"] | null;
+            media_file_id: components["schemas"]["MediaFileId"];
+        };
         FormatCondition: {
             /** @description `release_title` | `release_group` | `resolution` | `source` | `hdr` | `audio_codec` | `video_codec` | `edition` | `language` | `size` | `indexer_flag` */
             condition_type: string;
@@ -6394,6 +6855,10 @@ export interface components {
         };
         /** @enum {string} */
         HealthSeverityDto: "ok" | "warning" | "error";
+        /** @enum {string} */
+        HearingImpairedPolicy: "exclude" | "prefer" | "only" | "any";
+        /** @enum {string} */
+        HiTagStyle: "sdh" | "hi" | "cc";
         HygienePolicy: {
             /**
              * @description Case-insensitive glob patterns exempting benign release extras (e.g. `*.iso`, `*.sh`)
@@ -7027,6 +7492,15 @@ export interface components {
             version_target_id: components["schemas"]["VersionTargetId"];
             video_codec?: string | null;
         };
+        MediaFileSubtitlesResponse: {
+            audio_languages?: string | null;
+            effective_profile: components["schemas"]["EffectiveSubtitleProfileResponse"];
+            media_file_id: components["schemas"]["MediaFileId"];
+            media_item_id: components["schemas"]["MediaItemId"];
+            relative_path: string;
+            subtitles: components["schemas"]["MediaSubtitleResponse"][];
+            version_target_id: components["schemas"]["VersionTargetId"];
+        };
         /** @enum {string} */
         MediaIssueCategory: "video" | "audio" | "subtitle" | "wrong_content" | "other";
         MediaIssueCommentResponse: {
@@ -7394,6 +7868,27 @@ export interface components {
         };
         /** @enum {string} */
         MediaServerType: "plex" | "jellyfin" | "emby" | "silo";
+        MediaSubtitleResponse: {
+            /** Format: date-time */
+            discovered_at: string;
+            forced: boolean;
+            format: components["schemas"]["SubtitleFormat"];
+            hearing_impaired: boolean;
+            /** Format: int64 */
+            id: number;
+            is_upgradeable: boolean;
+            language: string;
+            /** Format: int32 */
+            match_score?: number | null;
+            media_file_id: components["schemas"]["MediaFileId"];
+            provider_sub_id?: string | null;
+            provider_type?: components["schemas"]["SubtitleProviderType"] | null;
+            relative_path?: string | null;
+            source: components["schemas"]["SubtitleSource"];
+            /** Format: int32 */
+            stream_index?: number | null;
+            timing_synced: boolean;
+        };
         /** @enum {string} */
         MediaType: "movie" | "series" | "anime";
         MetadataSettingsResponse: {
@@ -7431,6 +7926,14 @@ export interface components {
         };
         /** @enum {string} */
         MinimumAvailability: "announced" | "in_cinemas" | "released";
+        MissingSubtitleSlotResponse: {
+            forced: boolean;
+            hearing_impaired: components["schemas"]["HearingImpairedPolicy"];
+            is_upgrade: boolean;
+            language: string;
+            /** Format: int32 */
+            min_score: number;
+        };
         /** @enum {string} */
         MonitorNewItems: "all" | "none";
         /** @enum {string} */
@@ -9250,6 +9753,42 @@ export interface components {
             name: string;
             permissions?: string[];
         };
+        SaveSubtitleProfileBody: {
+            auto_sync_timing?: boolean;
+            hi_tag_style?: components["schemas"]["HiTagStyle"];
+            ignore_embedded_pgs?: boolean;
+            items: components["schemas"]["SaveSubtitleProfileItemBody"][];
+            mark_default_flag?: boolean;
+            name: string;
+            strip_sdh_when_standard?: boolean;
+            /** Format: int32 */
+            upgrade_until_score?: number;
+            /** Format: int32 */
+            upgrade_window_days?: number;
+            utf8_bom?: boolean;
+        };
+        SaveSubtitleProfileItemBody: {
+            forced?: boolean;
+            hearing_impaired?: components["schemas"]["HearingImpairedPolicy"];
+            language: string;
+            /** Format: int32 */
+            min_score?: number;
+            only_when_audio_mismatch?: boolean;
+        };
+        SaveSubtitleProviderBody: {
+            allow_insecure_tls?: boolean;
+            api_key?: string | null;
+            base_url?: string | null;
+            clear_api_key?: boolean;
+            clear_password?: boolean;
+            enabled?: boolean;
+            name: string;
+            password?: string | null;
+            /** Format: int32 */
+            priority?: number;
+            provider_type: components["schemas"]["SubtitleProviderType"];
+            username?: string | null;
+        };
         SaveVirtualLibraryBody: {
             enabled?: boolean;
             media_type?: components["schemas"]["VirtualMediaType"];
@@ -9281,6 +9820,9 @@ export interface components {
             /** Format: int32 */
             season?: number | null;
             version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        SearchWantedSubtitlesBody: {
+            media_file_ids: components["schemas"]["MediaFileId"][];
         };
         /** @example 1 */
         SeasonId: string;
@@ -9348,6 +9890,12 @@ export interface components {
         };
         SetSeasonMonitoringBody: {
             monitored: boolean;
+        };
+        SetSubtitleAssignmentBody: {
+            clear?: boolean;
+            disabled?: boolean;
+            /** Format: int64 */
+            subtitle_profile_id?: number | null;
         };
         SetupBody: {
             email?: string | null;
@@ -9529,6 +10077,189 @@ export interface components {
             /** Format: date-time */
             staged_at: string;
         };
+        SubtitleAssignmentResponse: {
+            disabled: boolean;
+            /** Format: int64 */
+            id: number;
+            library_id?: components["schemas"]["LibraryId"] | null;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            scope: components["schemas"]["SubtitleAssignmentScope"];
+            /** Format: int64 */
+            subtitle_profile_id?: number | null;
+            /** Format: date-time */
+            updated_at: string;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
+        };
+        /** @enum {string} */
+        SubtitleAssignmentScope: "library" | "media_item" | "version_target";
+        SubtitleBackfillBody: {
+            library_id?: components["schemas"]["LibraryId"] | null;
+        };
+        SubtitleBlocklistResponse: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int64 */
+            id: number;
+            language: string;
+            media_file_id: components["schemas"]["MediaFileId"];
+            provider_sub_id: string;
+            provider_type: components["schemas"]["SubtitleProviderType"];
+            reason?: string | null;
+        };
+        /** @enum {string} */
+        SubtitleFormat: "srt" | "ass" | "vtt" | "pgs" | "vobsub" | "cc" | "other";
+        /** @enum {string} */
+        SubtitleHistoryAction: "downloaded" | "upgraded" | "synced" | "extracted" | "uploaded" | "deleted" | "blocklisted";
+        SubtitleHistoryResponse: {
+            action: components["schemas"]["SubtitleHistoryAction"];
+            /** Format: date-time */
+            created_at: string;
+            details_json: string;
+            forced: boolean;
+            hearing_impaired: boolean;
+            /** Format: int64 */
+            id: number;
+            language: string;
+            /** Format: int32 */
+            match_score?: number | null;
+            media_file_id?: components["schemas"]["MediaFileId"] | null;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            provider_sub_id?: string | null;
+            provider_type?: components["schemas"]["SubtitleProviderType"] | null;
+            release_name?: string | null;
+        };
+        SubtitleJobQueuedResponse: {
+            job_id?: components["schemas"]["JobId"] | null;
+        };
+        SubtitleJobsBatchQueuedResponse: {
+            job_ids: components["schemas"]["JobId"][];
+        };
+        SubtitleProfileItemResponse: {
+            forced: boolean;
+            hearing_impaired: components["schemas"]["HearingImpairedPolicy"];
+            /** Format: int64 */
+            id: number;
+            language: string;
+            /** Format: int32 */
+            min_score: number;
+            only_when_audio_mismatch: boolean;
+        };
+        SubtitleProfileResponse: {
+            auto_sync_timing: boolean;
+            /** Format: date-time */
+            created_at: string;
+            hi_tag_style: components["schemas"]["HiTagStyle"];
+            /** Format: int64 */
+            id: number;
+            ignore_embedded_pgs: boolean;
+            items: components["schemas"]["SubtitleProfileItemResponse"][];
+            mark_default_flag: boolean;
+            name: string;
+            strip_sdh_when_standard: boolean;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: int32 */
+            upgrade_until_score: number;
+            /** Format: int32 */
+            upgrade_window_days: number;
+            utf8_bom: boolean;
+        };
+        SubtitleProviderCapabilitiesResponse: {
+            default_base_url: string;
+            /** Format: int32 */
+            default_rps: number;
+            requires_api_key: boolean;
+            restricted_languages: string[];
+            supports_anime: boolean;
+            supports_forced: boolean;
+            supports_moviehash: boolean;
+            supports_movies: boolean;
+            supports_tv: boolean;
+            supports_user_login: boolean;
+        };
+        SubtitleProviderResponse: {
+            allow_insecure_tls: boolean;
+            /** Format: date-time */
+            backoff_until?: string | null;
+            base_url: string;
+            capabilities: components["schemas"]["SubtitleProviderCapabilitiesResponse"];
+            /** Format: int32 */
+            consecutive_failures: number;
+            /** Format: date-time */
+            created_at: string;
+            enabled: boolean;
+            has_api_key: boolean;
+            has_password: boolean;
+            /** Format: int64 */
+            id: number;
+            last_error?: string | null;
+            name: string;
+            /** Format: int32 */
+            priority: number;
+            provider_type: components["schemas"]["SubtitleProviderType"];
+            /** Format: int32 */
+            quota_remaining?: number | null;
+            /** Format: date-time */
+            quota_reset_at?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+            username?: string | null;
+        };
+        SubtitleProviderTestResponse: {
+            /** Format: int64 */
+            latency_ms: number;
+            message: string;
+            ok: boolean;
+        };
+        /** @enum {string} */
+        SubtitleProviderType: "opensubtitles" | "subdl" | "subsource" | "subvault" | "animetosho" | "jimaku";
+        SubtitleSearchBody: {
+            forced?: boolean;
+            language?: string | null;
+        };
+        SubtitleSearchCandidateResponse: {
+            /** Format: int64 */
+            download_count?: number | null;
+            download_token: string;
+            forced: boolean;
+            format: components["schemas"]["SubtitleFormat"];
+            hearing_impaired: boolean;
+            language: string;
+            meets_threshold: boolean;
+            moviehash_match: boolean;
+            provider_sub_id: string;
+            provider_type: components["schemas"]["SubtitleProviderType"];
+            release_name: string;
+            /** Format: int32 */
+            score: number;
+            score_reasons: string[];
+            uploader?: string | null;
+        };
+        /** @enum {string} */
+        SubtitleSource: "embedded" | "sidecar" | "provider" | "manual" | "extracted";
+        SubtitleWantedItemResponse: {
+            /** Format: int32 */
+            episode_number?: number | null;
+            library_id: components["schemas"]["LibraryId"];
+            media_file_id: components["schemas"]["MediaFileId"];
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: string;
+            missing_slots: components["schemas"]["MissingSubtitleSlotResponse"][];
+            relative_path: string;
+            /** Format: int32 */
+            season_number?: number | null;
+            title: string;
+            version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        SubtitleWantedPageResponse: {
+            items: components["schemas"]["SubtitleWantedItemResponse"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
         SyncEpisodesBody: {
             seasons: components["schemas"]["UpsertSeasonBody"][];
         };
@@ -9674,6 +10405,18 @@ export interface components {
         TestOidcDiscoveryResponse: {
             authorization_endpoint: string;
             issuer: string;
+        };
+        TestSubtitleProviderBody: {
+            allow_insecure_tls?: boolean;
+            api_key?: string | null;
+            base_url?: string | null;
+            clear_api_key?: boolean;
+            clear_password?: boolean;
+            password?: string | null;
+            /** Format: int64 */
+            provider_id?: number | null;
+            provider_type: components["schemas"]["SubtitleProviderType"];
+            username?: string | null;
         };
         TestTmdbBody: {
             api_key?: string | null;
@@ -10235,6 +10978,14 @@ export interface components {
         UpdateVersionsSettingsBody: {
             default_label_from_library?: boolean;
             folder_layout: components["schemas"]["VersionFolderLayout"];
+        };
+        UploadSubtitleBody: {
+            content_base64: string;
+            filename?: string | null;
+            forced?: boolean;
+            format: components["schemas"]["SubtitleFormat"];
+            hearing_impaired?: boolean;
+            language: string;
         };
         UpsertCollectionBody: {
             backdrop_url?: string | null;
@@ -28199,6 +28950,1148 @@ export interface operations {
                 };
             };
             /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_assignments: {
+        parameters: {
+            query?: {
+                library_id?: components["schemas"]["LibraryId"] | null;
+                media_item_id?: components["schemas"]["MediaItemId"] | null;
+                version_target_id?: components["schemas"]["VersionTargetId"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleAssignmentResponse"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_blocklist: {
+        parameters: {
+            query?: {
+                media_file_id?: components["schemas"]["MediaFileId"] | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleBlocklistResponse"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    remove_blocklist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Blocklist entry ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_file_subtitles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                media_file_id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaFileSubtitlesResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    download_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                media_file_id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DownloadSubtitleBody"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaSubtitleResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    search_file_subtitles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                media_file_id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubtitleSearchBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleSearchCandidateResponse"][];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    upload_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                media_file_id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadSubtitleBody"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaSubtitleResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_history: {
+        parameters: {
+            query?: {
+                media_item_id?: components["schemas"]["MediaItemId"] | null;
+                media_file_id?: components["schemas"]["MediaFileId"] | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleHistoryResponse"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    fix_subtitle_issue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media issue ID */
+                issue_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FixSubtitleIssueBody"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FixSubtitleIssueResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    run_backfill_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubtitleBackfillBody"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleJobQueuedResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    search_wanted_batch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SearchWantedSubtitlesBody"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleJobsBatchQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    run_sweep_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleJobQueuedResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    set_library_assignment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Library ID */
+                library_id: components["schemas"]["LibraryId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSubtitleAssignmentBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleAssignmentResponse"] | null;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_media_subtitles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                media_item_id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaFileSubtitlesResponse"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    set_media_assignment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                media_item_id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSubtitleAssignmentBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleAssignmentResponse"] | null;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_profiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProfileResponse"][];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveSubtitleProfileBody"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProfileResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Subtitle profile ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveSubtitleProfileBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProfileResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Subtitle profile ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_providers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProviderResponse"][];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveSubtitleProviderBody"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProviderResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestSubtitleProviderBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProviderTestResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Subtitle provider ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveSubtitleProviderBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleProviderResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Subtitle provider ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    bulk_set_target_assignments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkSetSubtitleAssignmentBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkSetSubtitleAssignmentResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    set_target_assignment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Version target ID */
+                version_target_id: components["schemas"]["VersionTargetId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSubtitleAssignmentBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleAssignmentResponse"] | null;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_wanted: {
+        parameters: {
+            query?: {
+                library_id?: components["schemas"]["LibraryId"] | null;
+                media_type?: string | null;
+                language?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleWantedPageResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media subtitle ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    blocklist_replace_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media subtitle ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BlocklistReplaceSubtitleBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleJobQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    sync_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media subtitle ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleJobQueuedResponse"];
+                };
+            };
             403: {
                 headers: {
                     [name: string]: unknown;
