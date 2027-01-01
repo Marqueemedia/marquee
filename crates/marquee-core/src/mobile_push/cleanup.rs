@@ -208,7 +208,9 @@ impl MobilePushService {
                         let stale_ids: Vec<i64> = rows
                             .into_iter()
                             .filter(|d| {
-                                let dev_activity = d.last_delivered_at.unwrap_or(d.updated_at);
+                                let dev_activity = d
+                                    .last_delivered_at
+                                    .map_or(d.updated_at, |ts| ts.max(d.updated_at));
                                 let dev_idle = dev_activity <= device_cutoff;
                                 let sess_idle = sess_activity
                                     .get(&d.session_id)

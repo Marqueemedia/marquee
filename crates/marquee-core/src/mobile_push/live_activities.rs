@@ -53,6 +53,11 @@ fn should_emit_update(
     progress_pct: u8,
     now: chrono::DateTime<Utc>,
 ) -> bool {
+    // Terminal states are strictly monotonic; never regress an already-ended activity back to an
+    // active progress update or overwrite its pending End outbox push.
+    if matches!(row.last_stage.as_deref(), Some("available" | "failed")) {
+        return false;
+    }
     if stage.is_terminal() {
         return true;
     }
@@ -181,6 +186,37 @@ impl MobilePushService {
                         }
                     }
 
+                    let mut existing_q = user_live_activities::Entity::find()
+                        .filter(user_live_activities::Column::UserId.eq(&uid))
+                        .filter(user_live_activities::Column::DeviceId.eq(input.device_id))
+                        .filter(
+                            user_live_activities::Column::VersionTargetId
+                                .eq(input.version_target_id),
+                        );
+                    existing_q = match input.episode_id {
+                        Some(eid) => {
+                            existing_q.filter(user_live_activities::Column::EpisodeId.eq(eid))
+                        }
+                        None => existing_q.filter(user_live_activities::Column::EpisodeId.is_null()),
+                    };
+                    if let Some(existing) = existing_q.lock_exclusive_pg(tx).one(tx).await? {
+                        let aad = aad_mobile_live_activity(existing.id);
+                        let enc = secret_key.encrypt_with_aad(&clean_token, &aad)?;
+                        let was_terminal = matches!(
+                            existing.last_stage.as_deref(),
+                            Some("available" | "failed")
+                        );
+                        let mut am: user_live_activities::ActiveModel = existing.into();
+                        am.push_token_enc = Set(enc);
+                        am.expires_at = Set(expires_at);
+                        if was_terminal {
+                            am.last_stage = Set(None);
+                            am.last_progress_pct = Set(None);
+                            am.last_pushed_at = Set(None);
+                        }
+                        return Ok::<_, CoreError>(am.update(tx).await?);
+                    }
+
                     let active_count = user_live_activities::Entity::find()
                         .filter(user_live_activities::Column::UserId.eq(&uid))
                         .filter(user_live_activities::Column::ExpiresAt.gt(now_fixed))
@@ -266,12 +302,12 @@ impl MobilePushService {
     }
 
     /// Throttles and enqueues sanitized numeric Live Activity outbox pushes for active
-    /// subscribers of `(version_target_id, episode_id)`. Fast `ReadDb` pre-check ensures zero
+    /// subscribers of `(version_target_id, episode_ids)`. Fast `ReadDb` pre-check ensures zero
     /// write overhead when no Live Activities are registered.
     pub async fn enqueue_progress_updates(
         &self,
         version_target_id: VersionTargetId,
-        episode_id: Option<EpisodeId>,
+        episode_ids: &[EpisodeId],
         stage: LiveActivityStage,
         progress_pct: u8,
         eta_secs: Option<u32>,
@@ -279,11 +315,13 @@ impl MobilePushService {
         let now = Utc::now();
         let now_fixed = now.fixed_offset();
         let vt_raw = version_target_id.as_i64();
-        let ep_cond = match episode_id {
-            Some(eid) => Condition::any()
+        let ep_cond = if episode_ids.is_empty() {
+            Condition::any().add(user_live_activities::Column::EpisodeId.is_null())
+        } else {
+            let raw_ids: Vec<i64> = episode_ids.iter().map(|e| e.as_i64()).collect();
+            Condition::any()
                 .add(user_live_activities::Column::EpisodeId.is_null())
-                .add(user_live_activities::Column::EpisodeId.eq(eid.as_i64())),
-            None => Condition::any().add(user_live_activities::Column::EpisodeId.is_null()),
+                .add(user_live_activities::Column::EpisodeId.is_in(raw_ids))
         };
 
         let candidates = user_live_activities::Entity::find()
@@ -327,11 +365,16 @@ impl MobilePushService {
                         am.last_pushed_at = Set(Some(now_fixed));
                         am.update(tx).await?;
 
+                        let dedup_key = if stage.is_terminal() {
+                            format!("mobile_live_activity:{activity_id}:end")
+                        } else {
+                            format!("mobile_live_activity:{activity_id}")
+                        };
                         OutboxDispatcher::enqueue_in_tx(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MOBILE_PUSH.to_string(),
-                                dedup_key: Some(format!("mobile_live_activity:{activity_id}")),
+                                dedup_key: Some(dedup_key),
                                 payload: json!({
                                     "kind": "live_activity",
                                     "activity_id": activity_id,

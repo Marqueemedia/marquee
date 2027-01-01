@@ -246,7 +246,7 @@ impl AcquisitionService {
                     if let Err(err) = mp
                         .enqueue_progress_updates(
                             VersionTargetId::new(vt_id),
-                            ep_opt,
+                            td_eps,
                             la_stage,
                             pct_u8,
                             eta_u32,

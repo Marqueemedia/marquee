@@ -321,6 +321,7 @@ pub async fn update_notification(
     input.on_request_available = existing.on_request_available;
     input.on_issue_created = existing.on_issue_created;
     input.on_issue_resolved = existing.on_issue_resolved;
+    input.config.include_mobile_deep_links = existing.config.include_mobile_deep_links;
     let saved = runtime
         .notifications
         .update_for_actor(&principal, channel_id, input)
@@ -407,6 +408,7 @@ pub async fn test_notification(
         && let Ok(existing) = runtime.notifications.get(id).await
     {
         input.allow_insecure_tls = existing.allow_insecure_tls;
+        input.config.include_mobile_deep_links = existing.config.include_mobile_deep_links;
     }
     let res = runtime
         .notifications

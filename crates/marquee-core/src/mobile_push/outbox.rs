@@ -5,12 +5,13 @@
 //! updates. Does *not* own device/preference CRUD (`devices.rs`, `preferences.rs`).
 //! Invariants: never holds DB write transactions across HTTP calls; re-verifies live `!disabled`
 //! and RBAC category permissions at delivery time; skips quiet-hours alerts cleanly without
-//! removing inbox rows; auto-deletes devices/activities on HTTP `404`/`410`/`token_unregistered`.
+//! removing inbox rows; auto-deletes devices/activities on CAS-matched `Unregistered` (`410` on
+//! relay, `404`/`410` on UnifiedPush).
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use secrecy::ExposeSecret;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -128,11 +129,17 @@ impl MobilePushOutboxHandler {
             .await;
     }
 
-    async fn record_device_error(&self, device_id: i64, err_msg: &str) {
+    async fn record_device_error(
+        &self,
+        device_id: i64,
+        expected_ep_enc: Option<&str>,
+        err_msg: &str,
+    ) {
         let clean = truncate_utf8_chars(
             &redact_secrets_in_text(err_msg),
             MAX_DEVICE_LAST_ERROR_CHARS,
         );
+        let expected_ep_enc = expected_ep_enc.map(str::to_string);
         let now = Utc::now().fixed_offset();
         let _ = self
             .service
@@ -140,11 +147,18 @@ impl MobilePushOutboxHandler {
             .db
             .write_tx_retry(|tx| {
                 let clean = clean.clone();
+                let expected_ep_enc = expected_ep_enc.clone();
                 Box::pin(async move {
                     if let Some(row) = user_push_devices::Entity::find_by_id(device_id)
                         .one(tx)
                         .await?
                     {
+                        if let Some(expected) = expected_ep_enc.as_deref()
+                            && row.endpoint_or_token_enc.as_deref() != Some(expected)
+                        {
+                            // Token rotated concurrently while this request was in flight.
+                            return Ok::<(), CoreError>(());
+                        }
                         let mut am: user_push_devices::ActiveModel = row.into();
                         am.last_error = Set(Some(clean));
                         am.updated_at = Set(now);
@@ -156,14 +170,18 @@ impl MobilePushOutboxHandler {
             .await;
     }
 
-    async fn delete_device(&self, device_id: i64) {
+    async fn delete_device(&self, device_id: i64, expected_ep_enc: &str) {
+        let expected_ep_enc = expected_ep_enc.to_string();
         let _ = self
             .service
             .inner
             .db
             .write_tx_retry(|tx| {
+                let expected_ep_enc = expected_ep_enc.clone();
                 Box::pin(async move {
-                    user_push_devices::Entity::delete_by_id(device_id)
+                    user_push_devices::Entity::delete_many()
+                        .filter(user_push_devices::Column::Id.eq(device_id))
+                        .filter(user_push_devices::Column::EndpointOrTokenEnc.eq(expected_ep_enc))
                         .exec(tx)
                         .await?;
                     Ok::<(), CoreError>(())
@@ -172,16 +190,21 @@ impl MobilePushOutboxHandler {
             .await;
     }
 
-    async fn delete_live_activity(&self, activity_id: i64) {
+    async fn delete_live_activity(&self, activity_id: i64, expected_token_enc: Option<&str>) {
+        let expected_token_enc = expected_token_enc.map(str::to_string);
         let _ = self
             .service
             .inner
             .db
             .write_tx_retry(|tx| {
+                let expected_token_enc = expected_token_enc.clone();
                 Box::pin(async move {
-                    user_live_activities::Entity::delete_by_id(activity_id)
-                        .exec(tx)
-                        .await?;
+                    let mut q = user_live_activities::Entity::delete_many()
+                        .filter(user_live_activities::Column::Id.eq(activity_id));
+                    if let Some(expected) = expected_token_enc {
+                        q = q.filter(user_live_activities::Column::PushTokenEnc.eq(expected));
+                    }
+                    q.exec(tx).await?;
                     Ok::<(), CoreError>(())
                 })
             })
@@ -267,7 +290,8 @@ impl MobilePushOutboxHandler {
                 } else {
                     "Push relay is disabled in settings"
                 };
-                self.record_device_error(device.id, msg).await;
+                self.record_device_error(device.id, device.endpoint_or_token_enc.as_deref(), msg)
+                    .await;
                 return Err(OutboxDispatchError::permanent(msg).into());
             }
         }
@@ -282,18 +306,29 @@ impl MobilePushOutboxHandler {
         let Some(auth_enc) = device.e2e_auth_secret_enc.as_deref() else {
             return Ok(());
         };
-        let endpoint_or_token = self
-            .service
-            .inner
-            .secret_key
-            .decrypt_with_aad(ep_enc, &aad)
-            .map_err(|e| OutboxDispatchError::permanent(format!("Decrypt device endpoint failed: {e}")))?;
-        let auth_secret = self
+        let endpoint_or_token = match self.service.inner.secret_key.decrypt_with_aad(ep_enc, &aad) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Decrypt device endpoint failed: {e}");
+                self.record_device_error(device.id, Some(ep_enc), &msg)
+                    .await;
+                return Err(OutboxDispatchError::permanent(msg).into());
+            }
+        };
+        let auth_secret = match self
             .service
             .inner
             .secret_key
             .decrypt_with_aad(auth_enc, &aad)
-            .map_err(|e| OutboxDispatchError::permanent(format!("Decrypt device auth failed: {e}")))?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Decrypt device auth failed: {e}");
+                self.record_device_error(device.id, Some(ep_enc), &msg)
+                    .await;
+                return Err(OutboxDispatchError::permanent(msg).into());
+            }
+        };
 
         let plaintext = Self::build_envelope(&notif).map_err(Self::map_push_err)?;
         let ciphertext =
@@ -401,12 +436,13 @@ impl MobilePushOutboxHandler {
                     reason = %reason,
                     "Deleting unregistered mobile push device"
                 );
-                self.delete_device(device.id).await;
+                self.delete_device(device.id, ep_enc).await;
                 Ok(())
             }
             Err(err) => {
                 // Skip persisting transient cancellation errors.
-                self.record_device_error(device.id, &err.to_string()).await;
+                self.record_device_error(device.id, Some(ep_enc), &err.to_string())
+                    .await;
                 Err(Self::map_push_err(err))
             }
         }
@@ -445,14 +481,15 @@ impl MobilePushOutboxHandler {
             return Ok(());
         };
         if activity.expires_at.with_timezone(&Utc) <= Utc::now() {
-            self.delete_live_activity(activity_id).await;
+            self.delete_live_activity(activity_id, Some(&activity.push_token_enc))
+                .await;
             return Ok(());
         }
         let Some(device) = user_push_devices::Entity::find_by_id(activity.device_id)
             .one(conn)
             .await?
         else {
-            self.delete_live_activity(activity_id).await;
+            self.delete_live_activity(activity_id, None).await;
             return Ok(());
         };
         if device.platform != "ios"
@@ -544,7 +581,8 @@ impl MobilePushOutboxHandler {
             Ok(PushDeliveryOutcome::Delivered) => {
                 self.record_device_success(device.id).await;
                 if is_end {
-                    self.delete_live_activity(activity_id).await;
+                    self.delete_live_activity(activity_id, Some(&activity.push_token_enc))
+                        .await;
                 }
                 Ok(())
             }
@@ -554,7 +592,8 @@ impl MobilePushOutboxHandler {
                     reason = %reason,
                     "Deleting unregistered iOS Live Activity"
                 );
-                self.delete_live_activity(activity_id).await;
+                self.delete_live_activity(activity_id, Some(&activity.push_token_enc))
+                    .await;
                 Ok(())
             }
             Err(err) => Err(Self::map_push_err(err)),

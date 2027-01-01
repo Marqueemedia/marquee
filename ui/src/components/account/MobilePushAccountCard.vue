@@ -58,6 +58,7 @@ const COMMON_TIMEZONES = [
 ];
 
 const loading = ref(true);
+const prefsLoaded = ref(false);
 const savingPrefs = ref(false);
 const testingDeviceId = ref<number | null>(null);
 const deletingDevice = ref(false);
@@ -135,6 +136,7 @@ function transportLabel(transport: string): string {
 
 async function load(): Promise<void> {
   loading.value = true;
+  prefsLoaded.value = false;
   error.value = '';
   try {
     const [devRes, prefRes] = await Promise.allSettled([
@@ -153,6 +155,7 @@ async function load(): Promise<void> {
     }
     if (prefRes.status === 'fulfilled') {
       applyPrefs(prefRes.value);
+      prefsLoaded.value = true;
     } else {
       errs.push(
         prefRes.reason instanceof ApiClientError
@@ -206,6 +209,7 @@ function onToggleQuietHours(): void {
 }
 
 async function handleSavePreferences(): Promise<void> {
+  if (!prefsLoaded.value) return;
   error.value = '';
   feedback.value = '';
   let startMin: number | null = null;
@@ -362,7 +366,14 @@ onMounted(() => void load());
         </div>
 
         <!-- Preferences & Quiet Hours -->
-        <form class="space-y-4 pt-4 border-t border-border" @submit.prevent="handleSavePreferences">
+        <div
+          v-if="!prefsLoaded"
+          class="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-border text-xs text-muted"
+        >
+          <span>Unable to edit mobile notification preferences until current settings load.</span>
+          <button type="button" class="btn btn-sm" @click="load">Retry</button>
+        </div>
+        <form v-else class="space-y-4 pt-4 border-t border-border" @submit.prevent="handleSavePreferences">
           <label class="flex items-center justify-between gap-3 cursor-pointer select-none">
             <span class="min-w-0">
               <span class="block text-xs font-semibold text-fg">Mobile push notifications</span>

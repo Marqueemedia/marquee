@@ -462,11 +462,11 @@ impl AcquisitionService {
                 && let Some(vt_id) = td.version_target_id
                 && let Some(ref mp) = self.mobile_push
             {
-                let ep_opt = (ep_ids.len() == 1).then(|| EpisodeId::new(ep_ids[0]));
+                let la_eps: Vec<EpisodeId> = ep_ids.iter().copied().map(EpisodeId::new).collect();
                 let _ = mp
                     .enqueue_progress_updates(
                         VersionTargetId::new(vt_id),
-                        ep_opt,
+                        &la_eps,
                         marquee_integrations::mobile_push::LiveActivityStage::Failed,
                         0,
                         None,

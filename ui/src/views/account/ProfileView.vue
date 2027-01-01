@@ -44,6 +44,7 @@ const pendingDeleteKey = ref<ApiKeyResponse | null>(null);
 const pendingRevokeSession = ref<SessionResponse | null>(null);
 const confirmRevokeOthers = ref(false);
 const showPairDeviceModal = ref(false);
+const mobilePushRefreshKey = ref(0);
 const modalError = ref<string | null>(null);
 const busyAction = ref(false);
 
@@ -107,6 +108,7 @@ async function confirmRevokeSession(): Promise<void> {
     const id = String(target.id);
     await revokeSession(id);
     sessions.value = sessions.value.filter((s) => String(s.id) !== id);
+    mobilePushRefreshKey.value += 1;
     pendingRevokeSession.value = null;
     if (target.is_current) {
       await auth.logout();
@@ -127,6 +129,7 @@ async function handleRevokeOtherSessions(): Promise<void> {
     const res = await revokeOtherSessions();
     confirmRevokeOthers.value = false;
     feedbackMsg.value = `Revoked ${res.revoked} other session(s).`;
+    mobilePushRefreshKey.value += 1;
     await loadProfileSecurity();
   } catch (err) {
     modalError.value =
@@ -289,7 +292,7 @@ onMounted(() => {
       </div>
     </section>
 
-    <MobilePushAccountCard />
+    <MobilePushAccountCard :key="mobilePushRefreshKey" />
 
     <MyListsSection
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"

@@ -25,6 +25,7 @@ import { ApiClientError } from '@/lib/api';
 const MAX_ORIGINS = 32;
 
 const loading = ref(true);
+const loaded = ref(false);
 const saving = ref(false);
 const error = ref('');
 const feedback = ref('');
@@ -53,10 +54,12 @@ function applyView(v: MobileSettingsResponse): void {
 
 async function load(): Promise<void> {
   loading.value = true;
+  loaded.value = false;
   error.value = '';
   try {
     const view = await getMobileSettings();
     applyView(view);
+    loaded.value = true;
   } catch (err) {
     error.value =
       err instanceof ApiClientError ? err.message : 'Failed to load mobile push settings.';
@@ -100,9 +103,14 @@ function removeOrigin(origin: string): void {
 }
 
 async function handleSave(): Promise<void> {
-  saving.value = true;
+  if (!loaded.value) return;
   error.value = '';
   feedback.value = '';
+  if (newOrigin.value.trim()) {
+    addOrigin();
+    if (error.value) return;
+  }
+  saving.value = true;
   try {
     const updated = await putMobileSettings({
       push_relay_enabled: pushRelayEnabled.value,
@@ -184,6 +192,14 @@ onMounted(() => void load());
 
     <div v-if="loading" class="py-6 text-center text-xs font-mono text-muted">
       Loading mobile push settings…
+    </div>
+
+    <div
+      v-else-if="!loaded"
+      class="flex flex-wrap items-center justify-between gap-2 border border-border rounded-ui bg-bg px-3.5 py-3 text-xs text-muted"
+    >
+      <span>Unable to edit mobile push settings until current configuration loads.</span>
+      <button type="button" class="btn btn-sm" @click="load">Retry</button>
     </div>
 
     <form v-else class="space-y-4" @submit.prevent="handleSave">

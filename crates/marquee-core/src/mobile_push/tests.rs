@@ -653,47 +653,100 @@ async fn live_activities_crud_validation_throttling_and_terminal_end() {
         Err(CoreError::NotFound(_))
     ));
 
-    // Throttle: first emit succeeds, +2% within <15s is skipped, +5% emits, terminal emits
+    // Throttle: first emit succeeds, +2% within <15s is skipped, +5% emits, terminal emits (with :end dedup key),
+    // and subsequent active ticks NEVER regress a terminal activity back to downloading.
     let vt = VersionTargetId::new(target_id);
-    let ep = Some(EpisodeId::new(ep_id));
+    let ep_slice = [EpisodeId::new(ep_id), EpisodeId::new(foreign_ep_id)];
     assert_eq!(
         rt.mobile_push
-            .enqueue_progress_updates(vt, ep, LiveActivityStage::Downloading, 20, Some(120))
+            .enqueue_progress_updates(vt, &ep_slice, LiveActivityStage::Downloading, 20, Some(120))
             .await
             .unwrap(),
         1
     );
     assert_eq!(
         rt.mobile_push
-            .enqueue_progress_updates(vt, ep, LiveActivityStage::Downloading, 22, Some(115))
+            .enqueue_progress_updates(vt, &ep_slice, LiveActivityStage::Downloading, 22, Some(115))
             .await
             .unwrap(),
         0
     );
     assert_eq!(
         rt.mobile_push
-            .enqueue_progress_updates(vt, ep, LiveActivityStage::Downloading, 25, Some(110))
+            .enqueue_progress_updates(vt, &ep_slice, LiveActivityStage::Downloading, 25, Some(110))
             .await
             .unwrap(),
         1
     );
     assert_eq!(
         rt.mobile_push
-            .enqueue_progress_updates(vt, ep, LiveActivityStage::Available, 100, None)
+            .enqueue_progress_updates(vt, &ep_slice, LiveActivityStage::Available, 100, None)
             .await
             .unwrap(),
         1
     );
+    assert_eq!(
+        rt.mobile_push
+            .enqueue_progress_updates(vt, &ep_slice, LiveActivityStage::Downloading, 50, Some(60))
+            .await
+            .unwrap(),
+        0,
+        "terminal Live Activity must remain monotonic and ignore later active ticks"
+    );
 
-    // Enforce 10-activity cap
-    for _ in 0..9 {
+    // Re-registering the same (device, target, episode) upserts in place (token rotation) instead of duplicating.
+    let rotated = rt
+        .mobile_push
+        .register_live_activity(
+            &admin,
+            super::RegisterLiveActivityInput {
+                device_id: ios_dev.id,
+                version_target_id: target_id,
+                episode_id: Some(ep_id),
+                push_token: SecretString::from("e".repeat(64)),
+                ttl_hours: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rotated.last_stage.is_none(), "re-registering a terminal activity resets stage");
+
+    // Enforce 10-activity cap across distinct registrations (9 target/episode rows + existing ep_id row = 10).
+    let extra_ep_ids: Vec<i64> = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let s = marquee_db::entities::seasons::Entity::find()
+                    .one(tx)
+                    .await?
+                    .expect("seeded season");
+                let mut ids = Vec::new();
+                for n in 2..=11 {
+                    let row = marquee_db::entities::episodes::ActiveModel {
+                        media_item_id: Set(s.media_item_id),
+                        season_id: Set(s.id),
+                        season_number: Set(s.season_number),
+                        episode_number: Set(n),
+                        title: Set(Some(format!("Ep {n}"))),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    ids.push(row.id);
+                }
+                Ok::<Vec<i64>, marquee_db::migration::sea_orm::DbErr>(ids)
+            })
+        })
+        .await
+        .unwrap();
+    for eid in &extra_ep_ids[..9] {
         rt.mobile_push
             .register_live_activity(
                 &admin,
                 super::RegisterLiveActivityInput {
                     device_id: ios_dev.id,
                     version_target_id: target_id,
-                    episode_id: None,
+                    episode_id: Some(*eid),
                     push_token: tok.clone(),
                     ttl_hours: None,
                 },
@@ -708,7 +761,7 @@ async fn live_activities_crud_validation_throttling_and_terminal_end() {
                 super::RegisterLiveActivityInput {
                     device_id: ios_dev.id,
                     version_target_id: target_id,
-                    episode_id: None,
+                    episode_id: Some(extra_ep_ids[9]),
                     push_token: tok,
                     ttl_hours: None,
                 },

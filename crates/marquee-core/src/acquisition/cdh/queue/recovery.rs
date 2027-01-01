@@ -381,10 +381,10 @@ impl AcquisitionService {
                                 .one(tx)
                                 .await?
                             else {
-                                return Ok::<_, CoreError>(false);
+                                return Ok::<_, CoreError>((false, None, Vec::new()));
                             };
                             if live_td.state != DownloadState::Submitting.as_str() {
-                                return Ok::<_, CoreError>(false);
+                                return Ok::<_, CoreError>((false, None, Vec::new()));
                             }
                             let live_media_item_id = live_td.media_item_id;
                             let live_target_id = live_td.version_target_id;
@@ -472,12 +472,30 @@ impl AcquisitionService {
                                 },
                             )
                             .await?;
-                            Ok::<_, CoreError>(true)
+                            Ok::<_, CoreError>((true, live_target_id, ep_ids))
                         })
                     })
                     .await?;
-                if updated {
+                if updated.0 {
                     recovered += 1;
+                    if let Some(vt_id) = updated.1
+                        && let Some(ref mp) = self.mobile_push
+                    {
+                        let la_eps: Vec<marquee_domain::EpisodeId> = updated
+                            .2
+                            .into_iter()
+                            .map(marquee_domain::EpisodeId::new)
+                            .collect();
+                        let _ = mp
+                            .enqueue_progress_updates(
+                                VersionTargetId::new(vt_id),
+                                &la_eps,
+                                marquee_integrations::mobile_push::LiveActivityStage::Failed,
+                                0,
+                                None,
+                            )
+                            .await;
+                    }
                 }
             }
         }

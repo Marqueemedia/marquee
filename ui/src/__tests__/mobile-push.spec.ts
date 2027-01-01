@@ -68,6 +68,41 @@ describe('MobilePushSettingsCard', () => {
     });
     expect(wrapper.text()).toContain('Saved mobile push settings.');
   });
+
+  it('locks form on load failure and auto-adds typed valid origin on Save', async () => {
+    vi.mocked(mobileApi.getMobileSettings).mockRejectedValueOnce(new Error('network down'));
+    const failWrapper = mount(MobilePushSettingsCard);
+    await flushPromises();
+    expect(failWrapper.find('form').exists()).toBe(false);
+    expect(failWrapper.text()).toContain('Retry');
+
+    vi.mocked(mobileApi.getMobileSettings).mockResolvedValueOnce({
+      push_relay_enabled: true,
+      unified_push_allowed_origins: [],
+      include_mobile_deep_links: false,
+      relay_url_configured: false,
+      relay_effective_enabled: false,
+      relay_auth_configured: false,
+    });
+    vi.mocked(mobileApi.putMobileSettings).mockResolvedValueOnce({
+      push_relay_enabled: true,
+      unified_push_allowed_origins: ['https://ntfy.home:8443'],
+      include_mobile_deep_links: false,
+      relay_url_configured: false,
+      relay_effective_enabled: false,
+      relay_auth_configured: false,
+    });
+    const okWrapper = mount(MobilePushSettingsCard);
+    await flushPromises();
+    await okWrapper.find('#unified-push-origin-input').setValue('https://ntfy.home:8443');
+    await okWrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(mobileApi.putMobileSettings).toHaveBeenCalledWith({
+      push_relay_enabled: true,
+      unified_push_allowed_origins: ['https://ntfy.home:8443'],
+      include_mobile_deep_links: false,
+    });
+  });
 });
 
 describe('MobilePushAccountCard', () => {

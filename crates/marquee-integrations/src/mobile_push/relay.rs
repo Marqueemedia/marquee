@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::http::{
-    HttpClientFactory, read_limited_text, reject_cloud_metadata_url,
+    HttpClientFactory, read_limited_text, reject_cloud_metadata_url, reject_url_credentials,
 };
 use crate::resilience::{ClassifiedHttpError, HttpResilience, parse_retry_after};
 
@@ -184,6 +184,7 @@ impl PushRelayClient {
             .map_err(|e| MobilePushError::Ssrf(e.to_string()))?;
         let parsed = Url::parse(&self.base_url)
             .map_err(|_| MobilePushError::Validation("Invalid push relay base URL".to_string()))?;
+        reject_url_credentials(&parsed).map_err(|e| MobilePushError::Ssrf(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(MobilePushError::Validation(
                 "Push relay URL must use http:// or https://".to_string(),
@@ -316,7 +317,10 @@ impl PushRelayClient {
             .map(|b| b.error.as_str())
             .unwrap_or("");
 
-        if matches!(status.as_u16(), 404 | 410) || err_code == "token_unregistered" {
+        // Per docs/MOBILE_PUSH_RELAY_SPEC.md §2.2, the relay normalizes unregistered APNs/FCM
+        // tokens strictly to HTTP 410 (`token_unregistered`). Never treat a bare 404 (wrong URL
+        // or pre-deploy route) as permission to wipe registered user devices.
+        if status.as_u16() == 410 || err_code == "token_unregistered" {
             self.resilience.record_circuit_success(&origin_key).await;
             let reason = parsed_err
                 .map(|b| b.message)
@@ -446,6 +450,23 @@ mod tests {
             c410.send(&fcm).await.unwrap(),
             PushDeliveryOutcome::Unregistered { .. }
         ));
+
+        // Bare 404 (wrong URL or pre-deploy route) must NOT return Unregistered.
+        let srv404 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/push/v1/send"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&srv404)
+            .await;
+        let c404 = PushRelayClient::new(
+            HttpClientFactory::new_default(),
+            HttpResilience::new(),
+            srv404.uri(),
+            None,
+            "inst-123",
+        );
+        let err404 = c404.send(&fcm).await.unwrap_err();
+        assert!(err404.is_permanent(), "bare 404 must be permanent HTTP error, not Unregistered");
 
         // 503 provider_not_configured -> permanent
         let srv503 = MockServer::start().await;

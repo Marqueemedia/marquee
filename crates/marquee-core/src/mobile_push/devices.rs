@@ -451,6 +451,7 @@ impl MobilePushService {
         let secret_key = self.inner.secret_key.clone();
         let now = Utc::now().fixed_offset();
 
+        let expected_updated_at = existing_ro.updated_at;
         let updated = self
             .inner
             .db
@@ -485,6 +486,11 @@ impl MobilePushService {
                             "Push device {device_id} not found"
                         )));
                     };
+                    if row.updated_at != expected_updated_at {
+                        return Err(CoreError::Conflict(
+                            "Push device was modified concurrently; please retry".to_string(),
+                        ));
+                    }
                     let aad = aad_mobile_push_device(row.id);
                     let enc_ep = ep
                         .as_deref()
@@ -588,14 +594,20 @@ impl MobilePushService {
             }
         }
         let cooldown_key = (principal.user_id, device_id);
-        if self.inner.test_push_cooldown.get(&cooldown_key).await.is_some() {
+        let entry = self
+            .inner
+            .test_push_cooldown
+            .entry(cooldown_key)
+            .or_insert(())
+            .await;
+        if !entry.is_fresh() {
             return Err(CoreError::TooManyRequests(format!(
                 "Please wait {TEST_PUSH_COOLDOWN_SECS} seconds between test pushes for this device"
             )));
         }
 
         let now = Utc::now().fixed_offset();
-        let notification_id = self
+        let tx_res = self
             .inner
             .db
             .write_tx_retry(|tx| {
@@ -620,6 +632,12 @@ impl MobilePushService {
                             "Push device {device_id} not found"
                         )));
                     };
+                    if dev.transport == "direct_poll" {
+                        return Err(CoreError::validation(
+                            "Test push requires unified_push or relay transport",
+                            Some("transport"),
+                        ));
+                    }
                     let notif = user_notifications::ActiveModel {
                         user_id: Set(uid),
                         category: Set("test".to_string()),
@@ -649,9 +667,15 @@ impl MobilePushService {
                     Ok::<i64, CoreError>(notif.id)
                 })
             })
-            .await?;
+            .await;
 
-        self.inner.test_push_cooldown.insert(cooldown_key, ()).await;
+        let notification_id = match tx_res {
+            Ok(id) => id,
+            Err(err) => {
+                self.inner.test_push_cooldown.invalidate(&cooldown_key).await;
+                return Err(err);
+            }
+        };
         Ok(TestPushResult {
             queued: true,
             notification_id,

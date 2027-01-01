@@ -690,7 +690,7 @@ impl AcquisitionService {
                 let _ = mp
                     .enqueue_progress_updates(
                         target_id,
-                        (td_eps.len() == 1).then(|| td_eps[0]),
+                        td_eps,
                         marquee_integrations::mobile_push::LiveActivityStage::Available,
                         100,
                         None,
