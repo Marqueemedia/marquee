@@ -71,7 +71,11 @@ const showSetupGuide = ref(true);
 const showOidcSecret = ref(false);
 const clearOidcSecret = ref(false);
 const oidcSecretDraft = ref('');
+const MOBILE_OIDC_REDIRECT_URI = 'marquee://auth/oidc/callback';
 const copiedRedirect = ref(false);
+const copiedMobileRedirect = ref(false);
+let redirectCopyTimer: ReturnType<typeof setTimeout> | null = null;
+let mobileRedirectCopyTimer: ReturnType<typeof setTimeout> | null = null;
 const testingOidc = ref(false);
 const oidcTestResult = ref<TestOidcDiscoveryResponse | null>(null);
 const oidcTestError = ref('');
@@ -196,8 +200,20 @@ function clearSensitiveDrafts(): void {
   clearOidcSecret.value = false;
 }
 
+function clearCopyTimers(): void {
+  if (redirectCopyTimer) {
+    clearTimeout(redirectCopyTimer);
+    redirectCopyTimer = null;
+  }
+  if (mobileRedirectCopyTimer) {
+    clearTimeout(mobileRedirectCopyTimer);
+    mobileRedirectCopyTimer = null;
+  }
+}
+
 onBeforeUnmount(() => {
   clearSensitiveDrafts();
+  clearCopyTimers();
 });
 
 watch(
@@ -253,11 +269,25 @@ async function copyRedirectUri(): Promise<void> {
   const ok = await copyToClipboard(props.oidcRedirectUri);
   if (ok) {
     copiedRedirect.value = true;
-    setTimeout(() => {
+    if (redirectCopyTimer) clearTimeout(redirectCopyTimer);
+    redirectCopyTimer = setTimeout(() => {
       copiedRedirect.value = false;
     }, 1800);
   } else {
     modalError.value = 'Unable to copy automatically — please select and copy the redirect URI manually.';
+  }
+}
+
+async function copyMobileRedirectUri(): Promise<void> {
+  const ok = await copyToClipboard(MOBILE_OIDC_REDIRECT_URI);
+  if (ok) {
+    copiedMobileRedirect.value = true;
+    if (mobileRedirectCopyTimer) clearTimeout(mobileRedirectCopyTimer);
+    mobileRedirectCopyTimer = setTimeout(() => {
+      copiedMobileRedirect.value = false;
+    }, 1800);
+  } else {
+    modalError.value = 'Unable to copy automatically — please select and copy the mobile redirect URI manually.';
   }
 }
 
@@ -451,16 +481,29 @@ function handleSubmit(): void {
           </div>
         </div>
 
-        <div class="rounded-ui border border-border bg-bg p-3 space-y-1.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="micro-label">CALLBACK / REDIRECT URI (REGISTER IN YOUR IDP)</span>
-            <button type="button" class="btn btn-sm" @click="copyRedirectUri">
-              <Check v-if="copiedRedirect" class="h-3.5 w-3.5 text-ok" />
-              <Copy v-else class="h-3.5 w-3.5" />
-              <span>{{ copiedRedirect ? 'Copied' : 'Copy' }}</span>
-            </button>
+        <div class="rounded-ui border border-border bg-bg p-3 space-y-2.5">
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="micro-label">CALLBACK / REDIRECT URI (REGISTER IN YOUR IDP)</span>
+              <button type="button" class="btn btn-sm" @click="copyRedirectUri">
+                <Check v-if="copiedRedirect" class="h-3.5 w-3.5 text-ok" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span>{{ copiedRedirect ? 'Copied' : 'Copy' }}</span>
+              </button>
+            </div>
+            <code class="block font-mono text-xs text-fg break-all">{{ oidcRedirectUri }}</code>
           </div>
-          <code class="block font-mono text-xs text-fg break-all">{{ oidcRedirectUri }}</code>
+          <div class="border-t border-border/70 pt-2 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="micro-label">MOBILE APP REDIRECT URI (OPTIONAL — ANDROID / IOS)</span>
+              <button type="button" class="btn btn-sm" @click="copyMobileRedirectUri">
+                <Check v-if="copiedMobileRedirect" class="h-3.5 w-3.5 text-ok" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span>{{ copiedMobileRedirect ? 'Copied' : 'Copy' }}</span>
+              </button>
+            </div>
+            <code class="block font-mono text-xs text-fg break-all">{{ MOBILE_OIDC_REDIRECT_URI }}</code>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">

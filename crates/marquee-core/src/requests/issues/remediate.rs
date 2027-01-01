@@ -104,8 +104,8 @@ async fn enqueue_issue_resolved_outbox_tx(
                 body: msg,
                 deep_link: Some(format!("marquee://media/{media_item_id}")),
                 metadata: crate::mobile_push::MobileNotificationMetadata {
-                    issue_id: Some(issue_id.to_string()),
-                    media_item_id: Some(media_item_id.to_string()),
+                    issue_id: Some(issue_id),
+                    media_item_id: Some(media_item_id),
                     actions: vec!["open_media".to_string()],
                     ..Default::default()
                 },

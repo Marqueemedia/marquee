@@ -325,7 +325,7 @@ impl RequestService {
                                 body: format!("Your request for '{req_title}' has been approved."),
                                 deep_link: Some(format!("marquee://request/{}", id.as_i64())),
                                 metadata: crate::mobile_push::MobileNotificationMetadata {
-                                    request_id: Some(id.as_i64().to_string()),
+                                    request_id: Some(id.as_i64()),
                                     actions: vec!["open_media".to_string()],
                                     ..Default::default()
                                 },
@@ -446,7 +446,7 @@ impl RequestService {
                                 body: declined_msg.clone(),
                                 deep_link: Some(format!("marquee://request/{}", id.as_i64())),
                                 metadata: crate::mobile_push::MobileNotificationMetadata {
-                                    request_id: Some(id.as_i64().to_string()),
+                                    request_id: Some(id.as_i64()),
                                     ..Default::default()
                                 },
                             },

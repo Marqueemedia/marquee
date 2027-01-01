@@ -298,8 +298,8 @@ pub(crate) async fn reconcile_requests_for_target_tx(
                             body: format!("'{req_title}' is now available in your library."),
                             deep_link,
                             metadata: crate::mobile_push::MobileNotificationMetadata {
-                                media_item_id: req_media_item_id.map(|id| id.to_string()),
-                                request_id: Some(req_id.as_i64().to_string()),
+                                media_item_id: req_media_item_id,
+                                request_id: Some(req_id.as_i64()),
                                 actions: vec!["open_media".to_string()],
                                 ..Default::default()
                             },

@@ -573,8 +573,8 @@ impl RetentionService {
                                                 ),
                                                 deep_link: Some("marquee://leaving-soon".to_string()),
                                                 metadata: crate::mobile_push::MobileNotificationMetadata {
-                                                    media_item_id: Some(cand.media_item_id.as_i64().to_string()),
-                                                    version_target_id: Some(tid.to_string()),
+                                                    media_item_id: Some(cand.media_item_id.as_i64()),
+                                                    version_target_id: Some(tid),
                                                     actions: vec!["keep_watchlist".to_string()],
                                                     ..Default::default()
                                                 },

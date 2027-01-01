@@ -59,7 +59,7 @@ impl MobilePushOutboxHandler {
             .unwrap_or_default();
         let mut envelope = PushEnvelope {
             v: 1,
-            id: notif.id.to_string(),
+            id: notif.id,
             category: notif.category.clone(),
             title: notif.title.clone(),
             body: notif.body.clone(),
@@ -70,6 +70,9 @@ impl MobilePushOutboxHandler {
             version_target_id: meta.version_target_id,
             artwork_path: meta.artwork_path,
             actions: meta.actions,
+            stage: meta.stage,
+            progress_pct: meta.progress_pct,
+            eta_secs: meta.eta_secs,
         };
         let mut bytes = serde_json::to_vec(&envelope)
             .map_err(|e| MobilePushError::Validation(format!("Envelope serialize error: {e}")))?;
@@ -625,5 +628,85 @@ impl OutboxHandler for MobilePushOutboxHandler {
             Some("live_activity") => self.dispatch_live_activity(payload, cancel).await,
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_notif(metadata_json: Option<String>) -> user_notifications::Model {
+        user_notifications::Model {
+            id: 9042,
+            user_id: "user-1".to_string(),
+            category: "request_pending".to_string(),
+            title: "New Request".to_string(),
+            body: "Dune: Part Two".to_string(),
+            deep_link: Some("marquee://request/42".to_string()),
+            metadata_json,
+            read_at: None,
+            created_at: Utc::now().fixed_offset(),
+        }
+    }
+
+    #[test]
+    fn build_envelope_emits_integer_ids_and_optional_progress_fields() {
+        let notif = sample_notif(Some(
+            serde_json::json!({
+                "media_item_id": 412,
+                "request_id": 42,
+                "issue_id": 7,
+                "version_target_id": 81,
+                "artwork_path": "/api/v1/artwork/media/412/poster?size=250",
+                "actions": ["approve", "decline"],
+                "stage": "downloading",
+                "progress_pct": 68,
+                "eta_secs": 140
+            })
+            .to_string(),
+        ));
+        let bytes = MobilePushOutboxHandler::build_envelope(&notif).expect("build envelope");
+        let val: Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert_eq!(val["v"], serde_json::json!(1));
+        assert!(val["id"].is_i64(), "id must be JSON integer: {val}");
+        assert_eq!(val["id"], serde_json::json!(9042));
+        assert_eq!(val["media_item_id"], serde_json::json!(412));
+        assert_eq!(val["request_id"], serde_json::json!(42));
+        assert_eq!(val["issue_id"], serde_json::json!(7));
+        assert_eq!(val["version_target_id"], serde_json::json!(81));
+        assert_eq!(val["stage"], serde_json::json!("downloading"));
+        assert_eq!(val["progress_pct"], serde_json::json!(68));
+        assert_eq!(val["eta_secs"], serde_json::json!(140));
+
+        // Omitting progress fields excludes them from the serialized envelope.
+        let minimal = sample_notif(None);
+        let min_bytes =
+            MobilePushOutboxHandler::build_envelope(&minimal).expect("minimal envelope");
+        let min_val: Value = serde_json::from_slice(&min_bytes).expect("valid JSON");
+        assert_eq!(min_val["id"], serde_json::json!(9042));
+        assert!(min_val.get("stage").is_none());
+        assert!(min_val.get("progress_pct").is_none());
+        assert!(min_val.get("eta_secs").is_none());
+        assert!(min_val.get("actions").is_none());
+    }
+
+    #[test]
+    fn build_envelope_parses_legacy_string_metadata_ids_as_integers() {
+        let notif = sample_notif(Some(
+            serde_json::json!({
+                "media_item_id": "412",
+                "request_id": "42",
+                "issue_id": "9",
+                "version_target_id": "81"
+            })
+            .to_string(),
+        ));
+        let bytes = MobilePushOutboxHandler::build_envelope(&notif).expect("legacy envelope");
+        let val: Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert!(val["id"].is_i64());
+        assert_eq!(val["media_item_id"], serde_json::json!(412));
+        assert_eq!(val["request_id"], serde_json::json!(42));
+        assert_eq!(val["issue_id"], serde_json::json!(9));
+        assert_eq!(val["version_target_id"], serde_json::json!(81));
     }
 }

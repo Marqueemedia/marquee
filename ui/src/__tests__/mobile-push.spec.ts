@@ -2,7 +2,14 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import MobilePushSettingsCard from '@/components/settings/MobilePushSettingsCard.vue';
 import MobilePushAccountCard from '@/components/account/MobilePushAccountCard.vue';
+import PairDeviceModal from '@/components/account/PairDeviceModal.vue';
 import * as mobileApi from '@/api/mobile';
+import * as securityApi from '@/api/security';
+
+vi.mock('@/api/security', () => ({
+  createDevicePair: vi.fn(),
+  approveDeviceCode: vi.fn(),
+}));
 
 vi.mock('@/api/mobile', () => ({
   getMobileSettings: vi.fn(),
@@ -247,5 +254,58 @@ describe('MobilePushAccountCard', () => {
     await flushPromises();
     expect(mobileApi.deleteMobilePushDevice).toHaveBeenCalledWith(8);
     expect(wrapper.text()).toContain('1 / 10 devices');
+  });
+});
+
+describe('PairDeviceModal', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('renders QR SVG, clickable marquee-pair deep link, and submits device code approval', async () => {
+    const deepLink =
+      'marquee-pair://v1?url=https%3A%2F%2Fhome.example.com%2Fmarquee&code=ABCD-EFGH&instance_id=0195f3c8-7a2e-7b31-9d4f-8e2c1a0b3c4d';
+    vi.mocked(securityApi.createDevicePair).mockResolvedValue({
+      code: 'ABCD-EFGH',
+      qr_payload: deepLink,
+      expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+    });
+    vi.mocked(securityApi.approveDeviceCode).mockResolvedValue(undefined);
+
+    const wrapper = mount(PairDeviceModal, {
+      props: { open: false },
+      global: {
+        stubs: {
+          ArchitecturalModal: {
+            props: ['open'],
+            template: '<div v-if="open"><slot /></div>',
+          },
+        },
+      },
+    });
+
+    await wrapper.setProps({ open: true });
+    await flushPromises();
+
+    expect(securityApi.createDevicePair).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('svg[aria-label="Mobile device pairing QR code"]').exists()).toBe(true);
+    expect(wrapper.text()).toContain('ABCD-EFGH');
+    const link = wrapper.find('a');
+    expect(link.exists()).toBe(true);
+    expect(link.attributes('href')).toBe(deepLink);
+    expect(link.text()).toContain('Open in Marquee App');
+
+    // Switch to Enter Code tab and approve
+    const enterCodeBtn = wrapper.findAll('button').find((b) => b.text().includes('Enter Code'));
+    expect(enterCodeBtn).toBeDefined();
+    await enterCodeBtn!.trigger('click');
+    await wrapper.find('input[placeholder="ABC-123"]').setValue('ABC-123');
+    const approveBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Approve Device');
+    expect(approveBtn).toBeDefined();
+    await approveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(securityApi.approveDeviceCode).toHaveBeenCalledWith('ABC-123', true);
+    wrapper.unmount();
   });
 });

@@ -69,24 +69,30 @@ pub enum PushDeliveryOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PushEnvelope {
     pub v: u8,
-    pub id: String,
+    pub id: i64,
     pub category: String,
     pub title: String,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_item_id: Option<String>,
+    pub media_item_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
+    pub request_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issue_id: Option<String>,
+    pub issue_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_target_id: Option<String>,
+    pub version_target_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<LiveActivityStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

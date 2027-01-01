@@ -98,7 +98,10 @@ pub async fn enqueue_mobile_notification_for_users_tx(
             && input.metadata.issue_id.is_none()
             && input.metadata.version_target_id.is_none()
             && input.metadata.artwork_path.is_none()
-            && input.metadata.actions.is_empty();
+            && input.metadata.actions.is_empty()
+            && input.metadata.stage.is_none()
+            && input.metadata.progress_pct.is_none()
+            && input.metadata.eta_secs.is_none();
         if is_empty {
             None
         } else {

@@ -379,8 +379,8 @@ impl RequestService {
                             body: summary_msg,
                             deep_link: Some(format!("marquee://issue/{}", created.id)),
                             metadata: crate::mobile_push::MobileNotificationMetadata {
-                                issue_id: Some(created.id.to_string()),
-                                media_item_id: Some(item.id.to_string()),
+                                issue_id: Some(created.id),
+                                media_item_id: Some(item.id),
                                 actions: vec![
                                     "replace_release".to_string(),
                                     "open_issue".to_string(),

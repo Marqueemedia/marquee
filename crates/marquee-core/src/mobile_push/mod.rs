@@ -363,20 +363,101 @@ pub struct MobileCleanupSummary {
     pub deleted_stale_devices: u64,
 }
 
+fn deserialize_opt_i64_flexible<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptI64Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptI64Visitor {
+        type Value = Option<i64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer, numeric string, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom("integer out of range for i64"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| E::custom(format!("invalid integer string '{trimmed}'")))
+        }
+    }
+
+    deserializer.deserialize_option(OptI64Visitor)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MobileNotificationMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_item_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issue_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_target_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_i64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub media_item_id: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_i64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_id: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_i64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issue_id: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_i64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub version_target_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<marquee_integrations::mobile_push::LiveActivityStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone)]

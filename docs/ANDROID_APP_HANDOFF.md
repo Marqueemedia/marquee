@@ -415,7 +415,7 @@ Each saved server profile stores:
   - Serialize refresh inside a Kotlin `Mutex` (or Ktor `Auth` `bearer { refreshTokens { ... } }`) so parallel 401s never race two rotations (replaying an older `mqr_` triggers server-side **replay detection** and revokes the entire session!).
   - Persist new `mqd_` + `mqr_` atomically to `SecretVault` **before** releasing the mutex. If refresh returns `401`, clear tokens for that server and navigate to re-pair.
 - **All 4 Supported Onboarding Flows:**
-  1. **Handshake first (unauthenticated):** `GET /api/v1/mobile/handshake` → verify `api_version == 1`, `initialized == true`, check `min_android_version`, inspect `auth_providers` (`local_enabled`, `oidc_enabled`, `oidc_display_name`, `plex_enabled`, `jellyfin_enabled`, `forward_auth_enabled`) and `push` (`inbox_enabled`, `unified_push_enabled`, `relay_enabled`, `relay_configured`).
+  1. **Handshake first (unauthenticated):** `GET /api/v1/mobile/handshake` → verify `api_version == 1`, `initialized == true`, check `min_android_version` (currently `"0.1.0"`), inspect `auth_providers` (`local_enabled`, `oidc_enabled`, `oidc_display_name`, `plex_enabled`, `jellyfin_enabled`, `forward_auth_enabled`) and `push` (`inbox_enabled`, `unified_push_enabled`, `relay_enabled`, `relay_configured`).
   2. **QR Quick Connect (Primary — works behind Forward-Auth/OIDC/Plex/Jellyfin/Local):**
      - Scan QR payload `marquee-pair://v1?url=<encoded_base_url>&code=<XXXX-XXXX>&instance_id=<uuid>` with CameraX `camera-compose` + `zxing-core`.
      - Call `POST /api/v1/auth/device/claim` with `{ code, platform: "android", device_name, device_model, app_version }`.
@@ -424,7 +424,7 @@ Each saved server profile stores:
   4. **Direct & System-Browser Flows:**
      - Local: `POST /api/v1/auth/device/login` (`{ username, password, platform: "android", device_name, device_model, app_version }`).
      - Jellyfin/Silo: `POST /api/v1/auth/device/jellyfin/login`.
-     - OIDC (Custom Tabs `androidx.browser:1.10.0`): `POST /api/v1/auth/device/oidc/start` → open `authorize_url` in Custom Tab → catch redirect `marquee://auth/oidc/callback?code=...&state=...` → `POST /api/v1/auth/device/oidc/callback` with `{ code, state, handshake_nonce, platform: "android", device_name, device_model, app_version }`.
+     - OIDC (Custom Tabs `androidx.browser:1.10.0`): `POST /api/v1/auth/device/oidc/start` → open `authorize_url` in Custom Tab → catch redirect `marquee://auth/oidc/callback?code=...&state=...` (admins must also register `marquee://auth/oidc/callback` as an additional Redirect URI in their IdP) → `POST /api/v1/auth/device/oidc/callback` with `{ code, state, handshake_nonce, platform: "android", device_name, device_model, app_version }`.
      - Plex (Custom Tabs): `POST /api/v1/auth/device/plex/start` → open `auth_url` → poll `POST /api/v1/auth/device/plex/poll` with `{ pin_id, poll_nonce, ... }`.
 - **Sign Out:** `POST /api/v1/auth/device/logout` (cascades linked `user_push_devices` server-side!), then wipe server entry from `SecretVault` + Room.
 
@@ -470,20 +470,23 @@ Use Ktor’s **`ktor-client-sse`** while app is foregrounded (cancel on `ON_STOP
     3. `ikm` (32B) = `HKDF-SHA256(salt = auth_secret, ikm = ecdh_secret, info = ikm_info, L = 32)`.
     4. `cek` (16B) = `HKDF-SHA256(salt = salt, ikm = ikm, info = "Content-Encoding: aes128gcm\u0000", L = 16)`.
     5. `nonce` (12B) = `HKDF-SHA256(salt = salt, ikm = ikm, info = "Content-Encoding: nonce\u0000", L = 12)`.
-    6. Decrypt `ciphertext_and_tag` with `AES/GCM/NoPadding` (`GCMParameterSpec(128, nonce)`), strip trailing `0x00` padding and the final `0x02` delimiter byte → UTF-8 JSON envelope:
+    6. Decrypt `ciphertext_and_tag` with `AES/GCM/NoPadding` (`GCMParameterSpec(128, nonce)`), strip trailing `0x00` padding and the final `0x02` delimiter byte → UTF-8 JSON envelope (`id` and entity IDs are JSON integers `int64`, matching OpenAPI `MobileNotificationDto.id`; `stage`/`progress_pct`/`eta_secs` are optional for Android 16/17 Live Updates):
        ```json
        {
-         "v": 1, "id": "9042", "category": "request_pending",
+         "v": 1, "id": 9042, "category": "request_pending",
          "title": "...", "body": "...", "deep_link": "marquee://request/42",
-         "media_item_id": "412", "request_id": "42", "issue_id": null,
-         "version_target_id": "81", "artwork_path": "/api/v1/artwork/media/412/poster?size=250&v=...",
-         "actions": ["approve", "decline"]
+         "media_item_id": 412, "request_id": 42, "version_target_id": 81,
+         "artwork_path": "/api/v1/artwork/media/412/poster?size=250&v=...",
+         "actions": ["approve", "decline"],
+         "stage": "downloading", "progress_pct": 68, "eta_secs": 140
        }
        ```
+       Canonical `category` values (snake_case, matching `user_push_preferences`): `request_pending`, `request_approved`, `request_declined`, `request_available`, `issue_created`, `issue_resolved`, `download_failed`, `health_issue`, `leaving_soon`, `matchmaker_invite`, and `test`.
   - **Mandatory Unit Test:** Verify `Rfc8291Decryptor` against the **RFC 8291 Appendix A** vector (same vector used in [crypto.rs](../crates/marquee-integrations/src/mobile_push/crypto.rs))!
   - **Rich Notifications:** Fetch `artwork_path` via Coil/OkHttp with `mqd_` Bearer token for `LargeIcon` / `BigPictureStyle`, attach interactive notification actions (e.g., Approve/Decline request via `BroadcastReceiver` + `goAsync()`), and route tap to `deep_link`.
 
-### 6.6 Deep Links & OS Share Sheet
+### 6.6 Deep Links, Package IDs & OS Share Sheet
+- **Android `applicationId`s:** FOSS APK = `com.marquee.app.foss` | Play APK = `com.marquee.app`.
 Register `intent-filter`s on `MainActivity` (`launchMode="singleTop"`):
 - Custom scheme `marquee://`:
   - `marquee://media/{media_item_id}` → `MarqueeKey.MediaDetail`

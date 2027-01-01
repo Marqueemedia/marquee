@@ -58,6 +58,11 @@ const qrSvg = computed(() => {
   }
 });
 
+const pairDeepLink = computed(() => {
+  const payload = pairData.value?.qr_payload;
+  return payload && payload.startsWith('marquee-pair://') ? payload : null;
+});
+
 const remainingSecs = computed(() => {
   if (!pairData.value) return 0;
   const diff = Math.floor((new Date(pairData.value.expires_at).getTime() - nowMs.value) / 1000);
@@ -227,6 +232,15 @@ onUnmounted(() => {
               <span>{{ copied ? 'Copied' : 'Copy' }}</span>
             </button>
           </div>
+
+          <a
+            v-if="pairDeepLink && remainingSecs > 0"
+            :href="pairDeepLink"
+            class="btn btn-primary btn-sm inline-flex items-center gap-1.5"
+          >
+            <Smartphone class="h-3.5 w-3.5" />
+            <span>Open in Marquee App</span>
+          </a>
 
           <p class="text-center font-mono text-[11px] text-muted tabular-nums">
             <span v-if="remainingSecs > 0">Expires in {{ remainingLabel }} · Single-use code</span>

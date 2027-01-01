@@ -36,12 +36,16 @@ async fn qr_pair_claim_device_session_rbac_and_web_session_only_backups() {
         boot_admin_env("mobile_m1_qr.sqlite", ProxyConfig::default()).await;
     let cookie = web_login_cookie(&app, "admin", "StrongPassword123!").await;
 
-    // 1. Create QR pairing code from web session.
+    // 1. Create QR pairing code from web session (including Host for percent-encoded url=).
     let (pair_status, _, _, pair_body) = send_with_raw(
         &app,
         Method::POST,
         "/api/v1/auth/device/pair",
-        &[("cookie", &cookie), ("x-requested-with", "Marquee")],
+        &[
+            ("cookie", &cookie),
+            ("x-requested-with", "Marquee"),
+            ("host", "home.example.com"),
+        ],
         None,
     )
     .await;
@@ -49,6 +53,11 @@ async fn qr_pair_claim_device_session_rbac_and_web_session_only_backups() {
     let code = pair_body["code"].as_str().expect("pairing code").to_string();
     let qr_payload = pair_body["qr_payload"].as_str().expect("qr payload");
     assert!(qr_payload.starts_with("marquee-pair://v1?"));
+    assert!(
+        qr_payload.contains("url=http%3A%2F%2Fhome.example.com"),
+        "expected percent-encoded base url in qr_payload: {qr_payload}"
+    );
+    assert!(qr_payload.contains(&format!("code={code}")));
     assert!(qr_payload.contains("instance_id="));
 
     // 2. Claim pairing code from native device (no cookie, no X-Requested-With required).
@@ -495,6 +504,10 @@ async fn mobile_handshake_resolve_url_home_and_sse_replay() {
     assert!(!parsed_uuid.is_nil());
     assert_eq!(hs_body["api_version"], json!(1));
     assert_eq!(hs_body["initialized"], json!(true));
+    assert_eq!(hs_body["min_android_version"], json!("0.1.0"));
+    assert_eq!(hs_body["min_ios_version"], json!("0.1.0"));
+    assert_eq!(hs_body["push"]["inbox_enabled"], json!(true));
+    assert_eq!(hs_body["push"]["unified_push_enabled"], json!(true));
 
     // 2. Create Viewer user with no admin/request/queue permissions.
     let roles = runtime.iam.list_roles().await.unwrap();

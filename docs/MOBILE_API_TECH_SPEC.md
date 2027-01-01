@@ -101,7 +101,7 @@ Add `AuthMethod::DeviceSession` alongside `AuthMethod::Session` and `AuthMethod:
 3. **Direct Credential Login *(Local / Jellyfin / Silo)*:**
    - `POST /api/v1/auth/device/login` (`Public`, `auth_rate_limit_middleware`) and `POST /api/v1/auth/device/jellyfin/login` (`Public`, `auth_rate_limit_middleware`): Reuse existing Argon2id bounded semaphore, account lockout checks, and Jellyfin/Silo auth services; return `{ access_token, refresh_token, ... }` JSON without issuing `Set-Cookie`.
 4. **Native OIDC & Plex System-Browser Handoff (`ASWebAuthenticationSession` / Android Custom Tabs):**
-   - `POST /api/v1/auth/device/oidc/start` & `POST /api/v1/auth/device/oidc/callback` (`Public`, `auth_rate_limit_middleware`): Stores ephemeral PKCE state in an instance-owned `moka` cache on `AppRuntime` (10-minute TTL, bound by a returned opaque `handshake_nonce`—zero browser cookie required). Strictly allowlists mobile redirect URI `marquee://auth/oidc/callback` (zero open-redirect surface).
+   - `POST /api/v1/auth/device/oidc/start` & `POST /api/v1/auth/device/oidc/callback` (`Public`, `auth_rate_limit_middleware`): Stores ephemeral PKCE state in an instance-owned `moka` cache on `AppRuntime` (10-minute TTL, bound by a returned opaque `handshake_nonce`—zero browser cookie required). Strictly allowlists mobile redirect URI `marquee://auth/oidc/callback` (zero open-redirect surface); admins must register `marquee://auth/oidc/callback` in their IdP redirect URI list.
    - `POST /api/v1/auth/device/plex/start` & `POST /api/v1/auth/device/plex/poll` (`Public`, `auth_rate_limit_middleware`): Returns `poll_nonce` in the JSON response instead of the `marquee_plex_pin` cookie; issues `mqd_`/`mqr_` once the Plex PIN is authorized.
 
 ### 2.4 Lifecycle, Active Sessions & Forward-Auth Edge Guidance
@@ -128,8 +128,8 @@ Allows apps to validate compatibility, subpath routing, and push capabilities be
   "instance_name": "Living Room Marquee",
   "server_version": "2.1.0-rc.1",
   "api_version": 1,
-  "min_ios_version": "1.0.0",
-  "min_android_version": "1.0.0",
+  "min_ios_version": "0.1.0",
+  "min_android_version": "0.1.0",
   "public_url": "https://marquee.example.com/marquee",
   "mounted_base_path": "/marquee",
   "initialized": true,
@@ -227,19 +227,23 @@ Every standard notification sent over `unified_push` or `relay` is end-to-end en
 ```json
 {
   "v": 1,
-  "id": "9042",
+  "id": 9042,
   "category": "request_pending",
   "title": "New Request: Dune: Part Two",
   "body": "Requested by Alex (4K HDR)",
   "deep_link": "marquee://request/42",
-  "media_item_id": "412",
-  "request_id": "42",
-  "issue_id": null,
-  "version_target_id": "81",
+  "media_item_id": 412,
+  "request_id": 42,
+  "version_target_id": 81,
   "artwork_path": "/api/v1/artwork/media/412/poster?size=250&v=a1b2c3d4e5f6",
-  "actions": ["approve", "decline"]
+  "actions": ["approve", "decline"],
+  "stage": "downloading",
+  "progress_pct": 68,
+  "eta_secs": 140
 }
 ```
+
+> **Note:** Entity IDs (`id`, `media_item_id`, `request_id`, `issue_id`, `version_target_id`) are JSON integers (`int64`), matching OpenAPI `MobileNotificationDto.id`. `stage`, `progress_pct`, and `eta_secs` are optional fields (omitted when unset) for Android 16/17 Live Updates progress notifications. Canonical category values are snake_case (`request_pending`, `request_approved`, `request_declined`, `request_available`, `issue_created`, `issue_resolved`, `download_failed`, `health_issue`, `leaving_soon`, `matchmaker_invite`, plus `test`).
 
 ### 4.3 iOS Live Activities Privacy Design (Critical Platform Invariant)
 
@@ -287,6 +291,8 @@ Add opt-in `include_mobile_deep_links: bool` (default `false` so existing web-UR
 | Calendar | `marquee://calendar` |
 | Matchmaker Room | `marquee://matchmaker/{room_code}` |
 | OIDC Native Callback | `marquee://auth/oidc/callback` |
+
+Android package IDs: FOSS APK = `com.marquee.app.foss`, Play APK = `com.marquee.app`. Pairing deep link URI: `marquee-pair://v1?url=<percent_encoded_base_url>&code=<XXXX-XXXX>&instance_id=<uuid>`.
 
 ### 4.6 Housekeeping Job (`ALL_JOB_SPECS`)
 Register `mobile_cleanup` (runs hourly) in `marquee-core/src/jobs/spec.rs`:

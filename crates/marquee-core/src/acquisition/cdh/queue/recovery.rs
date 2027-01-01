@@ -464,8 +464,8 @@ impl AcquisitionService {
                                     body: reason.to_string(),
                                     deep_link: Some("marquee://queue".to_string()),
                                     metadata: crate::mobile_push::MobileNotificationMetadata {
-                                        media_item_id: live_media_item_id.map(|id| id.to_string()),
-                                        version_target_id: live_target_id.map(|id| id.to_string()),
+                                        media_item_id: live_media_item_id,
+                                        version_target_id: live_target_id,
                                         actions: vec!["open_queue".to_string()],
                                         ..Default::default()
                                     },

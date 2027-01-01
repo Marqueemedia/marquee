@@ -423,7 +423,7 @@ impl RequestService {
                                 body: format!("{} requested '{resolved_title}'", live_principal.username),
                                 deep_link: Some(format!("marquee://request/{}", inserted.id)),
                                 metadata: crate::mobile_push::MobileNotificationMetadata {
-                                    request_id: Some(inserted.id.to_string()),
+                                    request_id: Some(inserted.id),
                                     actions: vec!["approve".to_string(), "decline".to_string()],
                                     ..Default::default()
                                 },
