@@ -12,7 +12,7 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
-use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
 use rand::Rng as _;
 use sha2::Sha256;
 use zeroize::Zeroize;
@@ -96,7 +96,7 @@ pub fn encrypt_web_push_deterministic(
         .map_err(|_| MobilePushError::Crypto("Invalid receiver P-256 public key".into()))?;
     let as_sk = SecretKey::from_slice(as_private)
         .map_err(|_| MobilePushError::Crypto("Invalid ephemeral P-256 private key".into()))?;
-    let as_pk_encoded = as_sk.public_key().to_encoded_point(false);
+    let as_pk_encoded = as_sk.public_key().to_sec1_point(false);
     let as_public = as_pk_encoded.as_bytes();
     if as_public.len() != 65 {
         return Err(MobilePushError::Crypto("Unexpected SEC1 key length".into()));
@@ -182,7 +182,7 @@ mod tests {
         let ciphertext = &payload[86..];
 
         let ua_sk = SecretKey::from_slice(ua_private).unwrap();
-        let ua_pk_enc = ua_sk.public_key().to_encoded_point(false);
+        let ua_pk_enc = ua_sk.public_key().to_sec1_point(false);
         let ua_public = ua_pk_enc.as_bytes();
         let as_pk = PublicKey::from_sec1_bytes(as_public).unwrap();
 
@@ -253,7 +253,7 @@ mod tests {
         let mut ua_priv = [0u8; 32];
         ua_priv[31] = 7;
         let ua_sk = SecretKey::from_slice(&ua_priv).unwrap();
-        let ua_pub_b64 = URL_SAFE_NO_PAD.encode(ua_sk.public_key().to_encoded_point(false).as_bytes());
+        let ua_pub_b64 = URL_SAFE_NO_PAD.encode(ua_sk.public_key().to_sec1_point(false).as_bytes());
         let auth = [9u8; 16];
         let auth_b64 = URL_SAFE_NO_PAD.encode(auth);
 
