@@ -370,6 +370,26 @@ impl RequestService {
                         },
                     )
                     .await?;
+                    let _ = crate::mobile_push::enqueue_mobile_notification_for_permission_tx(
+                        tx,
+                        "requests.manage",
+                        &crate::mobile_push::MobileNotificationInput {
+                            category: "issue_created".to_string(),
+                            title: format!("Issue Reported: {}", item.title),
+                            body: summary_msg,
+                            deep_link: Some(format!("marquee://issue/{}", created.id)),
+                            metadata: crate::mobile_push::MobileNotificationMetadata {
+                                issue_id: Some(created.id.to_string()),
+                                media_item_id: Some(item.id.to_string()),
+                                actions: vec![
+                                    "replace_release".to_string(),
+                                    "open_issue".to_string(),
+                                ],
+                                ..Default::default()
+                            },
+                        },
+                    )
+                    .await?;
 
                     Ok::<_, CoreError>((created, false))
                 })

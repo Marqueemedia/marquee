@@ -300,9 +300,10 @@ impl SystemService {
                 summary_lines.join("; ")
             };
             let dedup_key = format!("health_issue:{}", &fingerprint[..16]);
+            let notif_title = format!("Marquee Health Issue ({issue_count})");
             let payload = json!({
                 "event": "health_issue",
-                "title": format!("Marquee Health Issue ({issue_count})"),
+                "title": notif_title,
                 "message": message,
                 "issue_count": issue_count,
                 "issues": degraded,
@@ -311,6 +312,8 @@ impl SystemService {
                 .write_tx(|tx| {
                     let dedup_key = dedup_key.clone();
                     let payload = payload.clone();
+                    let notif_title = notif_title.clone();
+                    let notif_body = message.clone();
                     Box::pin(async move {
                         OutboxDispatcher::enqueue_in_tx(
                             tx,
@@ -318,6 +321,21 @@ impl SystemService {
                                 topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
                                 dedup_key: Some(dedup_key),
                                 payload,
+                            },
+                        )
+                        .await?;
+                        let _ = crate::mobile_push::enqueue_mobile_notification_for_permission_tx(
+                            tx,
+                            "system.settings",
+                            &crate::mobile_push::MobileNotificationInput {
+                                category: "health_issue".to_string(),
+                                title: notif_title,
+                                body: notif_body,
+                                deep_link: None,
+                                metadata: crate::mobile_push::MobileNotificationMetadata {
+                                    actions: vec!["open_health".to_string()],
+                                    ..Default::default()
+                                },
                             },
                         )
                         .await?;

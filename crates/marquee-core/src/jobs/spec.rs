@@ -8,6 +8,7 @@
 use marquee_domain::QueueClass;
 
 pub const JOB_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
+pub const JOB_MOBILE_CLEANUP: &str = "mobile_cleanup";
 
 pub const DEDUP_CDH: &str = "completed_download_handling";
 pub const DEDUP_ORPHAN_DOWNLOADS_AUDIT: &str = "orphan_downloads_audit";
@@ -24,6 +25,7 @@ pub const DEDUP_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";
 pub const DEDUP_SESSION_CLEANUP: &str = "session_cleanup";
 pub const DEDUP_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
 pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
+pub const DEDUP_MOBILE_CLEANUP: &str = "mobile_cleanup";
 pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
 pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
 pub const DEDUP_ARTWORK_SYNC: &str = "artwork_sync";
@@ -83,6 +85,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_priority: 0,
         schedule_dedup_key: Some(DEDUP_HOUSEKEEPING_PRUNING),
         default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: JOB_MOBILE_CLEANUP,
+        queue_class: QueueClass::Fast,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_MOBILE_CLEANUP),
+        default_interval_secs: Some(3600),
         visibility: JobVisibility::System,
     },
     JobSpec {
@@ -593,7 +603,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 26);
+        assert_eq!(scheduled_count, 27);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));

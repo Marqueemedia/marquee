@@ -482,10 +482,45 @@ impl RetentionService {
             }
             let scheduled_at = (now + Duration::days(i64::from(rule.grace_days.max(0))))
                 .fixed_offset();
+            let cand_mids: Vec<marquee_domain::MediaItemId> =
+                report.candidates.iter().map(|c| c.media_item_id).collect();
+            let cand_tids: Vec<marquee_domain::VersionTargetId> =
+                report.candidates.iter().map(|c| c.version_target_id).collect();
+            let watchlisters_by_mid = match self.watchlist_lookup {
+                Some(ref wl) if !cand_mids.is_empty() => wl
+                    .watchlisted_users_by_media_item_ids(&cand_mids)
+                    .await
+                    .unwrap_or_default(),
+                _ => HashMap::new(),
+            };
+            let req_prov_by_tid = match self.request_provenance {
+                Some(ref rp) if !cand_tids.is_empty() => rp
+                    .request_provenance_for_targets(&cand_tids)
+                    .await
+                    .unwrap_or_default(),
+                _ => HashMap::new(),
+            };
+            let mut audiences_by_tid: HashMap<i64, Vec<marquee_domain::UserId>> = HashMap::new();
+            for cand in &report.candidates {
+                let mut users: HashSet<marquee_domain::UserId> = HashSet::new();
+                if let Some(wl_uids) = watchlisters_by_mid.get(&cand.media_item_id) {
+                    users.extend(wl_uids.iter().copied());
+                }
+                if let Some(prov) = req_prov_by_tid.get(&cand.version_target_id) {
+                    users.extend(prov.requester_user_ids.iter().copied());
+                }
+                if !users.is_empty() {
+                    let mut v: Vec<marquee_domain::UserId> = users.into_iter().collect();
+                    v.sort_unstable();
+                    audiences_by_tid.insert(cand.version_target_id.as_i64(), v);
+                }
+            }
+            let grace_days = rule.grace_days.max(0);
             let staged_this_rule = self
                 .db
                 .write_tx_retry(|tx| {
                     let candidates = report.candidates.clone();
+                    let audiences_by_tid = audiences_by_tid.clone();
                     let rule_id = rule.id;
                     Box::pin(async move {
                         let existing_target_ids: HashSet<i64> =
@@ -520,7 +555,34 @@ impl RetentionService {
                             .insert(tx)
                             .await;
                             match res {
-                                Ok(_) => added += 1,
+                                Ok(_) => {
+                                    added += 1;
+                                    if let Some(audience) = audiences_by_tid.get(&tid)
+                                        && !audience.is_empty()
+                                    {
+                                        let _ = crate::mobile_push::enqueue_mobile_notification_for_users_tx(
+                                            tx,
+                                            audience,
+                                            Some("library.view"),
+                                            &crate::mobile_push::MobileNotificationInput {
+                                                category: "leaving_soon".to_string(),
+                                                title: format!("Leaving Soon: {}", cand.title),
+                                                body: format!(
+                                                    "'{}' is scheduled for removal in {grace_days} day(s).",
+                                                    cand.title
+                                                ),
+                                                deep_link: Some("marquee://leaving-soon".to_string()),
+                                                metadata: crate::mobile_push::MobileNotificationMetadata {
+                                                    media_item_id: Some(cand.media_item_id.as_i64().to_string()),
+                                                    version_target_id: Some(tid.to_string()),
+                                                    actions: vec!["keep_watchlist".to_string()],
+                                                    ..Default::default()
+                                                },
+                                            },
+                                        )
+                                        .await?;
+                                    }
+                                }
                                 Err(e) if is_unique_violation(&e) => {}
                                 Err(e) => return Err(CoreError::from(e)),
                             }

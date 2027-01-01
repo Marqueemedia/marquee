@@ -2,15 +2,19 @@
 //!
 //! Owns [`MobilePushService`], canonical ChaCha20-Poly1305 per-row AAD helpers
 //! ([`aad_mobile_push_device`], [`aad_mobile_live_activity`]), category RBAC/permission mapping,
-//! and submodules (`devices`, `preferences`, `inbox`). Does *not* own HTTP routes
-//! (`marquee-server`), RFC 8291 crypto, or UnifiedPush / Metadata Relay wire clients
-//! (`marquee-integrations::mobile_push`).
+//! and submodules (`devices`, `preferences`, `inbox`, `live_activities`, `dispatch`, `outbox`,
+//! `cleanup`). Does *not* own HTTP routes (`marquee-server`), RFC 8291 crypto, or UnifiedPush /
+//! Metadata Relay wire clients (`marquee-integrations::mobile_push`).
 //! Invariants: strictly Core Kernel (zero sidecar imports); `MobilePushService` wraps all state
 //! in `Arc<MobilePushServiceInner>` (8 bytes on stack); all locked writes use `.write_tx_retry`
 //! and lock `users(uid)` `FOR UPDATE` before child tables on PostgreSQL.
 
+mod cleanup;
 mod devices;
+mod dispatch;
 mod inbox;
+mod live_activities;
+mod outbox;
 mod preferences;
 #[cfg(test)]
 mod tests;
@@ -37,6 +41,12 @@ use crate::crypto::SecretKey;
 use crate::error::CoreError;
 use crate::settings::SettingsService;
 
+pub use self::cleanup::MobileCleanupJobHandler;
+pub use self::dispatch::{
+    enqueue_mobile_notification_for_permission_tx, enqueue_mobile_notification_for_users_tx,
+    resolve_active_users_with_permission_tx, resolve_live_user_permissions_conn,
+};
+pub use self::outbox::MobilePushOutboxHandler;
 pub use self::preferences::is_in_quiet_hours;
 
 pub const MAX_PUSH_DEVICES_PER_USER: u64 = 10;
@@ -126,12 +136,9 @@ pub(super) async fn resolve_caller_session_id_tx(
 pub(super) struct MobilePushServiceInner {
     pub(super) db: DbPools,
     pub(super) secret_key: Arc<SecretKey>,
-    #[expect(dead_code, reason = "consumed by Wave M2b-2 outbox delivery")]
     pub(super) config_store: ConfigStore,
     pub(super) settings: SettingsService,
-    #[expect(dead_code, reason = "consumed by Wave M2b-2 outbox delivery")]
     pub(super) http: HttpClientFactory,
-    #[expect(dead_code, reason = "consumed by Wave M2b-2 outbox delivery")]
     pub(super) http_resilience: HttpResilience,
     pub(super) test_push_cooldown: Cache<(UserId, i64), ()>,
 }

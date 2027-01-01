@@ -54,15 +54,17 @@ use crate::importer::{
     RecycleBinCleanupJobHandler,
 };
 use crate::invites::{InviteEmailOutboxHandler, InviteIamLifecycleHook, InviteRoleDeleteGuard, InviteService};
-use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
+use crate::jobs::{
+    HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JOB_MOBILE_CLEANUP, JobEngine,
+};
 use crate::libraries::LibraryService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
-use crate::mobile_push::MobilePushService;
+use crate::mobile_push::{MobileCleanupJobHandler, MobilePushOutboxHandler, MobilePushService};
 use crate::notifications::{EmailOutboxHandler, NotificationOutboxHandler, NotificationService};
 use crate::outbox::{
     OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_EMAIL_SEND, OUTBOX_TOPIC_INVITE_EMAIL,
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher,
-    OutboxHandler, RoutingOutboxHandler,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_MOBILE_PUSH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher, OutboxHandler, RoutingOutboxHandler,
 };
 use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
@@ -342,6 +344,14 @@ impl AppRuntime {
         .with_target_hook(retention_target_hook)
         .with_file_hook(Arc::new(RequestFileLifecycleHook))
         .with_file_hook(subtitle_file_hook);
+        let mobile_push = MobilePushService::new(
+            db.clone(),
+            secret_key.clone(),
+            config_store.clone(),
+            settings.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+        );
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -352,18 +362,11 @@ impl AppRuntime {
             http_factory.clone(),
             http_resilience.clone(),
         )
-        .with_data_dir(data_dir.clone());
+        .with_data_dir(data_dir.clone())
+        .with_mobile_push(mobile_push.clone());
         let media_servers =
             MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_config_store(config_store.clone());
-        let mobile_push = MobilePushService::new(
-            db.clone(),
-            secret_key.clone(),
-            config_store.clone(),
-            settings.clone(),
-            http_factory.clone(),
-            http_resilience.clone(),
-        );
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_data_dir(data_dir.clone())
@@ -516,6 +519,7 @@ impl AppRuntime {
             JOB_HOUSEKEEPING_PRUNING,
             Arc::new(HousekeepingPruningJobHandler),
         );
+        jobs.register_handler_sync(JOB_MOBILE_CLEANUP, Arc::new(MobileCleanupJobHandler));
         jobs.register_handler_sync(JOB_TARGET_MOVE, Arc::new(TargetMoveJobHandler));
         jobs.register_handler_sync(
             JOB_ROUTING_RECONCILE_APPLY,
@@ -645,6 +649,10 @@ impl AppRuntime {
                         self.secret_key.clone(),
                         self.settings.clone(),
                     )),
+                )
+                .register(
+                    OUTBOX_TOPIC_MOBILE_PUSH,
+                    Arc::new(MobilePushOutboxHandler::new(self.mobile_push.clone())),
                 ),
         )
     }

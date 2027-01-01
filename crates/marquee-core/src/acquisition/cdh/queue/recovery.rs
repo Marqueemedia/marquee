@@ -455,6 +455,23 @@ impl AcquisitionService {
                                 },
                             )
                             .await?;
+                            let _ = crate::mobile_push::enqueue_mobile_notification_for_permission_tx(
+                                tx,
+                                "queue.view",
+                                &crate::mobile_push::MobileNotificationInput {
+                                    category: "download_failed".to_string(),
+                                    title: format!("Download Failed: {release_title}"),
+                                    body: reason.to_string(),
+                                    deep_link: Some("marquee://queue".to_string()),
+                                    metadata: crate::mobile_push::MobileNotificationMetadata {
+                                        media_item_id: live_media_item_id.map(|id| id.to_string()),
+                                        version_target_id: live_target_id.map(|id| id.to_string()),
+                                        actions: vec!["open_queue".to_string()],
+                                        ..Default::default()
+                                    },
+                                },
+                            )
+                            .await?;
                             Ok::<_, CoreError>(true)
                         })
                     })

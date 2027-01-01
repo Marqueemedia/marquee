@@ -241,6 +241,7 @@ pub(crate) async fn reconcile_requests_for_target_tx(
             let req_id = MediaRequestId::new(req.id);
             let req_title = req.title.clone();
             let req_media_type = req.media_type.clone();
+            let req_media_item_id = req.media_item_id;
             let req_user_id_str = req.user_id.clone();
 
             let mut active: media_requests::ActiveModel = req.into();
@@ -283,6 +284,29 @@ pub(crate) async fn reconcile_requests_for_target_tx(
                     },
                 )
                 .await?;
+                if let Ok(uid) = req_user_id_str.parse::<UserId>() {
+                    let deep_link = req_media_item_id
+                        .map(|m| format!("marquee://media/{m}"))
+                        .or_else(|| Some(format!("marquee://request/{}", req_id.as_i64())));
+                    let _ = crate::mobile_push::enqueue_mobile_notification_for_users_tx(
+                        tx,
+                        &[uid],
+                        None,
+                        &crate::mobile_push::MobileNotificationInput {
+                            category: "request_available".to_string(),
+                            title: format!("Request Available: {req_title}"),
+                            body: format!("'{req_title}' is now available in your library."),
+                            deep_link,
+                            metadata: crate::mobile_push::MobileNotificationMetadata {
+                                media_item_id: req_media_item_id.map(|id| id.to_string()),
+                                request_id: Some(req_id.as_i64().to_string()),
+                                actions: vec!["open_media".to_string()],
+                                ..Default::default()
+                            },
+                        },
+                    )
+                    .await?;
+                }
             }
 
             if let Ok(uid) = req_user_id_str.parse::<UserId>() {

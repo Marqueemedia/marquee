@@ -226,13 +226,40 @@ impl AcquisitionService {
                     (_, "queued") => "searching",
                     _ => "downloading",
                 };
+                let ep_opt = (td_eps.len() == 1).then(|| td_eps[0]);
+                let pct_clamped = live.progress_pct.clamp(0.0, 100.0);
                 self.events.publish(DomainEvent::RequestProgressUpdated {
                     version_target_id: VersionTargetId::new(vt_id),
-                    episode_id: (td_eps.len() == 1).then(|| td_eps[0]),
+                    episode_id: ep_opt,
                     stage: stage.to_string(),
-                    progress_pct: live.progress_pct.clamp(0.0, 100.0),
+                    progress_pct: pct_clamped,
                     eta_secs: live.eta_seconds,
                 });
+                if let Some(ref mp) = self.mobile_push {
+                    let la_stage = match stage {
+                        "searching" => marquee_integrations::mobile_push::LiveActivityStage::Queued,
+                        "importing" => marquee_integrations::mobile_push::LiveActivityStage::Importing,
+                        _ => marquee_integrations::mobile_push::LiveActivityStage::Downloading,
+                    };
+                    let pct_u8 = pct_clamped.round() as u8;
+                    let eta_u32 = live.eta_seconds.and_then(|s| u32::try_from(s.max(0)).ok());
+                    if let Err(err) = mp
+                        .enqueue_progress_updates(
+                            VersionTargetId::new(vt_id),
+                            ep_opt,
+                            la_stage,
+                            pct_u8,
+                            eta_u32,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            version_target_id = vt_id,
+                            error = %err,
+                            "Failed enqueueing Live Activity progress update"
+                        );
+                    }
+                }
             }
 
             // Handle client-reported failure

@@ -73,7 +73,11 @@ async fn enqueue_issue_resolved_outbox_tx(
         .into_iter()
         .map(|w| w.user_id)
         .collect();
+    let mut watcher_uids: Vec<marquee_domain::UserId> = Vec::with_capacity(watcher_ids.len());
     for uid in watcher_ids {
+        if let Ok(parsed) = uid.parse::<marquee_domain::UserId>() {
+            watcher_uids.push(parsed);
+        }
         OutboxDispatcher::enqueue_in_tx(
             tx,
             OutboxEventInput {
@@ -85,6 +89,26 @@ async fn enqueue_issue_resolved_outbox_tx(
                     "title": format!("Issue Resolved: {media_title}"),
                     "message": msg,
                 }),
+            },
+        )
+        .await?;
+    }
+    if !watcher_uids.is_empty() {
+        let _ = crate::mobile_push::enqueue_mobile_notification_for_users_tx(
+            tx,
+            &watcher_uids,
+            None,
+            &crate::mobile_push::MobileNotificationInput {
+                category: "issue_resolved".to_string(),
+                title: format!("Issue Resolved: {media_title}"),
+                body: msg,
+                deep_link: Some(format!("marquee://media/{media_item_id}")),
+                metadata: crate::mobile_push::MobileNotificationMetadata {
+                    issue_id: Some(issue_id.to_string()),
+                    media_item_id: Some(media_item_id.to_string()),
+                    actions: vec!["open_media".to_string()],
+                    ..Default::default()
+                },
             },
         )
         .await?;

@@ -414,6 +414,22 @@ impl RequestService {
                             },
                         )
                         .await?;
+                        let _ = crate::mobile_push::enqueue_mobile_notification_for_permission_tx(
+                            tx,
+                            "requests.manage",
+                            &crate::mobile_push::MobileNotificationInput {
+                                category: "request_pending".to_string(),
+                                title: format!("New Request: {resolved_title}"),
+                                body: format!("{} requested '{resolved_title}'", live_principal.username),
+                                deep_link: Some(format!("marquee://request/{}", inserted.id)),
+                                metadata: crate::mobile_push::MobileNotificationMetadata {
+                                    request_id: Some(inserted.id.to_string()),
+                                    actions: vec!["approve".to_string(), "decline".to_string()],
+                                    ..Default::default()
+                                },
+                            },
+                        )
+                        .await?;
                     }
 
                     Ok::<_, CoreError>((

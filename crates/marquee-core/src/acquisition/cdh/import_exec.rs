@@ -686,6 +686,17 @@ impl AcquisitionService {
             .await?
         {
             summary.imported += 1;
+            if let Some(ref mp) = self.mobile_push {
+                let _ = mp
+                    .enqueue_progress_updates(
+                        target_id,
+                        (td_eps.len() == 1).then(|| td_eps[0]),
+                        marquee_integrations::mobile_push::LiveActivityStage::Available,
+                        100,
+                        None,
+                    )
+                    .await;
+            }
         }
         Ok(())
     }

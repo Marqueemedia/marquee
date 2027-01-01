@@ -147,6 +147,7 @@ pub struct AcquisitionService {
     pub(crate) indexer_caps_cache: moka::future::Cache<(i64, i64), Option<IndexerCapabilities>>,
     pub(crate) orphan_report_cache: OrphanReportCache,
     pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) mobile_push: Option<crate::mobile_push::MobilePushService>,
 }
 
 impl AcquisitionService {
@@ -191,7 +192,16 @@ impl AcquisitionService {
             indexer_caps_cache,
             orphan_report_cache: Arc::new(tokio::sync::RwLock::new(None)),
             data_dir: None,
+            mobile_push: None,
         }
+    }
+
+    pub fn with_mobile_push(
+        mut self,
+        mobile_push: crate::mobile_push::MobilePushService,
+    ) -> Self {
+        self.mobile_push = Some(mobile_push);
+        self
     }
 
     pub fn orphan_report_cache(&self) -> OrphanReportCache {

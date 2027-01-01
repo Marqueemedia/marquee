@@ -308,7 +308,7 @@ impl AcquisitionService {
         let now = Utc::now().fixed_offset();
         let reason_owned = redact_secrets_in_text(reason);
         let client_name = client_row.name.clone();
-        let updated = self
+        let (updated, ep_ids) = self
             .db
             .write_tx_retry(|tx| {
                 let reason_owned = reason_owned.clone();
@@ -326,10 +326,10 @@ impl AcquisitionService {
                         .one(tx)
                         .await?
                     else {
-                        return Ok::<_, CoreError>(false);
+                        return Ok::<_, CoreError>((false, Vec::new()));
                     };
                     if live_td.state != expected_state.as_str() {
-                        return Ok::<_, CoreError>(false);
+                        return Ok::<_, CoreError>((false, Vec::new()));
                     }
                     let mut active: tracked_downloads::ActiveModel = live_td.into();
                     active.state = Set(next_state.as_str().to_string());
@@ -428,8 +428,25 @@ impl AcquisitionService {
                             },
                         )
                         .await?;
+                        let _ = crate::mobile_push::enqueue_mobile_notification_for_permission_tx(
+                            tx,
+                            "queue.view",
+                            &crate::mobile_push::MobileNotificationInput {
+                                category: "download_failed".to_string(),
+                                title: format!("Download Failed: {}", row.release_title),
+                                body: reason_owned.clone(),
+                                deep_link: Some("marquee://queue".to_string()),
+                                metadata: crate::mobile_push::MobileNotificationMetadata {
+                                    media_item_id: row.media_item_id.map(|id| id.to_string()),
+                                    version_target_id: row.version_target_id.map(|id| id.to_string()),
+                                    actions: vec!["open_queue".to_string()],
+                                    ..Default::default()
+                                },
+                            },
+                        )
+                        .await?;
                     }
-                    Ok::<_, CoreError>(true)
+                    Ok::<_, CoreError>((true, ep_ids))
                 })
             })
             .await?;
@@ -441,6 +458,21 @@ impl AcquisitionService {
                 title: td.release_title.clone(),
                 reason: reason_owned,
             });
+            if next_state == DownloadState::Failed
+                && let Some(vt_id) = td.version_target_id
+                && let Some(ref mp) = self.mobile_push
+            {
+                let ep_opt = (ep_ids.len() == 1).then(|| EpisodeId::new(ep_ids[0]));
+                let _ = mp
+                    .enqueue_progress_updates(
+                        VersionTargetId::new(vt_id),
+                        ep_opt,
+                        marquee_integrations::mobile_push::LiveActivityStage::Failed,
+                        0,
+                        None,
+                    )
+                    .await;
+            }
         }
         Ok(updated)
     }

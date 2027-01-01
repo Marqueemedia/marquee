@@ -314,6 +314,25 @@ impl RequestService {
                         },
                     )
                     .await?;
+                    if let Ok(uid) = req_uid.parse::<marquee_domain::UserId>() {
+                        let _ = crate::mobile_push::enqueue_mobile_notification_for_users_tx(
+                            tx,
+                            &[uid],
+                            None,
+                            &crate::mobile_push::MobileNotificationInput {
+                                category: "request_approved".to_string(),
+                                title: format!("Request Approved: {req_title}"),
+                                body: format!("Your request for '{req_title}' has been approved."),
+                                deep_link: Some(format!("marquee://request/{}", id.as_i64())),
+                                metadata: crate::mobile_push::MobileNotificationMetadata {
+                                    request_id: Some(id.as_i64().to_string()),
+                                    actions: vec!["open_media".to_string()],
+                                    ..Default::default()
+                                },
+                            },
+                        )
+                        .await?;
+                    }
 
                     Ok::<_, CoreError>(())
                 })
@@ -416,6 +435,24 @@ impl RequestService {
                         },
                     )
                     .await?;
+                    if let Ok(uid) = req_uid.parse::<marquee_domain::UserId>() {
+                        let _ = crate::mobile_push::enqueue_mobile_notification_for_users_tx(
+                            tx,
+                            &[uid],
+                            None,
+                            &crate::mobile_push::MobileNotificationInput {
+                                category: "request_declined".to_string(),
+                                title: format!("Request Declined: {req_title}"),
+                                body: declined_msg.clone(),
+                                deep_link: Some(format!("marquee://request/{}", id.as_i64())),
+                                metadata: crate::mobile_push::MobileNotificationMetadata {
+                                    request_id: Some(id.as_i64().to_string()),
+                                    ..Default::default()
+                                },
+                            },
+                        )
+                        .await?;
+                    }
 
                     Ok::<_, CoreError>(req_uid)
                 })
