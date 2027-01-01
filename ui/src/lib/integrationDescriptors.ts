@@ -109,6 +109,7 @@ export interface NotificationChannelDescriptor {
   showScriptTimeout: boolean;
   showRecipients: boolean;
   showTlsOption: boolean;
+  showMobileDeepLinks: boolean;
   requiresAdmin: boolean;
 }
 
@@ -148,6 +149,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: false,
     requiresAdmin: false,
   },
   ntfy: {
@@ -182,6 +184,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: true,
     requiresAdmin: false,
   },
   gotify: {
@@ -216,6 +219,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: true,
     requiresAdmin: false,
   },
   pushover: {
@@ -250,6 +254,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: true,
     requiresAdmin: false,
   },
   telegram: {
@@ -284,6 +289,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: false,
     requiresAdmin: false,
   },
   webhook: {
@@ -318,6 +324,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: false,
     requiresAdmin: false,
   },
   apprise: {
@@ -352,6 +359,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: false,
     showTlsOption: true,
+    showMobileDeepLinks: false,
     requiresAdmin: false,
   },
   custom_script: {
@@ -386,6 +394,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: true,
     showRecipients: false,
     showTlsOption: false,
+    showMobileDeepLinks: false,
     requiresAdmin: true,
   },
   email: {
@@ -420,6 +429,7 @@ export const NOTIFICATION_CHANNEL_PROVIDERS: Record<
     showScriptTimeout: false,
     showRecipients: true,
     showTlsOption: false,
+    showMobileDeepLinks: false,
     requiresAdmin: false,
   },
 };

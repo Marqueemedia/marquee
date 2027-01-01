@@ -3172,6 +3172,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mobile/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_devices"];
+        put?: never;
+        post: operations["register_device"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/devices/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_device"];
+        options?: never;
+        head?: never;
+        patch: operations["update_device"];
+        trace?: never;
+    };
+    "/api/v1/mobile/devices/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["send_test_push"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mobile/handshake": {
         parameters: {
             query?: never;
@@ -3197,6 +3245,86 @@ export interface paths {
         };
         get: operations["mobile_home"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/inbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_inbox"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/inbox/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["mark_inbox_read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/live-activities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["register_live_activity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/live-activities/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_live_activity"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_preferences"];
+        put: operations["update_preferences"];
         post?: never;
         delete?: never;
         options?: never;
@@ -4622,6 +4750,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["test_tvmaze"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/mobile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_mobile"];
+        put: operations["update_mobile"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6169,6 +6313,8 @@ export interface components {
             apprise_tags?: string | null;
             /** @description Telegram chat ID (e.g. `-1001234567890`). */
             chat_id?: string | null;
+            /** @description Opt-in flag attaching `marquee://` native mobile deep links on ntfy/Pushover/Gotify. */
+            include_mobile_deep_links?: boolean;
             /**
              * Format: int32
              * @description Optional ntfy/Gotify/Pushover priority.
@@ -7674,6 +7820,25 @@ export interface components {
             id: components["schemas"]["TagId"];
             name: string;
         };
+        LiveActivityDto: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int64 */
+            device_id: number;
+            /** Format: int64 */
+            episode_id?: number | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: int64 */
+            id: number;
+            /** Format: int32 */
+            last_progress_pct?: number | null;
+            /** Format: date-time */
+            last_pushed_at?: string | null;
+            last_stage?: string | null;
+            /** Format: int64 */
+            version_target_id: number;
+        };
         LocalPersonSummaryResponse: {
             id: components["schemas"]["PersonId"];
             known_for_department?: string | null;
@@ -7747,6 +7912,14 @@ export interface components {
             release_title: string;
             search_job_id?: components["schemas"]["JobId"] | null;
             version_target_id?: components["schemas"]["VersionTargetId"] | null;
+        };
+        MarkInboxReadBody: {
+            all?: boolean;
+            ids?: number[];
+        };
+        MarkInboxReadResponse: {
+            /** Format: int64 */
+            marked_count: number;
         };
         MarqueeUserOptionResponse: {
             email?: string | null;
@@ -8348,6 +8521,12 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        MobileInboxPageResponse: {
+            has_more: boolean;
+            items: components["schemas"]["MobileNotificationDto"][];
+            /** Format: int64 */
+            unread_count: number;
+        };
         MobileLeavingSoonDto: {
             id: string;
             media_item_id: string;
@@ -8358,6 +8537,19 @@ export interface components {
             version_target_id: string;
             /** Format: int32 */
             year?: number | null;
+        };
+        MobileNotificationDto: {
+            body: string;
+            category: string;
+            /** Format: date-time */
+            created_at: string;
+            deep_link?: string | null;
+            /** Format: int64 */
+            id: number;
+            metadata?: unknown;
+            /** Format: date-time */
+            read_at?: string | null;
+            title: string;
         };
         MobilePushCapabilitiesDto: {
             inbox_enabled: boolean;
@@ -8385,6 +8577,14 @@ export interface components {
             tvdb_id?: number | null;
             /** Format: int32 */
             year?: number | null;
+        };
+        MobileSettingsResponse: {
+            include_mobile_deep_links: boolean;
+            push_relay_enabled: boolean;
+            relay_auth_configured: boolean;
+            relay_effective_enabled: boolean;
+            relay_url_configured: boolean;
+            unified_push_allowed_origins: string[];
         };
         /** @enum {string} */
         MonitorNewItems: "all" | "none";
@@ -9388,6 +9588,39 @@ export interface components {
         };
         /** @enum {string} */
         PublicInviteStatusDto: "active" | "used_up" | "expired" | "revoked";
+        PushDeviceDto: {
+            apns_environment: string;
+            app_version?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            has_e2e_key: boolean;
+            has_endpoint_or_token: boolean;
+            /** Format: int64 */
+            id: number;
+            is_current_session: boolean;
+            /** Format: date-time */
+            last_delivered_at?: string | null;
+            last_error?: string | null;
+            platform: string;
+            push_provider: string;
+            session_id: string;
+            transport: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        PushPreferencesDto: {
+            categories: {
+                [key: string]: boolean;
+            };
+            enabled: boolean;
+            /** Format: int32 */
+            quiet_hours_end_min?: number | null;
+            /** Format: int32 */
+            quiet_hours_start_min?: number | null;
+            quiet_hours_tz?: string | null;
+            /** Format: date-time */
+            updated_at?: string | null;
+        };
         /** @enum {string} */
         QbitContentLayout: "original" | "subfolder" | "no_subfolder";
         /** @example 1 */
@@ -9592,6 +9825,29 @@ export interface components {
         RefreshMediaServerBody: {
             event?: components["schemas"]["MediaServerEvent"] | null;
             path?: string | null;
+        };
+        RegisterLiveActivityBody: {
+            /** Format: int64 */
+            device_id: number;
+            /** Format: int64 */
+            episode_id?: number | null;
+            push_token: string;
+            /** Format: int64 */
+            ttl_hours?: number | null;
+            /** Format: int64 */
+            version_target_id: number;
+        };
+        RegisterPushDeviceBody: {
+            apns_environment?: string | null;
+            app_version?: string | null;
+            e2e_auth_secret?: string | null;
+            e2e_p256dh_b64?: string | null;
+            endpoint_or_token?: string | null;
+            /** @description Device platform (`ios` or `android`). */
+            platform: string;
+            push_provider?: string | null;
+            /** @description Delivery transport (`direct_poll`, `unified_push`, or `relay`). */
+            transport: string;
         };
         ReleaseEvaluation: {
             accepted: boolean;
@@ -10884,6 +11140,13 @@ export interface components {
             authorization_endpoint: string;
             issuer: string;
         };
+        TestPushResponse: {
+            /** Format: int64 */
+            device_id: number;
+            /** Format: int64 */
+            notification_id: number;
+            queued: boolean;
+        };
         TestSubtitleProviderBody: {
             allow_insecure_tls?: boolean;
             api_key?: string | null;
@@ -11365,12 +11628,37 @@ export interface components {
             tvmaze_enabled?: boolean;
             use_marquee_relay?: boolean;
         };
+        UpdateMobileSettingsBody: {
+            include_mobile_deep_links?: boolean;
+            push_relay_enabled?: boolean;
+            unified_push_allowed_origins?: string[];
+        };
         UpdateOrphanConfigBody: {
             /** Format: int32 */
             min_orphan_age_hours: number;
             /** Format: int32 */
             orphan_health_threshold_gb: number;
             orphan_scan_roots: string[];
+        };
+        UpdatePushDeviceBody: {
+            apns_environment?: string | null;
+            app_version?: string | null;
+            e2e_auth_secret?: string | null;
+            e2e_p256dh_b64?: string | null;
+            endpoint_or_token?: string | null;
+            push_provider?: string | null;
+            transport?: string | null;
+        };
+        UpdatePushPreferencesBody: {
+            categories?: {
+                [key: string]: boolean;
+            };
+            enabled: boolean;
+            /** Format: int32 */
+            quiet_hours_end_min?: number | null;
+            /** Format: int32 */
+            quiet_hours_start_min?: number | null;
+            quiet_hours_tz?: string | null;
         };
         UpdateQualityDefinitionBody: {
             /** Format: double */
@@ -24335,6 +24623,292 @@ export interface operations {
             };
         };
     };
+    list_devices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Push devices owned by calling user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushDeviceDto"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    register_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterPushDeviceBody"];
+            };
+        };
+        responses: {
+            /** @description Push device registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushDeviceDto"];
+                };
+            };
+            /** @description Validation or SSRF policy error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Push device ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Push device deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Push device not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Push device ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePushDeviceBody"];
+            };
+        };
+        responses: {
+            /** @description Push device updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushDeviceDto"];
+                };
+            };
+            /** @description Validation or SSRF policy error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Push device not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    send_test_push: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Push device ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Test push enqueued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestPushResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Push device not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit or per-device cooldown active */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     mobile_handshake: {
         parameters: {
             query?: never;
@@ -24375,6 +24949,319 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_inbox: {
+        parameters: {
+            query?: {
+                /** @description Return only notifications created strictly after this RFC 3339 timestamp. */
+                since?: string | null;
+                /** @description When `true`, returns only unread notifications. */
+                unread_only?: boolean;
+                /** @description Cursor returning notifications with ID strictly less than this value. */
+                before_id?: number | null;
+                /** @description Maximum number of notifications to return (default 50, max 100). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated notification inbox for calling user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileInboxPageResponse"];
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    mark_inbox_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkInboxReadBody"];
+            };
+        };
+        responses: {
+            /** @description Notifications marked as read */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarkInboxReadResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Notification not found or owned by another user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    register_live_activity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterLiveActivityBody"];
+            };
+        };
+        responses: {
+            /** @description iOS Live Activity registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiveActivityDto"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session with library.view */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Device, target, or episode not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_live_activity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Live Activity ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live Activity deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Live Activity not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_preferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mobile push preferences for calling user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushPreferencesDto"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_preferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePushPreferencesBody"];
+            };
+        };
+        responses: {
+            /** @description Mobile push preferences updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushPreferencesDto"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30074,6 +30961,95 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TvMazeTestResponse"];
+                };
+            };
+        };
+    };
+    get_mobile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mobile companion push settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileSettingsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_mobile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMobileSettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Mobile companion push settings updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileSettingsResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

@@ -89,6 +89,7 @@ function defaultFormState() {
     channel_type: 'discord' as NotificationChannelType,
     enabled: true,
     allow_insecure_tls: false,
+    include_mobile_deep_links: false,
     on_grab: true,
     on_import: true,
     on_upgrade: true,
@@ -164,6 +165,7 @@ watch(
         channel_type: c.channel_type,
         enabled: c.enabled,
         allow_insecure_tls: c.allow_insecure_tls,
+        include_mobile_deep_links: Boolean(c.config.include_mobile_deep_links),
         on_grab: c.on_grab,
         on_import: c.on_import,
         on_upgrade: c.on_upgrade,
@@ -270,6 +272,9 @@ function buildPayload(): SaveNotificationChannelBody {
           ? Math.trunc(timeoutNum)
           : null,
       recipients: desc.showRecipients && recipients.length > 0 ? recipients : null,
+      include_mobile_deep_links: desc.showMobileDeepLinks
+        ? form.include_mobile_deep_links
+        : false,
     },
     secrets: hasSecrets
       ? {
@@ -674,6 +679,17 @@ async function save(): Promise<void> {
           >
             <input v-model="form.allow_insecure_tls" type="checkbox" class="accent-[var(--accent)]" />
             <span>Allow Self-Signed TLS</span>
+          </label>
+          <label
+            v-if="descriptor.showMobileDeepLinks"
+            class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer"
+          >
+            <input
+              v-model="form.include_mobile_deep_links"
+              type="checkbox"
+              class="accent-[var(--accent)]"
+            />
+            <span>Include marquee:// Mobile Deep Links</span>
           </label>
           <label
             v-for="trig in EVENT_TRIGGERS"

@@ -30,7 +30,7 @@ pub use self::extractors::{
     RequireLibraryViewAndSystemSettings, RequireLibraryViewOrRequestsManage,
     RequireManualImportPerms, RequireQueueManage, RequireQueueManageAndSystemSettings,
     RequireQueueView, RequireRequestsManage, RequireSystemSettings, SessionCalendarView,
-    SessionPersonalLists, SessionQueueManageAndLibraryDelete,
+    SessionLibraryView, SessionPersonalLists, SessionQueueManageAndLibraryDelete,
     SessionRequestsManageLibraryDeleteQueueManage, SessionSystemSettings,
     SessionSystemSettingsAndLibraryDelete, SessionSystemSettingsAndUsers, SessionSystemUsers,
     SessionUser, WebSessionUser,

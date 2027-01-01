@@ -311,6 +311,8 @@ mod tests {
             "/api/v1/settings/general",
             "/api/v1/settings/auth",
             "/api/v1/settings/email",
+            "/api/v1/settings/mobile",
+            "/api/v1/mobile/devices",
             "/api/v1/system/backups",
             "/api/v1/system/backups/staged-db-restore",
             "/api/v1/system/backups/{filename}/stage-db-restore",

@@ -12,6 +12,7 @@ import { RouterLink, useRouter } from 'vue-router';
 import { CheckCircle2, Mail, Palette } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
+import MobilePushAccountCard from '@/components/account/MobilePushAccountCard.vue';
 import MyListsSection from '@/components/account/MyListsSection.vue';
 import PairDeviceModal from '@/components/account/PairDeviceModal.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
@@ -287,6 +288,8 @@ onMounted(() => {
         </label>
       </div>
     </section>
+
+    <MobilePushAccountCard />
 
     <MyListsSection
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"

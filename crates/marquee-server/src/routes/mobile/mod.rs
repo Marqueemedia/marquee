@@ -1,10 +1,13 @@
-//! Native mobile companion read endpoints (`/mobile/handshake`, `/mobile/resolve-url`,
-//! `/mobile/home`).
+//! Native mobile companion HTTP endpoints (`/mobile/handshake`, `/mobile/resolve-url`,
+//! `/mobile/home`, plus `/mobile/{inbox,devices,preferences,live-activities}`).
 //!
-//! All handlers are strictly `ReadDb`-only and delegate queries to `marquee-core::read_models`.
-//! Does *not* own device session auth (`routes::auth::device`) or push registration (Wave M2).
+//! All handlers in this file are strictly `ReadDb`-only and delegate queries to
+//! `marquee-core::read_models`; push device/inbox/Live Activity mutations live in `push.rs`.
+//! Does *not* own device session auth (`routes::auth::device`).
 //! Invariants: `resolve-url` never performs outbound HTTP requests to caller-supplied URLs;
 //! `home` gates every admin count on the caller's live permissions.
+
+mod push;
 
 use std::sync::Arc;
 
@@ -211,6 +214,7 @@ async fn mobile_handshake(
         .unwrap_or_else(|| "Marquee".to_string());
     let initialized = state.runtime.auth.is_initialized().await?;
     let auth_providers = state.runtime.external_auth.list_providers().await?.into();
+    let mobile_view = state.runtime.settings.get_mobile_view().await?;
     let proxy = state.proxy.snapshot();
     let public_url = proxy.public_origin.as_deref().map(|origin| {
         let base = proxy.mounted_base_path.trim_end_matches('/');
@@ -229,10 +233,10 @@ async fn mobile_handshake(
         initialized,
         auth_providers,
         push: MobilePushCapabilitiesDto {
-            inbox_enabled: false,
-            unified_push_enabled: false,
-            relay_enabled: false,
-            relay_configured: false,
+            inbox_enabled: true,
+            unified_push_enabled: true,
+            relay_enabled: mobile_view.relay_effective_enabled,
+            relay_configured: mobile_view.relay_url_configured,
         },
     }))
 }
@@ -305,4 +309,5 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(mobile_handshake))
         .routes(routes!(mobile_resolve_url))
         .routes(routes!(mobile_home))
+        .merge(push::router())
 }

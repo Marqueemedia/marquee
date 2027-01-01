@@ -253,6 +253,8 @@ fn is_session_only_mutation_path(method: &Method, raw_path: &str) -> bool {
         || path.starts_with("/media-servers/plex/pin/")
         || path.starts_with("/settings/auth/")
         || path.starts_with("/settings/email/")
+        || path == "/settings/mobile"
+        || path.starts_with("/mobile/")
         || path.starts_with("/system/outbox/dead")
         || (path.starts_with("/import-lists/providers/")
             && (path.ends_with("/oauth/start") || path.ends_with("/oauth/poll")))
@@ -554,6 +556,18 @@ mod tests {
         assert!(!is_session_only_mutation_path(
             &Method::POST,
             "/api/v1/system/backups"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::POST,
+            "/api/v1/mobile/devices"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::POST,
+            "/api/v1/mobile/inbox/read"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::PUT,
+            "/api/v1/settings/mobile"
         ));
     }
 

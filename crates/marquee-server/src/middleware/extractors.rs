@@ -500,6 +500,10 @@ define_perm_extractor!(
     /// Interactive session principal with `calendar.view`, enforced before Path/Query/JSON extraction.
     pub struct SessionCalendarView(SessionUser, ["calendar.view"]);
 );
+define_perm_extractor!(
+    /// Interactive session principal with `library.view`, enforced before JSON body extraction.
+    pub struct SessionLibraryView(SessionUser, ["library.view"]);
+);
 
 /// Authenticated principal with `library.view` OR `requests.create`, enforced before Path/Query extraction.
 pub struct RequireDiscoverView(pub AuthPrincipal);

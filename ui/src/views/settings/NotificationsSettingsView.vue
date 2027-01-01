@@ -9,6 +9,7 @@ import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, Power, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import MobilePushSettingsCard from '@/components/settings/MobilePushSettingsCard.vue';
 import NotificationChannelModal from '@/components/settings/NotificationChannelModal.vue';
 import SmtpSettingsCard from '@/components/settings/SmtpSettingsCard.vue';
 import {
@@ -28,8 +29,8 @@ import { useAuthStore } from '@/stores/auth';
 const auth = useAuthStore();
 const isAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
 
-const NOTIFICATION_TAB_IDS = ['channels', 'smtp'] as const;
-const activeTab = useSettingsTab<'channels' | 'smtp'>(
+const NOTIFICATION_TAB_IDS = ['channels', 'smtp', 'mobile'] as const;
+const activeTab = useSettingsTab<'channels' | 'smtp' | 'mobile'>(
   () => NOTIFICATION_TAB_IDS,
   'channels',
 );
@@ -46,6 +47,7 @@ const tags = ref<TagResponse[]>([]);
 const tabs = computed(() => [
   { id: 'channels', label: 'Channels', count: channels.value.length },
   { id: 'smtp', label: 'SMTP Email' },
+  { id: 'mobile', label: 'Mobile Push' },
 ]);
 const tagNameMap = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {};
@@ -200,6 +202,8 @@ onMounted(() => void load());
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Notification sections" />
 
     <SmtpSettingsCard v-if="activeTab === 'smtp'" />
+
+    <MobilePushSettingsCard v-else-if="activeTab === 'mobile'" />
 
     <div v-else class="space-y-4 min-w-0">
       <div class="flex flex-wrap items-center justify-end gap-2">

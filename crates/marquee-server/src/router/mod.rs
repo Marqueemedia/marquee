@@ -93,7 +93,7 @@ impl Modify for SecurityAddon {
         (name = "Health", description = "Health and readiness probes"),
         (name = "Dashboard", description = "SQL-backed dashboard overview"),
         (name = "Auth", description = "Authentication, setup, and external providers"),
-        (name = "Mobile", description = "Native mobile companion handshake, URL resolver, and composite home summary"),
+        (name = "Mobile", description = "Native mobile companion handshake, URL resolver, home, push devices, inbox, and Live Activities"),
         (name = "IAM", description = "Users, roles, and RBAC overrides"),
         (name = "Security", description = "API keys, sessions, and audit logs"),
         (name = "Events", description = "Real-time Server-Sent Events stream"),
