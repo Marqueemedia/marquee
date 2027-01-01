@@ -106,7 +106,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 ## 7. Living Reference Docs & Skills
 
-- **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`V3_DESIGN.md`](./V3_DESIGN.md) *(v3.0 blueprint & tech specs)* · [`MOBILE_API_TECH_SPEC.md`](./MOBILE_API_TECH_SPEC.md) · [`MOBILE_PUSH_RELAY_SPEC.md`](./MOBILE_PUSH_RELAY_SPEC.md) *(native iOS/Android API & relay push specs)* · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
+- **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`V3_DESIGN.md`](./V3_DESIGN.md) *(v3.0 blueprint & tech specs)* · [`MOBILE_API_TECH_SPEC.md`](./MOBILE_API_TECH_SPEC.md) · [`MOBILE_PUSH_RELAY_SPEC.md`](./MOBILE_PUSH_RELAY_SPEC.md) · [`ANDROID_APP_HANDOFF.md`](./ANDROID_APP_HANDOFF.md) *(native iOS/Android API, relay push & Android handoff specs)* · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
 - **Workspace Skills (`.agents/skills/`):** `sea-orm-2` · `axum-utoipa-contract` · `marquee-ui-frontend` · `marquee-testing-and-ci` · `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-wave-review` · `marquee-code-audit`
 - **Review/Audit & QA Tooling (`scripts/`):** `scripts/ci-check.sh` · `scripts/fuzz-openapi.sh` (Schemathesis OpenAPI 3.1 contract fuzzer) · `scripts/audit-slices.tsv` (19-slice 100%-coverage manifest) · `scripts/audit-risk-tier.sh` (`--status`, `--verify-manifest`, `--wave-brief`, `--slice-brief <id>`, `--feature-brief <base> [--spec <doc>]`)
 
