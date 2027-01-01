@@ -29,23 +29,29 @@ vi.mock('@/api/dashboard', () => ({
         : [],
     ),
   ),
-  getCalendar: vi.fn().mockResolvedValue([
-    {
-      date: '2026-12-12',
-      event_kind: 'episode',
-      title: 'Andor',
-      season_number: 2,
-      episode_number: 3,
-      episode_title: 'Harvest',
-      media_item_id: '55',
-      version_target_id: '550',
-      library_id: '2',
-      media_type: 'series',
-      monitored: true,
-      has_file: false,
-      poster_url: null,
-    },
-  ]),
+  getCalendar: vi.fn().mockImplementation(() => {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    return Promise.resolve([
+      {
+        date: `${yyyy}-${mm}-${dd}`,
+        event_kind: 'episode',
+        title: 'Andor',
+        season_number: 2,
+        episode_number: 3,
+        episode_title: 'Harvest',
+        media_item_id: '55',
+        version_target_id: '550',
+        library_id: '2',
+        media_type: 'series',
+        monitored: true,
+        has_file: false,
+        poster_url: null,
+      },
+    ]);
+  }),
   calendarFeedUrl: vi.fn().mockImplementation((q?: { token?: string; include_unmonitored?: boolean }) =>
     `/api/v1/calendar/feed.ics?token=${q?.token ?? ''}`,
   ),
