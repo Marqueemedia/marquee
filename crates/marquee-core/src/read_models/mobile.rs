@@ -15,7 +15,8 @@ use url::Url;
 
 use marquee_db::entities::{
     anime_id_mappings, media_artwork, media_external_ids, media_issues, media_items,
-    media_requests, outbox_events, retention_candidates, tracked_downloads, version_targets,
+    media_requests, outbox_events, retention_candidates, tracked_downloads, user_notifications,
+    version_targets,
 };
 use marquee_domain::{MediaItemId, OutboxState};
 
@@ -884,11 +885,17 @@ impl ReadModelService {
             None
         };
 
+        let unread_notifications_count = user_notifications::Entity::find()
+            .filter(user_notifications::Column::UserId.eq(principal.user_id.to_string()))
+            .filter(user_notifications::Column::ReadAt.is_null())
+            .count(conn)
+            .await?;
+
         Ok(MobileHomeView {
             in_flight_requests,
             leaving_soon,
             upcoming_calendar,
-            unread_notifications_count: 0,
+            unread_notifications_count,
             admin_summary,
         })
     }

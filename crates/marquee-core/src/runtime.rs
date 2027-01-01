@@ -57,6 +57,7 @@ use crate::invites::{InviteEmailOutboxHandler, InviteIamLifecycleHook, InviteRol
 use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
 use crate::libraries::LibraryService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
+use crate::mobile_push::MobilePushService;
 use crate::notifications::{EmailOutboxHandler, NotificationOutboxHandler, NotificationService};
 use crate::outbox::{
     OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_EMAIL_SEND, OUTBOX_TOPIC_INVITE_EMAIL,
@@ -120,6 +121,7 @@ pub struct AppRuntime {
     pub importer: ImportService,
     pub acquisition: AcquisitionService,
     pub media_servers: MediaServerService,
+    pub mobile_push: MobilePushService,
     pub notifications: NotificationService,
     pub settings: SettingsService,
     pub system: SystemService,
@@ -211,6 +213,33 @@ impl AppRuntime {
         metadata_relay_url: Option<String>,
         metadata_relay_token: Option<SecretString>,
     ) -> Self {
+        Self::with_options_and_relays(
+            db,
+            secret_key,
+            secret_key_source,
+            http_factory,
+            data_dir,
+            metadata_relay_url,
+            metadata_relay_token,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options_and_relays(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+        metadata_relay_url: Option<String>,
+        metadata_relay_token: Option<SecretString>,
+        push_relay_url: Option<String>,
+        push_relay_token: Option<SecretString>,
+        override_push_relay: bool,
+    ) -> Self {
         let started_at = Utc::now();
         let tasks = TaskTracker::new();
         let events = EventBus::new();
@@ -236,11 +265,16 @@ impl AppRuntime {
             .with_target_hook(retention_target_hook.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let invite_iam_hook = Arc::new(InviteIamLifecycleHook::new(config_store.clone()));
-        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
+        let mut settings = SettingsService::new(config_store.clone(), http_factory.clone())
             .with_http_resilience(http_resilience.clone())
             .with_metadata_relay_url(metadata_relay_url)
             .with_metadata_relay_token(metadata_relay_token)
             .with_iam_lifecycle_hook(invite_iam_hook.clone());
+        if override_push_relay {
+            settings = settings
+                .with_push_relay_url(push_relay_url)
+                .with_push_relay_token(push_relay_token);
+        }
         let artwork = ArtworkService::new(
             db.clone(),
             config_store.clone(),
@@ -322,6 +356,14 @@ impl AppRuntime {
         let media_servers =
             MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_config_store(config_store.clone());
+        let mobile_push = MobilePushService::new(
+            db.clone(),
+            secret_key.clone(),
+            config_store.clone(),
+            settings.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+        );
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_data_dir(data_dir.clone())
@@ -544,6 +586,7 @@ impl AppRuntime {
             importer,
             acquisition,
             media_servers,
+            mobile_push,
             notifications,
             settings,
             system,

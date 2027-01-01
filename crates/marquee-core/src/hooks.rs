@@ -341,6 +341,14 @@ pub trait WatchlistLookup: Send + Sync {
         &self,
         media_item_ids: &[MediaItemId],
     ) -> Result<HashSet<MediaItemId>, CoreError>;
+
+    /// Returns a map from `media_item_id` to all users who currently have that item watchlisted.
+    async fn watchlisted_users_by_media_item_ids(
+        &self,
+        _media_item_ids: &[MediaItemId],
+    ) -> Result<HashMap<MediaItemId, Vec<UserId>>, CoreError> {
+        Ok(HashMap::new())
+    }
 }
 
 /// Request provenance summary returned by [`RequestProvenanceLookup`].

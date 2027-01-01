@@ -16,7 +16,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::Value;
 
 use super::types::DeadOutboxEventView;
-use super::{OUTBOX_TOPIC_EMAIL_SEND, OUTBOX_TOPIC_INVITE_EMAIL, OutboxDispatcher, is_user_pii_topic};
+use super::{OutboxDispatcher, USER_PII_TOPICS, is_user_pii_topic};
 use crate::error::CoreError;
 use crate::jobs::redact_json_value;
 
@@ -99,10 +99,7 @@ impl OutboxDispatcher {
         let mut q = outbox_events::Entity::find()
             .filter(outbox_events::Column::State.eq(OutboxState::Dead.as_str()));
         if !allow_user_topics {
-            q = q.filter(
-                outbox_events::Column::Topic
-                    .is_not_in([OUTBOX_TOPIC_INVITE_EMAIL, OUTBOX_TOPIC_EMAIL_SEND]),
-            );
+            q = q.filter(outbox_events::Column::Topic.is_not_in(USER_PII_TOPICS.iter().copied()));
         }
         let rows = q
             .order_by_desc(outbox_events::Column::Id)

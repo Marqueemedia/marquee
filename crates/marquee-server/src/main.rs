@@ -143,16 +143,29 @@ async fn run_server() -> Result<()> {
     let db = marquee_core::connect_migrate_and_bootstrap(&database_url).await?;
     let metadata_relay_url = marquee_core::settings::resolve_metadata_relay_url_from_env();
     let metadata_relay_token = marquee_core::settings::resolve_metadata_relay_token_from_env();
+    let push_relay_url =
+        marquee_core::settings::resolve_push_relay_url_from_env(metadata_relay_url.as_deref());
+    let push_relay_token = marquee_core::settings::resolve_push_relay_token_from_env(
+        push_relay_url.as_deref(),
+        metadata_relay_url.as_deref(),
+        metadata_relay_token.as_ref(),
+    );
     let redacted_relay = metadata_relay_url
+        .as_deref()
+        .map(marquee_integrations::http::redact_url_secrets);
+    let redacted_push_relay = push_relay_url
         .as_deref()
         .map(marquee_integrations::http::redact_url_secrets);
     tracing::info!(
         relay_enabled = metadata_relay_url.is_some(),
         relay_url = redacted_relay.as_deref().unwrap_or("disabled"),
         relay_auth_configured = metadata_relay_token.is_some(),
-        "initialized metadata relay configuration"
+        push_relay_enabled = push_relay_url.is_some(),
+        push_relay_url = redacted_push_relay.as_deref().unwrap_or("disabled"),
+        push_relay_auth_configured = push_relay_token.is_some(),
+        "initialized metadata and mobile push relay configuration"
     );
-    let runtime = Arc::new(AppRuntime::with_options_and_relay_auth(
+    let runtime = Arc::new(AppRuntime::with_options_and_relays(
         db,
         secret_key.clone(),
         secret_key.source,
@@ -160,6 +173,9 @@ async fn run_server() -> Result<()> {
         config_dir.clone(),
         metadata_relay_url,
         metadata_relay_token,
+        push_relay_url,
+        push_relay_token,
+        true,
     ));
 
     // Load persisted General Settings once at startup to apply log_level and reverse-proxy config.

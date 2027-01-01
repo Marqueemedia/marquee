@@ -27,10 +27,11 @@ use crate::settings::{
     AuthSecrets, AuthSettings, AutomationSecrets, AutomationSettings, CONFIG_KEY_AUTH,
     CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_AUTOMATION_SECRETS,
     CONFIG_KEY_EMAIL, CONFIG_KEY_EMAIL_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
-    CONFIG_KEY_METADATA_SECRETS, EmailSecrets, EmailSettings, GeneralSettings, MetadataSecrets,
-    MetadataSettings, validate_and_normalize_auth_settings, validate_and_normalize_automation,
-    validate_and_normalize_email_settings, validate_and_normalize_general_settings,
-    validate_and_normalize_metadata_settings,
+    CONFIG_KEY_METADATA_SECRETS, CONFIG_KEY_MOBILE, EmailSecrets, EmailSettings, GeneralSettings,
+    MetadataSecrets, MetadataSettings, MobileSettings, validate_and_normalize_auth_settings,
+    validate_and_normalize_automation, validate_and_normalize_email_settings,
+    validate_and_normalize_general_settings, validate_and_normalize_metadata_settings,
+    validate_and_normalize_mobile_settings,
 };
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, WatchlistSettings};
 
@@ -121,6 +122,12 @@ pub(super) fn validate_known_setting_json(
         CONFIG_KEY_EMAIL_SECRETS => {
             serde_json::from_str::<EmailSecrets>(json_text).map_err(parse_err)?;
             Ok(None)
+        }
+        CONFIG_KEY_MOBILE => {
+            let mut parsed =
+                serde_json::from_str::<MobileSettings>(json_text).map_err(parse_err)?;
+            validate_and_normalize_mobile_settings(&mut parsed)?;
+            Ok(Some(serde_json::to_string(&parsed).map_err(ser_err)?))
         }
         CONFIG_KEY_MEDIA_MANAGEMENT => {
             let parsed =

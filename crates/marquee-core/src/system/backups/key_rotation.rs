@@ -1,7 +1,7 @@
 //! Offline atomic database secret-key rotation (`marquee rotate-key`).
 //!
 //! Owns [`KeyRotationSummary`] and [`rotate_database_secret_key`], re-encrypting every
-//! ChaCha20-Poly1305 ciphertext column across all 12 encrypted tables in a single write transaction.
+//! ChaCha20-Poly1305 ciphertext column across all 14 encrypted tables in a single write transaction.
 //! Does *not* own JSON config backups (`backups/archive.rs`) or key-file loading (`crypto.rs`).
 //! Invariants: serializes concurrent writers on PostgreSQL via dedicated advisory lock +
 //! `FOR UPDATE` row locks ordered deterministically by primary key; reuses canonical AAD constants.
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use marquee_db::entities::{
     download_clients, import_lists, indexers, media_servers, notification_channels,
     pending_delayed_grabs, settings, subtitle_providers, user_calendar_tokens, user_identities,
-    user_invites, user_watchlist_links,
+    user_invites, user_live_activities, user_push_devices, user_watchlist_links,
 };
 use marquee_db::{DbPools, PgLockExt, acquire_tx_advisory_lock_key};
 
@@ -47,6 +47,8 @@ pub struct KeyRotationSummary {
     pub import_lists: usize,
     pub user_calendar_tokens: usize,
     pub subtitle_providers: usize,
+    pub user_push_devices: usize,
+    pub user_live_activities: usize,
 }
 
 impl KeyRotationSummary {
@@ -63,6 +65,8 @@ impl KeyRotationSummary {
             + self.import_lists
             + self.user_calendar_tokens
             + self.subtitle_providers
+            + self.user_push_devices
+            + self.user_live_activities
     }
 }
 
@@ -412,6 +416,56 @@ pub async fn rotate_database_secret_key(
                     am.secret_enc = Set(Some(reenc));
                     am.update(tx).await?;
                     summary.subtitle_providers += 1;
+                }
+            }
+
+            // 13. user_push_devices (endpoint_or_token_enc, e2e_auth_secret_enc)
+            let pd_rows = user_push_devices::Entity::find()
+                .order_by_asc(user_push_devices::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in pd_rows {
+                let aad = crate::mobile_push::aad_mobile_push_device(row.id);
+                let mut changed = false;
+                let mut am: user_push_devices::ActiveModel = row.clone().into();
+                if let Some(ref ct) = row.endpoint_or_token_enc
+                    && !ct.trim().is_empty()
+                {
+                    let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
+                    am.endpoint_or_token_enc =
+                        Set(Some(new_key.encrypt_with_aad(plain.expose_secret(), &aad)?));
+                    changed = true;
+                }
+                if let Some(ref ct) = row.e2e_auth_secret_enc
+                    && !ct.trim().is_empty()
+                {
+                    let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
+                    am.e2e_auth_secret_enc =
+                        Set(Some(new_key.encrypt_with_aad(plain.expose_secret(), &aad)?));
+                    changed = true;
+                }
+                if changed {
+                    am.update(tx).await?;
+                    summary.user_push_devices += 1;
+                }
+            }
+
+            // 14. user_live_activities (push_token_enc)
+            let la_rows = user_live_activities::Entity::find()
+                .order_by_asc(user_live_activities::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in la_rows {
+                if !row.push_token_enc.trim().is_empty() {
+                    let aad = crate::mobile_push::aad_mobile_live_activity(row.id);
+                    let plain = decrypt_any_aad(&reader_key, &row.push_token_enc, &aad, &[])?;
+                    let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
+                    let mut am: user_live_activities::ActiveModel = row.into();
+                    am.push_token_enc = Set(reenc);
+                    am.update(tx).await?;
+                    summary.user_live_activities += 1;
                 }
             }
 

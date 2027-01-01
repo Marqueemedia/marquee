@@ -1477,6 +1477,131 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
         inserted.id
     };
 
+    // 3b. Seed encrypted mobile push device & live activity rows to verify Wave M2 key rotation.
+    let (push_dev_id, live_act_id) = {
+        use marquee_db::entities::{
+            libraries, media_items, root_folders, sessions, user_live_activities,
+            user_push_devices, version_targets,
+        };
+        use sea_orm::{ActiveModelTrait, Set};
+        let now = chrono::Utc::now().fixed_offset();
+        let uid = admin.user_id.to_string();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let sk = runtime.secret_key.clone();
+        runtime
+            .db
+            .write_tx(|tx| {
+                let uid = uid.clone();
+                let sid = sid.clone();
+                let sk = sk.clone();
+                Box::pin(async move {
+                    sessions::ActiveModel {
+                        id: Set(sid.clone()),
+                        user_id: Set(uid.clone()),
+                        token_hash: Set(format!("rot_tok_{sid}")),
+                        client_kind: Set("mobile_ios".to_string()),
+                        expires_at: Set(now + chrono::Duration::hours(24)),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let lib = libraries::ActiveModel {
+                        name: Set("Rot Movies".to_string()),
+                        media_type: Set("movie".to_string()),
+                        default_monitor_preset: Set("all".to_string()),
+                        default_minimum_availability: Set("released".to_string()),
+                        default_use_season_folders: Set(false),
+                        monitor_on_scan: Set(false),
+                        enabled: Set(true),
+                        is_default: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set("/media/rot-movies".to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let item = media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("Rotation Film".to_string()),
+                        sort_title: Set("rotation film".to_string()),
+                        status: Set("released".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target = version_targets::ActiveModel {
+                        media_item_id: Set(item.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("1080p".to_string()),
+                        folder_path: Set("Rotation Film".to_string()),
+                        monitored: Set(true),
+                        monitor_preset: Set("all".to_string()),
+                        monitor_new_items: Set("all".to_string()),
+                        minimum_availability: Set("released".to_string()),
+                        use_season_folders: Set(false),
+                        source_kind: Set("manual".to_string()),
+                        routing_mode: Set("pinned".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let dev = user_push_devices::ActiveModel {
+                        user_id: Set(uid.clone()),
+                        session_id: Set(sid),
+                        platform: Set("ios".to_string()),
+                        transport: Set("relay".to_string()),
+                        push_provider: Set("apns".to_string()),
+                        apns_environment: Set("production".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let dev_aad = marquee_core::aad_mobile_push_device(dev.id);
+                    let mut dev_am: user_push_devices::ActiveModel = dev.into();
+                    dev_am.endpoint_or_token_enc =
+                        Set(Some(sk.encrypt_with_aad("aabbccdd", &dev_aad)?));
+                    dev_am.e2e_auth_secret_enc =
+                        Set(Some(sk.encrypt_with_aad("auth-secret-rot", &dev_aad)?));
+                    let dev = dev_am.update(tx).await?;
+                    let la = user_live_activities::ActiveModel {
+                        user_id: Set(uid),
+                        device_id: Set(dev.id),
+                        version_target_id: Set(target.id),
+                        push_token_enc: Set(String::new()),
+                        expires_at: Set(now + chrono::Duration::hours(6)),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let la_aad = marquee_core::aad_mobile_live_activity(la.id);
+                    let mut la_am: user_live_activities::ActiveModel = la.into();
+                    la_am.push_token_enc =
+                        Set(sk.encrypt_with_aad("live-tok-rot", &la_aad)?);
+                    let la = la_am.update(tx).await?;
+                    Ok::<_, marquee_core::CoreError>((dev.id, la.id))
+                })
+            })
+            .await
+            .expect("seed mobile push rows for key rotation")
+    };
+
     // 4. Atomic secret key rotation from old_key -> new_key; verify fresh runtime with ONLY new_key decrypts everything.
     let new_key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
     let rot = marquee_core::rotate_database_secret_key(
@@ -1492,6 +1617,8 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert_eq!(rot.user_watchlist_links, 1);
     assert_eq!(rot.import_lists, 1);
     assert_eq!(rot.subtitle_providers, 1);
+    assert_eq!(rot.user_push_devices, 1);
+    assert_eq!(rot.user_live_activities, 1);
 
     let rotated_runtime = AppRuntime::new(runtime.db.clone(), new_key);
     let meta = rotated_runtime
@@ -1534,6 +1661,47 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             .decrypt_with_aad(sp.secret_enc.as_deref().unwrap(), &aad)
             .expect("decrypt rotated subtitle provider secret");
         assert_eq!(decrypted.expose_secret(), "os-api-key-rotate-me");
+    }
+    {
+        use marquee_db::entities::{user_live_activities, user_push_devices};
+        use sea_orm::EntityTrait;
+        use secrecy::ExposeSecret;
+        let dev = user_push_devices::Entity::find_by_id(push_dev_id)
+            .one(rotated_runtime.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let dev_aad = marquee_core::aad_mobile_push_device(push_dev_id);
+        assert_eq!(
+            rotated_runtime
+                .secret_key
+                .decrypt_with_aad(dev.endpoint_or_token_enc.as_deref().unwrap(), &dev_aad)
+                .unwrap()
+                .expose_secret(),
+            "aabbccdd"
+        );
+        assert_eq!(
+            rotated_runtime
+                .secret_key
+                .decrypt_with_aad(dev.e2e_auth_secret_enc.as_deref().unwrap(), &dev_aad)
+                .unwrap()
+                .expose_secret(),
+            "auth-secret-rot"
+        );
+        let la = user_live_activities::Entity::find_by_id(live_act_id)
+            .one(rotated_runtime.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let la_aad = marquee_core::aad_mobile_live_activity(live_act_id);
+        assert_eq!(
+            rotated_runtime
+                .secret_key
+                .decrypt_with_aad(&la.push_token_enc, &la_aad)
+                .unwrap()
+                .expose_secret(),
+            "live-tok-rot"
+        );
     }
 }
 

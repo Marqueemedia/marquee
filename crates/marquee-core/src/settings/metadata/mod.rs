@@ -240,6 +240,7 @@ impl SettingsService {
             .is_some_and(|s| !s.trim().is_empty());
 
         let relay_available = self
+            .relay
             .metadata_relay_url
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
@@ -302,7 +303,7 @@ impl SettingsService {
         let mut settings = saved.clone().unwrap_or_default();
         if saved.is_none()
             && settings.use_marquee_relay
-            && self.metadata_relay_url.is_some()
+            && self.relay.metadata_relay_url.is_some()
             && secrets
                 .tvdb_api_key
                 .as_deref()

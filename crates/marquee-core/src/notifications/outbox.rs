@@ -31,6 +31,35 @@ impl NotificationOutboxHandler {
         Self { service }
     }
 
+    fn derive_deep_link(event: NotificationEvent, payload: &Value) -> Option<String> {
+        let pos = |key: &str| {
+            payload
+                .get(key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .filter(|&id| id > 0)
+        };
+        match event {
+            NotificationEvent::RequestPending
+            | NotificationEvent::RequestApproved
+            | NotificationEvent::RequestDeclined
+            | NotificationEvent::RequestAvailable => {
+                pos("request_id").map(|id| format!("marquee://request/{id}"))
+            }
+            NotificationEvent::IssueCreated | NotificationEvent::IssueResolved => {
+                pos("issue_id").map(|id| format!("marquee://issue/{id}"))
+            }
+            NotificationEvent::DownloadFailed => Some("marquee://queue".to_string()),
+            NotificationEvent::Grab
+            | NotificationEvent::Import
+            | NotificationEvent::Upgrade
+            | NotificationEvent::Rename
+            | NotificationEvent::Delete => {
+                pos("media_item_id").map(|id| format!("marquee://media/{id}"))
+            }
+            _ => None,
+        }
+    }
+
     fn parse_event(raw: &str) -> NotificationEvent {
         match raw.trim().to_ascii_lowercase().as_str() {
             "grab" | "on_grab" => NotificationEvent::Grab,
@@ -103,7 +132,10 @@ impl OutboxHandler for NotificationOutboxHandler {
                 }
             });
 
-        let notif = NotificationPayload::new(event, title, message, Some(payload.clone()));
+        let mut notif = NotificationPayload::new(event, title, message, Some(payload.clone()));
+        if let Some(deep_link) = Self::derive_deep_link(event, payload) {
+            notif = notif.with_deep_link(Some(deep_link));
+        }
 
         if let Some(cid) = payload.get("channel_id").and_then(Value::as_i64) {
             let row = notification_channels::Entity::find_by_id(cid)

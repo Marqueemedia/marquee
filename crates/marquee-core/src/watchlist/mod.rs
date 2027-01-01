@@ -238,11 +238,23 @@ impl crate::hooks::WatchlistLookup for WatchlistService {
         &self,
         media_item_ids: &[marquee_domain::MediaItemId],
     ) -> Result<std::collections::HashSet<marquee_domain::MediaItemId>, CoreError> {
+        self.watchlisted_users_by_media_item_ids(media_item_ids)
+            .await
+            .map(|m| m.into_keys().collect())
+    }
+
+    async fn watchlisted_users_by_media_item_ids(
+        &self,
+        media_item_ids: &[marquee_domain::MediaItemId],
+    ) -> Result<
+        std::collections::HashMap<marquee_domain::MediaItemId, Vec<marquee_domain::UserId>>,
+        CoreError,
+    > {
         use marquee_db::entities::media_external_ids;
         use std::collections::{HashMap, HashSet};
 
         if media_item_ids.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(HashMap::new());
         }
         let conn = self.db.read().conn();
         let mut by_tmdb: HashMap<(bool, i32), Vec<marquee_domain::MediaItemId>> = HashMap::new();
@@ -281,27 +293,44 @@ impl crate::hooks::WatchlistLookup for WatchlistService {
             }
         }
         if by_tmdb.is_empty() && by_tvdb.is_empty() && by_imdb.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(HashMap::new());
         }
 
         let wl_rows = user_watchlist_items::Entity::find().all(conn).await?;
-        let mut matched = HashSet::new();
+        let mut out: HashMap<marquee_domain::MediaItemId, HashSet<marquee_domain::UserId>> =
+            HashMap::new();
         for w in wl_rows {
+            let Ok(uid) = w.user_id.parse::<marquee_domain::UserId>() else {
+                continue;
+            };
             let is_movie = w.media_type == "movie";
             if let Some(mids) = by_tmdb.get(&(is_movie, w.tmdb_id)) {
-                matched.extend(mids.iter().copied());
+                for &mid in mids {
+                    out.entry(mid).or_default().insert(uid);
+                }
             }
             if let Some(vid) = w.tvdb_id
                 && let Some(mids) = by_tvdb.get(&vid)
             {
-                matched.extend(mids.iter().copied());
+                for &mid in mids {
+                    out.entry(mid).or_default().insert(uid);
+                }
             }
             if let Some(ref iid) = w.imdb_id
                 && let Some(mids) = by_imdb.get(iid)
             {
-                matched.extend(mids.iter().copied());
+                for &mid in mids {
+                    out.entry(mid).or_default().insert(uid);
+                }
             }
         }
-        Ok(matched)
+        Ok(out
+            .into_iter()
+            .map(|(mid, set)| {
+                let mut v: Vec<_> = set.into_iter().collect();
+                v.sort_unstable();
+                (mid, v)
+            })
+            .collect())
     }
 }

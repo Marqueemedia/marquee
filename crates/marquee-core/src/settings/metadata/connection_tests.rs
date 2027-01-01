@@ -215,12 +215,12 @@ impl SettingsService {
                     )
                 })?
         } else if meta.settings.use_marquee_relay
-            && let Some(relay_root) = self.metadata_relay_url.as_deref()
+            && let Some(relay_root) = self.relay.metadata_relay_url.as_deref()
         {
             let relay_url = format!("{}/3", relay_root.trim_end_matches('/'));
             TmdbClient::new_relay(self.http.clone(), relay_url, prefs)
                 .map(|c| {
-                    c.with_relay_bearer_token((*self.metadata_relay_token).clone())
+                    c.with_relay_bearer_token(self.relay.metadata_relay_token.clone())
                         .with_resilience(self.http_resilience.clone())
                 })
                 .map_err(|e| {
@@ -334,12 +334,12 @@ impl SettingsService {
                     )
                 })?
         } else if meta.settings.use_marquee_relay
-            && let Some(relay_root) = self.metadata_relay_url.as_deref()
+            && let Some(relay_root) = self.relay.metadata_relay_url.as_deref()
         {
             let relay_url = format!("{}/v4", relay_root.trim_end_matches('/'));
             TvdbClient::new_relay(self.http.clone(), relay_url, prefs)
                 .map(|c| {
-                    c.with_relay_bearer_token((*self.metadata_relay_token).clone())
+                    c.with_relay_bearer_token(self.relay.metadata_relay_token.clone())
                         .with_resilience(self.http_resilience.clone())
                 })
                 .map_err(|e| {

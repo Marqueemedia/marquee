@@ -154,7 +154,14 @@ impl NotificationService {
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
         Self::ensure_custom_script_allowed(channel_type)?;
         self.ensure_email_smtp_ready(channel_type).await?;
-        let public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
+        let mut public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
+        if !public_config.include_mobile_deep_links
+            && let Some(ref settings) = self.settings
+            && let Ok(mobile_cfg) = settings.get_mobile().await
+            && mobile_cfg.include_mobile_deep_links
+        {
+            public_config.include_mobile_deep_links = true;
+        }
         let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
         self.build_channel_for_type(
             channel_type,

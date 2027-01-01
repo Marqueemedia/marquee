@@ -1,7 +1,7 @@
-//! Persistent application settings service (`general`, `auth`, `automation`, `email`, `metadata`).
+//! Persistent application settings service (`general`, `auth`, `automation`, `email`, `metadata`, `mobile`).
 //!
 //! Owns `SettingsService`, `CONFIG_KEY_*` constants, shared URL/secret validators, and re-exports
-//! submodules (`general`, `auth`, `automation`, `email`, `metadata`, `types`).
+//! submodules (`general`, `auth`, `automation`, `email`, `metadata`, `mobile`, `types`).
 //! Does *not* own calendar feed tokens (`crate::auth::calendar_tokens`), Cross-Seed outbox
 //! delivery (`crate::importer::cross_seed`), HTTP ETag caching (`crate::http_cache`), or
 //! catalog sync jobs (`crate::catalog::sync_jobs`).
@@ -12,6 +12,7 @@ mod automation;
 mod email;
 mod general;
 mod metadata;
+mod mobile;
 mod types;
 
 use std::sync::Arc;
@@ -43,13 +44,17 @@ pub use self::general::{
 };
 pub(crate) use self::metadata::{IncomingMetadataSecrets, check_metadata_secret_origin_binding};
 pub use self::metadata::validate_and_normalize_metadata_settings;
+pub use self::mobile::{
+    resolve_push_relay_token_from_env, resolve_push_relay_url_from_env,
+    validate_and_normalize_mobile_settings,
+};
 pub use self::types::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,
     AutomationSettingsView, EmailSecrets, EmailSettings, EmailSettingsView, EmailTestOutcome,
-    ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig, MetadataSecrets, MetadataSettings,
-    MetadataSettingsView, OidcPublicConfig, PlexAuthConfig, TvMazeTestOutcome,
-    UpdateAuthSettingsInput, UpdateAutomationSettingsInput, UpdateEmailSettingsInput,
-    UpdateMetadataSettingsInput,
+    ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig, MAX_UNIFIED_PUSH_ALLOWED_ORIGINS,
+    MetadataSecrets, MetadataSettings, MetadataSettingsView, MobileSettings, MobileSettingsView,
+    OidcPublicConfig, PlexAuthConfig, TvMazeTestOutcome, UpdateAuthSettingsInput,
+    UpdateAutomationSettingsInput, UpdateEmailSettingsInput, UpdateMetadataSettingsInput,
 };
 
 pub const CONFIG_KEY_GENERAL: &str = "settings.general";
@@ -61,6 +66,7 @@ pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
 pub const CONFIG_KEY_METADATA_SECRETS: &str = "settings.metadata.secrets";
 pub const CONFIG_KEY_EMAIL: &str = "settings.email";
 pub const CONFIG_KEY_EMAIL_SECRETS: &str = "settings.email.secrets";
+pub const CONFIG_KEY_MOBILE: &str = "settings.mobile";
 pub const DEFAULT_MARQUEE_METADATA_RELAY_URL: &str = "https://metadata.getmarquee.org";
 
 pub(super) const SCHEMA_VERSION: i32 = 1;
@@ -164,14 +170,23 @@ pub(super) fn validate_optional_secret(
     Ok(Some(trimmed.to_string()))
 }
 
+#[derive(Clone, Default)]
+pub(super) struct RelayRuntimeConfig {
+    pub(super) metadata_relay_url: Option<String>,
+    pub(super) metadata_relay_token: Option<SecretString>,
+    pub(super) push_relay_url: Option<String>,
+    pub(super) push_relay_token: Option<SecretString>,
+    pub(super) push_relay_url_overridden: bool,
+    pub(super) push_relay_token_overridden: bool,
+}
+
 #[derive(Clone)]
 pub struct SettingsService {
     pub(super) config: ConfigStore,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
     pub(super) shared_anime_client: AnimeClient,
-    pub(super) metadata_relay_url: Arc<Option<String>>,
-    pub(super) metadata_relay_token: Arc<Option<SecretString>>,
+    pub(super) relay: Arc<RelayRuntimeConfig>,
     pub(super) iam_lifecycle_hooks: Vec<Arc<dyn crate::hooks::IamLifecycleHook>>,
 }
 
@@ -186,8 +201,7 @@ impl SettingsService {
             http,
             http_resilience,
             shared_anime_client,
-            metadata_relay_url: Arc::new(None),
-            metadata_relay_token: Arc::new(None),
+            relay: Arc::new(RelayRuntimeConfig::default()),
             iam_lifecycle_hooks: Vec::new(),
         }
     }
@@ -213,29 +227,72 @@ impl SettingsService {
     }
 
     pub fn with_metadata_relay_url(mut self, relay_url: Option<String>) -> Self {
-        self.metadata_relay_url = Arc::new(
-            relay_url
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty()),
-        );
+        let clean = relay_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let relay = Arc::make_mut(&mut self.relay);
+        relay.metadata_relay_url = clean.clone();
+        if !relay.push_relay_url_overridden {
+            relay.push_relay_url = clean;
+        }
         self
     }
 
     /// Attaches an optional static Bearer token (`MARQUEE_METADATA_RELAY_TOKEN`) for requests
     /// sent to the built-in `metadata_relay_url` (never forwarded to arbitrary custom base URLs).
     pub fn with_metadata_relay_token(mut self, token: Option<SecretString>) -> Self {
-        self.metadata_relay_token = Arc::new(
-            token.filter(|t| !t.expose_secret().trim().is_empty()),
-        );
+        let clean = token.filter(|t| !t.expose_secret().trim().is_empty());
+        let relay = Arc::make_mut(&mut self.relay);
+        relay.metadata_relay_token = clean.clone();
+        if !relay.push_relay_token_overridden
+            && relay.push_relay_url == relay.metadata_relay_url
+        {
+            relay.push_relay_token = clean;
+        }
+        self
+    }
+
+    pub fn with_push_relay_url(mut self, relay_url: Option<String>) -> Self {
+        let clean = relay_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let relay = Arc::make_mut(&mut self.relay);
+        relay.push_relay_url = clean;
+        relay.push_relay_url_overridden = true;
+        if !relay.push_relay_token_overridden
+            && relay.push_relay_url != relay.metadata_relay_url
+        {
+            relay.push_relay_token = None;
+        }
+        self
+    }
+
+    pub fn with_push_relay_token(mut self, token: Option<SecretString>) -> Self {
+        let clean = token.filter(|t| !t.expose_secret().trim().is_empty());
+        let relay = Arc::make_mut(&mut self.relay);
+        relay.push_relay_token = clean;
+        relay.push_relay_token_overridden = true;
         self
     }
 
     pub fn metadata_relay_url(&self) -> Option<&str> {
-        self.metadata_relay_url.as_deref()
+        self.relay.metadata_relay_url.as_deref()
     }
 
     pub fn has_metadata_relay_token(&self) -> bool {
-        self.metadata_relay_token.is_some()
+        self.relay.metadata_relay_token.is_some()
+    }
+
+    pub fn push_relay_url(&self) -> Option<&str> {
+        self.relay.push_relay_url.as_deref()
+    }
+
+    pub fn push_relay_token(&self) -> Option<SecretString> {
+        self.relay.push_relay_token.clone()
+    }
+
+    pub fn has_push_relay_token(&self) -> bool {
+        self.relay.push_relay_token.is_some()
     }
 
     /// Returns the persistent per-instance client identifier (used as `X-Plex-Client-Identifier`),

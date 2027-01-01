@@ -22,6 +22,7 @@ futures.workspace = true
 hex.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
+jiff.workspace = true
 jsonwebtoken.workspace = true
 jwalk.workspace = true
 moka.workspace = true
