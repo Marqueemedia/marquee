@@ -3,6 +3,7 @@
  * Mirrors the backend capability structs in `marquee-integrations` so modals, pickers, and hints
  * stay target-driven without hardcoding provider branches in templates.
  */
+import type { ActivityMonitorType } from '@/api/activity';
 import type { MediaServerType, NotificationChannelType } from '@/api/integrations';
 
 export interface MediaServerProviderDescriptor {
@@ -444,4 +445,56 @@ export const NOTIFICATION_CHANNEL_PROVIDER_LIST: NotificationChannelDescriptor[]
   NOTIFICATION_CHANNEL_PROVIDERS.apprise,
   NOTIFICATION_CHANNEL_PROVIDERS.webhook,
   NOTIFICATION_CHANNEL_PROVIDERS.custom_script,
+];
+
+export interface ActivityMonitorProviderDescriptor {
+  type: ActivityMonitorType;
+  label: string;
+  shortLabel: string;
+  defaultName: string;
+  urlPlaceholder: string;
+  urlHint: string | null;
+  tokenLabel: string;
+  tokenPlaceholder: string;
+  tokenHint: string;
+  supportsViolations: boolean;
+  supportsMultiServer: boolean;
+}
+
+export const ACTIVITY_MONITOR_PROVIDERS: Record<
+  ActivityMonitorType,
+  ActivityMonitorProviderDescriptor
+> = {
+  tracearr: {
+    type: 'tracearr',
+    label: 'Tracearr',
+    shortLabel: 'Tracearr',
+    defaultName: 'Tracearr',
+    urlPlaceholder: 'http://tracearr:3000',
+    urlHint: 'Monitors Plex, Jellyfin, Emby, and Silo with trust scores and violation alerts.',
+    tokenLabel: 'Public API Token',
+    tokenPlaceholder: 'trr_pub_...',
+    tokenHint:
+      'Generated in Tracearr Settings → Data & API → API Keys (sent via Authorization: Bearer).',
+    supportsViolations: true,
+    supportsMultiServer: true,
+  },
+  tautulli: {
+    type: 'tautulli',
+    label: 'Tautulli',
+    shortLabel: 'Tautulli',
+    defaultName: 'Tautulli',
+    urlPlaceholder: 'http://tautulli:8181',
+    urlHint: 'Monitors a Plex Media Server via /api/v2 (POST form + X-Api-Key).',
+    tokenLabel: 'API Key',
+    tokenPlaceholder: '',
+    tokenHint: 'Found in Tautulli Settings → Web Interface → API.',
+    supportsViolations: false,
+    supportsMultiServer: false,
+  },
+};
+
+export const ACTIVITY_MONITOR_PROVIDER_LIST: ActivityMonitorProviderDescriptor[] = [
+  ACTIVITY_MONITOR_PROVIDERS.tracearr,
+  ACTIVITY_MONITOR_PROVIDERS.tautulli,
 ];

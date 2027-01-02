@@ -146,9 +146,18 @@ Allows apps to validate compatibility, subpath routing, and push capabilities be
     "unified_push_enabled": true,
     "relay_enabled": true,
     "relay_configured": true
-  }
+  },
+  "activity_monitor_enabled": true
 }
 ```
+
+### 3.2b Streaming Activity Monitors (`Tracearr` & `Tautulli`)
+When `handshake.activity_monitor_enabled` is `true`, mobile clients can surface a **Streaming** tab backed by:
+- `GET /api/v1/activity/status` (`queue.view`, `ReadDb`-only) — enabled monitors and capabilities.
+- `GET /api/v1/activity/streams` (`queue.view`) — aggregated live sessions & bandwidth; `ip_address` redacted unless caller holds `queue.manage`/`system.audit`.
+- `POST /api/v1/activity/streams/terminate` (`queue.manage`) — stop an active stream (`{ monitor_id, stream_id, reason? }`), audited in `audit_logs`.
+- `GET /api/v1/activity/{history,stats,users}` (`queue.view`) and `GET /api/v1/activity/violations` (`queue.manage`, Tracearr only; `supported: false` on Tautulli).
+- `GET /api/v1/activity/monitors/{id}/artwork?path=...` (`queue.view`) — same-origin raster artwork proxy (`Authorization: Bearer mqd_...`).
 
 ### 3.3 `GET /api/v1/mobile/resolve-url?url=...` (`RequireAll(&[LibraryView])`, `ReadDb`-Only)
 Powers OS Share Sheet extensions without duplicating URL parsing across Swift and Kotlin:

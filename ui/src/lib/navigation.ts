@@ -8,6 +8,7 @@ import type { LibraryResponse, VirtualLibrarySummary } from '@/api/libraries';
 
 export type ActivityIconName =
   | 'queue'
+  | 'streaming'
   | 'wanted'
   | 'unmatched'
   | 'requests'
@@ -26,6 +27,8 @@ export interface ActivityNavItem {
   permissions?: string[];
   /** Hidden for non-operator Requester Mode users. */
   operatorOnly?: boolean;
+  /** Shown only when at least one Tracearr or Tautulli monitor is connected and enabled. */
+  requiresActivityMonitor?: boolean;
 }
 
 export interface SettingsNavItem {
@@ -55,6 +58,15 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
     labelKey: 'nav.items.queue',
     icon: 'queue',
     permission: 'queue.view',
+  },
+  {
+    id: 'streaming',
+    to: '/streaming',
+    labelKey: 'nav.items.streaming',
+    icon: 'streaming',
+    permission: 'queue.view',
+    operatorOnly: true,
+    requiresActivityMonitor: true,
   },
   {
     id: 'wanted',
@@ -262,6 +274,18 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         keywords: ['plex', 'jellyfin', 'emby', 'silo', 'media servers', 'refresh'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/media-servers'],
+      },
+      {
+        id: 'activity-monitors',
+        to: '/settings/activity-monitors',
+        labelKey: 'nav.settingsPages.activityMonitors.label',
+        descKey: 'nav.settingsPages.activityMonitors.desc',
+        keywords: [
+          'tracearr', 'tautulli', 'activity', 'monitoring', 'streaming', 'now playing',
+          'terminate', 'violations', 'watch history', 'streams',
+        ],
+        permissions: ['system.settings'],
+        actionPrefixes: ['/settings/activity-monitors'],
       },
       {
         id: 'notifications',

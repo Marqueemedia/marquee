@@ -8,6 +8,7 @@
 import { computed, ref } from 'vue';
 import { useDebounceFn, useDocumentVisibility, useIntervalFn, useLocalStorage } from '@vueuse/core';
 import { defineStore } from 'pinia';
+import { getActivityStatus, type ActivityMonitorStatusItem } from '@/api/activity';
 import { getCurrentUser } from '@/api/auth';
 import {
   SSE_EVENT_NAMES,
@@ -132,6 +133,8 @@ export const useShellStore = defineStore('shell', () => {
   const unmatchedCount = ref(0);
   const pendingRequestsCount = ref(0);
   const myPendingRequestsCount = ref(0);
+  const activityMonitorEnabled = ref(false);
+  const activityMonitors = ref<ActivityMonitorStatusItem[]>([]);
   const healthIssues = ref<SystemHealthIssue[]>([]);
   const sseConnected = ref(false);
   const sseConnecting = ref(false);
@@ -267,6 +270,29 @@ export const useShellStore = defineStore('shell', () => {
       myPendingRequestsCount.value = summary.my_pending;
     } catch {
       // ignore transient telemetry errors
+    }
+  }
+
+  async function refreshActivityMonitorStatus(): Promise<void> {
+    const auth = useAuthStore();
+    if (!auth.isAuthenticated || !auth.hasPermission('queue.view')) {
+      activityMonitorEnabled.value = false;
+      activityMonitors.value = [];
+      return;
+    }
+    if (auth.demoPreview) {
+      activityMonitorEnabled.value = false;
+      activityMonitors.value = [];
+      return;
+    }
+    const gen = telemetryGeneration;
+    try {
+      const status = await getActivityStatus();
+      if (gen !== telemetryGeneration) return;
+      activityMonitorEnabled.value = status.enabled;
+      activityMonitors.value = status.monitors;
+    } catch {
+      // ignore transient telemetry errors so shell stays responsive
     }
   }
 
@@ -516,6 +542,7 @@ export const useShellStore = defineStore('shell', () => {
       refreshLibraries(),
       refreshQueueAndUnmatched(),
       refreshRequestsSummary(),
+      refreshActivityMonitorStatus(),
       refreshHealth(),
     ]);
     // Abort startup if teardownShellTelemetry() ran while initial requests were in flight.
@@ -541,6 +568,8 @@ export const useShellStore = defineStore('shell', () => {
     unmatchedCount.value = 0;
     pendingRequestsCount.value = 0;
     myPendingRequestsCount.value = 0;
+    activityMonitorEnabled.value = false;
+    activityMonitors.value = [];
     lastMainRoute.value = '/';
     lastSettingsRoute.value = '';
     settingsFilterQuery.value = '';
@@ -565,6 +594,8 @@ export const useShellStore = defineStore('shell', () => {
     unmatchedCount,
     pendingRequestsCount,
     myPendingRequestsCount,
+    activityMonitorEnabled,
+    activityMonitors,
     healthIssues,
     totalHealthCount,
     highestHealthSeverity,
@@ -580,6 +611,7 @@ export const useShellStore = defineStore('shell', () => {
     refreshLibraries,
     refreshQueueAndUnmatched,
     refreshRequestsSummary,
+    refreshActivityMonitorStatus,
     refreshHealth,
     connectSse,
     disconnectSse,

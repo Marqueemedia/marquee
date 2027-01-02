@@ -431,7 +431,13 @@ Each saved server profile stores:
 ### 6.3 Mobile API Endpoints ([mod.rs](../crates/marquee-server/src/routes/mobile/mod.rs), [push.rs](../crates/marquee-server/src/routes/mobile/push.rs))
 | Method & Path | Purpose | Key Contract Details |
 | :--- | :--- | :--- |
-| `GET /api/v1/mobile/handshake` | Server identity & capability discovery | Public; returns `instance_id`, `instance_name`, `server_version`, `api_version`, `min_android_version`, `public_url`, `mounted_base_path`, `auth_providers`, `push` |
+| `GET /api/v1/mobile/handshake` | Server identity & capability discovery | Public; returns `instance_id`, `instance_name`, `server_version`, `api_version`, `min_android_version`, `public_url`, `mounted_base_path`, `auth_providers`, `push`, `activity_monitor_enabled` |
+| `GET /api/v1/activity/status` | Check connected Tracearr/Tautulli monitors | Requires `queue.view`; drives showing/hiding the Streaming tab |
+| `GET /api/v1/activity/streams` | Aggregated live streams & bandwidth | Requires `queue.view`; viewer `ip_address` included only with `queue.manage`/`system.audit` |
+| `POST /api/v1/activity/streams/terminate` | Stop an active stream | Requires `queue.manage`; body `{ monitor_id, stream_id, reason? }`; audited in `audit_logs` |
+| `GET /api/v1/activity/{history,stats,users}` | Watch history, playback trends/top media, users | Requires `queue.view`; supports `monitor_id` filter |
+| `GET /api/v1/activity/violations` | Tracearr rule/abuse violations | Requires `queue.manage`; returns `supported: false` for Tautulli |
+| `GET /api/v1/activity/monitors/{id}/artwork?path=...` | Proxied raster stream artwork | Requires `queue.view`; fetch with `Authorization: Bearer mqd_...` |
 | `GET /api/v1/mobile/home` | Composite cellular-friendly dashboard | Returns `in_flight_requests`, `leaving_soon`, `upcoming_calendar`, `unread_notifications_count`, `admin_summary` (`null` if non-staff; each count permission-gated) |
 | `GET /api/v1/mobile/resolve-url?url=...` | OS Share Sheet target lookup | Requires `library.view`; supports IMDb, TMDB, TVDB, AniList, MAL, Trakt, Letterboxd, `marquee://*` |
 | `GET /api/v1/mobile/inbox` | Notification Bell & `direct_poll` catch-up | Query: `since` (RFC 3339), `unread_only` (`bool`), `before_id` (`Long`), `limit` (`1..=100`, default `50`) → `{ items, unread_count, has_more }` |

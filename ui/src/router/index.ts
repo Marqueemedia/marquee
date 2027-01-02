@@ -106,6 +106,12 @@ export const routes: RouteRecordRaw[] = [
     meta: { permissions: ['queue.view'] },
   },
   {
+    path: '/streaming',
+    name: 'streaming',
+    component: () => import('@/views/activity/StreamingActivityView.vue'),
+    meta: { permissions: ['queue.view'] },
+  },
+  {
     path: '/wanted',
     name: 'wanted',
     component: () => import('@/views/activity/WantedView.vue'),
@@ -207,6 +213,7 @@ export const routes: RouteRecordRaw[] = [
     'system.settings',
   ]),
   settings('media-servers', 'media-servers', () => import('@/views/settings/MediaServersSettingsView.vue')),
+  settings('activity-monitors', 'activity-monitors', () => import('@/views/settings/ActivityMonitorsSettingsView.vue')),
   settings('notifications', 'notifications', () => import('@/views/settings/NotificationsSettingsView.vue')),
   settings('integrations', 'integrations', () => import('@/views/settings/IntegrationsSettingsView.vue')),
   settings('users', 'users', () => import('@/views/settings/UsersAccessSettingsView.vue'), [

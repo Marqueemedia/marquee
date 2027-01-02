@@ -48,6 +48,7 @@
       "dashboard": "Dashboard",
       "home": "Home",
       "queue": "Queue",
+      "streaming": "Streaming",
       "wanted": "Wanted",
       "unmatched": "Unmatched",
       "requests": "Requests",
@@ -112,6 +113,10 @@
       "mediaServers": {
         "label": "Media Servers",
         "desc": "Plex, Jellyfin, Emby, and Silo library refresh integrations."
+      },
+      "activityMonitors": {
+        "label": "Activity Monitors",
+        "desc": "Connect Tracearr or Tautulli for live streams, watch history, stats, and stream control."
       },
       "notifications": {
         "label": "Notifications & Email",

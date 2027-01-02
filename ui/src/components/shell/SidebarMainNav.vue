@@ -15,6 +15,7 @@ import {
   Layers,
   LayoutGrid,
   Music,
+  Radio,
   Search,
   Sparkles,
   Tv,
@@ -42,6 +43,7 @@ const shell = useShellStore();
 const visibleActivityItems = computed(() =>
   ACTIVITY_NAV_ITEMS.filter((item) => {
     if (item.operatorOnly && auth.isRequesterMode) return false;
+    if (item.requiresActivityMonitor && !shell.activityMonitorEnabled) return false;
     if (item.permissions && item.permissions.length > 0) {
       return auth.hasAnyPermission(item.permissions);
     }
@@ -76,6 +78,8 @@ function activityIcon(icon: ActivityIconName) {
   switch (icon) {
     case 'queue':
       return Download;
+    case 'streaming':
+      return Radio;
     case 'wanted':
       return Clock;
     case 'unmatched':
