@@ -2274,3 +2274,334 @@ async fn quality_profile_default_label_roundtrip_omitted_label_adds_and_arr_v3_p
     assert_eq!(st, StatusCode::CREATED, "tgt_res2={tgt_res2}");
     assert_eq!(tgt_res2["summary"]["label"], "UHD");
 }
+
+#[tokio::test]
+async fn files_rescan_endpoint_enforces_rbac_confinement_and_reconciles_stem_swap() {
+    use marquee_core::{CreateLibraryInput, CreateVersionTargetInput, UpsertMovieInput};
+    use marquee_db::entities::{media_files, media_subtitles};
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use marquee_domain::{
+        ExternalIdProvider, JobId, JobState, MediaType, MinimumAvailability, MonitorNewItems,
+        MonitorPreset, ScanProfileMode, SourceKind,
+    };
+    use marquee_server::ProxyConfig;
+
+    use crate::common::boot_admin_env;
+
+    let (dir, rt, app, admin, _admin_key) =
+        boot_admin_env("files_rescan.sqlite", ProxyConfig::default()).await;
+    let (_view_meta, view_api_key) = rt
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "view-only",
+            Some(vec!["library.view".to_string()]),
+        )
+        .await
+        .unwrap();
+    let (_manage_meta, manage_api_key) = rt
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "tdarr-bridge",
+            Some(vec!["library.manage".to_string(), "library.view".to_string()]),
+        )
+        .await
+        .unwrap();
+    let view_key_hdr = [("X-Api-Key", view_api_key.as_str())];
+    let manage_key_hdr = [("X-Api-Key", manage_api_key.as_str())];
+
+    let movies_root = dir.path().join("rescan-movies");
+    let movie_dir = movies_root.join("Matrix (1999)");
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let orig_name = "The.Matrix.1999.1080p.BluRay.x264-GROUP.mp4";
+    std::fs::write(movie_dir.join(orig_name), vec![1u8; 4096]).unwrap();
+    std::fs::write(outside_dir.join("nope.mkv"), vec![0u8; 64]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside_dir.join("nope.mkv"),
+        movie_dir.join("evil-link.mkv"),
+    )
+    .unwrap();
+
+    let prof = rt
+        .quality
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.media_type == marquee_domain::VirtualMediaType::Movie)
+        .expect("seeded movie profile");
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Rescan HTTP Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(prof.id),
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "The Matrix".to_string(),
+            year: Some(1999),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(136),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "603".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "1080p".to_string(),
+            folder_path: "Matrix (1999)".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: MonitorNewItems::All,
+            edition: Some("Remastered".to_string()),
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    rt.scanner
+        .scan_target(
+            vt.summary.id,
+            marquee_core::ScanOptions::default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let orig_file = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(vt.summary.id.as_i64()))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let orig_id = orig_file.id;
+    let sub_name = "The.Matrix.1999.1080p.BluRay.x264-GROUP.en.srt";
+    std::fs::write(
+        movie_dir.join(sub_name),
+        b"1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+    )
+    .unwrap();
+    let now = chrono::Utc::now().fixed_offset();
+    rt.db
+        .write_tx_retry(|tx| {
+            Box::pin(async move {
+                media_subtitles::ActiveModel {
+                    media_file_id: Set(orig_id),
+                    source: Set("provider".to_string()),
+                    stream_index: Set(None),
+                    relative_path: Set(Some(sub_name.to_string())),
+                    language: Set("en".to_string()),
+                    format: Set("srt".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    provider_type: Set(Some("opensubtitles".to_string())),
+                    provider_sub_id: Set(Some("m-sub-1".to_string())),
+                    match_score: Set(Some(95)),
+                    is_upgradeable: Set(false),
+                    timing_synced: Set(true),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. Negative RBAC: unauth 401 (with CSRF header), view-only scoped API key 403, non-object body 400.
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "path": movie_dir.join(orig_name).to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &view_key_hdr,
+        Some(json!({ "path": movie_dir.join(orig_name).to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &manage_key_hdr,
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Path confinement via HTTP.
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &manage_key_hdr,
+        Some(json!({ "path": outside_dir.join("nope.mkv").to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &manage_key_hdr,
+        Some(json!({ "path": format!("{}/../outside/nope.mkv", movies_root.display()) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    #[cfg(unix)]
+    {
+        let (st, _, _, _) = send(
+            &app,
+            Method::POST,
+            "/api/v1/files/rescan",
+            &manage_key_hdr,
+            Some(json!({ "path": movie_dir.join("evil-link.mkv").to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &manage_key_hdr,
+        Some(json!({ "path": movies_root.join("Unknown/nope.mkv").to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 3. Curated public OpenAPI includes POST /api/v1/files/rescan without CookieAuth.
+    let (st, _, _, pub_spec) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let op = &pub_spec["paths"]["/api/v1/files/rescan"]["post"];
+    assert!(op.is_object(), "public OpenAPI must expose POST /api/v1/files/rescan");
+    assert!(
+        !op["security"].to_string().contains("CookieAuth"),
+        "public OpenAPI must strip CookieAuth"
+    );
+
+    // 4. Happy path: swap .mp4 -> .mkv, call endpoint, run queued job, verify ID & FK preserved.
+    let swapped_name = "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv";
+    std::fs::remove_file(movie_dir.join(orig_name)).unwrap();
+    std::fs::write(movie_dir.join(swapped_name), vec![2u8; 2048]).unwrap();
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/files/rescan",
+        &manage_key_hdr,
+        Some(json!({
+            "path": movie_dir.join(swapped_name).to_string_lossy(),
+            "force_reprobe": true,
+            "prune_missing": true,
+            "refresh_media_servers": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body["version_target_id"].as_str(),
+        Some(vt.summary.id.to_string().as_str())
+    );
+    assert_eq!(
+        body["media_item_id"].as_str(),
+        Some(movie.id.to_string().as_str())
+    );
+
+    let job_id = JobId::new(body["job_id"].as_str().unwrap().parse().unwrap());
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let mut final_state = JobState::Queued;
+    for _ in 0..100 {
+        let job = rt.jobs.get(job_id).await.unwrap();
+        final_state = job.state;
+        if matches!(
+            final_state,
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_state, JobState::Succeeded, "queued library_rescan job should succeed");
+
+    let (st, _, _, file_json) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/files/{orig_id}"),
+        &manage_key_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "original media_files.id must remain addressable: {file_json}");
+    assert_eq!(file_json["relative_path"], swapped_name);
+    assert_eq!(file_json["original_filename"], orig_name);
+    assert_eq!(file_json["quality_source"], "BluRay");
+    assert_eq!(file_json["release_group"], "GROUP");
+    assert_eq!(file_json["edition"], "Remastered");
+    assert!(
+        media_subtitles::Entity::find()
+            .filter(media_subtitles::Column::MediaFileId.eq(orig_id))
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

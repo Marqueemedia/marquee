@@ -8,7 +8,7 @@
 //! `ScanSessionCache` when invoked from a library scan to avoid per-target `ffprobe -version` spawns.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -18,7 +18,9 @@ use marquee_db::entities::{
     version_targets,
 };
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::parser::{is_suspect_release_group, parse_release_name};
+use marquee_domain::parser::{
+    is_anime_extra_filename, is_suspect_release_group, is_video_file, parse_release_name,
+};
 use marquee_domain::quality::{
     CompiledRuleset, QualityProfile, effective_profile_for_target_language,
 };
@@ -29,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    ExistingFileProvenance, FileScoreExtra, extract_file_metadata_with_extra,
-    load_media_management_config,
+    ExistingFileProvenance, FileScoreExtra, ensure_within_root, extract_file_metadata_with_extra,
+    is_ignored_video_extra_filename, load_media_management_config, normalize_rel_path,
 };
 
 use super::discovery::{
@@ -38,6 +40,9 @@ use super::discovery::{
 };
 use super::fs_guard::{TargetFsStatus, check_root_empty_live, resolve_target_scan_fs};
 use super::persistence::{PendingScanFile, collect_pruned_files};
+use super::stem_swap::{
+    StemSwapDiscCandidate, StemSwapExistingCandidate, reconcile_stem_swaps, split_parent_and_stem,
+};
 use super::types::{DiscoveredVideoFile, ScanOptions, ScanSessionCache, TargetScanReport};
 use super::{
     SCAN_DB_BATCH_CHUNK, ScannerService, is_probe_failed_sentinel, make_probe_failed_sentinel,
@@ -56,13 +61,107 @@ pub(super) struct TargetScanContext {
     pub(super) file_ep_map: HashMap<i64, Vec<EpisodeId>>,
     pub(super) item_episodes: Vec<episodes::Model>,
     pub(super) sibling_owned_paths: HashSet<String>,
+    pub(super) sibling_owned_stems: HashSet<(String, String)>,
 }
 
 struct PreparedProbeItem {
     file: DiscoveredVideoFile,
     existing_idx: Option<usize>,
+    is_stem_swap: bool,
     source_name: String,
     matched_episode_ids: Vec<i64>,
+}
+
+async fn find_standalone_stem_swap_sibling(
+    root_path: PathBuf,
+    folder_rel: String,
+    sibling_owned_paths: HashSet<String>,
+) -> Result<Option<(String, DiscoveredVideoFile)>, CoreError> {
+    tokio::task::spawn_blocking(move || {
+        let root_canon = match std::fs::canonicalize(&root_path) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+        let orig_abs = root_canon.join(&folder_rel);
+        let Some(parent_dir) = orig_abs.parent() else {
+            return Ok(None);
+        };
+        let Ok(parent_canon) = ensure_within_root(&root_canon, parent_dir) else {
+            return Ok(None);
+        };
+        let Some(orig_name) = orig_abs.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        let Some(orig_stem) = Path::new(orig_name).file_stem().and_then(|s| s.to_str()) else {
+            return Ok(None);
+        };
+        let orig_stem_lower = orig_stem.to_ascii_lowercase();
+        let Ok(entries) = std::fs::read_dir(&parent_canon) else {
+            return Ok(None);
+        };
+        let mut matches = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ensure_within_root(&root_canon, &path).is_err() || !is_video_file(&path) {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name == orig_name
+                || is_anime_extra_filename(file_name)
+                || is_ignored_video_extra_filename(file_name)
+            {
+                continue;
+            }
+            let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !stem.to_ascii_lowercase().eq(&orig_stem_lower) {
+                continue;
+            }
+            let Ok(rel_from_root) = path.strip_prefix(&root_canon) else {
+                continue;
+            };
+            let Ok(new_folder_rel) = normalize_rel_path(rel_from_root) else {
+                continue;
+            };
+            if new_folder_rel.chars().count() > 512
+                || sibling_owned_paths.contains(&new_folder_rel)
+                || sibling_owned_paths.contains(file_name)
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let size_bytes = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            let file_name_owned = file_name.to_string();
+            matches.push((
+                new_folder_rel,
+                DiscoveredVideoFile {
+                    abs_path: path,
+                    relative_path: file_name_owned.clone(),
+                    file_name: file_name_owned,
+                    parent_dir_name: None,
+                    size_bytes,
+                },
+            ));
+        }
+        if matches.len() == 1 {
+            Ok(matches.into_iter().next())
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("Standalone stem-swap check panicked: {e}")))?
 }
 
 impl ScannerService {
@@ -136,6 +235,7 @@ impl ScannerService {
             files_unchanged: 0,
             files_probed: 0,
             files_pruned: 0,
+            files_reconciled: 0,
             unmapped_video_files: Vec::new(),
         };
         let mut warnings = Vec::new();
@@ -155,6 +255,9 @@ impl ScannerService {
         let mut root_appeared_empty = fs_res.root_is_empty;
         let mut can_prune =
             opts.prune_missing && !(fs_res.root_is_empty && !ctx.existing_files.is_empty());
+        let mut updated_target_folder_path: Option<String> = None;
+        let mut standalone_discovered: Option<DiscoveredVideoFile> = None;
+        let mut refresh_dir_path = Some(fs_res.target_dir.to_string_lossy().to_string());
 
         match fs_res.target_status {
             TargetFsStatus::Inaccessible(reason) => {
@@ -174,16 +277,31 @@ impl ScannerService {
                 if cancel.is_cancelled() {
                     return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
                 }
-                if can_prune && !ctx.existing_files.is_empty() {
+                if !fs_res.root_is_empty
+                    && is_video_file(Path::new(&ctx.target.folder_path))
+                    && let Some((new_folder_rel, disc_file)) = find_standalone_stem_swap_sibling(
+                        root_path.clone(),
+                        ctx.target.folder_path.clone(),
+                        ctx.sibling_owned_paths.clone(),
+                    )
+                    .await?
+                {
+                    refresh_dir_path = Some(disc_file.abs_path.to_string_lossy().to_string());
+                    updated_target_folder_path = Some(new_folder_rel);
+                    standalone_discovered = Some(disc_file);
+                } else if can_prune && !ctx.existing_files.is_empty() {
                     self.prune_missing_target_folder(
                         target_id,
                         &ctx,
                         cfg.unmonitor_deleted_media,
                         &profile,
                         &ruleset,
+                        opts.refresh_media_servers,
+                        refresh_dir_path,
                         &mut report,
                     )
                     .await?;
+                    return Ok((report, warnings, root_appeared_empty));
                 } else if opts.prune_missing && !ctx.existing_files.is_empty() && !can_prune {
                     tracing::warn!(
                         target_id = %target_id,
@@ -195,8 +313,10 @@ impl ScannerService {
                         "Root folder '{}' appears empty or unmounted; skipped pruning target {} ('{}')",
                         ctx.root_folder.path, target_id, ctx.target.label
                     ));
+                    return Ok((report, warnings, root_appeared_empty));
+                } else {
+                    return Ok((report, warnings, root_appeared_empty));
                 }
-                return Ok((report, warnings, root_appeared_empty));
             }
             TargetFsStatus::Present => {}
         }
@@ -209,26 +329,35 @@ impl ScannerService {
             false
         };
 
-        let discovery =
-            discover_video_files_in_dir(root_path.clone(), fs_res.target_dir, recycle_bin.clone(), &cancel)
-                .await?;
-        if !discovery.walk_errors.is_empty() {
-            can_prune = false;
-            let sample = discovery.walk_errors[0].as_str();
-            tracing::warn!(
-                target_id = %target_id,
-                folder = %ctx.target.folder_path,
-                walk_error_count = discovery.walk_errors.len(),
-                first_error = %sample,
-                "directory walk encountered I/O or permission errors; disabling pruning for this target scan"
-            );
-            warnings.push(format!(
-                "Target {} ('{}') encountered {} directory walk error(s) (first: {sample}); pruning disabled for safety",
-                target_id,
-                ctx.target.label,
-                discovery.walk_errors.len()
-            ));
-        }
+        let discovered_raw = if let Some(single) = standalone_discovered {
+            vec![single]
+        } else {
+            let discovery = discover_video_files_in_dir(
+                root_path.clone(),
+                fs_res.target_dir,
+                recycle_bin.clone(),
+                &cancel,
+            )
+            .await?;
+            if !discovery.walk_errors.is_empty() {
+                can_prune = false;
+                let sample = discovery.walk_errors[0].as_str();
+                tracing::warn!(
+                    target_id = %target_id,
+                    folder = %ctx.target.folder_path,
+                    walk_error_count = discovery.walk_errors.len(),
+                    first_error = %sample,
+                    "directory walk encountered I/O or permission errors; disabling pruning for this target scan"
+                );
+                warnings.push(format!(
+                    "Target {} ('{}') encountered {} directory walk error(s) (first: {sample}); pruning disabled for safety",
+                    target_id,
+                    ctx.target.label,
+                    discovery.walk_errors.len()
+                ));
+            }
+            discovery.files
+        };
 
         let mut existing_by_path: HashMap<String, usize> = ctx
             .existing_files
@@ -237,21 +366,32 @@ impl ScannerService {
             .map(|(i, f)| (f.relative_path.clone(), i))
             .collect();
 
+        let own_stems: HashSet<(String, String)> = ctx
+            .existing_files
+            .iter()
+            .map(|f| split_parent_and_stem(&f.relative_path))
+            .collect();
+
         let discovered: Vec<DiscoveredVideoFile> = if ctx.sibling_owned_paths.is_empty() {
-            discovery.files
+            discovered_raw
         } else {
-            discovery
-                .files
+            discovered_raw
                 .into_iter()
                 .filter(|f| {
-                    existing_by_path.contains_key(&f.relative_path)
-                        || !ctx.sibling_owned_paths.contains(&f.relative_path)
+                    if existing_by_path.contains_key(&f.relative_path) {
+                        return true;
+                    }
+                    if ctx.sibling_owned_paths.contains(&f.relative_path) {
+                        return false;
+                    }
+                    let stem_key = split_parent_and_stem(&f.relative_path);
+                    own_stems.contains(&stem_key) || !ctx.sibling_owned_stems.contains(&stem_key)
                 })
                 .collect()
         };
 
         report.files_scanned = discovered.len();
-        let (pending_upserts, seen_paths) = self
+        let (pending_upserts, seen_paths, reconciled_existing_ids) = self
             .prepare_pending_scan_files(
                 discovered,
                 &ctx,
@@ -288,10 +428,18 @@ impl ScannerService {
             return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
         }
 
-        let (pruned_ids, pruned_ep_ids) =
-            collect_pruned_files(&ctx, can_prune, &seen_paths, &mut report);
+        let (pruned_ids, pruned_ep_ids) = collect_pruned_files(
+            &ctx,
+            can_prune,
+            &seen_paths,
+            &reconciled_existing_ids,
+            &mut report,
+        );
 
-        let touched_ids = if !pending_upserts.is_empty() || !pruned_ids.is_empty() {
+        let touched_ids = if !pending_upserts.is_empty()
+            || !pruned_ids.is_empty()
+            || updated_target_folder_path.is_some()
+        {
             self.commit_target_scan_changes(
                 target_id,
                 &ctx.media_item,
@@ -301,6 +449,9 @@ impl ScannerService {
                 cfg.unmonitor_deleted_media,
                 &profile,
                 &ruleset,
+                updated_target_folder_path,
+                opts.refresh_media_servers,
+                refresh_dir_path,
             )
             .await?
         } else {
@@ -396,6 +547,7 @@ impl ScannerService {
             .all(conn)
             .await?;
         let mut sibling_owned_paths: HashSet<String> = HashSet::new();
+        let mut sibling_owned_stems: HashSet<(String, String)> = HashSet::new();
         if !sibling_target_ids.is_empty() {
             for chunk in sibling_target_ids.chunks(SCAN_DB_BATCH_CHUNK) {
                 let paths: Vec<String> = media_files::Entity::find()
@@ -405,7 +557,10 @@ impl ScannerService {
                     .into_tuple()
                     .all(conn)
                     .await?;
-                sibling_owned_paths.extend(paths);
+                for p in paths {
+                    sibling_owned_stems.insert(split_parent_and_stem(&p));
+                    sibling_owned_paths.insert(p);
+                }
             }
         }
 
@@ -434,6 +589,7 @@ impl ScannerService {
             file_ep_map,
             item_episodes,
             sibling_owned_paths,
+            sibling_owned_stems,
         })
     }
 
@@ -451,23 +607,46 @@ impl ScannerService {
         bad_groups: &[String],
         cancel: &CancellationToken,
         report: &mut TargetScanReport,
-    ) -> Result<(Vec<PendingScanFile>, HashSet<String>), CoreError> {
+    ) -> Result<(Vec<PendingScanFile>, HashSet<String>, HashSet<i64>), CoreError> {
         let now_unix = Utc::now().timestamp();
-        let is_multi_part_movie = ctx.media_item.media_type == "movie" && discovered.len() > 1;
+        let is_movie = ctx.media_item.media_type == "movie";
+        let is_multi_part_movie = is_movie && discovered.len() > 1;
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
         let valid_ep_set: HashSet<i64> = ctx.item_episodes.iter().map(|e| e.id).collect();
         let mut work_items: Vec<PreparedProbeItem> = Vec::new();
+        let mut unmatched_disc: Vec<(DiscoveredVideoFile, Vec<i64>)> = Vec::new();
 
+        // Pass 1: exact relative_path matching against existing rows.
         for file in discovered {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("Scan cancelled".to_string()));
             }
             seen_paths.insert(file.relative_path.clone());
 
-            let existing_idx = existing_by_path.remove(&file.relative_path);
-            let existing_opt = existing_idx.map(|i| &ctx.existing_files[i]);
-            let existing_ep_ids: Vec<EpisodeId> = existing_opt
-                .and_then(|e| ctx.file_ep_map.get(&e.id))
+            let Some(existing_idx) = existing_by_path.remove(&file.relative_path) else {
+                let candidate_ep_ids: Vec<i64> = if is_movie {
+                    Vec::new()
+                } else {
+                    let parsed = parse_release_name(&file.file_name);
+                    match_episodes_for_file(
+                        &ctx.media_item.media_type,
+                        &parsed,
+                        &file.file_name,
+                        file.parent_dir_name.as_deref(),
+                        &ctx.item_episodes,
+                    )
+                    .into_iter()
+                    .map(|e| e.as_i64())
+                    .collect()
+                };
+                unmatched_disc.push((file, candidate_ep_ids));
+                continue;
+            };
+
+            let existing = &ctx.existing_files[existing_idx];
+            let existing_ep_ids: Vec<EpisodeId> = ctx
+                .file_ep_map
+                .get(&existing.id)
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
@@ -476,39 +655,34 @@ impl ScannerService {
 
             let needs_probe = cfg.use_ffprobe
                 && ffprobe_ok
-                && existing_opt.is_some_and(|e| {
-                    e.media_info_json.is_none()
-                        || should_retry_probe_failed(e.media_info_json.as_deref(), now_unix)
-                });
-            let has_suspect_release_group = existing_opt.is_some_and(|e| {
-                e.release_group.as_deref().is_some_and(|rg| {
-                    is_suspect_release_group(
-                        rg,
-                        e.video_codec.as_deref(),
-                        e.audio_codec.as_deref(),
-                        e.resolution.as_deref(),
-                    )
-                })
+                && (existing.media_info_json.is_none()
+                    || should_retry_probe_failed(existing.media_info_json.as_deref(), now_unix));
+            let has_suspect_release_group = existing.release_group.as_deref().is_some_and(|rg| {
+                is_suspect_release_group(
+                    rg,
+                    existing.video_codec.as_deref(),
+                    existing.audio_codec.as_deref(),
+                    existing.resolution.as_deref(),
+                )
             });
-            let unchanged = existing_opt.is_some_and(|e| {
-                e.size_bytes == file.size_bytes
-                    && !opts.force_reprobe
-                    && !needs_probe
-                    && !has_suspect_release_group
-                    && (ctx.media_item.media_type == "movie" || !existing_ep_ids.is_empty())
-            });
+            let unchanged = existing.size_bytes == file.size_bytes
+                && !opts.force_reprobe
+                && !needs_probe
+                && !has_suspect_release_group
+                && (is_movie || !existing_ep_ids.is_empty());
             if unchanged {
                 report.files_unchanged += 1;
                 continue;
             }
 
-            let source_name = existing_opt
-                .and_then(|e| e.original_filename.as_deref())
+            let source_name = existing
+                .original_filename
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&file.file_name)
                 .to_string();
 
-            let matched_episode_ids: Vec<i64> = if ctx.media_item.media_type != "movie" {
+            let matched_episode_ids: Vec<i64> = if !is_movie {
                 if !existing_ep_ids.is_empty() {
                     existing_ep_ids.iter().map(|e| e.as_i64()).collect()
                 } else {
@@ -542,10 +716,119 @@ impl ScannerService {
 
             work_items.push(PreparedProbeItem {
                 file,
-                existing_idx,
+                existing_idx: Some(existing_idx),
+                is_stem_swap: false,
                 source_name,
                 matched_episode_ids,
             });
+        }
+
+        // Pass 2: reconcile unmatched discoveries against missing existing rows for in-place
+        // transcoder stem-swaps (`.mp4`/`.avi` -> `.mkv` or codec-tag renames).
+        let mut reconciled_existing_ids: HashSet<i64> = HashSet::new();
+        let mut missing_ep_vecs: Vec<(usize, Vec<i64>)> = existing_by_path
+            .values()
+            .copied()
+            .map(|idx| {
+                let eps: Vec<i64> = ctx
+                    .file_ep_map
+                    .get(&ctx.existing_files[idx].id)
+                    .map(|list| {
+                        list.iter()
+                            .map(|e| e.as_i64())
+                            .filter(|eid| valid_ep_set.contains(eid))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (idx, eps)
+            })
+            .collect();
+        missing_ep_vecs.sort_by_key(|(idx, _)| *idx);
+
+        let swap_pairs = {
+            let disc_cands: Vec<StemSwapDiscCandidate<'_>> = unmatched_disc
+                .iter()
+                .enumerate()
+                .map(|(disc_idx, (f, eps))| StemSwapDiscCandidate {
+                    disc_idx,
+                    relative_path: &f.relative_path,
+                    file_name: &f.file_name,
+                    episode_ids: eps,
+                })
+                .collect();
+            let exist_cands: Vec<StemSwapExistingCandidate<'_>> = missing_ep_vecs
+                .iter()
+                .map(|(existing_idx, eps)| StemSwapExistingCandidate {
+                    existing_idx: *existing_idx,
+                    model: &ctx.existing_files[*existing_idx],
+                    episode_ids: eps,
+                })
+                .collect();
+            reconcile_stem_swaps(&disc_cands, &exist_cands, is_movie)
+        };
+
+        for (disc_idx, (file, candidate_ep_ids)) in unmatched_disc.into_iter().enumerate() {
+            if let Some(&existing_idx) = swap_pairs.get(&disc_idx) {
+                let existing = &ctx.existing_files[existing_idx];
+                reconciled_existing_ids.insert(existing.id);
+                existing_by_path.remove(&existing.relative_path);
+
+                let existing_ep_ids: Vec<i64> = ctx
+                    .file_ep_map
+                    .get(&existing.id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| e.as_i64())
+                    .filter(|eid| valid_ep_set.contains(eid))
+                    .collect();
+                let source_name = existing
+                    .original_filename
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&file.file_name)
+                    .to_string();
+                let matched_episode_ids = if is_movie {
+                    Vec::new()
+                } else if !existing_ep_ids.is_empty() {
+                    existing_ep_ids
+                } else if !candidate_ep_ids.is_empty() {
+                    candidate_ep_ids
+                } else {
+                    let parsed_for_matching = parse_release_name(&source_name);
+                    match_episodes_for_file(
+                        &ctx.media_item.media_type,
+                        &parsed_for_matching,
+                        &file.file_name,
+                        file.parent_dir_name.as_deref(),
+                        &ctx.item_episodes,
+                    )
+                    .into_iter()
+                    .map(|e| e.as_i64())
+                    .collect()
+                };
+
+                work_items.push(PreparedProbeItem {
+                    file,
+                    existing_idx: Some(existing_idx),
+                    is_stem_swap: true,
+                    source_name,
+                    matched_episode_ids,
+                });
+            } else {
+                if !is_movie && candidate_ep_ids.is_empty() {
+                    report.unmapped_video_files.push(file.relative_path);
+                    continue;
+                }
+                let source_name = file.file_name.clone();
+                work_items.push(PreparedProbeItem {
+                    file,
+                    existing_idx: None,
+                    is_stem_swap: false,
+                    source_name,
+                    matched_episode_ids: candidate_ep_ids,
+                });
+            }
         }
 
         // Run ffprobe concurrently across changed/new files (still bounded by MediaInfoProber's
@@ -612,7 +895,7 @@ impl ScannerService {
             let effective_size = item.file.size_bytes / ep_count;
 
             let fallback_provenance = existing_opt
-                .filter(|e| e.size_bytes == item.file.size_bytes)
+                .filter(|e| item.is_stem_swap || opts.force_reprobe || e.size_bytes == item.file.size_bytes)
                 .map(|e| {
                     let rg_suspect = e.release_group.as_deref().is_some_and(|rg| {
                         is_suspect_release_group(
@@ -670,9 +953,18 @@ impl ScannerService {
 
             if existing_opt.is_some() {
                 report.files_updated += 1;
+                if item.is_stem_swap {
+                    report.files_reconciled += 1;
+                }
             } else {
                 report.files_added += 1;
             }
+
+            let replace_existing_id = if item.is_stem_swap {
+                existing_opt.map(|e| e.id)
+            } else {
+                None
+            };
 
             pending_upserts.push(PendingScanFile {
                 relative_path: item.file.relative_path,
@@ -683,9 +975,10 @@ impl ScannerService {
                 media_info_json: final_media_info_json,
                 episode_ids: item.matched_episode_ids,
                 target_edition: ctx.target.edition.clone(),
+                replace_existing_id,
             });
         }
 
-        Ok((pending_upserts, seen_paths))
+        Ok((pending_upserts, seen_paths, reconciled_existing_ids))
     }
 }

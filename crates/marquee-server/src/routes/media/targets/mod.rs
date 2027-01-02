@@ -39,6 +39,7 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(handlers::set_season_monitoring))
         .routes(routes!(handlers::set_episodes_monitoring))
         .routes(routes!(files::list_media_files))
+        .routes(routes!(files::rescan_file_path))
         .routes(routes!(
             files::get_media_file,
             files::update_media_file,

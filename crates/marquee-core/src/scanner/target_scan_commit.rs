@@ -13,18 +13,21 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
-use marquee_db::PgLockExt;
 use marquee_db::entities::{
     episodes, media_files, media_items, version_target_episodes, version_targets,
 };
 use marquee_db::rollups::recompute_target_rollups;
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
-use marquee_domain::{MediaItemId, VersionTargetId};
+use marquee_domain::{LibraryId, MediaItemId, VersionTargetId};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+use serde_json::json;
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
+use crate::media_fs::{OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, hash_dedup_key};
+use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 
 use super::persistence::{
     PendingScanFile, prune_target_media_files_in_tx, upsert_target_media_files_in_tx,
@@ -34,6 +37,7 @@ use super::types::TargetScanReport;
 use super::{SCAN_DB_BATCH_CHUNK, ScannerService};
 
 impl ScannerService {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn prune_missing_target_folder(
         &self,
         target_id: VersionTargetId,
@@ -41,6 +45,8 @@ impl ScannerService {
         unmonitor_deleted: bool,
         profile: &Option<QualityProfile>,
         ruleset: &Arc<CompiledRuleset>,
+        refresh_media_servers: bool,
+        refresh_dir_path: Option<String>,
         report: &mut TargetScanReport,
     ) -> Result<(), CoreError> {
         let pruned_ids: Vec<i64> = ctx.existing_files.iter().map(|e| e.id).collect();
@@ -56,6 +62,13 @@ impl ScannerService {
         let media_item_type = ctx.media_item.media_type.clone();
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
+        let refresh_dk = refresh_media_servers
+            .then(|| {
+                refresh_dir_path
+                    .as_deref()
+                    .map(|p| hash_dedup_key("ms_refresh:rescan", p))
+            })
+            .flatten();
         let (live_media_item_id, hook_events) = self
             .db
             .write_tx_retry(|tx| {
@@ -66,7 +79,17 @@ impl ScannerService {
                 let media_item_type = media_item_type.clone();
                 let profile_tx = profile_tx.clone();
                 let ruleset_tx = Arc::clone(&ruleset_tx);
+                let refresh_dir_path = refresh_dir_path.clone();
+                let refresh_dk = refresh_dk.clone();
                 Box::pin(async move {
+                    if let Some(ref dk) = refresh_dk
+                        && let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                            OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                            Some(dk.as_str()),
+                        )
+                    {
+                        acquire_tx_advisory_locks(tx, &[lk.as_str()]).await?;
+                    }
                     let Some(target_row) =
                         version_targets::Entity::find_by_id(target_id.as_i64())
                             .lock_exclusive_pg(tx)
@@ -76,6 +99,7 @@ impl ScannerService {
                         return Ok::<_, CoreError>((None, Vec::new()));
                     };
                     let live_mid = target_row.media_item_id;
+                    let target_library_id = target_row.library_id;
 
                     let mut hook_events = Vec::new();
                     for &pid in &pruned_ids {
@@ -133,6 +157,27 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
+                    if refresh_media_servers
+                        && !pruned_ids.is_empty()
+                        && let Some(ref path_str) = refresh_dir_path
+                    {
+                        OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                dedup_key: refresh_dk,
+                                payload: json!({
+                                    "event": "delete",
+                                    "library_id": LibraryId::new(target_library_id),
+                                    "media_item_id": MediaItemId::new(live_mid),
+                                    "version_target_id": target_id,
+                                    "path": path_str,
+                                }),
+                            },
+                            MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
+                        )
+                        .await?;
+                    }
                     for hook in &target_hooks {
                         hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
                     }
@@ -162,11 +207,24 @@ impl ScannerService {
         unmonitor_deleted: bool,
         profile: &Option<QualityProfile>,
         ruleset: &Arc<CompiledRuleset>,
+        updated_target_folder_path: Option<String>,
+        refresh_media_servers: bool,
+        refresh_dir_path: Option<String>,
     ) -> Result<Vec<i64>, CoreError> {
         let now = Utc::now().fixed_offset();
         let media_item_type = media_item.media_type.clone();
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
+        let any_stem_swap = pending_upserts
+            .iter()
+            .any(|p| p.replace_existing_id.is_some());
+        let refresh_dk = refresh_media_servers
+            .then(|| {
+                refresh_dir_path
+                    .as_deref()
+                    .map(|p| hash_dedup_key("ms_refresh:rescan", p))
+            })
+            .flatten();
 
         let (live_media_item_id, touched_file_ids, hook_events) = self
             .db
@@ -179,7 +237,18 @@ impl ScannerService {
                 let media_item_type = media_item_type.clone();
                 let profile_tx = profile_tx.clone();
                 let ruleset_tx = Arc::clone(&ruleset_tx);
+                let updated_target_folder_path = updated_target_folder_path.clone();
+                let refresh_dir_path = refresh_dir_path.clone();
+                let refresh_dk = refresh_dk.clone();
                 Box::pin(async move {
+                    if let Some(ref dk) = refresh_dk
+                        && let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                            OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                            Some(dk.as_str()),
+                        )
+                    {
+                        acquire_tx_advisory_locks(tx, &[lk.as_str()]).await?;
+                    }
                     let Some(target_row) =
                         version_targets::Entity::find_by_id(target_id.as_i64())
                             .lock_exclusive_pg(tx)
@@ -192,6 +261,16 @@ impl ScannerService {
                         )));
                     };
                     let live_mid = target_row.media_item_id;
+                    let target_row = if let Some(ref new_folder) = updated_target_folder_path
+                        && &target_row.folder_path != new_folder
+                    {
+                        let mut active: version_targets::ActiveModel = target_row.into();
+                        active.folder_path = Set(new_folder.clone());
+                        active.updated_at = Set(now);
+                        active.update(tx).await?
+                    } else {
+                        target_row
+                    };
 
                     // Reconcile pending `episode_ids` against currently existing episodes for the
                     // live `media_item_id` so concurrent catalog refresh/rematch/merge during
@@ -251,7 +330,7 @@ impl ScannerService {
                                 tx,
                                 &target_row,
                                 &media_item_type,
-                                pruned_ids,
+                                pruned_ids.clone(),
                                 pruned_ep_ids,
                                 unmonitor_deleted,
                                 now,
@@ -268,6 +347,27 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
+                    if refresh_media_servers
+                        && (!touched_file_ids.is_empty() || !pruned_ids.is_empty())
+                        && let Some(ref path_str) = refresh_dir_path
+                    {
+                        OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                dedup_key: refresh_dk,
+                                payload: json!({
+                                    "event": if any_stem_swap { "rename" } else { "upgrade" },
+                                    "library_id": LibraryId::new(target_row.library_id),
+                                    "media_item_id": MediaItemId::new(live_mid),
+                                    "version_target_id": target_id,
+                                    "path": path_str,
+                                }),
+                            },
+                            MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
+                        )
+                        .await?;
+                    }
                     for hook in &target_hooks {
                         hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
                     }

@@ -89,10 +89,88 @@ impl JobHandler for LibraryScanJobHandler {
             .get("prune_missing")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let refresh_media_servers = ctx
+            .payload
+            .get("refresh_media_servers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let opts = ScanOptions {
             force_reprobe,
             prune_missing,
+            refresh_media_servers,
         };
+
+        let multi_target_ids: Option<Vec<i64>> = ctx
+            .payload
+            .get("version_target_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let mut ids: Vec<i64> = arr
+                    .iter()
+                    .filter_map(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+                    .filter(|&id| id > 0)
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            })
+            .filter(|v| !v.is_empty());
+
+        if let Some(target_ids) = multi_target_ids {
+            let total = i32::try_from(target_ids.len()).unwrap_or(i32::MAX);
+            let mut reports = Vec::with_capacity(target_ids.len());
+            let mut total_added = 0usize;
+            let mut total_updated = 0usize;
+            let mut total_reconciled = 0usize;
+            let mut total_pruned = 0usize;
+            for (idx, tid) in target_ids.iter().copied().enumerate() {
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("Target rescan job cancelled");
+                }
+                let current = i32::try_from(idx).unwrap_or(i32::MAX);
+                ctx.report_progress(
+                    current,
+                    total,
+                    Some(format!("Scanning target {}/{} ({tid})", idx + 1, total)),
+                )
+                .await?;
+                let report = ctx
+                    .runtime
+                    .scanner
+                    .scan_target(VersionTargetId::new(tid), opts, ctx.cancel.clone())
+                    .await?;
+                total_added += report.files_added;
+                total_updated += report.files_updated;
+                total_reconciled += report.files_reconciled;
+                total_pruned += report.files_pruned;
+                reports.push(report);
+            }
+            ctx.report_progress(
+                total,
+                total,
+                Some(format!(
+                    "Scanned {} target(s) ({} added, {} updated, {} reconciled, {} pruned)",
+                    reports.len(),
+                    total_added,
+                    total_updated,
+                    total_reconciled,
+                    total_pruned
+                )),
+            )
+            .await?;
+            return Ok(Some(json!({
+                "targets_scanned": reports.len(),
+                "reports": reports,
+                "message": format!(
+                    "Scanned {} target(s) ({} added, {} updated, {} reconciled, {} pruned)",
+                    reports.len(),
+                    total_added,
+                    total_updated,
+                    total_reconciled,
+                    total_pruned
+                ),
+            })));
+        }
 
         if let Some(tid) = ctx
             .payload

@@ -13,14 +13,17 @@ mod jobs;
 mod label_picker;
 mod library_scan;
 mod metadata_upsert;
+mod path_rescan;
 mod persistence;
 mod scan_indexing;
+mod stem_swap;
 mod target_scan;
 mod target_scan_commit;
 mod tmdb_match;
 mod types;
 
 pub use jobs::LibraryScanJobHandler;
+pub use path_rescan::ResolvedPathRescanTargets;
 pub use types::{LibraryScanReport, ScanOptions, TargetScanReport, UnmatchedFile};
 
 use std::sync::Arc;

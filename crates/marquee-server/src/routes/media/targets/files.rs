@@ -10,14 +10,21 @@ use std::sync::Arc;
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::StatusCode,
 };
 use serde_json::json;
 
-use marquee_core::{MediaFileListFilter, UpdateMediaFileInput};
+use marquee_core::{
+    EnqueueJobRequest, JOB_LIBRARY_RESCAN, MediaFileListFilter, UpdateMediaFileInput,
+    media_fs::hash_dedup_key,
+};
 use marquee_db::{PageRequest, Paginated};
-use marquee_domain::{EpisodeId, LibraryId, MediaFileId, MediaItemId, VersionTargetId};
+use marquee_domain::{EpisodeId, LibraryId, MediaFileId, MediaItemId, QueueClass, VersionTargetId};
 
-use super::dto::{ListFilesQuery, MediaFileResponse, UpdateMediaFileBody};
+use super::dto::{
+    ListFilesQuery, MediaFileResponse, RescanFilePathBody, RescanFilePathResponse,
+    UpdateMediaFileBody,
+};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
 use crate::middleware::{
@@ -193,4 +200,107 @@ pub(super) async fn delete_media_file(
         )
         .await;
     Ok(Json(removed.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/files/rescan",
+    tag = "Files",
+    request_body = RescanFilePathBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 202, description = "Path rescan job queued (reconciles in-place transcoder stem swaps)", body = RescanFilePathResponse),
+        (status = 400, description = "Invalid path or request body", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden or path outside configured library root folders", body = ErrorEnvelope),
+        (status = 404, description = "No tracked version target found for path", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn rescan_file_path(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
+    JsonObject(body): JsonObject<RescanFilePathBody>,
+) -> Result<(StatusCode, Json<RescanFilePathResponse>), ApiError> {
+    state
+        .check_interactive_rate_limit("files.rescan", principal.user_id)
+        .await?;
+    let resolved = state
+        .runtime
+        .scanner
+        .resolve_path_for_rescan(&body.path)
+        .await?;
+    let all_ids = resolved.all_target_ids();
+    let (dedup_key, payload) = if all_ids.len() == 1 {
+        let tid = resolved.primary_target_id;
+        (
+            format!("rescan:target:{}", tid.as_i64()),
+            json!({
+                "version_target_id": tid,
+                "force_reprobe": body.force_reprobe,
+                "prune_missing": body.prune_missing,
+                "refresh_media_servers": body.refresh_media_servers,
+            }),
+        )
+    } else {
+        let mut sorted: Vec<i64> = all_ids.iter().map(|id| id.as_i64()).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let csv = sorted
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        (
+            hash_dedup_key("rescan:targets", &csv),
+            json!({
+                "version_target_ids": sorted,
+                "force_reprobe": body.force_reprobe,
+                "prune_missing": body.prune_missing,
+                "refresh_media_servers": body.refresh_media_servers,
+            }),
+        )
+    };
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_LIBRARY_RESCAN.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(dedup_key),
+            priority: 5,
+            payload,
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.file_rescan_queued",
+            None,
+            &ctx,
+            json!({
+                "version_target_id": resolved.primary_target_id.as_i64(),
+                "additional_target_ids": resolved.additional_target_ids.iter().map(|id| id.as_i64()).collect::<Vec<_>>(),
+                "media_item_id": resolved.media_item_id.as_i64(),
+                "library_id": resolved.library_id.as_i64(),
+                "job_id": enqueued.job_id.as_i64(),
+                "deduplicated": enqueued.deduplicated,
+            }),
+        )
+        .await;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(RescanFilePathResponse {
+            job_id: enqueued.job_id,
+            deduplicated: enqueued.deduplicated,
+            version_target_id: resolved.primary_target_id,
+            media_item_id: resolved.media_item_id,
+            library_id: resolved.library_id,
+            root_folder_id: resolved.root_folder_id,
+            additional_target_ids: resolved.additional_target_ids,
+        }),
+    ))
 }

@@ -179,7 +179,7 @@ Following [`AGENTS.md`](../AGENTS.md) §3.3 & §5 (Audit System v2 — scope-bas
 Non-core bridges and optional AI/MCP integrations sit explicitly on the **`v3.1 Labs`** back burner so Core v3.0 stays 100% deterministic and zero-fluff:
 
 1. **External Transcoder Path-Rescan Webhook (`POST /api/v1/files/rescan` — Tdarr / FileFlows / Unmanic Bridge):**
-   - Back-burnered to **`v3.1 Labs`** so external transcoding bridges don't complicate core v3.0 scanner/subtitle rollout.
+   - **Status:** Implemented (`POST /api/v1/files/rescan`, `scanner::path_rescan`, `scanner::stem_swap`; see [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md) §4).
    - **Design Guardrail When Built:** Scoped API-key endpoint (`RequireAll(&[Permission::LibraryManage])`, root-folder confined) resolving `path → version_target` in `O(1)` SQL and running `ScannerService::scan_target(force_reprobe: true)` with **in-place stem-swap reconciliation**: when an external transcoder swaps `.mp4`/`.avi` → `.mkv` for the same stem/episode in the same target folder, `scan_target` must update `relative_path` on the existing `media_files` row in place (rather than pruning and re-inserting) so `media_files.id`, `original_filename`, `quality_source` (`BluRay`), `release_group`, `edition`, `indexer_flags_json`, and `media_subtitles` FKs are never lost.
 2. **Optional Whisper STT Subtitle Fallback & Foreign-Dialogue Forced-Sub Synthesis (`SubGen` — [`V3_SUBTITLES_TECH_SPEC.md` §7](./V3_SUBTITLES_TECH_SPEC.md)):**
    - Core v3.0 (`W9`–`W11`) already solves community subtitles, anime `.ass` tracks, unflagged sparse embedded MKV forced tracks, and `alass` audio timing alignment deterministically.

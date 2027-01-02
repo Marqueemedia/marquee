@@ -2493,6 +2493,7 @@ async fn organize_and_scan_clear_polluted_codec_release_group_while_preserving_r
             ScanOptions {
                 force_reprobe: false,
                 prune_missing: false,
+                ..Default::default()
             },
             CancellationToken::new(),
         )

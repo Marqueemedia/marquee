@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 pub struct ScanOptions {
     pub force_reprobe: bool,
     pub prune_missing: bool,
+    #[serde(default)]
+    pub refresh_media_servers: bool,
 }
 
 impl Default for ScanOptions {
@@ -26,6 +28,7 @@ impl Default for ScanOptions {
         Self {
             force_reprobe: false,
             prune_missing: true,
+            refresh_media_servers: false,
         }
     }
 }
@@ -51,6 +54,8 @@ pub struct TargetScanReport {
     pub files_unchanged: usize,
     pub files_probed: usize,
     pub files_pruned: usize,
+    #[serde(default)]
+    pub files_reconciled: usize,
     pub unmapped_video_files: Vec<String>,
 }
 

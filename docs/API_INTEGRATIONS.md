@@ -73,3 +73,40 @@ All non-2xx responses return a consistent JSON structure with a correlation `req
 
 ### Legacy *arr v3 Compatibility
 For tools expecting Radarr/Sonarr v3 (Seerr, Bazarr, Recyclarr, Profilarr), use the dedicated compatibility shims under `/radarr/api/v3`, `/sonarr/api/v3`, `/api/v3`, or `/arr/library/{library_id}/api/v3` (see **Settings → Integrations**).
+
+---
+
+## 4. External Transcoder Rescan Bridge (`POST /api/v1/files/rescan`)
+
+External GPU transcoding tools (**Tdarr**, **FileFlows**, **Unmanic**) can trigger a targeted, `ffprobe`-forced rescan after swapping or re-encoding a file in place:
+
+- **Auth:** Scoped API key (or browser session) with `library.manage`.
+- **Root Confinement:** `path` must be an absolute path inside a configured library root folder (outside the recycle bin, no `..` traversal or symlinks). Paths outside configured roots return `403 Forbidden`; symlink/lexical errors return `400 Bad Request`; untracked paths return `404 Not Found`.
+- **In-Place Stem-Swap Reconciliation:** When a transcoder replaces `.mp4`/`.avi` with `.mkv` (same stem or codec-tag rename such as `x264` → `x265`) inside the same target folder, Marquee updates `media_files.relative_path` **in place** rather than pruning and re-inserting, preserving `media_files.id`, `original_filename`, `quality_source`, `release_group`, `edition`, `revision`, `indexer_flags_json`, `discovered_at`, `media_file_episodes`, and `media_subtitles` / `subtitle_blocklist` foreign keys. Standalone-file movie targets also update `version_targets.folder_path` automatically.
+
+```bash
+curl -X POST https://marquee.example.com/api/v1/files/rescan \
+  -H "X-Api-Key: mqk_your_library_manage_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "path": "/media/movies/Inception (2010)/Inception (2010) BluRay-1080p.mkv",
+    "force_reprobe": true,
+    "prune_missing": true,
+    "refresh_media_servers": true
+  }'
+```
+
+Response (`202 Accepted`):
+
+```json
+{
+  "job_id": 42,
+  "deduplicated": false,
+  "version_target_id": 7,
+  "media_item_id": 3,
+  "library_id": 1,
+  "root_folder_id": 1
+}
+```
+
+When multiple version targets share the same folder and the path cannot be uniquely disambiguated by filename/stem, the response also includes `additional_target_ids` and queues a single deduplicated `library_rescan` job covering all of them.

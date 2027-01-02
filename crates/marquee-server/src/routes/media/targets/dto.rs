@@ -11,7 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use marquee_core::{MediaFileView, TargetEpisodeView, VersionTargetDetail, VersionTargetSummary};
 use marquee_domain::{
-    EpisodeId, LibraryId, MediaFileId, MediaItemId, MinimumAvailability, MonitorPreset,
+    EpisodeId, JobId, LibraryId, MediaFileId, MediaItemId, MinimumAvailability, MonitorPreset,
     QualityProfileId, RootFolderId, RoutingMode, RoutingRuleId, SourceKind, TagId,
     VersionTargetId,
 };
@@ -374,4 +374,27 @@ pub struct UpdateMediaFileBody {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
     pub subtitle_languages: Option<Option<String>>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RescanFilePathBody {
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub force_reprobe: bool,
+    #[serde(default = "default_true")]
+    pub prune_missing: bool,
+    #[serde(default = "default_true")]
+    pub refresh_media_servers: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RescanFilePathResponse {
+    pub job_id: JobId,
+    pub deduplicated: bool,
+    pub version_target_id: VersionTargetId,
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub root_folder_id: RootFolderId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_target_ids: Vec<VersionTargetId>,
 }
