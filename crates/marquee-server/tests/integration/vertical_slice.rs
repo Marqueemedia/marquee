@@ -200,17 +200,31 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
     let sched_job_id = sched_job["job_id"].as_str().unwrap().to_string();
 
     runtime.jobs.dispatch_due_once(&runtime).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let job_detail = loop {
+        let (status, _, detail) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/jobs/{sched_job_id}"),
+            &[("X-Api-Key", &raw_key)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        if matches!(
+            detail["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled")
+        ) {
+            break detail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for job {sched_job_id} to reach terminal state (last state: {:?})",
+            detail["state"]
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert!(runtime.shutdown_gracefully(Duration::from_secs(5)).await);
-
-    let (status, _, job_detail) = send(
-        &app,
-        Method::GET,
-        &format!("/api/v1/jobs/{sched_job_id}"),
-        &[("X-Api-Key", &raw_key)],
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(job_detail["state"], "succeeded");
 
     // 8. Full OpenAPI spec contains all Phase 1B endpoints + SSE + CookieAuth,

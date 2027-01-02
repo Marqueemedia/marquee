@@ -362,9 +362,9 @@ async fn handler_returning_ok_after_cancellation_records_cancelled_state() {
         .await
         .unwrap();
     rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let view = wait_job_terminal(&rt, enq.job_id).await;
     assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
 
-    let view = rt.jobs.get(enq.job_id).await.unwrap();
     assert_eq!(view.state, JobState::Cancelled);
     assert_eq!(view.result, Some(json!({ "partial": true })));
 }

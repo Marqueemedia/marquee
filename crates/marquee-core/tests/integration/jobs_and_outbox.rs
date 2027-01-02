@@ -24,6 +24,49 @@ async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
     crate::common::test_runtime("core_test.sqlite").await
 }
 
+async fn wait_job_terminal(
+    rt: &AppRuntime,
+    job_id: marquee_domain::JobId,
+) -> marquee_core::JobView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = rt.jobs.get(job_id).await.unwrap();
+        if matches!(
+            view.state,
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled
+        ) {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for job {job_id} to reach terminal state (last state: {:?})",
+            view.state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_job_queued_attempt(
+    rt: &AppRuntime,
+    job_id: marquee_domain::JobId,
+    attempts: i32,
+) -> marquee_core::JobView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = rt.jobs.get(job_id).await.unwrap();
+        if view.state == JobState::Queued && view.attempts == attempts {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for job {job_id} to requeue at attempt {attempts} (last: {:?}, attempts={})",
+            view.state,
+            view.attempts
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 struct CountingOutbox {
     calls: AtomicUsize,
     fail: bool,
@@ -80,9 +123,9 @@ async fn job_engine_dedup_execution_events_and_lease_recovery() {
     // 2. Dispatch and drain
     let count = rt.jobs.dispatch_due_once(&rt).await.unwrap();
     assert_eq!(count, 1);
+    let finished = wait_job_terminal(&rt, first.job_id).await;
     assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
 
-    let finished = rt.jobs.get(first.job_id).await.unwrap();
     assert_eq!(finished.state, JobState::Succeeded);
 
     let mut saw_completed = false;
@@ -400,8 +443,7 @@ async fn job_engine_retries_with_backoff_and_rejects_unknown_kind() {
 
     assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
     // Let worker finish first attempt (cannot shutdown runtime yet because we need second attempt).
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let mid = rt.jobs.get(retry_job.job_id).await.unwrap();
+    let mid = wait_job_queued_attempt(&rt, retry_job.job_id, 1).await;
     assert_eq!(mid.state, JobState::Queued);
     assert_eq!(mid.attempts, 1);
 
@@ -439,13 +481,13 @@ async fn job_engine_retries_with_backoff_and_rejects_unknown_kind() {
         .unwrap();
     assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
 
+    let succeeded = wait_job_terminal(&rt, retry_job.job_id).await;
+    let unknown_view = wait_job_terminal(&rt, unknown_job.job_id).await;
     assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
 
-    let succeeded = rt.jobs.get(retry_job.job_id).await.unwrap();
     assert_eq!(succeeded.state, JobState::Succeeded);
     assert_eq!(succeeded.attempts, 2);
 
-    let unknown_view = rt.jobs.get(unknown_job.job_id).await.unwrap();
     assert_eq!(unknown_view.state, JobState::Failed);
 }
 
@@ -870,6 +912,7 @@ async fn jobs_and_outbox_hardening_regressions() {
         .unwrap();
     let mut rx = rt.events.subscribe();
     rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let _ = wait_job_terminal(&rt, fenced_job.job_id).await;
     assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
     let view = rt.jobs.get(fenced_job.job_id).await.unwrap();
     assert_eq!(view.state, JobState::Succeeded);
