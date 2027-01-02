@@ -11,6 +11,7 @@ import { AlertTriangle, ArrowRight, CheckCircle2 } from 'lucide-vue-next';
 import { RouterLink } from 'vue-router';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import ArrMigrationWizard from '@/components/settings/system/ArrMigrationWizard.vue';
 import SecurityAuditLogTab from '@/components/settings/security/SecurityAuditLogTab.vue';
 import SystemBackupsTab from '@/components/settings/system/SystemBackupsTab.vue';
 import SystemLogsTab from '@/components/settings/system/SystemLogsTab.vue';
@@ -42,7 +43,7 @@ import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatDuration } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 
-type SystemTabId = 'status' | 'tasks' | 'backups' | 'logs' | 'audit';
+type SystemTabId = 'status' | 'tasks' | 'backups' | 'logs' | 'migrate' | 'audit';
 
 const auth = useAuthStore();
 const canViewSystemSettings = computed(() => auth.hasPermission('system.settings'));
@@ -58,6 +59,9 @@ const validTabIds = computed<SystemTabId[]>(() => {
   const ids: SystemTabId[] = [];
   if (canViewSystemSettings.value) {
     ids.push('status', 'tasks', 'backups', 'logs');
+  }
+  if (canRestoreBackups.value) {
+    ids.push('migrate');
   }
   if (canViewAudit.value) {
     ids.push('audit');
@@ -110,6 +114,9 @@ const tabs = computed(() => {
       { id: 'logs', label: 'Logs', count: logFiles.value.length },
     );
   }
+  if (canRestoreBackups.value) {
+    list.push({ id: 'migrate', label: 'Migrate' });
+  }
   if (canViewAudit.value) {
     list.push({
       id: 'audit',
@@ -122,6 +129,10 @@ const tabs = computed(() => {
 
 async function loadTab(): Promise<void> {
   const tab = activeTab.value;
+  if (tab === 'migrate') {
+    loading.value = false;
+    return;
+  }
   if (tab === 'audit') {
     loading.value = false;
     await loadAudit();
@@ -379,6 +390,8 @@ onMounted(() => void loadTab());
       @feedback="feedback = $event"
       @error="error = $event"
     />
+
+    <ArrMigrationWizard v-else-if="activeTab === 'migrate'" />
 
     <SystemLogsTab
       v-else
