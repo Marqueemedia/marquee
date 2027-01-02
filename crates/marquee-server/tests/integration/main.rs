@@ -3,6 +3,7 @@ mod common;
 mod activity_monitors;
 mod api_parity;
 mod api_v1_and_openapi;
+mod arr_migration_http;
 mod arr_v3_ecosystem;
 mod audit_logging;
 mod auth_and_session_security;

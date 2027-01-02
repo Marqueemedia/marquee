@@ -7,6 +7,7 @@
 //! interactive `SessionSystemSettings` session (plus `system.users` for email/invite topics);
 //! other operational endpoints require `system.settings`.
 
+mod arr_migration;
 mod artwork;
 mod backups;
 mod logs;
@@ -490,6 +491,9 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(backups::restore_backup))
         .routes(routes!(backups::stage_db_restore))
         .routes(routes!(backups::delete_backup))
+        .routes(routes!(arr_migration::inspect_arr_source))
+        .routes(routes!(arr_migration::preview_arr_migration))
+        .routes(routes!(arr_migration::start_arr_migration))
         .routes(routes!(logs::list_log_files))
         .routes(routes!(logs::download_log_file))
         .routes(routes!(logs::tail_logs))

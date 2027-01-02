@@ -5780,6 +5780,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/migrations/arr/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["inspect_arr_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/migrations/arr/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["preview_arr_migration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/migrations/arr/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["start_arr_migration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/outbox/dead": {
         parameters: {
             query?: never;
@@ -6423,6 +6471,147 @@ export interface components {
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             seasons?: number[] | null;
             target_library_id?: components["schemas"]["LibraryId"] | null;
+        };
+        /** @enum {string} */
+        ArrConflictPolicyDto: "reuse_identical" | "prefix_with_source" | "skip";
+        /** @enum {string} */
+        ArrCutoverModeDto: "normal" | "import_unmonitored" | "enable_read_only_mode";
+        ArrInspectBody: {
+            allow_insecure_tls?: boolean;
+            api_key: string;
+            base_url: string;
+            source_kind?: components["schemas"]["ArrSourceKindDto"] | null;
+        };
+        ArrInspectResponseDto: {
+            /** Format: int64 */
+            blocklist_total: number;
+            /** Format: int64 */
+            collections_count: number;
+            /** Format: int64 */
+            custom_formats_count: number;
+            /** Format: int64 */
+            delay_profiles_count: number;
+            /** Format: int64 */
+            episode_files_count: number;
+            /** Format: int64 */
+            exclusions_count: number;
+            /** Format: int64 */
+            movie_files_count: number;
+            /** Format: int64 */
+            movies_count: number;
+            phase2_infra: components["schemas"]["ArrPhase2InfraCountsDto"];
+            /** Format: int64 */
+            quality_definitions_count: number;
+            /** Format: int64 */
+            quality_profiles_count: number;
+            /** Format: int64 */
+            release_profiles_count: number;
+            /** Format: int64 */
+            remote_path_mappings_count: number;
+            root_folders: components["schemas"]["ArrRootFolderDto"][];
+            /** Format: int64 */
+            series_count: number;
+            source_kind: components["schemas"]["ArrSourceKindDto"];
+            status: components["schemas"]["ArrSystemStatusDto"];
+            /** Format: int64 */
+            tags_count: number;
+            warnings: string[];
+        };
+        ArrMigrationEntityDiffDto: {
+            /** Format: int64 */
+            to_create: number;
+            /** Format: int64 */
+            to_merge_or_reuse: number;
+            /** Format: int64 */
+            to_rename: number;
+            /** Format: int64 */
+            to_skip: number;
+        };
+        ArrMigrationPlanBody: {
+            allow_insecure_tls?: boolean;
+            api_key: string;
+            base_url: string;
+            conflict_policy?: components["schemas"]["ArrConflictPolicyDto"];
+            cutover_mode?: components["schemas"]["ArrCutoverModeDto"];
+            root_mappings?: components["schemas"]["ArrRootFolderMappingBody"][];
+            scope?: components["schemas"]["ArrMigrationScopeDto"];
+            source_kind?: components["schemas"]["ArrSourceKindDto"] | null;
+        };
+        ArrMigrationPreviewDto: {
+            blocklist: components["schemas"]["ArrMigrationEntityDiffDto"];
+            collections: components["schemas"]["ArrMigrationEntityDiffDto"];
+            custom_formats: components["schemas"]["ArrMigrationEntityDiffDto"];
+            delay_profiles: components["schemas"]["ArrMigrationEntityDiffDto"];
+            exclusions: components["schemas"]["ArrMigrationEntityDiffDto"];
+            media_files: components["schemas"]["ArrMigrationEntityDiffDto"];
+            media_items: components["schemas"]["ArrMigrationEntityDiffDto"];
+            phase2_infra: components["schemas"]["ArrPhase2InfraCountsDto"];
+            quality_profiles: components["schemas"]["ArrMigrationEntityDiffDto"];
+            release_profiles: components["schemas"]["ArrMigrationEntityDiffDto"];
+            remote_path_mappings: components["schemas"]["ArrMigrationEntityDiffDto"];
+            root_mapping_issues: string[];
+            source_kind: components["schemas"]["ArrSourceKindDto"];
+            status: components["schemas"]["ArrSystemStatusDto"];
+            tags: components["schemas"]["ArrMigrationEntityDiffDto"];
+            version_targets: components["schemas"]["ArrMigrationEntityDiffDto"];
+            warnings: string[];
+        };
+        ArrMigrationScopeDto: {
+            /** @default true */
+            enqueue_metadata_refresh: boolean;
+            /** @default true */
+            import_catalog_and_files: boolean;
+            /** @default true */
+            import_delay_and_release_profiles: boolean;
+            /** @default true */
+            import_exclusions_and_blocklist: boolean;
+            /** @default true */
+            import_naming_and_management: boolean;
+            /** @default true */
+            import_quality_and_cfs: boolean;
+            /** @default true */
+            import_remote_path_mappings: boolean;
+        };
+        ArrMigrationStartResponseDto: {
+            job_id: string;
+            source_kind: components["schemas"]["ArrSourceKindDto"];
+        };
+        ArrPhase2InfraCountsDto: {
+            /** Format: int64 */
+            download_clients: number;
+            /** Format: int64 */
+            import_lists: number;
+            /** Format: int64 */
+            indexers: number;
+            /** Format: int64 */
+            notifications: number;
+            /** Format: int64 */
+            prowlarr_indexers: number;
+        };
+        ArrRootFolderDto: {
+            /** Format: int64 */
+            free_space?: number | null;
+            /** Format: int64 */
+            id: number;
+            path: string;
+        };
+        ArrRootFolderMappingBody: {
+            create_target_root_path?: string | null;
+            library_id: string;
+            path_prefix_from?: string | null;
+            path_prefix_to?: string | null;
+            source_root_path: string;
+            target_root_folder_id?: string | null;
+            version_label?: string | null;
+        };
+        /** @enum {string} */
+        ArrSourceKindDto: "radarr" | "sonarr";
+        ArrSystemStatusDto: {
+            app_name: string;
+            branch?: string | null;
+            instance_name?: string | null;
+            os_name?: string | null;
+            version: string;
         };
         ArtworkCacheClearResponse: {
             /** Format: int64 */
@@ -35139,6 +35328,186 @@ export interface operations {
             };
             /** @description Missing system.settings permission */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    inspect_arr_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArrInspectBody"];
+            };
+        };
+        responses: {
+            /** @description Source Sonarr/Radarr inventory snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArrInspectResponseDto"];
+                };
+            };
+            /** @description Invalid URL or API key */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive Admin web session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream source unreachable */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    preview_arr_migration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArrMigrationPlanBody"];
+            };
+        };
+        responses: {
+            /** @description Read-only dry-run migration diff and compatibility warnings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArrMigrationPreviewDto"];
+                };
+            };
+            /** @description Invalid request or mapping */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive Admin web session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream source unreachable */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    start_arr_migration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArrMigrationPlanBody"];
+            };
+        };
+        responses: {
+            /** @description Migration job enqueued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArrMigrationStartResponseDto"];
+                };
+            };
+            /** @description Invalid request or mapping */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive Admin web session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream source unreachable */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

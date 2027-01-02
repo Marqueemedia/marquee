@@ -31757,6 +31757,231 @@
         ]
       }
     },
+    "/api/v1/system/migrations/arr/inspect": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "inspect_arr_source",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArrInspectBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Source Sonarr/Radarr inventory snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArrInspectResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid URL or API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive Admin web session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream source unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/migrations/arr/preview": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "preview_arr_migration",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArrMigrationPlanBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Read-only dry-run migration diff and compatibility warnings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArrMigrationPreviewDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or mapping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive Admin web session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream source unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/migrations/arr/start": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "start_arr_migration",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArrMigrationPlanBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Migration job enqueued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArrMigrationStartResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or mapping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive Admin web session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream source unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/system/outbox/dead": {
       "get": {
         "tags": [
@@ -35216,6 +35441,515 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "ArrConflictPolicyDto": {
+        "type": "string",
+        "enum": [
+          "reuse_identical",
+          "prefix_with_source",
+          "skip"
+        ]
+      },
+      "ArrCutoverModeDto": {
+        "type": "string",
+        "enum": [
+          "normal",
+          "import_unmonitored",
+          "enable_read_only_mode"
+        ]
+      },
+      "ArrInspectBody": {
+        "type": "object",
+        "required": [
+          "base_url",
+          "api_key"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "api_key": {
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "source_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArrSourceKindDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ArrInspectResponseDto": {
+        "type": "object",
+        "required": [
+          "source_kind",
+          "status",
+          "root_folders",
+          "tags_count",
+          "quality_definitions_count",
+          "custom_formats_count",
+          "quality_profiles_count",
+          "delay_profiles_count",
+          "release_profiles_count",
+          "remote_path_mappings_count",
+          "movies_count",
+          "movie_files_count",
+          "series_count",
+          "episode_files_count",
+          "collections_count",
+          "exclusions_count",
+          "blocklist_total",
+          "phase2_infra",
+          "warnings"
+        ],
+        "properties": {
+          "blocklist_total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "collections_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "custom_formats_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "delay_profiles_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "episode_files_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "exclusions_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "movie_files_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "movies_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "phase2_infra": {
+            "$ref": "#/components/schemas/ArrPhase2InfraCountsDto"
+          },
+          "quality_definitions_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "quality_profiles_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "release_profiles_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remote_path_mappings_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "root_folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArrRootFolderDto"
+            }
+          },
+          "series_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "source_kind": {
+            "$ref": "#/components/schemas/ArrSourceKindDto"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ArrSystemStatusDto"
+          },
+          "tags_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ArrMigrationEntityDiffDto": {
+        "type": "object",
+        "required": [
+          "to_create",
+          "to_merge_or_reuse",
+          "to_rename",
+          "to_skip"
+        ],
+        "properties": {
+          "to_create": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to_merge_or_reuse": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to_rename": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to_skip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ArrMigrationPlanBody": {
+        "type": "object",
+        "required": [
+          "base_url",
+          "api_key"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "api_key": {
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "conflict_policy": {
+            "$ref": "#/components/schemas/ArrConflictPolicyDto"
+          },
+          "cutover_mode": {
+            "$ref": "#/components/schemas/ArrCutoverModeDto"
+          },
+          "root_mappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArrRootFolderMappingBody"
+            }
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ArrMigrationScopeDto"
+          },
+          "source_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArrSourceKindDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ArrMigrationPreviewDto": {
+        "type": "object",
+        "required": [
+          "source_kind",
+          "status",
+          "tags",
+          "custom_formats",
+          "quality_profiles",
+          "delay_profiles",
+          "release_profiles",
+          "remote_path_mappings",
+          "collections",
+          "media_items",
+          "version_targets",
+          "media_files",
+          "exclusions",
+          "blocklist",
+          "phase2_infra",
+          "root_mapping_issues",
+          "warnings"
+        ],
+        "properties": {
+          "blocklist": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "collections": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "custom_formats": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "delay_profiles": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "exclusions": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "media_files": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "media_items": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "phase2_infra": {
+            "$ref": "#/components/schemas/ArrPhase2InfraCountsDto"
+          },
+          "quality_profiles": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "release_profiles": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "remote_path_mappings": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "root_mapping_issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_kind": {
+            "$ref": "#/components/schemas/ArrSourceKindDto"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ArrSystemStatusDto"
+          },
+          "tags": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "version_targets": {
+            "$ref": "#/components/schemas/ArrMigrationEntityDiffDto"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ArrMigrationScopeDto": {
+        "type": "object",
+        "properties": {
+          "enqueue_metadata_refresh": {
+            "type": "boolean",
+            "default": true
+          },
+          "import_catalog_and_files": {
+            "type": "boolean",
+            "default": true
+          },
+          "import_delay_and_release_profiles": {
+            "type": "boolean",
+            "default": true
+          },
+          "import_exclusions_and_blocklist": {
+            "type": "boolean",
+            "default": true
+          },
+          "import_naming_and_management": {
+            "type": "boolean",
+            "default": true
+          },
+          "import_quality_and_cfs": {
+            "type": "boolean",
+            "default": true
+          },
+          "import_remote_path_mappings": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "ArrMigrationStartResponseDto": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "source_kind"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "source_kind": {
+            "$ref": "#/components/schemas/ArrSourceKindDto"
+          }
+        }
+      },
+      "ArrPhase2InfraCountsDto": {
+        "type": "object",
+        "required": [
+          "download_clients",
+          "indexers",
+          "prowlarr_indexers",
+          "notifications",
+          "import_lists"
+        ],
+        "properties": {
+          "download_clients": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "import_lists": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "indexers": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "notifications": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "prowlarr_indexers": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ArrRootFolderDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "path"
+        ],
+        "properties": {
+          "free_space": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "ArrRootFolderMappingBody": {
+        "type": "object",
+        "required": [
+          "source_root_path",
+          "library_id"
+        ],
+        "properties": {
+          "create_target_root_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "path_prefix_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path_prefix_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_root_path": {
+            "type": "string"
+          },
+          "target_root_folder_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ArrSourceKindDto": {
+        "type": "string",
+        "enum": [
+          "radarr",
+          "sonarr"
+        ]
+      },
+      "ArrSystemStatusDto": {
+        "type": "object",
+        "required": [
+          "app_name",
+          "version"
+        ],
+        "properties": {
+          "app_name": {
+            "type": "string"
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "os_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
           }
         }
       },
