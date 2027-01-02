@@ -374,7 +374,8 @@ impl AppRuntime {
             secret_key.clone(),
             http_factory.clone(),
             http_resilience.clone(),
-        );
+        )
+        .with_events(events.clone());
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_data_dir(data_dir.clone())

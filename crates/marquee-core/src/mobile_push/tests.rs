@@ -384,7 +384,7 @@ async fn inbox_listing_mark_read_four_case_validation_and_mobile_home_unread_cou
     let bob_n = insert_notif(bob.user_id, "Bob Only", 0).await;
 
     // Home projection reports accurate unread count for Admin.
-    let home = rt.read_models.get_mobile_home(&admin, None).await.unwrap();
+    let home = rt.read_models.get_mobile_home(&admin, None, None).await.unwrap();
     assert_eq!(home.unread_notifications_count, 3);
 
     // Pagination + filters

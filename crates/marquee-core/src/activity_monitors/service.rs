@@ -239,6 +239,10 @@ impl ActivityMonitorService {
                 })
             })
             .await?;
+        self.invalidate_summary_cache().await;
+        if let Ok(st) = self.status().await {
+            self.emit_activity_updated_force(0, 0, 0, st.monitor_count);
+        }
         model_to_view(saved)
     }
 
@@ -321,6 +325,10 @@ impl ActivityMonitorService {
                 })
             })
             .await?;
+        self.invalidate_summary_cache().await;
+        if let Ok(st) = self.status().await {
+            self.emit_activity_updated_force(0, 0, 0, st.monitor_count);
+        }
         model_to_view(saved)
     }
 
@@ -341,6 +349,10 @@ impl ActivityMonitorService {
             return Err(CoreError::NotFound(format!(
                 "Activity monitor {id} not found"
             )));
+        }
+        self.invalidate_summary_cache().await;
+        if let Ok(st) = self.status().await {
+            self.emit_activity_updated_force(0, 0, 0, st.monitor_count);
         }
         Ok(())
     }

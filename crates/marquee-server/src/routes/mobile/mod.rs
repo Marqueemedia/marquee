@@ -159,6 +159,8 @@ pub struct MobileAdminSummaryDto {
     pub queue_failed_count: Option<u64>,
     pub dead_outbox_count: Option<u64>,
     pub health_warning_count: Option<u64>,
+    pub active_streams_count: Option<u64>,
+    pub active_transcode_count: Option<u64>,
 }
 
 impl From<MobileAdminSummaryView> for MobileAdminSummaryDto {
@@ -170,6 +172,8 @@ impl From<MobileAdminSummaryView> for MobileAdminSummaryDto {
             queue_failed_count: v.queue_failed_count,
             dead_outbox_count: v.dead_outbox_count,
             health_warning_count: v.health_warning_count,
+            active_streams_count: v.active_streams_count,
+            active_transcode_count: v.active_transcode_count,
         }
     }
 }
@@ -303,10 +307,15 @@ async fn mobile_home(
     } else {
         None
     };
+    let activity_counts = if principal.has_permission("queue.view") {
+        state.runtime.activity_monitors.cached_stream_counts().await
+    } else {
+        None
+    };
     let view = state
         .runtime
         .read_models
-        .get_mobile_home(&principal, health_warning_count)
+        .get_mobile_home(&principal, health_warning_count, activity_counts)
         .await?;
     Ok(Json(view.into()))
 }

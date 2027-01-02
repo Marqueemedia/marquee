@@ -68,6 +68,7 @@ pub const ALL_MOBILE_CATEGORIES: &[&str] = &[
     "health_issue",
     "leaving_soon",
     "matchmaker_invite",
+    "activity_violation",
 ];
 
 /// Canonical per-row AAD for `user_push_devices.{endpoint_or_token_enc, e2e_auth_secret_enc}`.
@@ -87,6 +88,7 @@ pub fn category_required_permission(category: &str) -> Option<&'static str> {
     match category {
         "request_pending" | "issue_created" => Some("requests.manage"),
         "download_failed" => Some("queue.view"),
+        "activity_violation" => Some("queue.manage"),
         "health_issue" => Some("system.settings"),
         "leaving_soon" => Some("library.view"),
         _ => None,

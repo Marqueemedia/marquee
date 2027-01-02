@@ -15,6 +15,7 @@ export type SaveActivityMonitorBody = Schema<'SaveActivityMonitorBody'>;
 export type MonitorConnectionTestResult = Schema<'MonitorConnectionTestResult'>;
 export type ActivityMonitorStatusItem = Schema<'ActivityMonitorStatusItemDto'>;
 export type ActivityStatusResponse = Schema<'ActivityStatusDto'>;
+export type ActivitySummaryResponse = Schema<'ActivitySummaryDto'>;
 export type MonitorStreamEntry = Schema<'MonitorStreamEntryDto'>;
 export type MonitorServerEntry = Schema<'MonitorServerEntryDto'>;
 export type MonitorLiveError = Schema<'MonitorLiveErrorDto'>;
@@ -60,6 +61,10 @@ export function testUnsavedActivityMonitor(
 
 export function getActivityStatus(): Promise<ActivityStatusResponse> {
   return api.get('/api/v1/activity/status');
+}
+
+export function getActivitySummary(): Promise<ActivitySummaryResponse> {
+  return api.get('/api/v1/activity/summary');
 }
 
 export function getActivityStreams(

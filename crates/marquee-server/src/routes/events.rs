@@ -77,7 +77,8 @@ fn event_allowed_for_principal(
         DomainEvent::HealthUpdated => can_view_system,
         DomainEvent::QueueUpdated
         | DomainEvent::DownloadImported { .. }
-        | DomainEvent::DownloadFailed { .. } => can_view_queue,
+        | DomainEvent::DownloadFailed { .. }
+        | DomainEvent::ActivityUpdated { .. } => can_view_queue,
         DomainEvent::MediaUpdated { .. } => can_view_library,
         DomainEvent::ImportListSynced { owner_user_id, .. } => match owner_user_id {
             // Personal list sync events require an interactive session with `lists.personal` (M-15).

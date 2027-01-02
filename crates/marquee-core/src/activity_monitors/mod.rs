@@ -7,13 +7,16 @@
 //! Invariants: strictly Core Kernel (zero sidecar imports); zero DB write transactions held
 //! across outbound HTTP calls; all tokens encrypted with ChaCha20-Poly1305 per-row AAD.
 
+mod enrichment;
 mod live;
 mod service;
 mod types;
 
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use moka::future::Cache;
 use sea_orm::EntityTrait;
 use secrecy::SecretString;
 
@@ -26,12 +29,31 @@ use marquee_integrations::resilience::HttpResilience;
 
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
+use crate::events::{DomainEvent, EventBus};
 
 pub use self::types::{
-    ActivityMonitorStatusItem, ActivityMonitorView, ActivityStatusView, AggregatedStreamsView,
-    MonitorLiveError, MonitorServerEntry, MonitorStreamEntry, SaveActivityMonitorInput,
-    TerminateMonitorStreamInput, aad_activity_monitor_token,
+    ActivityMonitorStatusItem, ActivityMonitorView, ActivityStatusView, ActivitySummaryView,
+    AggregatedStreamsView, EnrichedHistoryItem, EnrichedHistoryPage, MonitorLiveError,
+    MonitorServerEntry, MonitorStreamEntry, SaveActivityMonitorInput, TerminateMonitorStreamInput,
+    aad_activity_monitor_token,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActivityFingerprint {
+    pub monitor_count: u64,
+    pub streams: Vec<(i64, String, String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedActivitySummary {
+    pub active_streams_count: u64,
+    pub direct_play_count: u64,
+    pub direct_stream_count: u64,
+    pub transcode_count: u64,
+    pub total_bandwidth_kbps: u64,
+    pub lan_bandwidth_kbps: u64,
+    pub wan_bandwidth_kbps: u64,
+}
 
 /// Instance-owned service managing configured Tracearr and Tautulli monitors and delegating
 /// live streams, stream termination, history, stats, users, violations, and artwork queries.
@@ -41,6 +63,9 @@ pub struct ActivityMonitorService {
     pub(super) secret_key: Arc<SecretKey>,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
+    pub(super) events: Option<EventBus>,
+    pub(super) summary_cache: Cache<(), CachedActivitySummary>,
+    pub(super) last_fingerprint: Arc<Mutex<Option<ActivityFingerprint>>>,
 }
 
 impl ActivityMonitorService {
@@ -50,11 +75,83 @@ impl ActivityMonitorService {
         http: HttpClientFactory,
         http_resilience: HttpResilience,
     ) -> Self {
+        let summary_cache = Cache::builder()
+            .max_capacity(1)
+            .time_to_live(Duration::from_secs(10))
+            .build();
         Self {
             db,
             secret_key,
             http,
             http_resilience,
+            events: None,
+            summary_cache,
+            last_fingerprint: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attaches the instance-owned [`EventBus`] so stream state transitions and monitor CRUD
+    /// emit `activity.updated` SSE events.
+    pub fn with_events(mut self, events: EventBus) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    pub(super) async fn invalidate_summary_cache(&self) {
+        self.summary_cache.invalidate(&()).await;
+    }
+
+    pub(super) fn emit_activity_updated_if_changed(
+        &self,
+        fp: ActivityFingerprint,
+        active_streams: u32,
+        transcode_count: u32,
+        total_bandwidth_kbps: u64,
+    ) {
+        let monitor_count = fp.monitor_count;
+        let changed = {
+            let mut guard = self
+                .last_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref() == Some(&fp) {
+                false
+            } else {
+                *guard = Some(fp);
+                true
+            }
+        };
+        if changed && let Some(ref bus) = self.events {
+            bus.publish(DomainEvent::ActivityUpdated {
+                active_streams,
+                transcode_count,
+                total_bandwidth_kbps,
+                monitor_count,
+            });
+        }
+    }
+
+    pub(super) fn emit_activity_updated_force(
+        &self,
+        active_streams: u32,
+        transcode_count: u32,
+        total_bandwidth_kbps: u64,
+        monitor_count: u64,
+    ) {
+        {
+            let mut guard = self
+                .last_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        if let Some(ref bus) = self.events {
+            bus.publish(DomainEvent::ActivityUpdated {
+                active_streams,
+                transcode_count,
+                total_bandwidth_kbps,
+                monitor_count,
+            });
         }
     }
 

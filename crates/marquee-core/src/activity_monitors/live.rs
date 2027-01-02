@@ -7,7 +7,9 @@
 //! unless `include_ip` is set (`queue.manage` or `system.audit`); stream terminations write an
 //! `audit_logs` entry with `provider = monitor_type.as_str()` (`VARCHAR(32)`).
 
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::time::Duration;
 
 use futures::future::join_all;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -16,22 +18,24 @@ use serde_json::json;
 use marquee_db::entities::activity_monitors;
 use marquee_domain::{ActivityMonitorId, ActivityMonitorType, UserId};
 use marquee_integrations::activity_monitors::{
-    ActivityMonitorArtworkError, ActivityStatsSnapshot, HistoryPage, HistoryQuery,
-    MonitorArtworkPayload, MonitorUserPage, MonitorUserQuery, MonitorViolationPage,
-    MonitorViolationQuery, StreamsSummary, TerminateStreamRequest, TerminateStreamResult,
-    activity_monitor_capabilities, build_activity_monitor_client,
-    validate_relative_artwork_path, validate_stream_id,
+    ActivityMonitorArtworkError, ActivityStatsSnapshot, HistoryQuery, MonitorArtworkPayload,
+    MonitorUserPage, MonitorUserQuery, MonitorViolationPage, MonitorViolationQuery, StreamsSummary,
+    TerminateStreamRequest, TerminateStreamResult, activity_monitor_capabilities,
+    build_activity_monitor_client, validate_relative_artwork_path, validate_stream_id,
 };
 use marquee_integrations::http::redact_secrets_in_text;
 
-use crate::auth::{AuditContext, record_audit_tx};
+use crate::auth::{AuditContext, AuthPrincipal, record_audit_tx};
 use crate::error::CoreError;
 
-use super::ActivityMonitorService;
-use super::types::{
-    AggregatedStreamsView, MonitorLiveError, MonitorServerEntry, MonitorStreamEntry,
-    TerminateMonitorStreamInput,
+use super::enrichment::{
+    MediaLookupKey, resolve_allowed_usernames_for_user, resolve_media_links,
 };
+use super::types::{
+    ActivitySummaryView, AggregatedStreamsView, EnrichedHistoryItem, EnrichedHistoryPage,
+    MonitorLiveError, MonitorServerEntry, MonitorStreamEntry, TerminateMonitorStreamInput,
+};
+use super::{ActivityFingerprint, ActivityMonitorService, CachedActivitySummary};
 
 impl ActivityMonitorService {
     async fn select_monitor_row(
@@ -81,6 +85,7 @@ impl ActivityMonitorService {
                 .all(self.db.read().conn())
                 .await?,
         };
+        let monitor_count = rows.len() as u64;
         if rows.is_empty() {
             return Ok(AggregatedStreamsView {
                 summary: StreamsSummary::default(),
@@ -121,10 +126,17 @@ impl ActivityMonitorService {
         let mut streams = Vec::new();
         let mut servers = Vec::new();
         let mut errors = Vec::new();
+        let mut ok_count = 0u64;
 
         for res in results {
             match res {
                 Ok((mid, mname, mtype, snap)) => {
+                    ok_count += 1;
+                    let server_type_by_id: HashMap<String, String> = snap
+                        .servers
+                        .iter()
+                        .map(|s| (s.id.clone(), s.server_type.to_ascii_lowercase()))
+                        .collect();
                     summary.total = summary.total.saturating_add(snap.summary.total);
                     summary.direct_play =
                         summary.direct_play.saturating_add(snap.summary.direct_play);
@@ -145,10 +157,27 @@ impl ActivityMonitorService {
                         if !include_ip {
                             st.ip_address = None;
                         }
+                        let media_server_type = match mtype {
+                            ActivityMonitorType::Tautulli => Some("plex".to_string()),
+                            ActivityMonitorType::Tracearr => st
+                                .server_id
+                                .as_deref()
+                                .and_then(|sid| server_type_by_id.get(sid))
+                                .cloned(),
+                        };
+                        let position_secs = st.progress_ms.map(|ms| ms / 1000);
+                        let duration_secs = st.duration_ms.map(|ms| ms / 1000);
                         streams.push(MonitorStreamEntry {
                             monitor_id: mid,
                             monitor_name: mname.clone(),
                             monitor_type: mtype,
+                            media_server_type,
+                            position_secs,
+                            duration_secs,
+                            media_item_id: None,
+                            tmdb_id: None,
+                            poster_url: None,
+                            user_avatar_url: None,
                             stream: st,
                         });
                     }
@@ -168,6 +197,68 @@ impl ActivityMonitorService {
                     });
                 }
             }
+        }
+
+        // Batch-resolve local library cross-links and safe Marquee-relative artwork URLs.
+        if !streams.is_empty() {
+            let mids: Vec<ActivityMonitorId> = streams.iter().map(|s| s.monitor_id).collect();
+            let keys: Vec<MediaLookupKey> = streams
+                .iter()
+                .map(|s| MediaLookupKey {
+                    title: s.stream.title.clone(),
+                    show_title: s.stream.show_title.clone(),
+                    media_type: s.stream.media_type.clone(),
+                    year: s.stream.year,
+                    thumb_path: s.stream.thumb_path.clone(),
+                    user_avatar_path: s.stream.user_avatar_path.clone(),
+                })
+                .collect();
+            let links = resolve_media_links(self.db.read().conn(), &mids, &keys).await;
+            for (entry, link) in streams.iter_mut().zip(links) {
+                entry.media_item_id = link.media_item_id;
+                entry.tmdb_id = link.tmdb_id;
+                entry.poster_url = link.poster_url;
+                entry.user_avatar_url = link.user_avatar_url;
+            }
+        }
+
+        // Update summary cache & emit `activity.updated` only on meaningful state transitions.
+        if monitor_id.is_none() && server_id.is_none() && ok_count > 0 {
+            self.summary_cache
+                .insert(
+                    (),
+                    CachedActivitySummary {
+                        active_streams_count: u64::from(summary.total),
+                        direct_play_count: u64::from(summary.direct_play),
+                        direct_stream_count: u64::from(summary.direct_stream),
+                        transcode_count: u64::from(summary.transcode),
+                        total_bandwidth_kbps: summary.total_bandwidth_kbps,
+                        lan_bandwidth_kbps: summary.lan_bandwidth_kbps,
+                        wan_bandwidth_kbps: summary.wan_bandwidth_kbps,
+                    },
+                )
+                .await;
+            let mut fp_streams: Vec<(i64, String, String, String)> = streams
+                .iter()
+                .map(|s| {
+                    (
+                        s.monitor_id.as_i64(),
+                        s.stream.stream_id.clone(),
+                        s.stream.state.clone(),
+                        s.stream.transcode_decision.clone(),
+                    )
+                })
+                .collect();
+            fp_streams.sort();
+            self.emit_activity_updated_if_changed(
+                ActivityFingerprint {
+                    monitor_count,
+                    streams: fp_streams,
+                },
+                summary.total,
+                summary.transcode,
+                summary.total_bandwidth_kbps,
+            );
         }
 
         Ok(AggregatedStreamsView {
@@ -263,17 +354,132 @@ impl ActivityMonitorService {
             );
         }
 
+        self.invalidate_summary_cache().await;
+        if let Ok(st) = self.status().await {
+            self.emit_activity_updated_force(0, 0, 0, st.monitor_count);
+        }
+
         Ok(result)
+    }
+
+    /// Returns cached/bounded live activity summary for dashboard badges and mobile widgets.
+    pub async fn get_summary(&self, include_moderation: bool) -> Result<ActivitySummaryView, CoreError> {
+        let status = self.status().await?;
+        if !status.enabled || status.monitor_count == 0 {
+            return Ok(ActivitySummaryView::default());
+        }
+        let cached = match self.summary_cache.get(&()).await {
+            Some(c) => Some(c),
+            None => {
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.get_streams(None, None, false),
+                )
+                .await
+                {
+                    Ok(Ok(view)) if view.errors.len() < status.monitor_count as usize => {
+                        Some(CachedActivitySummary {
+                            active_streams_count: u64::from(view.summary.total),
+                            direct_play_count: u64::from(view.summary.direct_play),
+                            direct_stream_count: u64::from(view.summary.direct_stream),
+                            transcode_count: u64::from(view.summary.transcode),
+                            total_bandwidth_kbps: view.summary.total_bandwidth_kbps,
+                            lan_bandwidth_kbps: view.summary.lan_bandwidth_kbps,
+                            wan_bandwidth_kbps: view.summary.wan_bandwidth_kbps,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        let violations_monitor_id = status
+            .monitors
+            .iter()
+            .find(|m| m.capabilities.supports_violations)
+            .map(|m| m.id);
+        let recent_violations_count = if include_moderation && violations_monitor_id.is_some() {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                self.get_stats(violations_monitor_id, 7, None, true),
+            )
+            .await
+            {
+                Ok(Ok((_, stats))) => stats.recent_violations,
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        match cached {
+            Some(c) => Ok(ActivitySummaryView {
+                enabled: true,
+                monitor_count: status.monitor_count,
+                active_streams_count: c.active_streams_count,
+                direct_play_count: c.direct_play_count,
+                direct_stream_count: c.direct_stream_count,
+                transcode_count: c.transcode_count,
+                total_bandwidth_kbps: c.total_bandwidth_kbps,
+                lan_bandwidth_kbps: c.lan_bandwidth_kbps,
+                wan_bandwidth_kbps: c.wan_bandwidth_kbps,
+                recent_violations_count,
+            }),
+            None => Ok(ActivitySummaryView {
+                enabled: true,
+                monitor_count: status.monitor_count,
+                recent_violations_count,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Best-effort cached `(active_streams_count, transcode_count)` for `GET /api/v1/mobile/home`.
+    /// Returns `None` immediately without outbound HTTP when no monitor is enabled.
+    pub async fn cached_stream_counts(&self) -> Option<(u64, u64)> {
+        if !self.has_enabled_monitor().await.ok()? {
+            return None;
+        }
+        if let Some(c) = self.summary_cache.get(&()).await {
+            return Some((c.active_streams_count, c.transcode_count));
+        }
+        let view = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.get_streams(None, None, false),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let monitor_count = self.status().await.ok()?.monitor_count;
+        if monitor_count > 0 && view.errors.len() >= monitor_count as usize {
+            return None;
+        }
+        Some((u64::from(view.summary.total), u64::from(view.summary.transcode)))
     }
 
     pub async fn get_history(
         &self,
         monitor_id: Option<ActivityMonitorId>,
-        query: HistoryQuery,
+        mut query: HistoryQuery,
         include_ip: bool,
-    ) -> Result<(ActivityMonitorId, HistoryPage), CoreError> {
+        mine_for: Option<&AuthPrincipal>,
+    ) -> Result<EnrichedHistoryPage, CoreError> {
         let row = self.select_monitor_row(monitor_id, false).await?;
         let mid = ActivityMonitorId::new(row.id);
+        let mtype = ActivityMonitorType::from_str(&row.monitor_type).map_err(|_| {
+            CoreError::validation(
+                format!("Unsupported activity monitor type '{}'", row.monitor_type),
+                Some("monitor_id"),
+            )
+        })?;
+        let allowed_usernames = if let Some(principal) = mine_for {
+            let (query_user, allowed) =
+                resolve_allowed_usernames_for_user(self.db.read().conn(), principal).await?;
+            query.user = Some(query_user);
+            Some(allowed)
+        } else {
+            None
+        };
         let conn = self.row_to_conn(&row)?;
         let client = build_activity_monitor_client(
             self.http.clone(),
@@ -285,12 +491,61 @@ impl ActivityMonitorService {
             .get_history(&query)
             .await
             .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+
+        let mut total = page.total;
+        if let Some(ref allowed) = allowed_usernames {
+            let before = page.items.len();
+            page.items
+                .retain(|it| allowed.contains(&it.username.trim().to_ascii_lowercase()));
+            if page.items.len() != before {
+                total = page.items.len() as u64;
+            }
+        }
         if !include_ip {
             for item in &mut page.items {
                 item.ip_address = None;
             }
         }
-        Ok((mid, page))
+
+        let mids = vec![mid; page.items.len()];
+        let keys: Vec<MediaLookupKey> = page
+            .items
+            .iter()
+            .map(|it| MediaLookupKey {
+                title: it.title.clone(),
+                show_title: it.show_title.clone(),
+                media_type: it.media_type.clone(),
+                year: it.year,
+                thumb_path: it.thumb_path.clone(),
+                user_avatar_path: it.user_avatar_path.clone(),
+            })
+            .collect();
+        let links = resolve_media_links(self.db.read().conn(), &mids, &keys).await;
+        let items: Vec<EnrichedHistoryItem> = page
+            .items
+            .into_iter()
+            .zip(links)
+            .map(|(item, link)| EnrichedHistoryItem {
+                monitor_type: mtype,
+                media_item_id: link.media_item_id,
+                tmdb_id: link.tmdb_id,
+                poster_url: link.poster_url,
+                user_avatar_url: link.user_avatar_url,
+                item,
+            })
+            .collect();
+        let has_more =
+            (page.page as u64).saturating_mul(page.page_size.max(1) as u64) < total;
+
+        Ok(EnrichedHistoryPage {
+            monitor_id: mid,
+            monitor_type: mtype,
+            items,
+            total,
+            page: page.page,
+            page_size: page.page_size,
+            has_more,
+        })
     }
 
     pub async fn get_stats(

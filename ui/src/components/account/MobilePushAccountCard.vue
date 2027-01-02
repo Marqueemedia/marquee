@@ -39,6 +39,7 @@ const CATEGORY_LABELS: Array<{ key: string; label: string }> = [
   { key: 'health_issue', label: 'System health issue' },
   { key: 'leaving_soon', label: 'Title leaving soon' },
   { key: 'matchmaker_invite', label: 'Matchmaker invite' },
+  { key: 'activity_violation', label: 'Streaming rule violation' },
 ];
 
 const COMMON_TIMEZONES = [

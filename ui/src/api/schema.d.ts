@@ -484,6 +484,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/activity/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_summary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/activity/users": {
         parameters: {
             query?: never;
@@ -6107,6 +6123,27 @@ export interface components {
             monitor_count: number;
             monitors: components["schemas"]["ActivityMonitorStatusItemDto"][];
         };
+        ActivitySummaryDto: {
+            /** Format: int64 */
+            active_streams_count: number;
+            /** Format: int64 */
+            direct_play_count: number;
+            /** Format: int64 */
+            direct_stream_count: number;
+            enabled: boolean;
+            /** Format: int64 */
+            lan_bandwidth_kbps: number;
+            /** Format: int64 */
+            monitor_count: number;
+            /** Format: int64 */
+            recent_violations_count?: number | null;
+            /** Format: int64 */
+            total_bandwidth_kbps: number;
+            /** Format: int64 */
+            transcode_count: number;
+            /** Format: int64 */
+            wan_bandwidth_kbps: number;
+        };
         ActivityTrendPoint: {
             date: string;
             /** Format: int64 */
@@ -7386,6 +7423,14 @@ export interface components {
             public_url_configured: boolean;
             reply_to?: string | null;
         };
+        EnrichedHistoryItemDto: components["schemas"]["HistoryItem"] & {
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            monitor_type: components["schemas"]["ActivityMonitorType"];
+            poster_url?: string | null;
+            /** Format: int32 */
+            tmdb_id?: number | null;
+            user_avatar_url?: string | null;
+        };
         EpisodeDetailResponse: {
             /** Format: int32 */
             absolute_number?: number | null;
@@ -7739,15 +7784,6 @@ export interface components {
             watched: boolean;
             /** Format: int32 */
             year?: number | null;
-        };
-        HistoryPage: {
-            items: components["schemas"]["HistoryItem"][];
-            /** Format: int32 */
-            page: number;
-            /** Format: int32 */
-            page_size: number;
-            /** Format: int64 */
-            total: number;
         };
         HygienePolicy: {
             /**
@@ -8864,6 +8900,10 @@ export interface components {
         };
         MobileAdminSummaryDto: {
             /** Format: int64 */
+            active_streams_count?: number | null;
+            /** Format: int64 */
+            active_transcode_count?: number | null;
+            /** Format: int64 */
             dead_outbox_count?: number | null;
             /** Format: int64 */
             health_warning_count?: number | null;
@@ -9003,9 +9043,19 @@ export interface components {
             server_type: string;
         };
         MonitorStreamEntryDto: components["schemas"]["ActiveStreamItem"] & {
+            /** Format: int64 */
+            duration_secs?: number | null;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_server_type?: string | null;
             monitor_id: components["schemas"]["ActivityMonitorId"];
             monitor_name: string;
             monitor_type: components["schemas"]["ActivityMonitorType"];
+            /** Format: int64 */
+            position_secs?: number | null;
+            poster_url?: string | null;
+            /** Format: int32 */
+            tmdb_id?: number | null;
+            user_avatar_url?: string | null;
         };
         MonitorUserItem: {
             avatar_path?: string | null;
@@ -9890,8 +9940,17 @@ export interface components {
             subtitle?: string | null;
             title: string;
         };
-        PlaybackHistoryResponse: components["schemas"]["HistoryPage"] & {
+        PlaybackHistoryResponse: {
+            has_more: boolean;
+            items: components["schemas"]["EnrichedHistoryItemDto"][];
             monitor_id: components["schemas"]["ActivityMonitorId"];
+            monitor_type: components["schemas"]["ActivityMonitorType"];
+            /** Format: int32 */
+            page: number;
+            /** Format: int32 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
         };
         PlexAccountLinkPollResponseDto: {
             authorized: boolean;
@@ -14396,6 +14455,11 @@ export interface operations {
                 search?: string | null;
                 server_id?: string | null;
                 transcode_decision?: string | null;
+                /**
+                 * @description When `true`, scopes watch history strictly to the signed-in caller's usernames
+                 *     (local + linked federated identities) and allows `library.view`/`requests.create` callers.
+                 */
+                mine?: boolean | null;
             };
             header?: never;
             path?: never;
@@ -14421,7 +14485,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing queue.view permission */
+            /** @description Missing queue.view (or library.view/requests.create for mine=true) permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -14491,7 +14555,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing queue.view permission */
+            /** @description Missing queue.view or library.view permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -14728,6 +14792,44 @@ export interface operations {
             };
             /** @description Upstream error */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached aggregate active stream counts and bandwidth summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivitySummaryDto"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

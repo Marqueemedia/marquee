@@ -154,10 +154,15 @@ Allows apps to validate compatibility, subpath routing, and push capabilities be
 ### 3.2b Streaming Activity Monitors (`Tracearr` & `Tautulli`)
 When `handshake.activity_monitor_enabled` is `true`, mobile clients can surface a **Streaming** tab backed by:
 - `GET /api/v1/activity/status` (`queue.view`, `ReadDb`-only) — enabled monitors and capabilities.
-- `GET /api/v1/activity/streams` (`queue.view`) — aggregated live sessions & bandwidth; `ip_address` redacted unless caller holds `queue.manage`/`system.audit`.
-- `POST /api/v1/activity/streams/terminate` (`queue.manage`) — stop an active stream (`{ monitor_id, stream_id, reason? }`), audited in `audit_logs`.
-- `GET /api/v1/activity/{history,stats,users}` (`queue.view`) and `GET /api/v1/activity/violations` (`queue.manage`, Tracearr only; `supported: false` on Tautulli).
-- `GET /api/v1/activity/monitors/{id}/artwork?path=...` (`queue.view`) — same-origin raster artwork proxy (`Authorization: Bearer mqd_...`).
+- `GET /api/v1/activity/summary` (`queue.view`) — cached (10s TTL) aggregate `active_streams_count`, `direct_play_count`, `direct_stream_count`, `transcode_count`, bandwidth, and `queue.manage`-gated `recent_violations_count`.
+- `GET /api/v1/activity/streams` (`queue.view`) — aggregated live sessions & bandwidth, enriched with `media_server_type`, `position_secs`, `duration_secs`, `media_item_id`, `tmdb_id`, and safe Marquee-relative `poster_url`/`user_avatar_url` (never raw LAN URLs or API keys); `ip_address` redacted unless caller holds `queue.manage`/`system.audit`.
+- `POST /api/v1/activity/streams/terminate` (`queue.manage`) — stop an active stream (`{ monitor_id, stream_id, reason? }`), audited in `audit_logs` and invalidating summary cache + emitting `activity.updated`.
+- `GET /api/v1/activity/history?page=1&page_size=25&mine=false` (`queue.view`; `mine=true` also allowed for `library.view`/`requests.create`, strictly scoped to caller's local + linked federated usernames) — returns `monitor_id`, `monitor_type`, `items` (enriched with `media_item_id`/`tmdb_id`/`poster_url`/`user_avatar_url`), `total`, `page`, `page_size`, `has_more`.
+- `GET /api/v1/activity/{stats,users}` (`queue.view`; moderation fields gated behind `queue.manage`) and `GET /api/v1/activity/violations` (`queue.manage`, Tracearr only; `supported: false` on Tautulli).
+- `GET /api/v1/activity/monitors/{id}/artwork?path=...` (`queue.view` or `library.view`) — same-origin subpath-pinned raster artwork proxy (`Authorization: Bearer mqd_...`).
+- **Home Widget / Badge:** `GET /api/v1/mobile/home` folds cached `active_streams_count` and `active_transcode_count` into `admin_summary` when caller holds `queue.view`.
+- **Real-Time SSE:** `GET /api/v1/events` emits `activity.updated` (`queue.view`) on stream start/stop/state/decision transitions or monitor CRUD (never per-second progress ticks).
+- **Push Category & Deep Link:** `activity_violation` registered in `/api/v1/mobile/preferences` (gated on `queue.manage`); deep link `marquee://activity` (or `marquee://media/{id}`).
 
 ### 3.3 `GET /api/v1/mobile/resolve-url?url=...` (`RequireAll(&[LibraryView])`, `ReadDb`-Only)
 Powers OS Share Sheet extensions without duplicating URL parsing across Swift and Kotlin:

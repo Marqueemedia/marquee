@@ -433,12 +433,14 @@ Each saved server profile stores:
 | :--- | :--- | :--- |
 | `GET /api/v1/mobile/handshake` | Server identity & capability discovery | Public; returns `instance_id`, `instance_name`, `server_version`, `api_version`, `min_android_version`, `public_url`, `mounted_base_path`, `auth_providers`, `push`, `activity_monitor_enabled` |
 | `GET /api/v1/activity/status` | Check connected Tracearr/Tautulli monitors | Requires `queue.view`; drives showing/hiding the Streaming tab |
-| `GET /api/v1/activity/streams` | Aggregated live streams & bandwidth | Requires `queue.view`; viewer `ip_address` included only with `queue.manage`/`system.audit` |
-| `POST /api/v1/activity/streams/terminate` | Stop an active stream | Requires `queue.manage`; body `{ monitor_id, stream_id, reason? }`; audited in `audit_logs` |
-| `GET /api/v1/activity/{history,stats,users}` | Watch history, playback trends/top media, users | Requires `queue.view`; supports `monitor_id` filter |
+| `GET /api/v1/activity/summary` | Cached active stream counts & bandwidth | Requires `queue.view`; 10s TTL; `recent_violations_count` gated on `queue.manage` |
+| `GET /api/v1/activity/streams` | Aggregated live streams & bandwidth | Requires `queue.view`; includes `media_server_type`, `position_secs`, `duration_secs`, `media_item_id`, `tmdb_id`, and safe Marquee-relative `poster_url`/`user_avatar_url`; `ip_address` included only with `queue.manage`/`system.audit` |
+| `POST /api/v1/activity/streams/terminate` | Stop an active stream | Requires `queue.manage`; body `{ monitor_id, stream_id, reason? }`; audited in `audit_logs`; emits `activity.updated` |
+| `GET /api/v1/activity/history` | Watch history (`?page=&page_size=&mine=`) | Requires `queue.view`; `mine=true` also allowed for `library.view`/`requests.create` (strictly scoped to caller's local + linked federated usernames); includes `monitor_type`, `has_more`, `media_item_id`, `tmdb_id`, `poster_url`, `user_avatar_url` |
+| `GET /api/v1/activity/{stats,users}` | Playback trends/top media, users | Requires `queue.view`; moderation fields (`recent_violations`, `trust_score`, `total_violations`) gated on `queue.manage` |
 | `GET /api/v1/activity/violations` | Tracearr rule/abuse violations | Requires `queue.manage`; returns `supported: false` for Tautulli |
-| `GET /api/v1/activity/monitors/{id}/artwork?path=...` | Proxied raster stream artwork | Requires `queue.view`; fetch with `Authorization: Bearer mqd_...` |
-| `GET /api/v1/mobile/home` | Composite cellular-friendly dashboard | Returns `in_flight_requests`, `leaving_soon`, `upcoming_calendar`, `unread_notifications_count`, `admin_summary` (`null` if non-staff; each count permission-gated) |
+| `GET /api/v1/activity/monitors/{id}/artwork?path=...` | Proxied raster stream artwork | Requires `queue.view` or `library.view`; fetch with `Authorization: Bearer mqd_...` |
+| `GET /api/v1/mobile/home` | Composite cellular-friendly dashboard | Returns `in_flight_requests`, `leaving_soon`, `upcoming_calendar`, `unread_notifications_count`, `admin_summary` (`null` if non-staff; includes cached `active_streams_count`/`active_transcode_count` for `queue.view`) |
 | `GET /api/v1/mobile/resolve-url?url=...` | OS Share Sheet target lookup | Requires `library.view`; supports IMDb, TMDB, TVDB, AniList, MAL, Trakt, Letterboxd, `marquee://*` |
 | `GET /api/v1/mobile/inbox` | Notification Bell & `direct_poll` catch-up | Query: `since` (RFC 3339), `unread_only` (`bool`), `before_id` (`Long`), `limit` (`1..=100`, default `50`) → `{ items, unread_count, has_more }` |
 | `POST /api/v1/mobile/inbox/read` | Mark notifications read | Body: `{ "all": true }` **OR** `{ "ids": [1, 2] }` (never both; empty `ids` → `400`; missing/foreign ID → `404`) |
@@ -447,7 +449,7 @@ Each saved server profile stores:
 | `PATCH /api/v1/mobile/devices/{id}` | Rotate FCM/UnifiedPush token or `app_version` | Preserves omitted secrets; returns `409 Conflict` on concurrent update (retry cleanly!) |
 | `DELETE /api/v1/mobile/devices/{id}` | Unregister push device | `204 No Content` |
 | `POST /api/v1/mobile/devices/{id}/test` | Enqueue E2E test push | `202 Accepted`; `15s` per-device cooldown (`429`) |
-| `GET / PUT /api/v1/mobile/preferences` | Master toggle, 10 category toggles, DST quiet hours | `quiet_hours_start_min` & `quiet_hours_end_min` (`0..=1439`, must differ), `quiet_hours_tz` (IANA string e.g. `TimeZone.getDefault().id`) |
+| `GET / PUT /api/v1/mobile/preferences` | Master toggle, 11 category toggles (incl. `activity_violation`), DST quiet hours | `quiet_hours_start_min` & `quiet_hours_end_min` (`0..=1439`, must differ), `quiet_hours_tz` (IANA string e.g. `TimeZone.getDefault().id`) |
 
 > **RBAC UI Adaptation:** Read `principal.permissions` from auth response / `GET /api/v1/auth/me` and hide tabs/actions the user lacks (`library.view`, `requests.create`, `requests.manage`, `queue.view`, `queue.manage`, `calendar.view`, `system.settings`). Never hardcode role names.
 
@@ -455,8 +457,8 @@ Each saved server profile stores:
 Use Ktor’s **`ktor-client-sse`** while app is foregrounded (cancel on `ON_STOP` after ~15s grace):
 - Store the latest wire `id` (`<boot_id>:<seq>`) in memory/DataStore and send `Last-Event-ID: <boot_id>:<seq>` on reconnect.
 - If server emits **`event: system.resync`** (restart or `> 512` event gap), perform a single clean refresh of active screens and adopt the new `id` (prevents resync loops).
-- **All 15 Exact Wire Event Names** ([events.rs](../crates/marquee-core/src/events.rs)):
-  `job.started`, `job.progress`, `job.completed`, `job.failed`, `media.updated`, `queue.updated`, `download.imported`, `download.failed`, `health.updated`, `request.created`, `request.updated`, `request.progress`, `issue.updated`, `watchlist.updated`, `import_list.synced`.
+- **All 16 Exact Wire Event Names** ([events.rs](../crates/marquee-core/src/events.rs)):
+  `job.started`, `job.progress`, `job.completed`, `job.failed`, `media.updated`, `queue.updated`, `download.imported`, `download.failed`, `health.updated`, `request.created`, `request.updated`, `request.progress`, `issue.updated`, `watchlist.updated`, `import_list.synced`, `activity.updated` (summary-only transition event, gated on `queue.view`).
 
 ### 6.5 Multi-Transport Push & Pure-JDK RFC 8291 (`aes128gcm`) Decryption
 - **Transport selection:**

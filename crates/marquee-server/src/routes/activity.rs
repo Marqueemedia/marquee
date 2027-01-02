@@ -12,8 +12,8 @@ use std::sync::Arc;
 use axum::{
     Extension, Json,
     body::Body,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
+    extract::{FromRequestParts, Path, Query, State},
+    http::{StatusCode, header, request::Parts},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
@@ -21,12 +21,13 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    ActivityMonitorStatusItem, ActivityStatusView, AggregatedStreamsView, MonitorLiveError,
-    MonitorServerEntry, MonitorStreamEntry, TerminateMonitorStreamInput,
+    ActivityMonitorStatusItem, ActivityStatusView, ActivitySummaryView, AggregatedStreamsView,
+    EnrichedHistoryItem, EnrichedHistoryPage, MonitorLiveError, MonitorServerEntry,
+    MonitorStreamEntry, TerminateMonitorStreamInput,
 };
-use marquee_domain::{ActivityMonitorId, ActivityMonitorType};
+use marquee_domain::{ActivityMonitorId, ActivityMonitorType, MediaItemId};
 use marquee_integrations::activity_monitors::{
-    ActiveStreamItem, ActivityMonitorCapabilities, ActivityStatsSnapshot, HistoryPage,
+    ActiveStreamItem, ActivityMonitorCapabilities, ActivityStatsSnapshot, HistoryItem,
     HistoryQuery, MonitorServerSummary, MonitorUserPage, MonitorUserQuery, MonitorViolationPage,
     MonitorViolationQuery, StreamsSummary, TerminateStreamResult,
 };
@@ -76,6 +77,13 @@ pub struct MonitorStreamEntryDto {
     pub monitor_id: ActivityMonitorId,
     pub monitor_name: String,
     pub monitor_type: ActivityMonitorType,
+    pub media_server_type: Option<String>,
+    pub position_secs: Option<u64>,
+    pub duration_secs: Option<u64>,
+    pub media_item_id: Option<MediaItemId>,
+    pub tmdb_id: Option<i32>,
+    pub poster_url: Option<String>,
+    pub user_avatar_url: Option<String>,
     #[serde(flatten)]
     pub stream: ActiveStreamItem,
 }
@@ -86,7 +94,45 @@ impl From<MonitorStreamEntry> for MonitorStreamEntryDto {
             monitor_id: v.monitor_id,
             monitor_name: v.monitor_name,
             monitor_type: v.monitor_type,
+            media_server_type: v.media_server_type,
+            position_secs: v.position_secs,
+            duration_secs: v.duration_secs,
+            media_item_id: v.media_item_id,
+            tmdb_id: v.tmdb_id,
+            poster_url: v.poster_url,
+            user_avatar_url: v.user_avatar_url,
             stream: v.stream,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ActivitySummaryDto {
+    pub enabled: bool,
+    pub monitor_count: u64,
+    pub active_streams_count: u64,
+    pub direct_play_count: u64,
+    pub direct_stream_count: u64,
+    pub transcode_count: u64,
+    pub total_bandwidth_kbps: u64,
+    pub lan_bandwidth_kbps: u64,
+    pub wan_bandwidth_kbps: u64,
+    pub recent_violations_count: Option<u64>,
+}
+
+impl From<ActivitySummaryView> for ActivitySummaryDto {
+    fn from(v: ActivitySummaryView) -> Self {
+        Self {
+            enabled: v.enabled,
+            monitor_count: v.monitor_count,
+            active_streams_count: v.active_streams_count,
+            direct_play_count: v.direct_play_count,
+            direct_stream_count: v.direct_stream_count,
+            transcode_count: v.transcode_count,
+            total_bandwidth_kbps: v.total_bandwidth_kbps,
+            lan_bandwidth_kbps: v.lan_bandwidth_kbps,
+            wan_bandwidth_kbps: v.wan_bandwidth_kbps,
+            recent_violations_count: v.recent_violations_count,
         }
     }
 }
@@ -147,7 +193,7 @@ impl From<AggregatedStreamsView> for AggregatedStreamsDto {
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
-use crate::middleware::{RequireQueueManage, RequireQueueView, ServerState};
+use crate::middleware::{AuthUser, RequireQueueManage, RequireQueueView, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -173,13 +219,58 @@ pub struct ActivityHistoryQuery {
     pub search: Option<String>,
     pub server_id: Option<String>,
     pub transcode_decision: Option<String>,
+    /// When `true`, scopes watch history strictly to the signed-in caller's usernames
+    /// (local + linked federated identities) and allows `library.view`/`requests.create` callers.
+    pub mine: Option<bool>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EnrichedHistoryItemDto {
+    pub monitor_type: ActivityMonitorType,
+    pub media_item_id: Option<MediaItemId>,
+    pub tmdb_id: Option<i32>,
+    pub poster_url: Option<String>,
+    pub user_avatar_url: Option<String>,
+    #[serde(flatten)]
+    pub item: HistoryItem,
+}
+
+impl From<EnrichedHistoryItem> for EnrichedHistoryItemDto {
+    fn from(v: EnrichedHistoryItem) -> Self {
+        Self {
+            monitor_type: v.monitor_type,
+            media_item_id: v.media_item_id,
+            tmdb_id: v.tmdb_id,
+            poster_url: v.poster_url,
+            user_avatar_url: v.user_avatar_url,
+            item: v.item,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PlaybackHistoryResponse {
     pub monitor_id: ActivityMonitorId,
-    #[serde(flatten)]
-    pub page: HistoryPage,
+    pub monitor_type: ActivityMonitorType,
+    pub items: Vec<EnrichedHistoryItemDto>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+    pub has_more: bool,
+}
+
+impl From<EnrichedHistoryPage> for PlaybackHistoryResponse {
+    fn from(v: EnrichedHistoryPage) -> Self {
+        Self {
+            monitor_id: v.monitor_id,
+            monitor_type: v.monitor_type,
+            items: v.items.into_iter().map(Into::into).collect(),
+            total: v.total,
+            page: v.page,
+            page_size: v.page_size,
+            has_more: v.has_more,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -232,6 +323,53 @@ pub struct ActivityViolationsResponse {
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct MonitorArtworkQuery {
     pub path: String,
+}
+
+/// Enforces `queue.view || library.view` during `FromRequestParts` before `Path`/`Query` parsing
+/// so zero-permission callers always receive `403 Forbidden` (never `400`).
+struct RequireActivityArtworkView(AuthUser);
+
+impl FromRequestParts<Arc<ServerState>> for RequireActivityArtworkView {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = AuthUser::from_request_parts(parts, state).await?;
+        if auth.0.has_permission("queue.view") || auth.0.has_permission("library.view") {
+            Ok(Self(auth))
+        } else {
+            Err(ApiError::Forbidden(
+                "Missing permission to view monitor artwork".to_string(),
+            ))
+        }
+    }
+}
+
+/// Enforces `queue.view || library.view || requests.create` during `FromRequestParts` before
+/// `Query` parsing; the handler then enforces `queue.view` whenever `mine != Some(true)`.
+struct RequireActivityHistoryAccess(AuthUser);
+
+impl FromRequestParts<Arc<ServerState>> for RequireActivityHistoryAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = AuthUser::from_request_parts(parts, state).await?;
+        if auth.0.has_permission("queue.view")
+            || auth.0.has_permission("library.view")
+            || auth.0.has_permission("requests.create")
+        {
+            Ok(Self(auth))
+        } else {
+            Err(ApiError::Forbidden(
+                "Missing permission to view playback history".to_string(),
+            ))
+        }
+    }
 }
 
 fn can_view_ip(principal: &marquee_core::AuthPrincipal) -> bool {
@@ -323,6 +461,29 @@ async fn terminate_activity_stream(
 
 #[utoipa::path(
     get,
+    path = "/activity/summary",
+    tag = "Activity",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Cached aggregate active stream counts and bandwidth summary", body = ActivitySummaryDto),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Missing queue.view permission", body = ErrorEnvelope)
+    )
+)]
+async fn activity_summary(
+    State(state): State<Arc<ServerState>>,
+    RequireQueueView(principal): RequireQueueView,
+) -> Result<Json<ActivitySummaryDto>, ApiError> {
+    let summary = state
+        .runtime
+        .activity_monitors
+        .get_summary(principal.has_permission("queue.manage"))
+        .await?;
+    Ok(Json(summary.into()))
+}
+
+#[utoipa::path(
+    get,
     path = "/activity/history",
     tag = "Activity",
     params(ActivityHistoryQuery),
@@ -330,17 +491,24 @@ async fn terminate_activity_stream(
     responses(
         (status = 200, description = "Paginated playback history", body = PlaybackHistoryResponse),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing queue.view permission", body = ErrorEnvelope),
+        (status = 403, description = "Missing queue.view (or library.view/requests.create for mine=true) permission", body = ErrorEnvelope),
         (status = 404, description = "No enabled monitor configured", body = ErrorEnvelope),
         (status = 502, description = "Upstream error", body = ErrorEnvelope)
     )
 )]
 async fn activity_history(
     State(state): State<Arc<ServerState>>,
-    RequireQueueView(principal): RequireQueueView,
+    RequireActivityHistoryAccess(AuthUser(principal)): RequireActivityHistoryAccess,
     Query(q): Query<ActivityHistoryQuery>,
 ) -> Result<Json<PlaybackHistoryResponse>, ApiError> {
-    let (monitor_id, page) = state
+    let is_mine = q.mine == Some(true);
+    if !is_mine && !principal.has_permission("queue.view") {
+        return Err(ApiError::Forbidden(
+            "Missing permission: queue.view".to_string(),
+        ));
+    }
+
+    let page = state
         .runtime
         .activity_monitors
         .get_history(
@@ -349,15 +517,16 @@ async fn activity_history(
                 page: q.page.unwrap_or(1),
                 page_size: q.page_size.unwrap_or(25),
                 media_type: q.media_type,
-                user: q.user,
+                user: if is_mine { None } else { q.user },
                 search: q.search,
                 server_id: q.server_id,
                 transcode_decision: q.transcode_decision,
             },
             can_view_ip(&principal),
+            is_mine.then_some(&principal),
         )
         .await?;
-    Ok(Json(PlaybackHistoryResponse { monitor_id, page }))
+    Ok(Json(page.into()))
 }
 
 #[utoipa::path(
@@ -477,13 +646,13 @@ async fn activity_violations(
         (status = 200, description = "Proxied raster artwork bytes", content_type = "image/jpeg"),
         (status = 400, description = "Invalid artwork path", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing queue.view permission", body = ErrorEnvelope),
+        (status = 403, description = "Missing queue.view or library.view permission", body = ErrorEnvelope),
         (status = 404, description = "Monitor not found", body = ErrorEnvelope)
     )
 )]
 async fn activity_monitor_artwork(
     State(state): State<Arc<ServerState>>,
-    _principal: RequireQueueView,
+    RequireActivityArtworkView(_auth): RequireActivityArtworkView,
     Path(id): Path<ActivityMonitorId>,
     Query(q): Query<MonitorArtworkQuery>,
 ) -> Result<Response, ApiError> {
@@ -505,6 +674,7 @@ async fn activity_monitor_artwork(
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(activity_status))
+        .routes(routes!(activity_summary))
         .routes(routes!(activity_streams))
         .routes(routes!(terminate_activity_stream))
         .routes(routes!(activity_history))

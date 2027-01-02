@@ -11,9 +11,10 @@ use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
-use marquee_domain::{ActivityMonitorId, ActivityMonitorType};
+use marquee_domain::{ActivityMonitorId, ActivityMonitorType, MediaItemId};
 use marquee_integrations::activity_monitors::{
-    ActiveStreamItem, ActivityMonitorCapabilities, MonitorServerSummary, StreamsSummary,
+    ActiveStreamItem, ActivityMonitorCapabilities, HistoryItem, MonitorServerSummary,
+    StreamsSummary,
 };
 use marquee_integrations::http::redact_url_secrets;
 
@@ -86,8 +87,51 @@ pub struct MonitorStreamEntry {
     pub monitor_id: ActivityMonitorId,
     pub monitor_name: String,
     pub monitor_type: ActivityMonitorType,
+    pub media_server_type: Option<String>,
+    pub position_secs: Option<u64>,
+    pub duration_secs: Option<u64>,
+    pub media_item_id: Option<MediaItemId>,
+    pub tmdb_id: Option<i32>,
+    pub poster_url: Option<String>,
+    pub user_avatar_url: Option<String>,
     #[serde(flatten)]
     pub stream: ActiveStreamItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrichedHistoryItem {
+    pub monitor_type: ActivityMonitorType,
+    pub media_item_id: Option<MediaItemId>,
+    pub tmdb_id: Option<i32>,
+    pub poster_url: Option<String>,
+    pub user_avatar_url: Option<String>,
+    #[serde(flatten)]
+    pub item: HistoryItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrichedHistoryPage {
+    pub monitor_id: ActivityMonitorId,
+    pub monitor_type: ActivityMonitorType,
+    pub items: Vec<EnrichedHistoryItem>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActivitySummaryView {
+    pub enabled: bool,
+    pub monitor_count: u64,
+    pub active_streams_count: u64,
+    pub direct_play_count: u64,
+    pub direct_stream_count: u64,
+    pub transcode_count: u64,
+    pub total_bandwidth_kbps: u64,
+    pub lan_bandwidth_kbps: u64,
+    pub wan_bandwidth_kbps: u64,
+    pub recent_violations_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

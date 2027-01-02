@@ -7,6 +7,8 @@ use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use marquee_core::{AuditLogFilter, CreateUserInput};
+use marquee_db::entities::{media_external_ids, media_items};
+use marquee_db::migration::sea_orm::{self, Set};
 use marquee_server::ProxyConfig;
 
 use crate::common::{boot_admin_env, send_with_raw};
@@ -72,8 +74,11 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     Mock::given(method("GET"))
         .and(path("/api/v1/public/history"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": [{ "id": "h1", "mediaTitle": "Dune", "mediaType": "movie", "durationMs": 9000000, "watched": true, "user": { "username": "alice" } }],
-            "meta": { "total": 1, "page": 1, "pageSize": 25 }
+            "data": [
+                { "id": "h1", "mediaTitle": "Dune", "mediaType": "movie", "durationMs": 9000000, "watched": true, "posterUrl": "/api/v1/images/p.jpg", "user": { "username": "alice" } },
+                { "id": "h2", "mediaTitle": "Viewer Movie", "mediaType": "movie", "durationMs": 5400000, "watched": true, "posterUrl": "http://192.168.1.99:3000/secret", "user": { "username": "viewer" } }
+            ],
+            "meta": { "total": 2, "page": 1, "pageSize": 25 }
         })))
         .mount(&tracearr)
         .await;
@@ -158,6 +163,42 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     let (_dir, runtime, app, admin, _api_key) =
         boot_admin_env("activity_monitors.sqlite", ProxyConfig::default()).await;
     let admin_cookie = web_login_cookie(&app, "admin", "StrongPassword123!").await;
+
+    // Seed local library movie "Dune" with TMDB external ID to verify stream/history cross-linking.
+    let seed_now = chrono::Utc::now().fixed_offset();
+    let dune_media_id = runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let m = sea_orm::ActiveModelTrait::insert(
+                    media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("Dune".to_string()),
+                        sort_title: Set("dune".to_string()),
+                        year: Set(Some(2021)),
+                        status: Set("released".to_string()),
+                        created_at: Set(seed_now),
+                        updated_at: Set(seed_now),
+                        ..Default::default()
+                    },
+                    tx,
+                )
+                .await?;
+                sea_orm::ActiveModelTrait::insert(
+                    media_external_ids::ActiveModel {
+                        media_item_id: Set(m.id),
+                        provider: Set("tmdb_movie".to_string()),
+                        external_id: Set("438631".to_string()),
+                        ..Default::default()
+                    },
+                    tx,
+                )
+                .await?;
+                Ok::<i64, sea_orm::DbErr>(m.id)
+            })
+        })
+        .await
+        .unwrap();
 
     // 1. Handshake starts with activity_monitor_enabled = false.
     let (hs0_st, _, _, hs0) =
@@ -392,6 +433,18 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
         .find(|s| s["username"] == "bob")
         .unwrap();
     assert_eq!(tau_stream_admin["ip_address"], json!("10.0.0.42"));
+    assert_eq!(tau_stream_admin["media_server_type"], json!("plex"));
+    let tr_stream_admin = as_body["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["username"] == "alice")
+        .unwrap();
+    assert_eq!(tr_stream_admin["media_item_id"], json!(dune_media_id.to_string()));
+    assert_eq!(tr_stream_admin["tmdb_id"], json!(438631));
+    assert_eq!(tr_stream_admin["media_server_type"], json!("plex"));
+    assert_eq!(tr_stream_admin["position_secs"], json!(4500));
+    assert_eq!(tr_stream_admin["duration_secs"], json!(9000));
 
     // 6. Mobile mqd_ Bearer token can terminate stream + fetch proxied artwork; SSRF path rejected.
     let (login_st, _, _, login_body) = send_with_raw(
@@ -527,7 +580,7 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     .await;
     assert_eq!(art_st, StatusCode::OK);
 
-    // 7. History, stats, users, and status endpoints (including moderation privacy for queue.view only).
+    // 7. History, mine=true scoping, summary, mobile/home integration, stats, users, and push category.
     let (h_st, _, _, h_body) = send_with_raw(
         &app,
         Method::GET,
@@ -537,7 +590,115 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     )
     .await;
     assert_eq!(h_st, StatusCode::OK);
-    assert_eq!(h_body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(h_body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(h_body["has_more"], json!(false));
+    assert_eq!(h_body["monitor_type"], json!("tracearr"));
+    let h_dune = h_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == "h1")
+        .unwrap();
+    assert_eq!(h_dune["media_item_id"], json!(dune_media_id.to_string()));
+    assert_eq!(h_dune["tmdb_id"], json!(438631));
+    assert!(
+        h_dune["poster_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/api/v1/activity/monitors/{tr_id}/artwork?path="))
+    );
+    // Raw LAN URL on unmatched history entry must be dropped (never leaked to mobile).
+    let h_viewer = h_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == "h2")
+        .unwrap();
+    assert!(h_viewer["poster_url"].is_null());
+
+    // Viewer cannot read global history, but CAN read `?mine=true` (forged `?user=alice` ignored).
+    let (vh_all_st, _, _, _) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/history?monitor_id={tr_id}"),
+        &[("cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(vh_all_st, StatusCode::FORBIDDEN);
+    let (vh_mine_st, _, _, vh_mine) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/history?monitor_id={tr_id}&mine=true&user=alice"),
+        &[("cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(vh_mine_st, StatusCode::OK, "mine=true body: {vh_mine}");
+    assert_eq!(vh_mine["items"].as_array().unwrap().len(), 1);
+    assert_eq!(vh_mine["items"][0]["username"], json!("viewer"));
+
+    // Summary gates recent_violations_count on queue.manage.
+    let (sum_adm_st, _, _, sum_adm) = send_with_raw(
+        &app,
+        Method::GET,
+        "/api/v1/activity/summary",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(sum_adm_st, StatusCode::OK);
+    assert_eq!(sum_adm["enabled"], json!(true));
+    assert_eq!(sum_adm["active_streams_count"], json!(2));
+    assert_eq!(sum_adm["transcode_count"], json!(1));
+    assert_eq!(sum_adm["recent_violations_count"], json!(1));
+
+    let (sum_mem_st, _, _, sum_mem) = send_with_raw(
+        &app,
+        Method::GET,
+        "/api/v1/activity/summary",
+        &[("cookie", &member_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(sum_mem_st, StatusCode::OK);
+    assert!(sum_mem["recent_violations_count"].is_null());
+
+    // Mobile home folds cached active_streams_count / active_transcode_count for queue.view callers.
+    let (mh_adm_st, _, _, mh_adm) = send_with_raw(
+        &app,
+        Method::GET,
+        "/api/v1/mobile/home",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(mh_adm_st, StatusCode::OK);
+    assert_eq!(mh_adm["admin_summary"]["active_streams_count"], json!(2));
+    assert_eq!(mh_adm["admin_summary"]["active_transcode_count"], json!(1));
+
+    let (mh_vw_st, _, _, mh_vw) = send_with_raw(
+        &app,
+        Method::GET,
+        "/api/v1/mobile/home",
+        &[("cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(mh_vw_st, StatusCode::OK);
+    assert!(mh_vw["admin_summary"].is_null());
+
+    // Push preferences exposes `activity_violation` category.
+    let (prefs_st, _, _, prefs_body) = send_with_raw(
+        &app,
+        Method::GET,
+        "/api/v1/mobile/preferences",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(prefs_st, StatusCode::OK);
+    assert_eq!(prefs_body["categories"]["activity_violation"], json!(true));
 
     let (s_st, _, _, s_body) = send_with_raw(
         &app,

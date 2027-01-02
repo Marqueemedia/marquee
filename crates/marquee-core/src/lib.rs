@@ -157,8 +157,9 @@ pub use media_fs::{
 };
 pub use activity_monitors::{
     ActivityMonitorService, ActivityMonitorStatusItem, ActivityMonitorView, ActivityStatusView,
-    AggregatedStreamsView, MonitorLiveError, MonitorServerEntry, MonitorStreamEntry,
-    SaveActivityMonitorInput, TerminateMonitorStreamInput, aad_activity_monitor_token,
+    ActivitySummaryView, AggregatedStreamsView, EnrichedHistoryItem, EnrichedHistoryPage,
+    MonitorLiveError, MonitorServerEntry, MonitorStreamEntry, SaveActivityMonitorInput,
+    TerminateMonitorStreamInput, aad_activity_monitor_token,
 };
 pub use media_servers::{
     MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,

@@ -461,6 +461,9 @@ export const useShellStore = defineStore('shell', () => {
     const handleRequestsRefresh = useDebounceFn(() => {
       void refreshRequestsSummary();
     }, 400);
+    const handleActivityRefresh = useDebounceFn(() => {
+      void refreshActivityMonitorStatus();
+    }, 800);
 
     // Fan every typed domain event out to view subscribers (useSseEvent).
     for (const name of SSE_EVENT_NAMES) {
@@ -481,6 +484,7 @@ export const useShellStore = defineStore('shell', () => {
       emitter.on('health.updated', handleHealthRefresh),
       emitter.on('request.created', handleRequestsRefresh),
       emitter.on('request.updated', handleRequestsRefresh),
+      emitter.on('activity.updated', handleActivityRefresh),
       emitter.on('system.resync', () => {
         handleLibraryRefresh();
         handleHealthRefresh();

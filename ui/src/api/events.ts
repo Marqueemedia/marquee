@@ -60,6 +60,13 @@ export interface SseEventMap {
     owner_user_id: string | null;
     item_count: number;
   };
+  'activity.updated': {
+    type: 'activity_updated';
+    active_streams: number;
+    transcode_count: number;
+    total_bandwidth_kbps: number;
+    monitor_count: number;
+  };
   /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */
   'system.resync': { resync: boolean };
 }
@@ -82,6 +89,7 @@ export const SSE_EVENT_NAMES: SseEventName[] = [
   'issue.updated',
   'watchlist.updated',
   'import_list.synced',
+  'activity.updated',
   'system.resync',
 ];
 

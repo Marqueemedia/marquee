@@ -186,3 +186,15 @@ pub fn validate_mobile_deep_link(raw: &str) -> Result<(), MobilePushError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validate_mobile_deep_link;
+
+    #[test]
+    fn mobile_deep_link_allows_activity_and_media_paths() {
+        assert!(validate_mobile_deep_link("marquee://activity").is_ok());
+        assert!(validate_mobile_deep_link("marquee://media/42").is_ok());
+        assert!(validate_mobile_deep_link("https://evil.example.com/activity").is_err());
+    }
+}

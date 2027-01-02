@@ -75,6 +75,8 @@ pub struct MobileAdminSummaryView {
     pub queue_failed_count: Option<u64>,
     pub dead_outbox_count: Option<u64>,
     pub health_warning_count: Option<u64>,
+    pub active_streams_count: Option<u64>,
+    pub active_transcode_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -721,6 +723,7 @@ impl ReadModelService {
         &self,
         principal: &AuthPrincipal,
         health_warning_count: Option<u64>,
+        activity_counts: Option<(u64, u64)>,
     ) -> Result<MobileHomeView, CoreError> {
         let conn = self.db.read().conn();
         let can_view_library = principal.has_permission("library.view");
@@ -877,6 +880,16 @@ impl ReadModelService {
                 dead_outbox_count,
                 health_warning_count: if can_view_system {
                     health_warning_count
+                } else {
+                    None
+                },
+                active_streams_count: if can_view_queue {
+                    activity_counts.map(|(active, _)| active)
+                } else {
+                    None
+                },
+                active_transcode_count: if can_view_queue {
+                    activity_counts.map(|(_, tc)| tc)
                 } else {
                     None
                 },

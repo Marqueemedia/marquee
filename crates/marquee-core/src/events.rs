@@ -95,6 +95,14 @@ pub enum DomainEvent {
         owner_user_id: Option<UserId>,
         item_count: i32,
     },
+    /// Summary-only activity monitor transition (emitted on stream start/stop/state/decision
+    /// changes or monitor CRUD — never per-second progress ticks).
+    ActivityUpdated {
+        active_streams: u32,
+        transcode_count: u32,
+        total_bandwidth_kbps: u64,
+        monitor_count: u64,
+    },
 }
 
 impl DomainEvent {
@@ -115,6 +123,7 @@ impl DomainEvent {
             Self::IssueUpdated { .. } => "issue.updated",
             Self::WatchlistUpdated { .. } => "watchlist.updated",
             Self::ImportListSynced { .. } => "import_list.synced",
+            Self::ActivityUpdated { .. } => "activity.updated",
         }
     }
 }

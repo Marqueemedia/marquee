@@ -34,7 +34,7 @@ import {
   type AggregatedStreamsResponse,
   type MonitorStreamEntry,
 } from '@/api/activity';
-import { ApiClientError } from '@/lib/api';
+import { apiUrl, ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -66,17 +66,27 @@ let violationsSeq = 0;
 const streamsInFlight = ref(false);
 const brokenThumbs = ref<Set<string>>(new Set());
 
-function resolveArtworkUrl(monitorId: string | number, path?: string | null): string | null {
-  if (!path) return null;
-  const key = `${monitorId}:${path}`;
+function resolveArtworkUrl(
+  monitorId: string | number,
+  path?: string | null,
+  precomputedUrl?: string | null,
+): string | null {
+  const key = `${monitorId}:${precomputedUrl || path || ''}`;
   if (brokenThumbs.value.has(key)) return null;
+  if (precomputedUrl && precomputedUrl.startsWith('/') && !precomputedUrl.startsWith('//')) {
+    return apiUrl(precomputedUrl);
+  }
+  if (!path) return null;
   return activityMonitorArtworkUrl(String(monitorId), path);
 }
 
-function markThumbBroken(monitorId: string | number, path?: string | null): void {
-  if (!path) return;
-  const key = `${monitorId}:${path}`;
-  if (brokenThumbs.value.has(key)) return;
+function markThumbBroken(
+  monitorId: string | number,
+  path?: string | null,
+  precomputedUrl?: string | null,
+): void {
+  const key = `${monitorId}:${precomputedUrl || path || ''}`;
+  if (!key || brokenThumbs.value.has(key)) return;
   const next = new Set(brokenThumbs.value);
   next.add(key);
   brokenThumbs.value = next;
@@ -492,12 +502,12 @@ onMounted(async () => {
               class="h-24 w-16 shrink-0 rounded-ui overflow-hidden border border-border bg-bg flex items-center justify-center"
             >
               <img
-                v-if="resolveArtworkUrl(s.monitor_id, s.thumb_path)"
-                :src="resolveArtworkUrl(s.monitor_id, s.thumb_path)!"
+                v-if="resolveArtworkUrl(s.monitor_id, s.thumb_path, s.poster_url)"
+                :src="resolveArtworkUrl(s.monitor_id, s.thumb_path, s.poster_url)!"
                 :alt="s.full_title"
                 class="h-full w-full object-cover"
                 loading="lazy"
-                @error="markThumbBroken(s.monitor_id, s.thumb_path)"
+                @error="markThumbBroken(s.monitor_id, s.thumb_path, s.poster_url)"
               />
               <Film v-else class="h-5 w-5 text-muted" />
             </div>
@@ -505,7 +515,14 @@ onMounted(async () => {
             <div class="flex-1 min-w-0 space-y-2">
               <div class="flex flex-wrap items-start justify-between gap-2">
                 <div class="min-w-0">
-                  <div class="text-sm font-semibold text-fg truncate">{{ s.full_title }}</div>
+                  <RouterLink
+                    v-if="s.media_item_id"
+                    :to="`/media/${s.media_item_id}`"
+                    class="block text-sm font-semibold text-fg hover:text-accent truncate"
+                  >
+                    {{ s.full_title }}
+                  </RouterLink>
+                  <div v-else class="text-sm font-semibold text-fg truncate">{{ s.full_title }}</div>
                   <div class="text-xs text-muted truncate">
                     {{ s.username }}
                     <span v-if="s.server_name"> · {{ s.server_name }}</span>

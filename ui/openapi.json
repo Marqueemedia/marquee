@@ -2324,6 +2324,18 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "mine",
+            "in": "query",
+            "description": "When `true`, scopes watch history strictly to the signed-in caller's usernames\n(local + linked federated identities) and allows `library.view`/`requests.create` callers.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -2348,7 +2360,7 @@
             }
           },
           "403": {
-            "description": "Missing queue.view permission",
+            "description": "Missing queue.view (or library.view/requests.create for mine=true) permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -2444,7 +2456,7 @@
             }
           },
           "403": {
-            "description": "Missing queue.view permission",
+            "description": "Missing queue.view or library.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -2808,6 +2820,57 @@
           },
           "502": {
             "description": "Upstream error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/activity/summary": {
+      "get": {
+        "tags": [
+          "Activity"
+        ],
+        "operationId": "activity_summary",
+        "responses": {
+          "200": {
+            "description": "Cached aggregate active stream counts and bandwidth summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivitySummaryDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing queue.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -33773,6 +33836,73 @@
           }
         }
       },
+      "ActivitySummaryDto": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "monitor_count",
+          "active_streams_count",
+          "direct_play_count",
+          "direct_stream_count",
+          "transcode_count",
+          "total_bandwidth_kbps",
+          "lan_bandwidth_kbps",
+          "wan_bandwidth_kbps"
+        ],
+        "properties": {
+          "active_streams_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "direct_play_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "direct_stream_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "lan_bandwidth_kbps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "monitor_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "recent_violations_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_bandwidth_kbps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "transcode_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "wan_bandwidth_kbps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ActivityTrendPoint": {
         "type": "object",
         "required": [
@@ -38865,6 +38995,53 @@
           }
         }
       },
+      "EnrichedHistoryItemDto": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/HistoryItem"
+          },
+          {
+            "type": "object",
+            "required": [
+              "monitor_type"
+            ],
+            "properties": {
+              "media_item_id": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/MediaItemId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitor_type": {
+                "$ref": "#/components/schemas/ActivityMonitorType"
+              },
+              "poster_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tmdb_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32"
+              },
+              "user_avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
+      },
       "EpisodeDetailResponse": {
         "type": "object",
         "required": [
@@ -40407,38 +40584,6 @@
               "null"
             ],
             "format": "int32"
-          }
-        }
-      },
-      "HistoryPage": {
-        "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/HistoryItem"
-            }
-          },
-          "page": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "page_size": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "total": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
           }
         }
       },
@@ -44577,6 +44722,22 @@
       "MobileAdminSummaryDto": {
         "type": "object",
         "properties": {
+          "active_streams_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "active_transcode_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "dead_outbox_count": {
             "type": [
               "integer",
@@ -45158,6 +45319,30 @@
               "monitor_type"
             ],
             "properties": {
+              "duration_secs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "media_item_id": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/MediaItemId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "media_server_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "monitor_id": {
                 "$ref": "#/components/schemas/ActivityMonitorId"
               },
@@ -45166,6 +45351,33 @@
               },
               "monitor_type": {
                 "$ref": "#/components/schemas/ActivityMonitorType"
+              },
+              "position_secs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "poster_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tmdb_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32"
+              },
+              "user_avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           }
@@ -48851,22 +49063,48 @@
         }
       },
       "PlaybackHistoryResponse": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/HistoryPage"
+        "type": "object",
+        "required": [
+          "monitor_id",
+          "monitor_type",
+          "items",
+          "total",
+          "page",
+          "page_size",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean"
           },
-          {
-            "type": "object",
-            "required": [
-              "monitor_id"
-            ],
-            "properties": {
-              "monitor_id": {
-                "$ref": "#/components/schemas/ActivityMonitorId"
-              }
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnrichedHistoryItemDto"
             }
+          },
+          "monitor_id": {
+            "$ref": "#/components/schemas/ActivityMonitorId"
+          },
+          "monitor_type": {
+            "$ref": "#/components/schemas/ActivityMonitorType"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
-        ]
+        }
       },
       "PlexAccountLinkPollResponseDto": {
         "type": "object",
