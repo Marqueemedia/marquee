@@ -661,3 +661,14 @@ All 6 adapters live in `crates/marquee-integrations/src/subtitles/` behind `Subt
 | **Subvault (ex-Gestdown)** | `https://api.subvault.tv` · Zero-key | `GET /shows/external/tvdb/{tvdb_id}` (7d cache), `GET /subtitles/get/{id}/{s}/{e}/{iso2b}`; HTTP `423` -> transient `RateLimited(15s)` | Deprecated `api.gestdown.info` default |
 | **AnimeTosho** | `https://feed.animetosho.org/json` · Zero-key | `GET ?aid={anidb_id}`, filters `attachments[]` (`type == "subtitle"`) by episode & language, pure-Rust `.xz` via `lzma-rust2` | `.7z` / `liblzma` C FFI extraction |
 | **Jimaku.cc (`ja`-only)** | `https://jimaku.cc/api` · `Authorization: <key>` | Strictly restricted to `languages: ["ja"]` (zero HTTP calls for non-`ja` queries); `GET /entries/search?anilist_id=`, skips `.rar`/`.7z` | Calling Jimaku for English/European subtitle searches (`25 RPM` waste) |
+
+---
+
+## 10. Streaming Activity Monitors (`Tracearr` & `Tautulli`)
+
+Pluggable activity monitor adapters live in `crates/marquee-integrations/src/activity_monitors/` behind `ActivityMonitorClient` + `ActivityMonitorCapabilities`, using `get_or_build_no_redirects`, `reject_cloud_metadata_url`, bounded JSON (`8 MiB`) and raster artwork (`5 MiB`, rejecting SVG), token-redacted errors, and zero auto-retries on non-idempotent stream termination.
+
+| Provider | Base URL & Auth | Current Usage | Possible Future Usage | Never Use |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tracearr** (v3.5+) | `http(s)://<host>:3000` · `Authorization: Bearer <token>` | `GET /api/v1/public/{health,streams,history,stats,stats/today,activity,users,violations}`, `POST /api/v1/public/streams/{id}/terminate`, best-effort `GET /api/v2/public/top-media`, same-origin artwork proxy | Live SSE relay from `GET /api/v2/public/events`; violation acknowledgment actions | Auto-retrying `terminate` on `5xx`; interpolating unvalidated `stream_id`; proxying cross-origin artwork URLs |
+| **Tautulli** (v2.x–2.18+) | `http(s)://<host>:8181` · `POST /api/v2` form `apikey` + `X-Api-Key` header | `get_tautulli_info`, `get_server_friendly_name`, `get_activity`, `terminate_session`, `get_history`, `get_home_stats`, `get_plays_by_date`, `get_plays_by_stream_type`, `get_users_table`, `pms_image_proxy` | Library-scoped statistics (`get_libraries_table`) | Putting `apikey` in URL query strings (leaks into proxy/access logs); auto-retrying `terminate_session`; assuming numeric fields are never JSON strings |

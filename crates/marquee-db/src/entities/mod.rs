@@ -1,6 +1,7 @@
 pub mod active_download_claims;
 pub mod activity_history;
 pub mod activity_history_episodes;
+pub mod activity_monitors;
 pub mod anime_id_mappings;
 pub mod api_keys;
 pub mod audit_logs;

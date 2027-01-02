@@ -209,6 +209,7 @@ define_id!(ActivityHistoryId);
 
 // Group G — Integrations, Jobs & Outbox
 define_id!(MediaServerId);
+define_id!(ActivityMonitorId);
 define_id!(NotificationChannelId);
 define_id!(JobId);
 define_id!(OutboxEventId);

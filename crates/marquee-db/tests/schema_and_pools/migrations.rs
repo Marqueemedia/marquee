@@ -4214,6 +4214,73 @@ async fn migration_000041_mobile_push_and_inbox_constraints_and_down_up_parity()
     .await;
 }
 
+#[tokio::test]
+async fn migration_000042_activity_monitors_constraints_and_down_up_parity() {
+    use marquee_db::entities::activity_monitors;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0042_activity_monitors.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                activity_monitors::ActiveModel {
+                    name: Set("Main Tracearr".to_string()),
+                    monitor_type: Set("tracearr".to_string()),
+                    base_url: Set("http://tracearr:3000".to_string()),
+                    api_token_enc: Set("enc:tok1".to_string()),
+                    allow_insecure_tls: Set(false),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_monitors::ActiveModel {
+                    name: Set("Main Tautulli".to_string()),
+                    monitor_type: Set("tautulli".to_string()),
+                    base_url: Set("http://tautulli:8181".to_string()),
+                    api_token_enc: Set("enc:tok2".to_string()),
+                    allow_insecure_tls: Set(false),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert valid activity monitors");
+
+    // CHECK constraint rejects unknown monitor_type.
+    let bad_type = format!(
+        "INSERT INTO activity_monitors (name, monitor_type, base_url, api_token_enc, allow_insecure_tls, enabled, created_at, updated_at) \
+         VALUES ('Bad', 'jellystat', 'http://j:3000', 'enc:tok', 0, 1, '{now}', '{now}')"
+    );
+    crate::common::assert_rejected_sql(&pools, &bad_type, "invalid monitor_type").await;
+
+    // UNIQUE constraint rejects duplicate name.
+    let dup_name = format!(
+        "INSERT INTO activity_monitors (name, monitor_type, base_url, api_token_enc, allow_insecure_tls, enabled, created_at, updated_at) \
+         VALUES ('Main Tracearr', 'tracearr', 'http://t2:3000', 'enc:tok', 0, 1, '{now}', '{now}')"
+    );
+    crate::common::assert_rejected_sql(&pools, &dup_name, "duplicate activity monitor name").await;
+
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(&url, 1, &[]).await;
+}
+
 
 
 

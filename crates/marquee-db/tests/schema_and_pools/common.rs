@@ -78,6 +78,7 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "activity_history_episodes",
     "media_servers",
     "media_server_tags",
+    "activity_monitors",
     "notification_channels",
     "notification_channel_tags",
     "job_schedules",

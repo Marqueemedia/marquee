@@ -583,6 +583,11 @@ define_str_enum!(SubtitleAssignmentScope, "subtitle_assignment_scope" {
     VersionTarget => "version_target",
 });
 
+define_str_enum!(ActivityMonitorType, "activity_monitor_type" {
+    Tracearr => "tracearr",
+    Tautulli => "tautulli",
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,6 +900,10 @@ mod tests {
             SubtitleAssignmentScope::Library,
             SubtitleAssignmentScope::MediaItem,
             SubtitleAssignmentScope::VersionTarget,
+        ]);
+        assert_roundtrip(&[
+            ActivityMonitorType::Tracearr,
+            ActivityMonitorType::Tautulli,
         ]);
     }
 }

@@ -41,6 +41,7 @@ mod m20270107_000038_subtitles;
 mod m20270108_000039_subtitle_skip_hardcoded;
 mod m20270109_000040_mobile_device_sessions;
 mod m20270110_000041_mobile_push_and_inbox;
+mod m20270111_000042_activity_monitors;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -90,6 +91,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270108_000039_subtitle_skip_hardcoded::Migration),
             Box::new(m20270109_000040_mobile_device_sessions::Migration),
             Box::new(m20270110_000041_mobile_push_and_inbox::Migration),
+            Box::new(m20270111_000042_activity_monitors::Migration),
         ]
     }
 }
