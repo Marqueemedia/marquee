@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity_monitors;
 pub mod artwork;
 pub mod auth_providers;
 pub mod cross_seed;
@@ -25,6 +26,15 @@ pub mod resilience;
 pub mod subtitles;
 pub mod update_check;
 
+pub use activity_monitors::{
+    ActiveStreamItem, ActivityMonitorCapabilities, ActivityMonitorClient, ActivityStatsSnapshot,
+    ActivityTrendPoint, HistoryItem, HistoryPage, HistoryQuery, MonitorArtworkPayload,
+    MonitorConnectionInfo, MonitorConnectionTestResult, MonitorServerSummary, MonitorUserItem,
+    MonitorUserPage, MonitorUserQuery, MonitorViolationItem, MonitorViolationPage,
+    MonitorViolationQuery, StreamsSnapshot, StreamsSummary,
+    TerminateStreamRequest, TerminateStreamResult, TopMediaItem, TopUserItem,
+    TracearrMonitorClient, activity_monitor_capabilities, build_activity_monitor_client,
+};
 pub use artwork::{
     ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, ArtworkFetchPolicy, BANNER_MAX_H, BANNER_MAX_W,
     CLEARLOGO_MAX_H, CLEARLOGO_MAX_W, FANART_MAX_H, FANART_MAX_W, FetchedArtwork, JPEG_QUALITY,
