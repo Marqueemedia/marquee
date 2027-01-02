@@ -18,6 +18,15 @@ function positiveIdStr(raw: number | string | null | undefined): string | null {
   return /^[1-9]\d*$/.test(s) ? s : null;
 }
 
+export function resolveMediaImageUrl(url: string | null | undefined): string | null {
+  const trimmed = url?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return apiUrl(trimmed);
+  }
+  return trimmed;
+}
+
 export function mediaPosterUrl(
   item: {
     id?: number | string | null;

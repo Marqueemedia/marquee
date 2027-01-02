@@ -6,7 +6,7 @@
  * never retained in component memory. Displays explicit capability hints (such as Jimaku's
  * Japanese `ja`-only scope) and supports interactive connection testing.
  */
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { Loader2, PlugZap } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import {
@@ -55,6 +55,7 @@ const form = reactive({
 const testing = ref(false);
 const testResult = ref<{ ok: boolean; message: string } | null>(null);
 const localError = ref('');
+let modalSession = 0;
 
 const needsApiKey = computed(
   () => form.provider_type !== 'subvault' && form.provider_type !== 'animetosho',
@@ -70,8 +71,10 @@ function resetSecrets(): void {
 }
 
 watch(
-  () => props.open,
-  (isOpen) => {
+  () => [props.open, props.provider?.id] as const,
+  ([isOpen]) => {
+    modalSession += 1;
+    testing.value = false;
     if (!isOpen) {
       resetSecrets();
       testResult.value = null;
@@ -102,6 +105,11 @@ watch(
   { immediate: true },
 );
 
+onBeforeUnmount(() => {
+  modalSession += 1;
+  resetSecrets();
+});
+
 function onTypeChange(): void {
   if (!props.provider) {
     form.base_url = DEFAULT_BASE_URLS[form.provider_type];
@@ -126,6 +134,7 @@ function buildBaseBody(): SaveSubtitleProviderBody {
 }
 
 async function runTest(): Promise<void> {
+  const session = modalSession;
   testing.value = true;
   testResult.value = null;
   localError.value = '';
@@ -141,11 +150,13 @@ async function runTest(): Promise<void> {
       clear_password: form.clear_password,
       allow_insecure_tls: form.allow_insecure_tls,
     });
+    if (session !== modalSession) return;
     testResult.value = { ok: res.ok, message: `${res.message} (${res.latency_ms}ms)` };
   } catch (err) {
+    if (session !== modalSession) return;
     testResult.value = { ok: false, message: errorMessage(err, 'Connection test failed.') };
   } finally {
-    testing.value = false;
+    if (session === modalSession) testing.value = false;
   }
 }
 
@@ -239,15 +250,30 @@ function submit(): void {
       </div>
 
       <div v-if="needsApiKey" class="space-y-1">
-        <label for="sub-prov-key" class="block micro-label">
-          API Key{{ provider?.has_api_key ? ' (leave blank to keep stored)' : '' }}
-        </label>
+        <div class="flex items-center justify-between gap-2">
+          <label for="sub-prov-key" class="block micro-label">
+            API Key{{ provider?.has_api_key ? ' (leave blank to keep stored)' : '' }}
+          </label>
+          <label
+            v-if="provider?.has_api_key"
+            class="inline-flex items-center gap-1.5 text-[11px] text-muted cursor-pointer"
+          >
+            <input
+              v-model="form.clear_api_key"
+              type="checkbox"
+              class="rounded border-border"
+              @change="form.clear_api_key && (form.api_key = '')"
+            />
+            <span>Clear stored key</span>
+          </label>
+        </div>
         <input
           id="sub-prov-key"
           v-model="form.api_key"
           type="password"
+          :disabled="form.clear_api_key"
           autocomplete="new-password"
-          class="h-10 sm:h-9 w-full rounded-ui border border-border bg-bg px-2.5 text-base sm:text-sm text-fg"
+          class="h-10 sm:h-9 w-full rounded-ui border border-border bg-bg px-2.5 text-base sm:text-sm text-fg disabled:opacity-50"
         />
       </div>
 
@@ -262,15 +288,30 @@ function submit(): void {
           />
         </div>
         <div class="space-y-1">
-          <label for="sub-prov-pw" class="block micro-label">
-            Password{{ provider?.has_password ? ' (stored)' : '' }}
-          </label>
+          <div class="flex items-center justify-between gap-2">
+            <label for="sub-prov-pw" class="block micro-label">
+              Password{{ provider?.has_password ? ' (stored)' : '' }}
+            </label>
+            <label
+              v-if="provider?.has_password"
+              class="inline-flex items-center gap-1.5 text-[11px] text-muted cursor-pointer"
+            >
+              <input
+                v-model="form.clear_password"
+                type="checkbox"
+                class="rounded border-border"
+                @change="form.clear_password && (form.password = '')"
+              />
+              <span>Clear stored password</span>
+            </label>
+          </div>
           <input
             id="sub-prov-pw"
             v-model="form.password"
             type="password"
+            :disabled="form.clear_password"
             autocomplete="new-password"
-            class="h-10 sm:h-9 w-full rounded-ui border border-border bg-bg px-2.5 text-base sm:text-sm text-fg"
+            class="h-10 sm:h-9 w-full rounded-ui border border-border bg-bg px-2.5 text-base sm:text-sm text-fg disabled:opacity-50"
           />
         </div>
       </div>

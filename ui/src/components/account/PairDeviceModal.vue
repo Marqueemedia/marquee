@@ -8,7 +8,7 @@
  * 2. **Enter Device Code**: Approves or denies a 6-char couch/no-camera code shown on the phone.
  */
 import { computed, onUnmounted, ref, watch } from 'vue';
-import { Check, Copy, QrCode, RefreshCw, Smartphone } from 'lucide-vue-next';
+import { Check, Copy, Loader2, QrCode, RefreshCw, Smartphone } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { approveDeviceCode, createDevicePair, type DevicePairQrResponse } from '@/api/security';
 import { ApiClientError } from '@/lib/api';
@@ -147,6 +147,7 @@ watch(
       pairData.value = null;
     }
   },
+  { immediate: true },
 );
 
 onUnmounted(() => {
@@ -164,8 +165,10 @@ onUnmounted(() => {
     @close="emit('close')"
   >
     <div class="space-y-4">
-      <div class="grid grid-cols-2 gap-1 rounded-ui border border-border bg-bg p-1">
+      <div role="tablist" aria-label="Pairing method" class="grid grid-cols-2 gap-1 rounded-ui border border-border bg-bg p-1">
         <button
+          role="tab"
+          :aria-selected="activeTab === 'qr'"
           type="button"
           class="inline-flex h-9 items-center justify-center gap-1.5 rounded-ui text-xs font-medium transition-colors cursor-pointer"
           :class="activeTab === 'qr' ? 'bg-card text-fg border border-border' : 'text-muted hover:text-fg'"
@@ -175,6 +178,8 @@ onUnmounted(() => {
           Scan QR Code
         </button>
         <button
+          role="tab"
+          :aria-selected="activeTab === 'code'"
           type="button"
           class="inline-flex h-9 items-center justify-center gap-1.5 rounded-ui text-xs font-medium transition-colors cursor-pointer"
           :class="activeTab === 'code' ? 'bg-card text-fg border border-border' : 'text-muted hover:text-fg'"
@@ -293,18 +298,20 @@ onUnmounted(() => {
         <div class="flex flex-wrap justify-end gap-2 pt-1">
           <button
             type="button"
-            class="btn btn-sm text-err"
+            class="btn btn-sm text-err inline-flex items-center gap-1.5"
             :disabled="busyCode"
             @click="submitCodeDecision(false)"
           >
+            <Loader2 v-if="busyCode" class="h-3.5 w-3.5 animate-spin" />
             Decline
           </button>
           <button
             type="button"
-            class="btn btn-sm btn-primary"
+            class="btn btn-sm btn-primary inline-flex items-center gap-1.5"
             :disabled="busyCode"
             @click="submitCodeDecision(true)"
           >
+            <Loader2 v-if="busyCode" class="h-3.5 w-3.5 animate-spin" />
             Approve Device
           </button>
         </div>

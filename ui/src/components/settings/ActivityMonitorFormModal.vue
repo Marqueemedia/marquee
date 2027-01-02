@@ -145,20 +145,24 @@ async function handleSave(): Promise<void> {
     error.value = 'Changing the server URL origin requires entering a new API token.';
     return;
   }
+  const session = modalSession;
   saving.value = true;
   try {
     if (props.editing) {
       await updateActivityMonitor(String(props.editing.id), buildPayload());
+      if (session !== modalSession) return;
       emit('saved', `Updated "${form.name.trim()}".`);
     } else {
       await createActivityMonitor(buildPayload());
+      if (session !== modalSession) return;
       emit('saved', `Connected "${form.name.trim()}".`);
     }
     clearSensitive();
   } catch (err) {
+    if (session !== modalSession) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save activity monitor.';
   } finally {
-    saving.value = false;
+    if (session === modalSession) saving.value = false;
   }
 }
 

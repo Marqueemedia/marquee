@@ -10,6 +10,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { Check, Clock, Film, Heart, HelpCircle, Sparkles, Star, X } from 'lucide-vue-next';
+import { resolveMediaImageUrl } from '@/lib/artwork';
 import type {
   MatchmakerMatchResponse,
   MatchmakerOverlapItemResponse,
@@ -146,7 +147,7 @@ onBeforeUnmount(() => {
           <div class="relative bg-obi aspect-[2/3] sm:aspect-auto sm:min-h-[300px] flex items-center justify-center overflow-hidden">
             <img
               v-if="currentCard.poster_url"
-              :src="currentCard.poster_url"
+              :src="resolveMediaImageUrl(currentCard.poster_url) ?? undefined"
               :alt="currentCard.title"
               class="h-full w-full object-cover"
             />
@@ -280,7 +281,7 @@ onBeforeUnmount(() => {
         >
           <img
             v-if="m.poster_url"
-            :src="m.poster_url"
+            :src="resolveMediaImageUrl(m.poster_url) ?? undefined"
             :alt="m.title"
             class="h-14 w-10 rounded-ui object-cover shrink-0 bg-obi"
           />

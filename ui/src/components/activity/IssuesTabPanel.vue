@@ -27,6 +27,7 @@ import {
 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import UiSelect from '@/components/primitives/UiSelect.vue';
+import { resolveMediaImageUrl } from '@/lib/artwork';
 import {
   addIssueComment,
   listIssues,
@@ -492,7 +493,7 @@ async function confirmResolve(): Promise<void> {
             >
               <img
                 v-if="issue.poster_url"
-                :src="issue.poster_url"
+                :src="resolveMediaImageUrl(issue.poster_url) ?? undefined"
                 :alt="issue.media_title"
                 class="h-full w-full object-cover"
               />

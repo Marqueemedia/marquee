@@ -21,6 +21,7 @@ import {
 } from 'lucide-vue-next';
 import { getPersonalRewind, type PersonalRewindResponse } from '@/api/rewind';
 import { errorMessage } from '@/lib/api';
+import { resolveMediaImageUrl } from '@/lib/artwork';
 
 const { t } = useI18n();
 
@@ -233,7 +234,7 @@ onMounted(() => {
           >
             <img
               v-if="rewind.top_actor.profile_url"
-              :src="rewind.top_actor.profile_url"
+              :src="resolveMediaImageUrl(rewind.top_actor.profile_url) ?? undefined"
               :alt="rewind.top_actor.name"
               class="h-14 w-14 rounded-full object-cover shrink-0 bg-obi"
             />
@@ -254,7 +255,7 @@ onMounted(() => {
           >
             <img
               v-if="rewind.top_director.profile_url"
-              :src="rewind.top_director.profile_url"
+              :src="resolveMediaImageUrl(rewind.top_director.profile_url) ?? undefined"
               :alt="rewind.top_director.name"
               class="h-14 w-14 rounded-full object-cover shrink-0 bg-obi"
             />
@@ -276,7 +277,7 @@ onMounted(() => {
             <div class="h-14 w-10 rounded-ui bg-obi flex items-center justify-center overflow-hidden shrink-0">
               <img
                 v-if="rewind.fastest_binge.poster_url"
-                :src="rewind.fastest_binge.poster_url"
+                :src="resolveMediaImageUrl(rewind.fastest_binge.poster_url) ?? undefined"
                 :alt="rewind.fastest_binge.title"
                 class="h-full w-full object-cover"
               />
@@ -351,7 +352,7 @@ onMounted(() => {
             >
               <img
                 v-if="rewind.tastemaker.top_crowd_pleaser.poster_url"
-                :src="rewind.tastemaker.top_crowd_pleaser.poster_url"
+                :src="resolveMediaImageUrl(rewind.tastemaker.top_crowd_pleaser.poster_url) ?? undefined"
                 :alt="rewind.tastemaker.top_crowd_pleaser.title"
                 class="h-14 w-10 rounded-ui object-cover shrink-0 bg-obi"
               />

@@ -36,7 +36,8 @@ import {
   type MatchmakerVoteChoiceDto,
 } from '@/api/matchmaker';
 import { useSseEvent } from '@/composables/useSseEvent';
-import { apiUrl, errorMessage, isApiClientError } from '@/lib/api';
+import { errorMessage, isApiClientError, resolveBasePath } from '@/lib/api';
+import { resolveMediaImageUrl } from '@/lib/artwork';
 
 const { t } = useI18n();
 const route = useRoute();
@@ -231,8 +232,9 @@ async function exitRoom(): Promise<void> {
 
 async function copyRoomLink(): Promise<void> {
   if (!room.value) return;
+  const base = resolveBasePath();
   const link = new URL(
-    apiUrl(`/discover/matchmaker?code=${encodeURIComponent(room.value.code)}`),
+    `${base}/discover/matchmaker?code=${encodeURIComponent(room.value.code)}`,
     window.location.origin,
   ).toString();
   try {
@@ -318,8 +320,10 @@ onMounted(async () => {
     </div>
 
     <!-- Mode Tabs -->
-    <div class="flex items-center gap-1.5 border-b border-border pb-2 overflow-x-auto">
+    <div role="tablist" aria-label="Matchmaker mode" class="flex items-center gap-1.5 border-b border-border pb-2 overflow-x-auto">
       <button
+        role="tab"
+        :aria-selected="activeTab === 'overlap'"
         type="button"
         class="px-3 py-1.5 text-xs font-medium rounded-ui cursor-pointer whitespace-nowrap"
         :class="activeTab === 'overlap' ? 'bg-accent text-accent-fg' : 'text-muted hover:text-fg hover:bg-obi'"
@@ -328,6 +332,8 @@ onMounted(async () => {
         {{ t('discover.matchmaker.tabs.overlap') }}
       </button>
       <button
+        role="tab"
+        :aria-selected="activeTab === 'room'"
         type="button"
         class="px-3 py-1.5 text-xs font-medium rounded-ui cursor-pointer whitespace-nowrap"
         :class="activeTab === 'room' ? 'bg-accent text-accent-fg' : 'text-muted hover:text-fg hover:bg-obi'"
@@ -443,7 +449,7 @@ onMounted(async () => {
           <div class="relative aspect-[2/3] bg-obi overflow-hidden">
             <img
               v-if="item.poster_url"
-              :src="item.poster_url"
+              :src="resolveMediaImageUrl(item.poster_url) ?? undefined"
               :alt="item.title"
               class="h-full w-full object-cover"
             />

@@ -123,7 +123,7 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
 ];
 
 /**
- * All 4 groups (15 settings pages) for Settings Mode.
+ * All 4 groups (18 settings pages) for Settings Mode.
  */
 export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   {
@@ -394,6 +394,15 @@ export const ACCOUNT_NAV_ITEMS: SettingsNavItem[] = [
     permissions: [],
     actionPrefixes: [],
   },
+  {
+    id: 'account-rewind',
+    to: '/account/rewind',
+    labelKey: 'nav.items.rewind',
+    descKey: 'rewind.subtitle',
+    keywords: ['rewind', 'recap', 'stats', 'watch history', 'year in review', 'tastemaker'],
+    permissions: [],
+    actionPrefixes: [],
+  },
 ];
 
 export interface TopbarContext {
@@ -443,6 +452,12 @@ export function resolveTopbarContext(
   }
   if (path === '/account/profile') {
     return { section: t('nav.sections.account'), title: t('nav.items.profile') };
+  }
+  if (path === '/account/rewind') {
+    return { section: t('nav.sections.account'), title: t('nav.items.rewind') };
+  }
+  if (path === '/discover/matchmaker') {
+    return { section: t('nav.sections.activity'), title: t('discover.matchmaker.title') };
   }
   if (path === '/search') {
     return { section: t('nav.sections.search'), title: t('nav.items.searchPage') };

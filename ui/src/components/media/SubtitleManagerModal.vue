@@ -155,7 +155,10 @@ async function loadAll(): Promise<void> {
   try {
     const [detail, profs] = await Promise.all([
       getFileSubtitles(props.mediaFileId),
-      listSubtitleProfiles().catch(() => [] as SubtitleProfileResponse[]),
+      listSubtitleProfiles().catch((err) => {
+        loadError.value = errorMessage(err, 'Unable to load subtitle profiles.');
+        return [] as SubtitleProfileResponse[];
+      }),
     ]);
     if (seq !== loadSeq) return;
     fileData.value = detail;

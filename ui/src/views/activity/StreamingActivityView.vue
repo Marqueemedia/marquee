@@ -43,7 +43,7 @@ const auth = useAuthStore();
 const shell = useShellStore();
 const visibility = useDocumentVisibility();
 
-const canManage = computed(() => auth.hasPermission('queue.manage'));
+const canManage = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
 const canSettings = computed(() => auth.hasPermission('system.settings'));
 const hasViolationsProvider = computed(() =>
   shell.activityMonitors.some((m) => m.capabilities.supports_violations),
@@ -583,16 +583,17 @@ onMounted(async () => {
           <input
             v-model="historySearch"
             type="search"
+            aria-label="Search watch history"
             placeholder="Search title or user..."
             class="field text-base sm:text-sm flex-1 min-w-[180px]"
             @keyup.enter="historyPage = 1; loadHistory()"
           />
-          <select v-model="historyMediaType" class="field text-base sm:text-sm w-auto" @change="historyPage = 1; loadHistory()">
+          <select v-model="historyMediaType" aria-label="Filter history by media type" class="field text-base sm:text-sm w-auto" @change="historyPage = 1; loadHistory()">
             <option value="all">All Types</option>
             <option value="movie">Movies</option>
             <option value="episode">Episodes</option>
           </select>
-          <select v-model="historyDecision" class="field text-base sm:text-sm w-auto" @change="historyPage = 1; loadHistory()">
+          <select v-model="historyDecision" aria-label="Filter history by stream decision" class="field text-base sm:text-sm w-auto" @change="historyPage = 1; loadHistory()">
             <option value="all">All Streams</option>
             <option value="direct_play">Direct Play</option>
             <option value="direct_stream">Direct Stream</option>
@@ -764,6 +765,7 @@ onMounted(async () => {
           <input
             v-model="usersSearch"
             type="search"
+            aria-label="Filter streaming users"
             placeholder="Filter users..."
             class="field text-base sm:text-sm flex-1 min-w-0 max-w-sm"
             @keyup.enter="loadUsers()"
@@ -810,7 +812,7 @@ onMounted(async () => {
       <!-- Violations -->
       <div v-else-if="activeTab === 'violations'" class="space-y-4">
         <div class="flex items-center gap-2">
-          <select v-model="violationsSeverity" class="field text-base sm:text-sm w-auto" @change="loadViolations()">
+          <select v-model="violationsSeverity" aria-label="Filter violations by severity" class="field text-base sm:text-sm w-auto" @change="loadViolations()">
             <option value="all">All Severities</option>
             <option value="low">Low</option>
             <option value="medium">Medium</option>

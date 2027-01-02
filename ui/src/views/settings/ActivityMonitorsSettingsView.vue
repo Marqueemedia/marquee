@@ -261,7 +261,7 @@ onMounted(() => {
       title="Remove Activity Monitor"
       :message="`Remove &quot;${deleteTarget?.name ?? ''}&quot;? If no other monitors are enabled, the Streaming menu item will be hidden.`"
       confirm-label="Remove"
-      tone="danger"
+      danger
       :busy="deleting"
       :error="deleteError"
       @close="deleteTarget = null; deleteError = null"

@@ -74,14 +74,18 @@ const providerModalOpen = ref(false);
 const editingProvider = ref<SubtitleProviderResponse | null>(null);
 const savingProvider = ref(false);
 const confirmDeleteProv = ref<SubtitleProviderResponse | null>(null);
+const deletingProvider = ref(false);
+const deleteProviderError = ref('');
 
 const profileModalOpen = ref(false);
 const editingProfile = ref<SubtitleProfileResponse | null>(null);
 const savingProfile = ref(false);
 const confirmDeleteProf = ref<SubtitleProfileResponse | null>(null);
+const deletingProfile = ref(false);
+const deleteProfileError = ref('');
 
 const runningJob = ref<'sweep' | 'backfill' | null>(null);
-const canEdit = computed(() => auth.hasPermission('system.settings'));
+const canEdit = computed(() => auth.hasPermission('system.settings') && auth.canWrite);
 const canManageBlocklist = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 
 async function loadAll(): Promise<void> {
@@ -129,7 +133,11 @@ function libraryAssignmentValue(libId: string | number): string {
   return hit.subtitle_profile_id != null ? String(hit.subtitle_profile_id) : '__inherit__';
 }
 
-async function onLibraryAssignChange(libId: string | number, val: string): Promise<void> {
+async function onLibraryAssignChange(
+  libId: string | number,
+  val: string,
+  el?: HTMLSelectElement | null,
+): Promise<void> {
   try {
     if (val === '__inherit__') {
       await setLibrarySubtitleAssignment(String(libId), { clear: true, disabled: false });
@@ -145,6 +153,7 @@ async function onLibraryAssignChange(libId: string | number, val: string): Promi
     toasts.success('Saved', 'Library default subtitle profile updated.');
     await loadAll();
   } catch (err) {
+    if (el) el.value = libraryAssignmentValue(libId);
     toasts.error('Save failed', errorMessage(err, 'Could not update library subtitle default.'));
   }
 }
@@ -170,14 +179,18 @@ async function handleSaveProvider(body: SaveSubtitleProviderBody): Promise<void>
 }
 
 async function handleDeleteProvider(): Promise<void> {
-  if (!confirmDeleteProv.value) return;
+  if (!confirmDeleteProv.value || deletingProvider.value) return;
+  deletingProvider.value = true;
+  deleteProviderError.value = '';
   try {
     await deleteSubtitleProvider(confirmDeleteProv.value.id);
     toasts.success('Deleted', 'Subtitle provider removed.');
     confirmDeleteProv.value = null;
     await loadAll();
   } catch (err) {
-    toasts.error('Delete failed', errorMessage(err, 'Could not delete provider.'));
+    deleteProviderError.value = errorMessage(err, 'Could not delete provider.');
+  } finally {
+    deletingProvider.value = false;
   }
 }
 
@@ -202,14 +215,18 @@ async function handleSaveProfile(body: SaveSubtitleProfileBody): Promise<void> {
 }
 
 async function handleDeleteProfile(): Promise<void> {
-  if (!confirmDeleteProf.value) return;
+  if (!confirmDeleteProf.value || deletingProfile.value) return;
+  deletingProfile.value = true;
+  deleteProfileError.value = '';
   try {
     await deleteSubtitleProfile(confirmDeleteProf.value.id);
     toasts.success('Deleted', 'Subtitle profile removed.');
     confirmDeleteProf.value = null;
     await loadAll();
   } catch (err) {
-    toasts.error('Delete failed', errorMessage(err, 'Could not delete profile.'));
+    deleteProfileError.value = errorMessage(err, 'Could not delete profile.');
+  } finally {
+    deletingProfile.value = false;
   }
 }
 
@@ -294,10 +311,12 @@ async function handleUnblock(id: number): Promise<void> {
       <span>{{ t('subtitles.sessionHint') }}</span>
     </div>
 
-    <div class="flex flex-wrap gap-1 border-b border-border pb-1">
+    <div role="tablist" aria-label="Subtitle settings sections" class="flex flex-wrap gap-1 border-b border-border pb-1">
       <button
         v-for="tab in (['providers', 'profiles', 'libraries', 'history'] as const)"
         :key="tab"
+        role="tab"
+        :aria-selected="activeTab === tab"
         type="button"
         class="rounded-ui px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors"
         :class="
@@ -498,7 +517,13 @@ async function handleUnblock(id: number): Promise<void> {
               :disabled="!canEdit"
               :aria-label="`Subtitle profile for ${lib.name}`"
               class="h-10 sm:h-9 rounded-ui border border-border bg-bg px-2.5 text-base sm:text-sm text-fg"
-              @change="onLibraryAssignChange(lib.id, ($event.target as HTMLSelectElement).value)"
+              @change="
+                onLibraryAssignChange(
+                  lib.id,
+                  ($event.target as HTMLSelectElement).value,
+                  $event.target as HTMLSelectElement,
+                )
+              "
             >
               <option value="__inherit__">None</option>
               <option value="__disabled__">Disabled</option>
@@ -597,8 +622,10 @@ async function handleUnblock(id: number): Promise<void> {
       title="Delete Subtitle Provider"
       :message="confirmDeleteProv ? `Remove provider '${confirmDeleteProv.name}'?` : ''"
       confirm-label="Delete"
+      :busy="deletingProvider"
+      :error="deleteProviderError"
       danger
-      @close="confirmDeleteProv = null"
+      @close="if (!deletingProvider) { confirmDeleteProv = null; deleteProviderError = ''; }"
       @confirm="handleDeleteProvider"
     />
     <ConfirmModal
@@ -606,8 +633,10 @@ async function handleUnblock(id: number): Promise<void> {
       title="Delete Subtitle Profile"
       :message="confirmDeleteProf ? `Remove profile '${confirmDeleteProf.name}'?` : ''"
       confirm-label="Delete"
+      :busy="deletingProfile"
+      :error="deleteProfileError"
       danger
-      @close="confirmDeleteProf = null"
+      @close="if (!deletingProfile) { confirmDeleteProf = null; deleteProfileError = ''; }"
       @confirm="handleDeleteProfile"
     />
   </div>

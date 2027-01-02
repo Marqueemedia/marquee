@@ -265,6 +265,7 @@ function submit(): void {
           <div class="grid gap-2 sm:grid-cols-3 items-center">
             <select
               v-model="item.language"
+              :aria-label="`Language row ${idx + 1}`"
               class="h-10 sm:h-9 w-full rounded-ui border border-border bg-bg px-2 text-base sm:text-sm text-fg"
             >
               <option v-for="l in COMMON_SUBTITLE_LANGUAGES" :key="l.code" :value="l.code">
@@ -273,6 +274,7 @@ function submit(): void {
             </select>
             <select
               v-model="item.hearing_impaired"
+              :aria-label="`Hearing impaired policy row ${idx + 1}`"
               class="h-10 sm:h-9 w-full rounded-ui border border-border bg-bg px-2 text-base sm:text-sm text-fg"
             >
               <option value="exclude">HI: Exclude</option>
