@@ -31,7 +31,7 @@ pub use activity_monitors::{
     ActivityTrendPoint, HistoryItem, HistoryPage, HistoryQuery, MonitorArtworkPayload,
     MonitorConnectionInfo, MonitorConnectionTestResult, MonitorServerSummary, MonitorUserItem,
     MonitorUserPage, MonitorUserQuery, MonitorViolationItem, MonitorViolationPage,
-    MonitorViolationQuery, StreamsSnapshot, StreamsSummary,
+    MonitorViolationQuery, StreamsSnapshot, StreamsSummary, TautulliMonitorClient,
     TerminateStreamRequest, TerminateStreamResult, TopMediaItem, TopUserItem,
     TracearrMonitorClient, activity_monitor_capabilities, build_activity_monitor_client,
 };

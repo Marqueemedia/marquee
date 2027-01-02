@@ -8,6 +8,7 @@
 //! Invariants: 100% `rustls` with no redirects; zero `OnceLock` globals; API tokens redacted from
 //! `Debug` and error text; stream termination is never auto-retried; artwork proxy blocks SSRF.
 
+pub mod tautulli;
 pub mod tracearr;
 
 use std::fmt;
@@ -28,6 +29,7 @@ use crate::http::{
 };
 use crate::resilience::HttpResilience;
 
+pub use tautulli::TautulliMonitorClient;
 pub use tracearr::TracearrMonitorClient;
 
 pub const MAX_MONITOR_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -381,7 +383,7 @@ pub fn build_activity_monitor_client(
             Ok(Box::new(TracearrMonitorClient::new(http, resilience, conn)?))
         }
         ActivityMonitorType::Tautulli => {
-            bail!("Tautulli activity monitor adapter is added in the next commit")
+            Ok(Box::new(TautulliMonitorClient::new(http, resilience, conn)?))
         }
     }
 }
