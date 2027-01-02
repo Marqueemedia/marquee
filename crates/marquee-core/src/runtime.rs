@@ -60,6 +60,7 @@ use crate::jobs::{
 use crate::libraries::LibraryService;
 use crate::matchmaker::MatchmakerService;
 use crate::activity_monitors::ActivityMonitorService;
+use crate::arr_migration::{ArrMigrationJobHandler, ArrMigrationService, JOB_ARR_MIGRATION};
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
 use crate::mobile_push::{MobileCleanupJobHandler, MobilePushOutboxHandler, MobilePushService};
 use crate::notifications::{EmailOutboxHandler, NotificationOutboxHandler, NotificationService};
@@ -126,6 +127,7 @@ pub struct AppRuntime {
     pub acquisition: AcquisitionService,
     pub media_servers: MediaServerService,
     pub activity_monitors: ActivityMonitorService,
+    pub arr_migration: ArrMigrationService,
     pub mobile_push: MobilePushService,
     pub notifications: NotificationService,
     pub settings: SettingsService,
@@ -434,7 +436,7 @@ impl AppRuntime {
             settings.clone(),
             started_at,
             secret_key_source,
-            data_dir,
+            data_dir.clone(),
         )
         .with_http_factory(http_factory.clone())
         .with_events(events.clone())
@@ -487,6 +489,16 @@ impl AppRuntime {
             external_auth.clone(),
             settings.clone(),
             http_factory.clone(),
+        );
+        let arr_migration = ArrMigrationService::new(
+            db.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+            quality.clone(),
+            settings.clone(),
+            config_store.clone(),
+            jobs.clone(),
+            data_dir.clone(),
         );
 
         jobs.register_handler_sync(
@@ -585,6 +597,7 @@ impl AppRuntime {
             JOB_SUBTITLE_INVENTORY_BACKFILL,
             Arc::new(SubtitleInventoryBackfillJobHandler),
         );
+        jobs.register_handler_sync(JOB_ARR_MIGRATION, Arc::new(ArrMigrationJobHandler));
 
         Self {
             db,
@@ -603,6 +616,7 @@ impl AppRuntime {
             acquisition,
             media_servers,
             activity_monitors,
+            arr_migration,
             mobile_push,
             notifications,
             settings,

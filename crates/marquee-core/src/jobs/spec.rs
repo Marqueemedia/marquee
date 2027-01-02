@@ -378,6 +378,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_interval_secs: None,
         visibility: JobVisibility::System,
     },
+    JobSpec {
+        kind: "arr_migration",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 5,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::System,
+    },
 ];
 
 /// Looks up the declarative [`JobSpec`] for a job kind.

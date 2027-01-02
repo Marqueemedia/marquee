@@ -10,6 +10,7 @@
 
 pub mod activity_monitors;
 pub mod acquisition;
+pub mod arr_migration;
 pub mod artwork;
 pub mod auth;
 pub mod bootstrap;
@@ -68,6 +69,12 @@ pub use acquisition::{
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
     SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler,
     TargetSearchResult, TrackedDownloadView,
+};
+pub use arr_migration::{
+    ArrConflictPolicy, ArrCutoverMode, ArrInspectRequest, ArrInspectResponse,
+    ArrMigrationEntityDiff, ArrMigrationJobHandler, ArrMigrationPlanRequest, ArrMigrationPreview,
+    ArrMigrationReport, ArrMigrationScope, ArrMigrationService, ArrMigrationStartResponse,
+    ArrPhase2InfraCounts, ArrRootFolderMappingInput, JOB_ARR_MIGRATION,
 };
 pub use artwork::{
     ArtworkCacheStats, ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC, MediaArtworkRevs,

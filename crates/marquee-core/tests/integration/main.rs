@@ -1,6 +1,7 @@
 mod common;
 
 mod acquisition;
+mod arr_migration;
 mod catalog_quality_targets;
 mod jobs_and_outbox;
 mod requests_and_watchlist;
