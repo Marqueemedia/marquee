@@ -376,13 +376,18 @@ async fn activity_history(
 )]
 async fn activity_stats(
     State(state): State<Arc<ServerState>>,
-    _principal: RequireQueueView,
+    RequireQueueView(principal): RequireQueueView,
     Query(q): Query<ActivityStatsQuery>,
 ) -> Result<Json<ActivityStatsResponse>, ApiError> {
     let (monitor_id, stats) = state
         .runtime
         .activity_monitors
-        .get_stats(q.monitor_id, q.days.unwrap_or(30), q.server_id.as_deref())
+        .get_stats(
+            q.monitor_id,
+            q.days.unwrap_or(30),
+            q.server_id.as_deref(),
+            principal.has_permission("queue.manage"),
+        )
         .await?;
     Ok(Json(ActivityStatsResponse { monitor_id, stats }))
 }
@@ -403,7 +408,7 @@ async fn activity_stats(
 )]
 async fn activity_users(
     State(state): State<Arc<ServerState>>,
-    _principal: RequireQueueView,
+    RequireQueueView(principal): RequireQueueView,
     Query(q): Query<ActivityUsersQuery>,
 ) -> Result<Json<ActivityUsersResponse>, ApiError> {
     let (monitor_id, page) = state
@@ -417,6 +422,7 @@ async fn activity_users(
                 search: q.search,
                 server_id: q.server_id,
             },
+            principal.has_permission("queue.manage"),
         )
         .await?;
     Ok(Json(ActivityUsersResponse { monitor_id, page }))

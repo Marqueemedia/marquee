@@ -285,4 +285,38 @@ describe('StreamingActivityView & context-aware sidebar', () => {
       reason: null,
     });
   });
+
+  it('rejects external artwork URLs in activityMonitorArtworkUrl and resets stale filters', async () => {
+    const actual = await vi.importActual<typeof import('@/api/activity')>('@/api/activity');
+    expect(actual.activityMonitorArtworkUrl('1', 'https://cdn.example.com/poster.jpg')).toBeNull();
+    expect(actual.activityMonitorArtworkUrl('1', '//evil.example.com/poster.jpg')).toBeNull();
+    expect(actual.activityMonitorArtworkUrl('1', '/api/v1/images/p.jpg')).toContain(
+      '/api/v1/activity/monitors/1/artwork?path=%2Fapi%2Fv1%2Fimages%2Fp.jpg',
+    );
+
+    const router = makeRouter();
+    await router.push('/streaming');
+    await router.isReady();
+
+    let resolveStatus!: (v: activityApi.ActivityStatusResponse) => void;
+    vi.mocked(activityApi.getActivityStatus).mockImplementation(
+      () => new Promise((r) => (resolveStatus = r)),
+    );
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-admin',
+      username: 'admin',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['library.view', 'queue.view', 'queue.manage', 'system.settings'],
+      read_only_mode: false,
+    };
+    const w = mount(StreamingActivityView, { global: { plugins: [i18n, router] } });
+    // Shows loading state instead of flashing "No activity monitor connected"
+    expect(w.text()).toContain('Checking connected activity monitors');
+    expect(w.text()).not.toContain('No activity monitor connected');
+    resolveStatus({ enabled: false, monitor_count: 0, monitors: [] });
+    await flushPromises();
+    expect(w.text()).toContain('No activity monitor connected');
+  });
 });

@@ -26,7 +26,7 @@ const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 const monitors = ref<ActivityMonitorResponse[]>([]);
-const testingId = ref<string | null>(null);
+const testingIds = ref<Set<string>>(new Set());
 
 const modalOpen = ref(false);
 const editingMonitor = ref<ActivityMonitorResponse | null>(null);
@@ -78,7 +78,9 @@ async function handleSaved(message: string): Promise<void> {
 
 async function handleTest(m: ActivityMonitorResponse): Promise<void> {
   const id = String(m.id);
-  testingId.value = id;
+  const startSet = new Set(testingIds.value);
+  startSet.add(id);
+  testingIds.value = startSet;
   error.value = '';
   feedback.value = '';
   try {
@@ -90,7 +92,9 @@ async function handleTest(m: ActivityMonitorResponse): Promise<void> {
     error.value = err instanceof ApiClientError ? err.message : `Connection failed for "${m.name}".`;
     await load(true);
   } finally {
-    testingId.value = null;
+    const endSet = new Set(testingIds.value);
+    endSet.delete(id);
+    testingIds.value = endSet;
   }
 }
 
@@ -221,10 +225,10 @@ onMounted(() => {
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="testingId === String(m.id)"
+            :disabled="testingIds.has(String(m.id))"
             @click="handleTest(m)"
           >
-            <Loader2 v-if="testingId === String(m.id)" class="h-3.5 w-3.5 animate-spin" />
+            <Loader2 v-if="testingIds.has(String(m.id))" class="h-3.5 w-3.5 animate-spin" />
             <FlaskConical v-else class="h-3.5 w-3.5" />
             <span>Test</span>
           </button>

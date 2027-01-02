@@ -12,16 +12,16 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 
 use crate::http::{HttpClientFactory, read_limited_bytes, read_limited_json};
 use crate::resilience::{ClassifiedHttpError, HttpResilience};
 
 use super::{
-    ActiveStreamItem, ActivityMonitorClient, ActivityStatsSnapshot, ActivityTrendPoint,
-    HistoryItem, HistoryPage, HistoryQuery, MAX_MONITOR_ARTWORK_BYTES, MAX_MONITOR_JSON_BYTES,
-    MONITOR_RATE_LIMIT_RPS, MonitorArtworkPayload, MonitorConnectionInfo,
+    ActiveStreamItem, ActivityMonitorArtworkError, ActivityMonitorClient, ActivityStatsSnapshot,
+    ActivityTrendPoint, HistoryItem, HistoryPage, HistoryQuery, MAX_MONITOR_ARTWORK_BYTES,
+    MAX_MONITOR_JSON_BYTES, MONITOR_RATE_LIMIT_RPS, MonitorArtworkPayload, MonitorConnectionInfo,
     MonitorConnectionTestResult, MonitorServerSummary, MonitorUserItem, MonitorUserPage,
     MonitorUserQuery, MonitorViolationItem, MonitorViolationPage, MonitorViolationQuery,
     StreamsSnapshot, StreamsSummary, TerminateStreamRequest, TerminateStreamResult, TopMediaItem,
@@ -30,6 +30,9 @@ use super::{
     normalize_monitor_base_url, normalize_transcode_decision, scrub_monitor_error,
     validate_stream_id,
 };
+
+const MAX_FILTER_SCAN_PAGES: u32 = 5;
+const MAX_TERMINATE_ERROR_BYTES: usize = 4096;
 
 #[derive(Clone)]
 pub struct TracearrMonitorClient {
@@ -115,15 +118,75 @@ fn normalize_bitrate_kbps(raw: Option<u64>) -> Option<u64> {
     raw.map(|v| if v > 1_000_000 { v / 1000 } else { v })
 }
 
+/// Parses Tracearr `StreamsSummary.totalBitrate` into kbps. Tracearr OpenAPI v1 emits formatted
+/// strings like `"45.2 Mbps"`, while older/custom payloads may emit integers (kbps or raw bps) or null.
+fn parse_bitrate_kbps_str(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_part, multiplier) = if let Some(s) = lower.strip_suffix("gbps") {
+        (s.trim(), 1_000_000.0)
+    } else if let Some(s) = lower.strip_suffix("mbps") {
+        (s.trim(), 1_000.0)
+    } else if let Some(s) = lower.strip_suffix("kbps") {
+        (s.trim(), 1.0)
+    } else if let Some(s) = lower.strip_suffix("bps") {
+        (s.trim(), 0.001)
+    } else {
+        // Plain numeric string: match normalize_bitrate_kbps heuristic.
+        return trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| {
+                let n = v.round() as u64;
+                normalize_bitrate_kbps(Some(n)).unwrap_or(0)
+            })
+            .unwrap_or(0);
+    };
+    num_part
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v * multiplier).round() as u64)
+        .unwrap_or(0)
+}
+
+fn de_tracearr_bitrate_kbps<'de, D>(de: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(de)?;
+    Ok(match val {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                normalize_bitrate_kbps(Some(u)).unwrap_or(0)
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    normalize_bitrate_kbps(Some(f.round() as u64)).unwrap_or(0)
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        Some(Value::String(s)) => parse_bitrate_kbps_str(&s),
+        _ => 0,
+    })
+}
+
+/// Tracearr OpenAPI v1 `/api/v1/public/activity` accepts strictly `week | month | year`.
 fn period_for_days(days: u32) -> &'static str {
     if days <= 7 {
-        "7d"
-    } else if days <= 30 {
-        "30d"
-    } else if days <= 90 {
-        "90d"
+        "week"
+    } else if days <= 31 {
+        "month"
     } else {
-        "1y"
+        "year"
     }
 }
 
@@ -168,7 +231,7 @@ struct RawStreamsSummary {
     direct_streams: u32,
     #[serde(default)]
     direct_plays: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_tracearr_bitrate_kbps")]
     total_bitrate: u64,
 }
 
@@ -211,7 +274,7 @@ struct RawStream {
     #[serde(default)]
     started_at: Option<String>,
     #[serde(default)]
-    is_transcode: bool,
+    is_transcode: Option<bool>,
     #[serde(default)]
     video_decision: Option<String>,
     #[serde(default)]
@@ -267,6 +330,8 @@ struct RawMeta {
     page: u32,
     #[serde(default, rename = "pageSize")]
     page_size: u32,
+    #[serde(default, rename = "totalPages")]
+    total_pages: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,7 +388,7 @@ struct RawHistoryItem {
     #[serde(default)]
     stopped_at: Option<String>,
     #[serde(default)]
-    watched: bool,
+    watched: Option<bool>,
     #[serde(default)]
     device: Option<String>,
     #[serde(default)]
@@ -331,7 +396,7 @@ struct RawHistoryItem {
     #[serde(default)]
     platform: Option<String>,
     #[serde(default)]
-    is_transcode: bool,
+    is_transcode: Option<bool>,
     #[serde(default)]
     video_decision: Option<String>,
     #[serde(default)]
@@ -505,9 +570,9 @@ struct RawViolation {
     #[serde(default)]
     server_name: Option<String>,
     #[serde(default)]
-    severity: String,
+    severity: Option<String>,
     #[serde(default)]
-    acknowledged: bool,
+    acknowledged: Option<bool>,
     #[serde(default)]
     data: Option<serde_json::Value>,
     #[serde(default)]
@@ -546,12 +611,17 @@ impl ActivityMonitorClient for TracearrMonitorClient {
     }
 
     async fn get_streams(&self, server_id: Option<&str>) -> Result<StreamsSnapshot> {
-        let mut query = vec![("summary", "true".to_string())];
+        let mut query = Vec::new();
         if let Some(sid) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
             query.push(("serverId", sid.to_string()));
         }
-        let raw: RawStreamsResponse = self.get_json("/api/v1/public/streams", &query).await?;
-        let health: Option<RawHealth> = self.get_json("/api/v1/public/health", &[]).await.ok();
+        // Omit `summary=true` because Tracearr omits the `data` array when `summary=true`.
+        let (raw_res, health_res) = tokio::join!(
+            self.get_json::<RawStreamsResponse>("/api/v1/public/streams", &query),
+            self.get_json::<RawHealth>("/api/v1/public/health", &[]),
+        );
+        let raw = raw_res?;
+        let health = health_res.ok();
         let servers = health
             .map(|h| {
                 h.servers
@@ -579,7 +649,7 @@ impl ActivityMonitorClient for TracearrMonitorClient {
                     &title,
                 );
                 let decision = normalize_transcode_decision(
-                    s.is_transcode,
+                    s.is_transcode.unwrap_or(false),
                     s.video_decision.as_deref(),
                     s.audio_decision.as_deref(),
                 );
@@ -685,11 +755,24 @@ impl ActivityMonitorClient for TracearrMonitorClient {
 
         let status = res.status();
         if !status.is_success() {
-            let err = ClassifiedHttpError::from_status_and_headers(
-                status,
-                res.headers(),
-                format!("Tracearr terminate stream returned HTTP {status}"),
-            );
+            let headers = res.headers().clone();
+            let detail = read_limited_bytes(res, MAX_TERMINATE_ERROR_BYTES)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("message"))
+                        .and_then(|e| e.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let base_msg = match detail {
+                Some(d) => format!("Tracearr terminate stream returned HTTP {status}: {d}"),
+                None => format!("Tracearr terminate stream returned HTTP {status}"),
+            };
+            let err = ClassifiedHttpError::from_status_and_headers(status, &headers, base_msg);
             return Err(anyhow::anyhow!("{}", self.scrub(&err.to_string())));
         }
 
@@ -706,18 +789,14 @@ impl ActivityMonitorClient for TracearrMonitorClient {
     async fn get_history(&self, query: &HistoryQuery) -> Result<HistoryPage> {
         let page = query.page.max(1);
         let page_size = query.page_size.clamp(1, 100);
-        let mut params = vec![
-            ("page", page.to_string()),
-            ("pageSize", page_size.to_string()),
-        ];
+        let mut base_params = Vec::new();
         if let Some(sid) = query.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("serverId", sid.to_string()));
+            base_params.push(("serverId", sid.to_string()));
         }
         if let Some(mt) = query.media_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("mediaType", mt.to_string()));
+            base_params.push(("mediaType", mt.to_string()));
         }
 
-        let raw: RawHistoryResponse = self.get_json("/api/v1/public/history", &params).await?;
         let user_filter = query
             .user
             .as_deref()
@@ -736,99 +815,131 @@ impl ActivityMonitorClient for TracearrMonitorClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-
-        let mut items: Vec<HistoryItem> = raw
-            .data
-            .into_iter()
-            .map(|h| {
-                let title = h.media_title.clone().unwrap_or_default();
-                let full_title = format_episode_full_title(
-                    h.show_title.as_deref(),
-                    h.season_number,
-                    h.episode_number,
-                    &title,
-                );
-                let decision = normalize_transcode_decision(
-                    h.is_transcode,
-                    h.video_decision.as_deref(),
-                    h.audio_decision.as_deref(),
-                );
-                let user_obj = h.user;
-                let username = user_obj
-                    .as_ref()
-                    .and_then(|u| u.username.clone())
-                    .unwrap_or_else(|| "Unknown".to_string());
-                let avatar = user_obj.and_then(|u| u.avatar_url.or(u.thumb_url));
-                let dur_ms = h.duration_ms.unwrap_or(0);
-                HistoryItem {
-                    id: h.id,
-                    server_id: h.server_id,
-                    server_name: h.server_name,
-                    username,
-                    user_avatar_path: avatar,
-                    title,
-                    full_title,
-                    media_type: h.media_type.unwrap_or_else(|| "unknown".to_string()),
-                    show_title: h.show_title,
-                    season_number: h.season_number,
-                    episode_number: h.episode_number,
-                    year: h.year,
-                    thumb_path: h.poster_url.or(h.thumb_path),
-                    started_at: h.started_at,
-                    stopped_at: h.stopped_at,
-                    duration_secs: dur_ms / 1000,
-                    watched: h.watched,
-                    progress_percent: h
-                        .total_duration_ms
-                        .filter(|&t| t > 0)
-                        .map(|t| compute_progress_percent(h.progress_ms, Some(t))),
-                    is_transcode: decision == "transcode",
-                    transcode_decision: decision,
-                    video_decision: h.video_decision,
-                    audio_decision: h.audio_decision,
-                    bitrate_kbps: normalize_bitrate_kbps(h.bitrate),
-                    resolution: h.resolution,
-                    player: h.player,
-                    platform: h.platform,
-                    device: h.device,
-                    ip_address: None,
-                    location: None,
-                }
-            })
-            .collect();
-
         let filtered = user_filter.is_some() || search_filter.is_some() || dec_filter.is_some();
-        if filtered {
-            items.retain(|it| {
+
+        let map_item = |h: RawHistoryItem| {
+            let title = h.media_title.clone().unwrap_or_default();
+            let full_title = format_episode_full_title(
+                h.show_title.as_deref(),
+                h.season_number,
+                h.episode_number,
+                &title,
+            );
+            let decision = normalize_transcode_decision(
+                h.is_transcode.unwrap_or(false),
+                h.video_decision.as_deref(),
+                h.audio_decision.as_deref(),
+            );
+            let user_obj = h.user;
+            let username = user_obj
+                .as_ref()
+                .and_then(|u| u.username.clone())
+                .unwrap_or_else(|| "Unknown".to_string());
+            let avatar = user_obj.and_then(|u| u.avatar_url.or(u.thumb_url));
+            let dur_ms = h.duration_ms.unwrap_or(0);
+            HistoryItem {
+                id: h.id,
+                server_id: h.server_id,
+                server_name: h.server_name,
+                username,
+                user_avatar_path: avatar,
+                title,
+                full_title,
+                media_type: h.media_type.unwrap_or_else(|| "unknown".to_string()),
+                show_title: h.show_title,
+                season_number: h.season_number,
+                episode_number: h.episode_number,
+                year: h.year,
+                thumb_path: h.poster_url.or(h.thumb_path),
+                started_at: h.started_at,
+                stopped_at: h.stopped_at,
+                duration_secs: dur_ms / 1000,
+                watched: h.watched.unwrap_or(false),
+                progress_percent: h
+                    .total_duration_ms
+                    .filter(|&t| t > 0)
+                    .map(|t| compute_progress_percent(h.progress_ms, Some(t))),
+                is_transcode: decision == "transcode",
+                transcode_decision: decision,
+                video_decision: h.video_decision,
+                audio_decision: h.audio_decision,
+                bitrate_kbps: normalize_bitrate_kbps(h.bitrate),
+                resolution: h.resolution,
+                player: h.player,
+                platform: h.platform,
+                device: h.device,
+                ip_address: None,
+                location: None,
+            }
+        };
+
+        if !filtered {
+            let mut params = base_params;
+            params.push(("page", page.to_string()));
+            params.push(("pageSize", page_size.to_string()));
+            let raw: RawHistoryResponse = self.get_json("/api/v1/public/history", &params).await?;
+            let items: Vec<HistoryItem> = raw.data.into_iter().map(map_item).collect();
+            let meta = raw.meta;
+            return Ok(HistoryPage {
+                total: meta.as_ref().map_or(items.len() as u64, |m| m.total),
+                page: meta.as_ref().map_or(page, |m| m.page.max(1)),
+                page_size: meta.as_ref().map_or(page_size, |m| m.page_size.max(1)),
+                items,
+            });
+        }
+
+        // Client-side filter active: scan bounded upstream pages before slicing.
+        let mut matched = Vec::new();
+        for scan_page in 1..=MAX_FILTER_SCAN_PAGES {
+            let mut params = base_params.clone();
+            params.push(("page", scan_page.to_string()));
+            params.push(("pageSize", "100".to_string()));
+            let raw: RawHistoryResponse = self.get_json("/api/v1/public/history", &params).await?;
+            let fetched_len = raw.data.len();
+            let total_pages = raw
+                .meta
+                .as_ref()
+                .and_then(|m| m.total_pages)
+                .or_else(|| {
+                    raw.meta
+                        .as_ref()
+                        .map(|m| m.total.div_ceil(m.page_size.max(1) as u64) as u32)
+                });
+            for h in raw.data {
+                let it = map_item(h);
                 if let Some(ref u) = user_filter
                     && !it.username.to_ascii_lowercase().contains(u)
                 {
-                    return false;
+                    continue;
                 }
                 if let Some(ref s) = search_filter
                     && !it.full_title.to_ascii_lowercase().contains(s)
                     && !it.username.to_ascii_lowercase().contains(s)
                 {
-                    return false;
+                    continue;
                 }
                 if let Some(ref d) = dec_filter
                     && it.transcode_decision != *d
                 {
-                    return false;
+                    continue;
                 }
-                true
-            });
+                matched.push(it);
+            }
+            if fetched_len < 100 || total_pages.is_some_and(|tp| scan_page >= tp) {
+                break;
+            }
         }
-
-        let meta = raw.meta;
+        let total = matched.len() as u64;
+        let start = ((page - 1) as usize).saturating_mul(page_size as usize);
+        let items = matched
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .collect();
         Ok(HistoryPage {
-            total: if filtered {
-                items.len() as u64
-            } else {
-                meta.as_ref().map_or(items.len() as u64, |m| m.total)
-            },
-            page: meta.as_ref().map_or(page, |m| m.page.max(1)),
-            page_size: meta.as_ref().map_or(page_size, |m| m.page_size.max(1)),
+            total,
+            page,
+            page_size,
             items,
         })
     }
@@ -842,15 +953,39 @@ impl ActivityMonitorClient for TracearrMonitorClient {
         let mut act_params = srv_param.clone();
         act_params.push(("period", period_for_days(clamped_days).to_string()));
 
-        let stats: RawStats = self.get_json("/api/v1/public/stats", &srv_param).await?;
-        let today: Option<RawStatsToday> = self
-            .get_json("/api/v1/public/stats/today", &srv_param)
-            .await
-            .ok();
-        let activity: Option<RawActivity> = self
-            .get_json("/api/v1/public/activity", &act_params)
-            .await
-            .ok();
+        let mut tm_movie_params = vec![
+            ("media_type", "movie".to_string()),
+            ("days", clamped_days.to_string()),
+            ("pageSize", "5".to_string()),
+        ];
+        let mut tm_ep_params = vec![
+            ("media_type", "episode".to_string()),
+            ("days", clamped_days.to_string()),
+            ("pageSize", "5".to_string()),
+        ];
+        if let Some(sid) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
+            tm_movie_params.push(("server_id", sid.to_string()));
+            tm_ep_params.push(("server_id", sid.to_string()));
+        }
+        let top_users_query = MonitorUserQuery {
+            page: 1,
+            page_size: 100,
+            search: None,
+            server_id: server_id.map(str::to_string),
+        };
+
+        let (stats_res, today_res, activity_res, top_movies_res, top_shows_res, users_res) = tokio::join!(
+            self.get_json::<RawStats>("/api/v1/public/stats", &srv_param),
+            self.get_json::<RawStatsToday>("/api/v1/public/stats/today", &srv_param),
+            self.get_json::<RawActivity>("/api/v1/public/activity", &act_params),
+            self.get_json::<RawTopMediaResponse>("/api/v2/public/top-media", &tm_movie_params),
+            self.get_json::<RawTopMediaResponse>("/api/v2/public/top-media", &tm_ep_params),
+            self.get_users(&top_users_query),
+        );
+
+        let stats = stats_res?;
+        let today = today_res.ok();
+        let activity = activity_res.ok();
 
         let (direct_play_count, direct_stream_count, transcode_count, trends) =
             if let Some(act) = activity {
@@ -881,49 +1016,27 @@ impl ActivityMonitorClient for TracearrMonitorClient {
                 (0, 0, 0, Vec::new())
             };
 
-        // Best-effort v2 top-media lookups (degrades cleanly on older Tracearr releases).
-        let mut top_movies = Vec::new();
-        let mut top_shows = Vec::new();
-        for (media_type, dest) in [("movie", &mut top_movies), ("episode", &mut top_shows)] {
-            let mut tm_params = vec![
-                ("media_type", media_type.to_string()),
-                ("days", clamped_days.to_string()),
-                ("pageSize", "5".to_string()),
-            ];
-            if let Some(sid) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
-                tm_params.push(("server_id", sid.to_string()));
-            }
-            if let Ok(resp) = self
-                .get_json::<RawTopMediaResponse>("/api/v2/public/top-media", &tm_params)
-                .await
-            {
-                *dest = resp
-                    .data
-                    .into_iter()
-                    .map(|m| TopMediaItem {
-                        title: m.title,
-                        media_type: m.media_type,
-                        year: m.year,
-                        plays: m.plays,
-                        duration_secs: m.watch_time_ms / 1000,
-                        unique_users: m.unique_users,
-                        thumb_path: None,
-                        tmdb_id: m.tmdb_id,
-                        imdb_id: m.imdb_id,
-                        tvdb_id: m.tvdb_id,
-                    })
-                    .collect();
-            }
-        }
+        let map_top_media = |resp: RawTopMediaResponse| -> Vec<TopMediaItem> {
+            resp.data
+                .into_iter()
+                .map(|m| TopMediaItem {
+                    title: m.title,
+                    media_type: m.media_type,
+                    year: m.year,
+                    plays: m.plays,
+                    duration_secs: m.watch_time_ms / 1000,
+                    unique_users: m.unique_users,
+                    thumb_path: None,
+                    tmdb_id: m.tmdb_id,
+                    imdb_id: m.imdb_id,
+                    tvdb_id: m.tvdb_id,
+                })
+                .collect()
+        };
+        let top_movies = top_movies_res.map(map_top_media).unwrap_or_default();
+        let top_shows = top_shows_res.map(map_top_media).unwrap_or_default();
 
-        let top_users = self
-            .get_users(&MonitorUserQuery {
-                page: 1,
-                page_size: 5,
-                search: None,
-                server_id: server_id.map(str::to_string),
-            })
-            .await
+        let top_users = users_res
             .map(|p| {
                 let mut rows: Vec<TopUserItem> = p
                     .items
@@ -937,6 +1050,7 @@ impl ActivityMonitorClient for TracearrMonitorClient {
                     })
                     .collect();
                 rows.sort_by_key(|a| std::cmp::Reverse(a.plays));
+                rows.truncate(5);
                 rows
             })
             .unwrap_or_default();
@@ -962,52 +1076,83 @@ impl ActivityMonitorClient for TracearrMonitorClient {
     async fn get_users(&self, query: &MonitorUserQuery) -> Result<MonitorUserPage> {
         let page = query.page.max(1);
         let page_size = query.page_size.clamp(1, 100);
-        let mut params = vec![
-            ("page", page.to_string()),
-            ("pageSize", page_size.to_string()),
-        ];
+        let mut base_params = Vec::new();
         if let Some(sid) = query.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("serverId", sid.to_string()));
+            base_params.push(("serverId", sid.to_string()));
         }
-        let raw: RawUsersResponse = self.get_json("/api/v1/public/users", &params).await?;
         let search_filter = query
             .search
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        let mut items: Vec<MonitorUserItem> = raw
-            .data
-            .into_iter()
-            .map(|u| MonitorUserItem {
-                id: u.id,
-                username: u.username,
-                display_name: u.display_name,
-                avatar_path: u.avatar_url.or(u.thumb_url),
-                role: u.role,
-                trust_score: u.trust_score,
-                total_violations: u.total_violations,
-                total_plays: u.session_count,
-                total_duration_secs: None,
-                last_seen_at: u.last_activity_at,
-                server_name: u.server_name,
-            })
-            .collect();
+        let map_user = |u: RawUser| MonitorUserItem {
+            id: u.id,
+            username: u.username,
+            display_name: u.display_name,
+            avatar_path: u.avatar_url.or(u.thumb_url),
+            role: u.role,
+            trust_score: u.trust_score,
+            total_violations: u.total_violations,
+            total_plays: u.session_count,
+            total_duration_secs: None,
+            last_seen_at: u.last_activity_at,
+            server_name: u.server_name,
+        };
+
         if let Some(ref s) = search_filter {
-            items.retain(|u| {
-                u.username.to_ascii_lowercase().contains(s)
-                    || u.display_name
-                        .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(s))
+            let mut matched = Vec::new();
+            for scan_page in 1..=MAX_FILTER_SCAN_PAGES {
+                let mut params = base_params.clone();
+                params.push(("page", scan_page.to_string()));
+                params.push(("pageSize", "100".to_string()));
+                let raw: RawUsersResponse = self.get_json("/api/v1/public/users", &params).await?;
+                let fetched_len = raw.data.len();
+                let total_pages = raw
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.total_pages)
+                    .or_else(|| {
+                        raw.meta
+                            .as_ref()
+                            .map(|m| m.total.div_ceil(m.page_size.max(1) as u64) as u32)
+                    });
+                for u in raw.data.into_iter().map(map_user) {
+                    if u.username.to_ascii_lowercase().contains(s)
+                        || u.display_name
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(s))
+                    {
+                        matched.push(u);
+                    }
+                }
+                if fetched_len < 100 || total_pages.is_some_and(|tp| scan_page >= tp) {
+                    break;
+                }
+            }
+            let total = matched.len() as u64;
+            let start = ((page - 1) as usize).saturating_mul(page_size as usize);
+            let items = matched
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .collect();
+            return Ok(MonitorUserPage {
+                total,
+                page,
+                page_size,
+                items,
             });
         }
+
+        let mut params = base_params;
+        params.push(("page", page.to_string()));
+        params.push(("pageSize", page_size.to_string()));
+        let raw: RawUsersResponse = self.get_json("/api/v1/public/users", &params).await?;
+        let items: Vec<MonitorUserItem> = raw.data.into_iter().map(map_user).collect();
         let meta = raw.meta;
         Ok(MonitorUserPage {
-            total: if search_filter.is_some() {
-                items.len() as u64
-            } else {
-                meta.as_ref().map_or(items.len() as u64, |m| m.total)
-            },
+            total: meta.as_ref().map_or(items.len() as u64, |m| m.total),
             page: meta.as_ref().map_or(page, |m| m.page.max(1)),
             page_size: meta.as_ref().map_or(page_size, |m| m.page_size.max(1)),
             items,
@@ -1048,8 +1193,8 @@ impl ActivityMonitorClient for TracearrMonitorClient {
                     id: v.id,
                     server_id: v.server_id,
                     server_name: v.server_name,
-                    severity: v.severity,
-                    acknowledged: v.acknowledged,
+                    severity: v.severity.unwrap_or_else(|| "unknown".to_string()),
+                    acknowledged: v.acknowledged.unwrap_or(false),
                     rule_name: rule
                         .as_ref()
                         .map(|r| r.name.clone())
@@ -1073,25 +1218,37 @@ impl ActivityMonitorClient for TracearrMonitorClient {
     }
 
     async fn fetch_artwork(&self, path: &str) -> Result<MonitorArtworkPayload> {
-        let url = build_same_origin_artwork_url(&self.base_url, path)?;
+        let url = build_same_origin_artwork_url(&self.base_url, path)
+            .map_err(|e| ActivityMonitorArtworkError::InvalidPath(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(self.allow_insecure_tls, None)
-            .await?;
-        let auth = self.auth_header()?;
+            .await
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
+        let auth = self
+            .auth_header()
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         let res = self
             .resilience
             .send_with_retry(&self.breaker_key, || {
                 client.get(&url).header(AUTHORIZATION, auth.clone())
             })
             .await
-            .map_err(|e| anyhow::anyhow!("{}", self.scrub(&e.to_string())))?;
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         let status = res.status();
-        if !status.is_success() {
-            bail!("Tracearr artwork returned HTTP {status}");
+        if matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE) {
+            return Err(ActivityMonitorArtworkError::NotFound.into());
         }
-        let content_type = ensure_raster_image_content_type(res.headers())?;
-        let bytes = read_limited_bytes(res, MAX_MONITOR_ARTWORK_BYTES).await?;
+        if !status.is_success() {
+            return Err(
+                ActivityMonitorArtworkError::Upstream(format!("HTTP {status}")).into(),
+            );
+        }
+        let content_type = ensure_raster_image_content_type(res.headers())
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(e.to_string()))?;
+        let bytes = read_limited_bytes(res, MAX_MONITOR_ARTWORK_BYTES)
+            .await
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         Ok(MonitorArtworkPayload {
             content_type,
             bytes,
@@ -1138,7 +1295,6 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/api/v1/public/streams"))
-            .and(query_param("summary", "true"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": [{
                     "id": "st-42",
@@ -1169,7 +1325,7 @@ mod tests {
                     "audioTranscodes": 0,
                     "directStreams": 0,
                     "directPlays": 0,
-                    "totalBitrate": 8500
+                    "totalBitrate": "45.2 Mbps"
                 }
             })))
             .mount(&server)
@@ -1222,6 +1378,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/api/v1/public/activity"))
+            .and(query_param("period", "month"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "plays": [{ "date": "2027-01-01", "count": 7 }],
                 "concurrent": [{ "date": "2027-01-01", "direct": 5, "directStream": 1, "transcode": 1 }],
@@ -1280,6 +1437,7 @@ mod tests {
 
         let streams = client.get_streams(None).await.unwrap();
         assert_eq!(streams.summary.transcode, 1);
+        assert_eq!(streams.summary.total_bandwidth_kbps, 45_200);
         assert_eq!(streams.streams[0].full_title, "Andor - S02E03 - Harvest");
         assert_eq!(streams.streams[0].progress_percent, 50);
 
@@ -1355,5 +1513,123 @@ mod tests {
         let err = client.test_connection().await.unwrap_err().to_string();
         assert!(!err.contains("trr_pub_supersecret"));
         assert!(err.contains("401"));
+    }
+
+    #[test]
+    fn parse_bitrate_kbps_handles_units_and_numbers() {
+        assert_eq!(parse_bitrate_kbps_str("45.2 Mbps"), 45_200);
+        assert_eq!(parse_bitrate_kbps_str("8500 kbps"), 8_500);
+        assert_eq!(parse_bitrate_kbps_str("1.5 Gbps"), 1_500_000);
+        assert_eq!(parse_bitrate_kbps_str("500000 bps"), 500);
+        assert_eq!(parse_bitrate_kbps_str("0"), 0);
+        assert_eq!(parse_bitrate_kbps_str(""), 0);
+        assert_eq!(period_for_days(7), "week");
+        assert_eq!(period_for_days(30), "month");
+        assert_eq!(period_for_days(90), "year");
+    }
+
+    #[tokio::test]
+    async fn tracearr_handles_nullable_fields_and_filtered_history_page_two() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/streams"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "st-null",
+                    "mediaTitle": "Unknown",
+                    "isTranscode": null
+                }],
+                "summary": {
+                    "total": 1,
+                    "totalBitrate": null
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "ok", "servers": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/violations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "v-null",
+                    "severity": null,
+                    "acknowledged": null,
+                    "createdAt": "2027-01-01T10:00:00Z"
+                }],
+                "meta": { "total": 1, "page": 1, "pageSize": 25 }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut page1_rows = Vec::new();
+        for i in 0..100 {
+            page1_rows.push(json!({
+                "id": format!("h-1-{i}"),
+                "mediaTitle": "Other Movie",
+                "isTranscode": null,
+                "watched": null,
+                "user": { "username": "alice" }
+            }));
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/history"))
+            .and(query_param("page", "1"))
+            .and(query_param("pageSize", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": page1_rows,
+                "meta": { "total": 101, "page": 1, "pageSize": 100, "totalPages": 2 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/history"))
+            .and(query_param("page", "2"))
+            .and(query_param("pageSize", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "h-match",
+                    "mediaTitle": "Blade Runner 2049",
+                    "isTranscode": null,
+                    "watched": true,
+                    "user": { "username": "bob" }
+                }],
+                "meta": { "total": 101, "page": 2, "pageSize": 100, "totalPages": 2 }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = make_client(&server.uri());
+        let streams = client.get_streams(None).await.unwrap();
+        assert_eq!(streams.streams.len(), 1);
+        assert_eq!(streams.summary.total_bandwidth_kbps, 0);
+        assert!(!streams.streams[0].is_transcode);
+
+        // Ensure get_streams never sends summary=true
+        let received = server.received_requests().await.unwrap();
+        let streams_req = received
+            .iter()
+            .find(|r| r.url.path() == "/api/v1/public/streams")
+            .unwrap();
+        assert!(!streams_req.url.query().unwrap_or("").contains("summary=true"));
+
+        let viol = client.get_violations(&MonitorViolationQuery::default()).await.unwrap();
+        assert_eq!(viol.items[0].severity, "unknown");
+        assert!(!viol.items[0].acknowledged);
+
+        let hist = client
+            .get_history(&HistoryQuery {
+                page: 1,
+                page_size: 25,
+                search: Some("Blade Runner".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(hist.total, 1);
+        assert_eq!(hist.items[0].id, "h-match");
     }
 }

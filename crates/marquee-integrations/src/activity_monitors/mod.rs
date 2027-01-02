@@ -38,6 +38,19 @@ pub const MAX_STREAM_ID_LEN: usize = 256;
 pub const MAX_ARTWORK_PATH_LEN: usize = 1024;
 pub const MONITOR_RATE_LIMIT_RPS: u32 = 10;
 
+/// Typed error returned by [`ActivityMonitorClient::fetch_artwork`] so core services can map
+/// invalid paths to `400`, missing upstream artwork to `404`, and other upstream failures to a
+/// generic `502` without leaking upstream status/MIME details.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActivityMonitorArtworkError {
+    #[error("Invalid artwork path: {0}")]
+    InvalidPath(String),
+    #[error("Artwork not found")]
+    NotFound,
+    #[error("Upstream artwork error: {0}")]
+    Upstream(String),
+}
+
 /// Declarative per-provider capabilities so core services and UI branch on flags instead of
 /// concrete provider variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -408,7 +421,7 @@ pub(crate) fn monitor_origin_key(prefix: &str, base_url: &str) -> String {
 
 /// Rejects stream IDs that contain path separators, query/fragment delimiters, traversal segments,
 /// or control characters before interpolation into upstream REST routes.
-pub(crate) fn validate_stream_id(raw: &str) -> Result<String> {
+pub fn validate_stream_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_STREAM_ID_LEN {
         bail!("Invalid stream_id length");
@@ -424,8 +437,9 @@ pub(crate) fn validate_stream_id(raw: &str) -> Result<String> {
 }
 
 /// Validates a relative artwork path so artwork proxying can never target arbitrary hosts or
-/// escape the monitor's origin via `//`, schemes, backslashes, or `..` segments.
-pub(crate) fn validate_relative_artwork_path(raw: &str) -> Result<String> {
+/// escape the monitor's origin/subpath via `//`, schemes, backslashes, fragments, percent-encoded
+/// separators, or `.` / `..` segments.
+pub fn validate_relative_artwork_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_ARTWORK_PATH_LEN {
         bail!("Invalid artwork path");
@@ -433,15 +447,18 @@ pub(crate) fn validate_relative_artwork_path(raw: &str) -> Result<String> {
     if !trimmed.starts_with('/') || trimmed.starts_with("//") {
         bail!("Artwork path must be a single-slash relative path");
     }
-    if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.contains('\\') || trimmed.contains('#') || trimmed.chars().any(|c| c.is_control()) {
         bail!("Invalid characters in artwork path");
     }
-    let path_only = trimmed
-        .split_once('?')
-        .map_or(trimmed, |(p, _)| p)
+    let without_query = trimmed.split_once('?').map_or(trimmed, |(p, _)| p);
+    let path_only = without_query
         .split_once('#')
-        .map_or(trimmed, |(p, _)| p);
-    if path_only.split('/').any(|seg| seg == "..") {
+        .map_or(without_query, |(p, _)| p);
+    let lower_path = path_only.to_ascii_lowercase();
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        bail!("Artwork path must not contain encoded traversal or separator characters");
+    }
+    if path_only.split('/').any(|seg| seg == "." || seg == "..") {
         bail!("Artwork path must not contain traversal segments");
     }
     Ok(trimmed.to_string())
@@ -452,6 +469,15 @@ pub(crate) fn build_same_origin_artwork_url(base_url: &str, rel_path: &str) -> R
     let full = format!("{}{}", base_url.trim_end_matches('/'), valid_path);
     if !same_url_origin(base_url, &full) {
         bail!("Artwork URL escaped monitor origin");
+    }
+    let base = Url::parse(base_url).map_err(|_| anyhow::anyhow!("Invalid monitor base URL"))?;
+    let joined = Url::parse(&full).map_err(|_| anyhow::anyhow!("Invalid artwork URL"))?;
+    let base_prefix = base.path().trim_end_matches('/');
+    if !base_prefix.is_empty() {
+        let joined_path = joined.path();
+        if joined_path != base_prefix && !joined_path.starts_with(&format!("{base_prefix}/")) {
+            bail!("Artwork URL escaped monitor subpath");
+        }
     }
     Ok(full)
 }
@@ -467,7 +493,10 @@ pub(crate) fn ensure_raster_image_content_type(headers: &reqwest::header::Header
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !mime.starts_with("image/") || mime == "image/svg+xml" {
+    if !matches!(
+        mime.as_str(),
+        "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
+    ) {
         bail!("Upstream artwork did not return a raster image content type");
     }
     Ok(mime)
@@ -519,5 +548,77 @@ pub(crate) fn compute_progress_percent(progress_ms: Option<u64>, duration_ms: Op
     match (progress_ms, duration_ms) {
         (Some(p), Some(d)) if d > 0 => ((p.saturating_mul(100)) / d).min(100) as u8,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn artwork_path_blocks_traversal_encoded_separators_and_fragments() {
+        assert!(validate_relative_artwork_path("/..?x=1").is_err());
+        assert!(validate_relative_artwork_path("/sub/..?x=1").is_err());
+        assert!(validate_relative_artwork_path("/./poster.jpg").is_err());
+        assert!(validate_relative_artwork_path("/%2e%2e/secret").is_err());
+        assert!(validate_relative_artwork_path("/%2E%2E/secret").is_err());
+        assert!(validate_relative_artwork_path("/a/%2f/b").is_err());
+        assert!(validate_relative_artwork_path("/a/%5c/b").is_err());
+        assert!(validate_relative_artwork_path("/a/b#frag").is_err());
+        assert!(validate_relative_artwork_path("/api/poster/1?size=250").is_ok());
+    }
+
+    #[test]
+    fn same_origin_artwork_url_enforces_subpath_prefix() {
+        assert!(
+            build_same_origin_artwork_url("https://proxy.lan/tracearr", "/..?x=1").is_err()
+        );
+        assert!(
+            build_same_origin_artwork_url("https://proxy.lan/tracearr", "/%2e%2e/other/img.png")
+                .is_err()
+        );
+        assert_eq!(
+            build_same_origin_artwork_url(
+                "https://proxy.lan/tracearr",
+                "/api/poster/1?size=250"
+            )
+            .unwrap(),
+            "https://proxy.lan/tracearr/api/poster/1?size=250"
+        );
+    }
+
+    #[test]
+    fn raster_mime_allowlist_rejects_svg_variants_and_html() {
+        for bad in [
+            "image/svg+xml",
+            "image/svg",
+            "image/x-svg+xml",
+            "text/html",
+            "application/octet-stream",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(bad));
+            assert!(
+                ensure_raster_image_content_type(&h).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
+        for good in [
+            "image/jpeg",
+            "image/jpeg; charset=utf-8",
+            "image/jpg",
+            "image/png",
+            "image/webp",
+            "image/gif",
+            "image/avif",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(good));
+            assert!(
+                ensure_raster_image_content_type(&h).is_ok(),
+                "expected {good} to be allowed"
+            );
+        }
     }
 }

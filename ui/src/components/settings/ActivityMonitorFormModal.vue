@@ -46,6 +46,7 @@ const saving = ref(false);
 const testing = ref(false);
 const error = ref('');
 const testResult = ref<MonitorConnectionTestResult | null>(null);
+let modalSession = 0;
 
 const descriptor = computed(() => ACTIVITY_MONITOR_PROVIDERS[form.monitor_type]);
 const isEdit = computed(() => props.editing !== null);
@@ -112,13 +113,17 @@ async function handleTest(): Promise<void> {
     error.value = 'Enter a base URL before testing.';
     return;
   }
+  const session = modalSession;
   testing.value = true;
   try {
-    testResult.value = await testUnsavedActivityMonitor(buildPayload());
+    const res = await testUnsavedActivityMonitor(buildPayload());
+    if (session !== modalSession) return;
+    testResult.value = res;
   } catch (err) {
+    if (session !== modalSession) return;
     error.value = err instanceof ApiClientError ? err.message : 'Connection test failed.';
   } finally {
-    testing.value = false;
+    if (session === modalSession) testing.value = false;
   }
 }
 
@@ -160,6 +165,8 @@ async function handleSave(): Promise<void> {
 watch(
   () => props.open,
   (isOpen) => {
+    modalSession += 1;
+    testing.value = false;
     if (isOpen) {
       resetFromProps();
     } else {

@@ -27,13 +27,14 @@ pub mod subtitles;
 pub mod update_check;
 
 pub use activity_monitors::{
-    ActiveStreamItem, ActivityMonitorCapabilities, ActivityMonitorClient, ActivityStatsSnapshot,
-    ActivityTrendPoint, HistoryItem, HistoryPage, HistoryQuery, MonitorArtworkPayload,
-    MonitorConnectionInfo, MonitorConnectionTestResult, MonitorServerSummary, MonitorUserItem,
-    MonitorUserPage, MonitorUserQuery, MonitorViolationItem, MonitorViolationPage,
-    MonitorViolationQuery, StreamsSnapshot, StreamsSummary, TautulliMonitorClient,
-    TerminateStreamRequest, TerminateStreamResult, TopMediaItem, TopUserItem,
-    TracearrMonitorClient, activity_monitor_capabilities, build_activity_monitor_client,
+    ActiveStreamItem, ActivityMonitorArtworkError, ActivityMonitorCapabilities,
+    ActivityMonitorClient, ActivityStatsSnapshot, ActivityTrendPoint, HistoryItem, HistoryPage,
+    HistoryQuery, MonitorArtworkPayload, MonitorConnectionInfo, MonitorConnectionTestResult,
+    MonitorServerSummary, MonitorUserItem, MonitorUserPage, MonitorUserQuery, MonitorViolationItem,
+    MonitorViolationPage, MonitorViolationQuery, StreamsSnapshot, StreamsSummary,
+    TautulliMonitorClient, TerminateStreamRequest, TerminateStreamResult, TopMediaItem,
+    TopUserItem, TracearrMonitorClient, activity_monitor_capabilities,
+    build_activity_monitor_client, validate_relative_artwork_path, validate_stream_id,
 };
 pub use artwork::{
     ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, ArtworkFetchPolicy, BANNER_MAX_H, BANNER_MAX_W,

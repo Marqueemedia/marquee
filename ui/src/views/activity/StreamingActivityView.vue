@@ -52,9 +52,35 @@ const hasViolationsProvider = computed(() =>
 const activeTab = ref<'streams' | 'history' | 'stats' | 'users' | 'violations'>('streams');
 const selectedMonitorId = ref<string>('all');
 const autoRefresh = ref(true);
+const statusLoading = ref(!shell.activityMonitorEnabled);
 
 const feedback = ref('');
 const error = ref('');
+
+// Request sequence counters to drop stale async responses after filter/tab switches.
+let streamsSeq = 0;
+let historySeq = 0;
+let statsSeq = 0;
+let usersSeq = 0;
+let violationsSeq = 0;
+const streamsInFlight = ref(false);
+const brokenThumbs = ref<Set<string>>(new Set());
+
+function resolveArtworkUrl(monitorId: string | number, path?: string | null): string | null {
+  if (!path) return null;
+  const key = `${monitorId}:${path}`;
+  if (brokenThumbs.value.has(key)) return null;
+  return activityMonitorArtworkUrl(String(monitorId), path);
+}
+
+function markThumbBroken(monitorId: string | number, path?: string | null): void {
+  if (!path) return;
+  const key = `${monitorId}:${path}`;
+  if (brokenThumbs.value.has(key)) return;
+  const next = new Set(brokenThumbs.value);
+  next.add(key);
+  brokenThumbs.value = next;
+}
 
 // Streams state
 const streamsLoading = ref(false);
@@ -144,23 +170,34 @@ const trendMaxPlays = computed(() => {
 
 async function loadStreams(silent = false): Promise<void> {
   if (!shell.activityMonitorEnabled) return;
+  const seq = ++streamsSeq;
+  streamsInFlight.value = true;
   if (!silent) streamsLoading.value = true;
-  error.value = '';
+  if (!silent) error.value = '';
   try {
-    streamsData.value = await getActivityStreams({ monitor_id: monitorFilterParam.value });
+    const res = await getActivityStreams({ monitor_id: monitorFilterParam.value });
+    if (seq !== streamsSeq) return;
+    streamsData.value = res;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load active streams.';
+    if (seq !== streamsSeq) return;
+    if (activeTab.value === 'streams') {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load active streams.';
+    }
   } finally {
-    streamsLoading.value = false;
+    if (seq === streamsSeq) {
+      streamsInFlight.value = false;
+      streamsLoading.value = false;
+    }
   }
 }
 
 async function loadHistory(): Promise<void> {
   if (!shell.activityMonitorEnabled) return;
+  const seq = ++historySeq;
   historyLoading.value = true;
   error.value = '';
   try {
-    historyData.value = await getActivityHistory({
+    const res = await getActivityHistory({
       monitor_id: monitorFilterParam.value,
       page: historyPage.value,
       page_size: 25,
@@ -168,62 +205,85 @@ async function loadHistory(): Promise<void> {
       media_type: historyMediaType.value === 'all' ? undefined : historyMediaType.value,
       transcode_decision: historyDecision.value === 'all' ? undefined : historyDecision.value,
     });
+    if (seq !== historySeq) return;
+    historyData.value = res;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load watch history.';
+    if (seq !== historySeq) return;
+    if (activeTab.value === 'history') {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load watch history.';
+    }
   } finally {
-    historyLoading.value = false;
+    if (seq === historySeq) historyLoading.value = false;
   }
 }
 
 async function loadStats(): Promise<void> {
   if (!shell.activityMonitorEnabled) return;
+  const seq = ++statsSeq;
   statsLoading.value = true;
   error.value = '';
   try {
-    statsData.value = await getActivityStats({
+    const res = await getActivityStats({
       monitor_id: monitorFilterParam.value,
       days: statsDays.value,
     });
+    if (seq !== statsSeq) return;
+    statsData.value = res;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load activity stats.';
+    if (seq !== statsSeq) return;
+    if (activeTab.value === 'stats') {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load activity stats.';
+    }
   } finally {
-    statsLoading.value = false;
+    if (seq === statsSeq) statsLoading.value = false;
   }
 }
 
 async function loadUsers(): Promise<void> {
   if (!shell.activityMonitorEnabled) return;
+  const seq = ++usersSeq;
   usersLoading.value = true;
   error.value = '';
   try {
-    usersData.value = await getActivityUsers({
+    const res = await getActivityUsers({
       monitor_id: monitorFilterParam.value,
       page: 1,
       page_size: 50,
       search: usersSearch.value.trim() || undefined,
     });
+    if (seq !== usersSeq) return;
+    usersData.value = res;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load users.';
+    if (seq !== usersSeq) return;
+    if (activeTab.value === 'users') {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load users.';
+    }
   } finally {
-    usersLoading.value = false;
+    if (seq === usersSeq) usersLoading.value = false;
   }
 }
 
 async function loadViolations(): Promise<void> {
   if (!shell.activityMonitorEnabled || !canManage.value) return;
+  const seq = ++violationsSeq;
   violationsLoading.value = true;
   error.value = '';
   try {
-    violationsData.value = await getActivityViolations({
+    const res = await getActivityViolations({
       monitor_id: monitorFilterParam.value,
       page: 1,
       page_size: 50,
       severity: violationsSeverity.value === 'all' ? undefined : violationsSeverity.value,
     });
+    if (seq !== violationsSeq) return;
+    violationsData.value = res;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load violations.';
+    if (seq !== violationsSeq) return;
+    if (activeTab.value === 'violations') {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load violations.';
+    }
   } finally {
-    violationsLoading.value = false;
+    if (seq === violationsSeq) violationsLoading.value = false;
   }
 }
 
@@ -246,11 +306,30 @@ useIntervalFn(() => {
     autoRefresh.value &&
     activeTab.value === 'streams' &&
     visibility.value === 'visible' &&
-    shell.activityMonitorEnabled
+    shell.activityMonitorEnabled &&
+    !streamsInFlight.value
   ) {
     void loadStreams(true);
   }
 }, 10_000);
+
+watch(
+  () => shell.activityMonitors,
+  (list) => {
+    if (
+      selectedMonitorId.value !== 'all' &&
+      (list.length <= 1 || !list.some((m) => String(m.id) === selectedMonitorId.value))
+    ) {
+      selectedMonitorId.value = 'all';
+    }
+  },
+);
+
+watch(tabs, (list) => {
+  if (!list.some((t) => t.id === activeTab.value)) {
+    activeTab.value = 'streams';
+  }
+});
 
 watch(activeTab, () => refreshActiveTab());
 watch(selectedMonitorId, () => {
@@ -262,7 +341,11 @@ watch(statsDays, () => {
 });
 
 onMounted(async () => {
-  await shell.refreshActivityMonitorStatus();
+  try {
+    await shell.refreshActivityMonitorStatus();
+  } finally {
+    statusLoading.value = false;
+  }
   if (shell.activityMonitorEnabled) {
     void loadStreams();
   }
@@ -311,7 +394,11 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div v-if="!shell.activityMonitorEnabled" class="card p-8 text-center space-y-3">
+    <div v-if="statusLoading" class="card p-8 text-center text-sm text-muted">
+      Checking connected activity monitors...
+    </div>
+
+    <div v-else-if="!shell.activityMonitorEnabled" class="card p-8 text-center space-y-3">
       <Radio class="mx-auto h-8 w-8 text-muted" />
       <div class="text-sm font-medium text-fg">No activity monitor connected</div>
       <p class="text-xs text-muted max-w-md mx-auto">
@@ -405,11 +492,12 @@ onMounted(async () => {
               class="h-24 w-16 shrink-0 rounded-ui overflow-hidden border border-border bg-bg flex items-center justify-center"
             >
               <img
-                v-if="s.thumb_path"
-                :src="activityMonitorArtworkUrl(String(s.monitor_id), s.thumb_path)"
+                v-if="resolveArtworkUrl(s.monitor_id, s.thumb_path)"
+                :src="resolveArtworkUrl(s.monitor_id, s.thumb_path)!"
                 :alt="s.full_title"
                 class="h-full w-full object-cover"
                 loading="lazy"
+                @error="markThumbBroken(s.monitor_id, s.thumb_path)"
               />
               <Film v-else class="h-5 w-5 text-muted" />
             </div>
@@ -660,7 +748,7 @@ onMounted(async () => {
             v-model="usersSearch"
             type="search"
             placeholder="Filter users..."
-            class="field text-base sm:text-sm max-w-sm"
+            class="field text-base sm:text-sm flex-1 min-w-0 max-w-sm"
             @keyup.enter="loadUsers()"
           />
           <button type="button" class="btn btn-sm" @click="loadUsers()">Apply</button>

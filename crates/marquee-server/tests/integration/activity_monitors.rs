@@ -58,7 +58,7 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
                 "videoDecision": "transcode",
                 "bitrate": 8000
             }],
-            "summary": { "total": 1, "transcodes": 1, "directStreams": 0, "directPlays": 0, "totalBitrate": 8000 }
+            "summary": { "total": 1, "transcodes": 1, "directStreams": 0, "directPlays": 0, "totalBitrate": "8.0 Mbps" }
         })))
         .mount(&tracearr)
         .await;
@@ -106,6 +106,20 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
             ResponseTemplate::new(200)
                 .insert_header("content-type", "image/jpeg")
                 .set_body_bytes(b"\xff\xd8\xff\xe0".to_vec()),
+        )
+        .mount(&tracearr)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/images/missing.jpg"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&tracearr)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/images/svg.svg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/svg+xml")
+                .set_body_string("<svg/>"),
         )
         .mount(&tracearr)
         .await;
@@ -200,6 +214,48 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     )
     .await;
     assert_eq!(bad_upd_st, StatusCode::BAD_REQUEST);
+
+    // Subpath change, TLS downgrade, and monitor_type switch without fresh token must be rejected.
+    for payload in [
+        json!({
+            "name": "Main Tracearr",
+            "monitor_type": "tracearr",
+            "base_url": format!("{}/other", tracearr.uri())
+        }),
+        json!({
+            "name": "Main Tracearr",
+            "monitor_type": "tracearr",
+            "base_url": tracearr.uri(),
+            "allow_insecure_tls": true
+        }),
+        json!({
+            "name": "Main Tracearr",
+            "monitor_type": "tautulli",
+            "base_url": tracearr.uri()
+        }),
+    ] {
+        let (st, _, _, _) = send_with_raw(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/activity-monitors/{tr_id}"),
+            &[("cookie", &admin_cookie), ("x-requested-with", "Marquee")],
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "update payload should fail: {payload}");
+
+        let mut test_payload = payload.clone();
+        test_payload["id"] = json!(tr_id);
+        let (tst, _, _, _) = send_with_raw(
+            &app,
+            Method::POST,
+            "/api/v1/activity-monitors/test",
+            &[("cookie", &admin_cookie), ("x-requested-with", "Marquee")],
+            Some(test_payload),
+        )
+        .await;
+        assert_eq!(tst, StatusCode::BAD_REQUEST, "test payload should fail: {payload}");
+    }
 
     let (c2_st, _, _, _) = send_with_raw(
         &app,
@@ -397,6 +453,70 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     .await;
     assert_eq!(bad_art_st, StatusCode::BAD_REQUEST);
 
+    for bad_path in ["%2F..%3Fx%3D1", "%2F%252e%252e%2Fsecret"] {
+        let (st, _, _, _) = send_with_raw(
+            &app,
+            Method::GET,
+            &format!("/api/v1/activity/monitors/{tr_id}/artwork?path={bad_path}"),
+            &[("authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad artwork path: {bad_path}");
+    }
+
+    let (miss_art_st, _, _, _) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fmissing.jpg"),
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(miss_art_st, StatusCode::NOT_FOUND);
+
+    let (svg_art_st, _, _, svg_art_body) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fsvg.svg"),
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(svg_art_st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(svg_art_body["error"], json!("Failed to fetch monitor artwork"));
+
+    // Invalid stream_id & overlong/control-char reason must return 400 (not 503).
+    let (bad_sid_st, _, _, _) = send_with_raw(
+        &app,
+        Method::POST,
+        "/api/v1/activity/streams/terminate",
+        &[("authorization", &bearer), ("x-requested-with", "Marquee")],
+        Some(json!({ "monitor_id": tr_id, "stream_id": "../bad" })),
+    )
+    .await;
+    assert_eq!(bad_sid_st, StatusCode::BAD_REQUEST);
+
+    let (bad_rsn_st, _, _, _) = send_with_raw(
+        &app,
+        Method::POST,
+        "/api/v1/activity/streams/terminate",
+        &[("authorization", &bearer), ("x-requested-with", "Marquee")],
+        Some(json!({ "monitor_id": tr_id, "stream_id": "tr-1", "reason": "bad\nreason" })),
+    )
+    .await;
+    assert_eq!(bad_rsn_st, StatusCode::BAD_REQUEST);
+
+    let (long_rsn_st, _, _, _) = send_with_raw(
+        &app,
+        Method::POST,
+        "/api/v1/activity/streams/terminate",
+        &[("authorization", &bearer), ("x-requested-with", "Marquee")],
+        Some(json!({ "monitor_id": tr_id, "stream_id": "tr-1", "reason": "a".repeat(501) })),
+    )
+    .await;
+    assert_eq!(long_rsn_st, StatusCode::BAD_REQUEST);
+
     let (art_st, _, _, _) = send_with_raw(
         &app,
         Method::GET,
@@ -407,7 +527,7 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     .await;
     assert_eq!(art_st, StatusCode::OK);
 
-    // 7. History, stats, users, and status endpoints.
+    // 7. History, stats, users, and status endpoints (including moderation privacy for queue.view only).
     let (h_st, _, _, h_body) = send_with_raw(
         &app,
         Method::GET,
@@ -429,6 +549,18 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     .await;
     assert_eq!(s_st, StatusCode::OK);
     assert_eq!(s_body["total_sessions"], json!(12));
+    assert_eq!(s_body["recent_violations"], json!(1));
+
+    let (sm_st, _, _, sm_body) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/stats?monitor_id={tr_id}"),
+        &[("cookie", &member_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(sm_st, StatusCode::OK);
+    assert!(sm_body["recent_violations"].is_null());
 
     let (u_st, _, _, u_body) = send_with_raw(
         &app,
@@ -440,6 +572,19 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     .await;
     assert_eq!(u_st, StatusCode::OK);
     assert_eq!(u_body["items"][0]["trust_score"], json!(88));
+    assert_eq!(u_body["items"][0]["total_violations"], json!(1));
+
+    let (um_st, _, _, um_body) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/users?monitor_id={tr_id}"),
+        &[("cookie", &member_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(um_st, StatusCode::OK);
+    assert!(um_body["items"][0]["trust_score"].is_null());
+    assert!(um_body["items"][0]["total_violations"].is_null());
 
     // 8. Delete monitor.
     let (del_st, _, _, _) = send_with_raw(

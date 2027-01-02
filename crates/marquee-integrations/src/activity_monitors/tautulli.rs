@@ -19,16 +19,15 @@ use crate::http::{HttpClientFactory, read_limited_bytes, read_limited_json};
 use crate::resilience::{ClassifiedHttpError, HttpResilience};
 
 use super::{
-    ActiveStreamItem, ActivityMonitorClient, ActivityStatsSnapshot, ActivityTrendPoint,
-    HistoryItem, HistoryPage, HistoryQuery, MAX_MONITOR_ARTWORK_BYTES, MAX_MONITOR_JSON_BYTES,
-    MONITOR_RATE_LIMIT_RPS, MonitorArtworkPayload, MonitorConnectionInfo,
+    ActiveStreamItem, ActivityMonitorArtworkError, ActivityMonitorClient, ActivityStatsSnapshot,
+    ActivityTrendPoint, HistoryItem, HistoryPage, HistoryQuery, MAX_MONITOR_ARTWORK_BYTES,
+    MAX_MONITOR_JSON_BYTES, MONITOR_RATE_LIMIT_RPS, MonitorArtworkPayload, MonitorConnectionInfo,
     MonitorConnectionTestResult, MonitorUserItem, MonitorUserPage, MonitorUserQuery,
     MonitorViolationPage, MonitorViolationQuery, StreamsSnapshot, StreamsSummary,
     TerminateStreamRequest, TerminateStreamResult, TopMediaItem, TopUserItem,
     compute_progress_percent, ensure_raster_image_content_type, format_episode_full_title,
-    monitor_origin_key,
-    normalize_monitor_base_url, normalize_transcode_decision, scrub_monitor_error,
-    validate_relative_artwork_path, validate_stream_id,
+    monitor_origin_key, normalize_monitor_base_url, normalize_transcode_decision,
+    scrub_monitor_error, validate_relative_artwork_path, validate_stream_id,
 };
 
 /// Deserializes an optional JSON number or numeric string (treating `""`/`null` as `None`).
@@ -610,9 +609,14 @@ impl ActivityMonitorClient for TautulliMonitorClient {
             .await
             .map_err(|e| anyhow::anyhow!("{}", self.scrub(&e.to_string())))?;
         let success = env.response.result.eq_ignore_ascii_case("success");
+        let msg = env.response.message.map(|m| self.scrub(&m));
+        if !success {
+            let reason = msg.unwrap_or_else(|| "unknown error".to_string());
+            bail!("Tautulli terminate_session failed: {reason}");
+        }
         Ok(TerminateStreamResult {
-            success,
-            message: env.response.message.map(|m| self.scrub(&m)),
+            success: true,
+            message: msg,
             termination_log_id: None,
         })
     }
@@ -722,16 +726,21 @@ impl ActivityMonitorClient for TautulliMonitorClient {
     async fn get_stats(&self, days: u32, _server_id: Option<&str>) -> Result<ActivityStatsSnapshot> {
         let clamped_days = days.clamp(1, 365);
         let range_str = clamped_days.to_string();
-        let cards: Vec<RawStatCard> = self
-            .post_cmd(
-                "get_home_stats",
-                &[
-                    ("time_range", range_str.clone()),
-                    ("stats_count", "5".to_string()),
-                ],
-            )
-            .await
-            .unwrap_or_default();
+        let home_params = [
+            ("time_range", range_str.clone()),
+            ("stats_count", "5".to_string()),
+        ];
+        let range_params = [("time_range", range_str.clone())];
+        let users_params = [("start", "0".to_string()), ("length", "1".to_string())];
+
+        let (cards_res, st_graph_res, activity_res, users_meta_res) = tokio::join!(
+            self.post_cmd::<Vec<RawStatCard>>("get_home_stats", &home_params),
+            self.post_cmd::<RawGraphData>("get_plays_by_stream_type", &range_params),
+            self.post_cmd::<RawActivity>("get_activity", &[]),
+            self.post_cmd::<RawUsersTable>("get_users_table", &users_params),
+        );
+        // Propagate primary stats error so offline Tautulli or revoked keys return 502 instead of 200 zeros.
+        let cards = cards_res?;
 
         let mut top_movies = Vec::new();
         let mut top_shows = Vec::new();
@@ -791,17 +800,12 @@ impl ActivityMonitorClient for TautulliMonitorClient {
             }
         }
 
-        let plays_graph: Option<RawGraphData> = self
-            .post_cmd("get_plays_by_date", &[("time_range", range_str.clone())])
-            .await
-            .ok();
-        let st_graph: Option<RawGraphData> = self
-            .post_cmd(
-                "get_plays_by_stream_type",
-                &[("time_range", range_str)],
-            )
-            .await
-            .ok();
+        let st_graph = st_graph_res.ok().filter(|g| !g.categories.is_empty());
+        let plays_graph: Option<RawGraphData> = if st_graph.is_none() {
+            self.post_cmd("get_plays_by_date", &range_params).await.ok()
+        } else {
+            None
+        };
 
         let (mut direct_play_count, mut direct_stream_count, mut transcode_count) = (0u64, 0u64, 0u64);
         let mut trends = Vec::new();
@@ -849,20 +853,10 @@ impl ActivityMonitorClient for TautulliMonitorClient {
             }
         }
 
-        let activity: Option<RawActivity> = self.post_cmd("get_activity", &[]).await.ok();
-        let active_streams = activity
-            .and_then(|a| a.stream_count)
-            .unwrap_or(0) as u32;
-        let users_meta: Option<RawUsersTable> = self
-            .post_cmd(
-                "get_users_table",
-                &[("start", "0".to_string()), ("length", "1".to_string())],
-            )
-            .await
-            .ok();
-        let total_sessions = direct_play_count
-            + direct_stream_count
-            + transcode_count;
+        let activity = activity_res.ok();
+        let active_streams = activity.and_then(|a| a.stream_count).unwrap_or(0) as u32;
+        let users_meta = users_meta_res.ok();
+        let total_sessions = direct_play_count + direct_stream_count + transcode_count;
 
         Ok(ActivityStatsSnapshot {
             days: clamped_days,
@@ -937,13 +931,17 @@ impl ActivityMonitorClient for TautulliMonitorClient {
     }
 
     async fn fetch_artwork(&self, path: &str) -> Result<MonitorArtworkPayload> {
-        let valid_path = validate_relative_artwork_path(path)?;
+        let valid_path = validate_relative_artwork_path(path)
+            .map_err(|e| ActivityMonitorArtworkError::InvalidPath(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(self.allow_insecure_tls, None)
-            .await?;
+            .await
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         let url = format!("{}/api/v2", self.base_url);
-        let key_hdr = self.api_key_header()?;
+        let key_hdr = self
+            .api_key_header()
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         let form = self.build_form(
             "pms_image_proxy",
             &[
@@ -961,13 +959,19 @@ impl ActivityMonitorClient for TautulliMonitorClient {
                     .form(&form)
             })
             .await
-            .map_err(|e| anyhow::anyhow!("{}", self.scrub(&e.to_string())))?;
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         let status = res.status();
-        if !status.is_success() {
-            bail!("Tautulli pms_image_proxy returned HTTP {status}");
+        if matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE) {
+            return Err(ActivityMonitorArtworkError::NotFound.into());
         }
-        let content_type = ensure_raster_image_content_type(res.headers())?;
-        let bytes = read_limited_bytes(res, MAX_MONITOR_ARTWORK_BYTES).await?;
+        if !status.is_success() {
+            return Err(ActivityMonitorArtworkError::Upstream(format!("HTTP {status}")).into());
+        }
+        let content_type = ensure_raster_image_content_type(res.headers())
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(e.to_string()))?;
+        let bytes = read_limited_bytes(res, MAX_MONITOR_ARTWORK_BYTES)
+            .await
+            .map_err(|e| ActivityMonitorArtworkError::Upstream(self.scrub(&e.to_string())))?;
         Ok(MonitorArtworkPayload {
             content_type,
             bytes,
@@ -1233,5 +1237,76 @@ mod tests {
         let err = client.test_connection().await.unwrap_err().to_string();
         assert!(!err.contains("tautulli_secret_key_xyz"));
         assert!(err.contains("[REDACTED]"));
+
+        // terminate_stream must fail on result=error (not return Ok(success=false))
+        let term_err = client
+            .terminate_stream(&TerminateStreamRequest {
+                stream_id: "17".to_string(),
+                reason: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!term_err.contains("tautulli_secret_key_xyz"));
+        assert!(term_err.contains("[REDACTED]"));
+
+        // get_stats must propagate get_home_stats error instead of returning all zeros
+        assert!(client.get_stats(30, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tautulli_get_stats_falls_back_to_plays_by_date() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2"))
+            .and(body_string_contains("cmd=get_home_stats"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": { "result": "success", "data": [] }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2"))
+            .and(body_string_contains("cmd=get_plays_by_stream_type"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": { "result": "success", "data": { "categories": [], "series": [] } }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2"))
+            .and(body_string_contains("cmd=get_plays_by_date"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": {
+                    "result": "success",
+                    "data": {
+                        "categories": ["2027-01-01"],
+                        "series": [{ "name": "Movies", "data": [9] }]
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2"))
+            .and(body_string_contains("cmd=get_activity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": { "result": "success", "data": { "stream_count": 0 } }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2"))
+            .and(body_string_contains("cmd=get_users_table"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": { "result": "success", "data": { "recordsTotal": 0, "data": [] } }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = make_client(&server.uri());
+        let stats = client.get_stats(7, None).await.unwrap();
+        assert_eq!(stats.trends.len(), 1);
+        assert_eq!(stats.trends[0].plays, 9);
     }
 }

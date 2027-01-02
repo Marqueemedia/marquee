@@ -417,6 +417,7 @@ export const useShellStore = defineStore('shell', () => {
           refreshLibraries(),
           refreshQueueAndUnmatched(),
           refreshRequestsSummary(),
+          refreshActivityMonitorStatus(),
           refreshHealth(),
         ];
         if (auth.hasPermission('system.settings')) {
@@ -484,6 +485,7 @@ export const useShellStore = defineStore('shell', () => {
         handleLibraryRefresh();
         handleHealthRefresh();
         handleRequestsRefresh();
+        void refreshActivityMonitorStatus();
       }),
     ];
   }

@@ -16,10 +16,11 @@ use serde_json::json;
 use marquee_db::entities::activity_monitors;
 use marquee_domain::{ActivityMonitorId, ActivityMonitorType, UserId};
 use marquee_integrations::activity_monitors::{
-    ActivityStatsSnapshot, HistoryPage, HistoryQuery, MonitorArtworkPayload, MonitorUserPage,
-    MonitorUserQuery, MonitorViolationPage, MonitorViolationQuery, StreamsSummary,
-    TerminateStreamRequest, TerminateStreamResult, activity_monitor_capabilities,
-    build_activity_monitor_client,
+    ActivityMonitorArtworkError, ActivityStatsSnapshot, HistoryPage, HistoryQuery,
+    MonitorArtworkPayload, MonitorUserPage, MonitorUserQuery, MonitorViolationPage,
+    MonitorViolationQuery, StreamsSummary, TerminateStreamRequest, TerminateStreamResult,
+    activity_monitor_capabilities, build_activity_monitor_client,
+    validate_relative_artwork_path, validate_stream_id,
 };
 use marquee_integrations::http::redact_secrets_in_text;
 
@@ -193,6 +194,24 @@ impl ActivityMonitorService {
                 Some("monitor_id"),
             ));
         }
+        let validated_stream_id = validate_stream_id(&input.stream_id)
+            .map_err(|_| CoreError::validation("Invalid stream_id", Some("stream_id")))?;
+        let validated_reason = match input.reason.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().count() > 500 || trimmed.chars().any(char::is_control) {
+                    return Err(CoreError::validation(
+                        "Termination reason must be <= 500 characters with no control characters",
+                        Some("reason"),
+                    ));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
         let client = build_activity_monitor_client(
             self.http.clone(),
             self.http_resilience.clone(),
@@ -200,8 +219,8 @@ impl ActivityMonitorService {
         )
         .map_err(|e| CoreError::validation(e.to_string(), Some("monitor_id")))?;
         let req = TerminateStreamRequest {
-            stream_id: input.stream_id.clone(),
-            reason: input.reason.clone(),
+            stream_id: validated_stream_id.clone(),
+            reason: validated_reason.clone(),
         };
         let result = client
             .terminate_stream(&req)
@@ -211,11 +230,11 @@ impl ActivityMonitorService {
         let uid_str = actor_user_id.map(|u| u.to_string());
         let details = json!({
             "monitor_id": input.monitor_id.as_i64(),
-            "stream_id": input.stream_id,
-            "reason": input.reason,
+            "stream_id": validated_stream_id,
+            "reason": validated_reason,
             "success": result.success,
         });
-        let _ = self
+        if let Err(err) = self
             .db
             .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
@@ -235,7 +254,14 @@ impl ActivityMonitorService {
                     .await
                 })
             })
-            .await;
+            .await
+        {
+            tracing::error!(
+                error = %err,
+                monitor_id = input.monitor_id.as_i64(),
+                "Failed to write activity.stream_terminated audit entry"
+            );
+        }
 
         Ok(result)
     }
@@ -272,6 +298,7 @@ impl ActivityMonitorService {
         monitor_id: Option<ActivityMonitorId>,
         days: u32,
         server_id: Option<&str>,
+        include_moderation: bool,
     ) -> Result<(ActivityMonitorId, ActivityStatsSnapshot), CoreError> {
         let row = self.select_monitor_row(monitor_id, false).await?;
         let mid = ActivityMonitorId::new(row.id);
@@ -282,10 +309,13 @@ impl ActivityMonitorService {
             conn,
         )
         .map_err(|e| CoreError::validation(e.to_string(), Some("monitor_id")))?;
-        let stats = client
+        let mut stats = client
             .get_stats(days, server_id)
             .await
             .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+        if !include_moderation {
+            stats.recent_violations = None;
+        }
         Ok((mid, stats))
     }
 
@@ -293,6 +323,7 @@ impl ActivityMonitorService {
         &self,
         monitor_id: Option<ActivityMonitorId>,
         query: MonitorUserQuery,
+        include_moderation: bool,
     ) -> Result<(ActivityMonitorId, MonitorUserPage), CoreError> {
         let row = self.select_monitor_row(monitor_id, false).await?;
         let mid = ActivityMonitorId::new(row.id);
@@ -303,10 +334,16 @@ impl ActivityMonitorService {
             conn,
         )
         .map_err(|e| CoreError::validation(e.to_string(), Some("monitor_id")))?;
-        let users = client
+        let mut users = client
             .get_users(&query)
             .await
             .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+        if !include_moderation {
+            for user in &mut users.items {
+                user.trust_score = None;
+                user.total_violations = None;
+            }
+        }
         Ok((mid, users))
     }
 
@@ -336,6 +373,8 @@ impl ActivityMonitorService {
         monitor_id: ActivityMonitorId,
         path: &str,
     ) -> Result<MonitorArtworkPayload, CoreError> {
+        validate_relative_artwork_path(path)
+            .map_err(|_| CoreError::validation("Invalid artwork path", Some("path")))?;
         let row = self.load_enabled_row(monitor_id).await?;
         let conn = self.row_to_conn(&row)?;
         let client = build_activity_monitor_client(
@@ -344,9 +383,16 @@ impl ActivityMonitorService {
             conn,
         )
         .map_err(|e| CoreError::validation(e.to_string(), Some("monitor_id")))?;
-        client
-            .fetch_artwork(path)
-            .await
-            .map_err(|e| CoreError::validation(redact_secrets_in_text(&e.to_string()), Some("path")))
+        client.fetch_artwork(path).await.map_err(|e| {
+            match e.downcast_ref::<ActivityMonitorArtworkError>() {
+                Some(ActivityMonitorArtworkError::InvalidPath(_)) => {
+                    CoreError::validation("Invalid artwork path", Some("path"))
+                }
+                Some(ActivityMonitorArtworkError::NotFound) => {
+                    CoreError::NotFound("Monitor artwork not found".to_string())
+                }
+                _ => CoreError::External("Failed to fetch monitor artwork".to_string()),
+            }
+        })
     }
 }

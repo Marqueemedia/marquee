@@ -98,9 +98,16 @@ export function getActivityViolations(
   return api.get('/api/v1/activity/violations', { query });
 }
 
-/** Builds a subpath-safe URL for proxied raster artwork without exposing monitor API tokens. */
-export function activityMonitorArtworkUrl(monitorId: string, path: string): string {
+/**
+ * Builds a subpath-safe URL for proxied raster artwork without exposing monitor API tokens.
+ * Returns `null` for external/non-relative paths so UI cards fall back cleanly to placeholders.
+ */
+export function activityMonitorArtworkUrl(monitorId: string, path: string): string | null {
+  const trimmed = path.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+    return null;
+  }
   return apiUrl(
-    `/api/v1/activity/monitors/${encodeURIComponent(monitorId)}/artwork?path=${encodeURIComponent(path)}`,
+    `/api/v1/activity/monitors/${encodeURIComponent(monitorId)}/artwork?path=${encodeURIComponent(trimmed)}`,
   );
 }

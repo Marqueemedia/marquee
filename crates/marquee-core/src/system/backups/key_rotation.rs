@@ -1,7 +1,7 @@
 //! Offline atomic database secret-key rotation (`marquee rotate-key`).
 //!
 //! Owns [`KeyRotationSummary`] and [`rotate_database_secret_key`], re-encrypting every
-//! ChaCha20-Poly1305 ciphertext column across all 14 encrypted tables in a single write transaction.
+//! ChaCha20-Poly1305 ciphertext column across all 15 encrypted tables in a single write transaction.
 //! Does *not* own JSON config backups (`backups/archive.rs`) or key-file loading (`crypto.rs`).
 //! Invariants: serializes concurrent writers on PostgreSQL via dedicated advisory lock +
 //! `FOR UPDATE` row locks ordered deterministically by primary key; reuses canonical AAD constants.

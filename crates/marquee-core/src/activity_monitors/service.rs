@@ -13,7 +13,9 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use secrecy::ExposeSecret;
+use url::Url;
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::activity_monitors;
 use marquee_domain::{ActivityMonitorId, ActivityMonitorType};
 use marquee_integrations::activity_monitors::{
@@ -68,7 +70,36 @@ fn validate_monitor_url(raw: &str) -> Result<String, CoreError> {
         .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
     reject_cloud_metadata_url(&normalized)
         .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
-    Ok(normalized.trim_end_matches('/').to_string())
+    let final_url = normalized.trim_end_matches('/').to_string();
+    // Enforce VARCHAR(512) limit after percent-encoding/punycode normalization so SQLite & PG match.
+    if final_url.chars().count() > MAX_URL_LEN {
+        return Err(CoreError::validation(
+            format!("Normalized monitor base URL must not exceed {MAX_URL_LEN} characters"),
+            Some("base_url"),
+        ));
+    }
+    Ok(final_url)
+}
+
+fn same_url_origin_and_path(a: &str, b: &str) -> bool {
+    if !same_url_origin(a, b) {
+        return false;
+    }
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/')
+}
+
+fn requires_fresh_token(
+    saved: &activity_monitors::Model,
+    new_base_url: &str,
+    new_monitor_type: ActivityMonitorType,
+    new_allow_insecure_tls: bool,
+) -> bool {
+    !same_url_origin_and_path(&saved.base_url, new_base_url)
+        || (!saved.allow_insecure_tls && new_allow_insecure_tls)
+        || saved.monitor_type != new_monitor_type.as_str()
 }
 
 fn model_to_view(row: activity_monitors::Model) -> Result<ActivityMonitorView, CoreError> {
@@ -237,6 +268,7 @@ impl ActivityMonitorService {
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
                     let Some(existing) = activity_monitors::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -244,13 +276,23 @@ impl ActivityMonitorService {
                             "Activity monitor {id} not found"
                         )));
                     };
-                    let origin_changed = !same_url_origin(&existing.base_url, &base_url);
-                    if origin_changed && provided_token.is_none() {
+                    if provided_token.is_none()
+                        && requires_fresh_token(
+                            &existing,
+                            &base_url,
+                            input.monitor_type,
+                            input.allow_insecure_tls,
+                        )
+                    {
                         return Err(CoreError::validation(
-                            "Changing base_url origin requires supplying a new API token",
+                            "Changing server URL, provider type, or enabling insecure TLS requires supplying a new API token",
                             Some("api_token"),
                         ));
                     }
+                    let conn_changed = existing.base_url != base_url
+                        || existing.monitor_type != input.monitor_type.as_str()
+                        || existing.allow_insecure_tls != input.allow_insecure_tls
+                        || provided_token.is_some();
                     let mut am: activity_monitors::ActiveModel = existing.into();
                     am.name = Set(name.clone());
                     am.monitor_type = Set(input.monitor_type.as_str().to_string());
@@ -258,6 +300,13 @@ impl ActivityMonitorService {
                     am.allow_insecure_tls = Set(input.allow_insecure_tls);
                     am.enabled = Set(input.enabled);
                     am.updated_at = Set(now);
+                    if conn_changed {
+                        am.server_name = Set(None);
+                        am.server_version = Set(None);
+                        am.last_status = Set(None);
+                        am.last_error = Set(None);
+                        am.last_checked_at = Set(None);
+                    }
                     if let Some(tok) = provided_token {
                         let aad = aad_activity_monitor_token(id.as_i64());
                         am.api_token_enc = Set(secret_key.encrypt_with_aad(&tok, &aad)?);
@@ -327,6 +376,7 @@ impl ActivityMonitorService {
                         Box::pin(async move {
                             if let Some(current) =
                                 activity_monitors::Entity::find_by_id(id.as_i64())
+                                    .lock_exclusive_pg(tx)
                                     .one(tx)
                                     .await?
                             {
@@ -357,6 +407,7 @@ impl ActivityMonitorService {
                         Box::pin(async move {
                             if let Some(current) =
                                 activity_monitors::Entity::find_by_id(id.as_i64())
+                                    .lock_exclusive_pg(tx)
                                     .one(tx)
                                     .await?
                             {
@@ -395,9 +446,14 @@ impl ActivityMonitorService {
                 .one(self.db.read().conn())
                 .await?
                 .ok_or_else(|| CoreError::NotFound(format!("Activity monitor {eid} not found")))?;
-            if !same_url_origin(&saved.base_url, &base_url) {
+            if requires_fresh_token(
+                &saved,
+                &base_url,
+                input.monitor_type,
+                input.allow_insecure_tls,
+            ) {
                 return Err(CoreError::validation(
-                    "Changing base_url origin requires supplying a new API token",
+                    "Changing server URL, provider type, or enabling insecure TLS requires supplying a new API token",
                     Some("api_token"),
                 ));
             }
