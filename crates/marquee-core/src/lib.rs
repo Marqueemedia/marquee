@@ -27,6 +27,7 @@ pub mod importer;
 pub mod invites;
 pub mod jobs;
 pub mod libraries;
+pub mod matchmaker;
 pub mod media_fs;
 pub mod media_servers;
 pub mod mobile_push;
@@ -161,6 +162,10 @@ pub use activity_monitors::{
     MonitorLiveError, MonitorServerEntry, MonitorStreamEntry, SaveActivityMonitorInput,
     TerminateMonitorStreamInput, aad_activity_monitor_token,
 };
+pub use matchmaker::{
+    CreateMatchmakerRoomInput, MAX_CONCURRENT_ROOMS, MAX_ROOM_PARTICIPANTS, MatchmakerMatchView,
+    MatchmakerParticipantView, MatchmakerRoomView, MatchmakerService, MatchmakerVoteChoice,
+};
 pub use media_servers::{
     MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,
     SaveMediaServerInput,
@@ -199,13 +204,16 @@ pub use read_models::{
     CalendarEntryView, DashboardRecentActivity, DashboardSummary, DiscoverCreditView,
     DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView, DiscoverShelfCatalogEntry,
     FacetBucket, LibraryAnalyticsView, LibraryBrowseQuery, LibraryBrowseResponse,
-    LibraryStorageSummary, LocalPersonSummaryView, LookupResultView, MobileAdminSummaryView,
-    MobileHomeView, MobileInFlightRequestView, MobileLeavingSoonView, MobileResolvedUrlView,
-    PersonCreditItemView,
-    PersonDetailView, PersonSearchResultView, PersonalTasteResponseView, PersonalTasteShelfView,
-    ReadModelService, SaveVirtualLibraryInput, ScrubberBucket, SortDirection, TasteShelfKind,
-    TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,
-    WantedPageResponse,
+    LibraryStorageSummary, LocalPersonSummaryView, LookupResultView, MatchmakerHouseholdUser,
+    MatchmakerOverlapItem, MatchmakerOverlapQuery, MatchmakerOverlapResponseView,
+    MobileAdminSummaryView, MobileHomeView, MobileInFlightRequestView, MobileLeavingSoonView,
+    MobileResolvedUrlView, PersonCreditItemView, PersonDetailView, PersonSearchResultView,
+    PersonalRewindView, PersonalTasteResponseView, PersonalTasteShelfView, ReadModelService,
+    RewindBingeHighlight, RewindCrowdPleaser, RewindFormatBucket, RewindGenreBucket,
+    RewindPersonHighlight, RewindTastemakerView, RewindTitleHighlight, SaveVirtualLibraryInput,
+    ScrubberBucket, SortDirection, TasteShelfKind, TvLookupEnrichment, VirtualLibraryRules,
+    VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
+    user_shares_watch_profile,
 };
 pub use requests::{
     ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateMediaIssueInput, CreateRequestInput,

@@ -99,6 +99,18 @@ fn event_allowed_for_principal(
             *user_id == principal_user_id
                 && (can_view_library || can_create_requests || can_manage_requests)
         }
+        DomainEvent::MatchmakerRoomUpdated {
+            participant_user_ids,
+            ..
+        }
+        | DomainEvent::MatchmakerMatched {
+            participant_user_ids,
+            ..
+        } => {
+            is_interactive_session
+                && (can_view_library || can_create_requests)
+                && participant_user_ids.contains(&principal_user_id)
+        }
     }
 }
 
@@ -473,6 +485,46 @@ mod tests {
         ));
         assert!(!event_allowed_for_principal(
             &global, alice, true, true, false, false, true, false, true
+        ));
+    }
+
+    #[test]
+    fn matchmaker_sse_events_restrict_delivery_to_joined_interactive_participants() {
+        let alice = UserId::new_v7();
+        let bob = UserId::new_v7();
+        let admin = UserId::new_v7();
+        let matched = DomainEvent::MatchmakerMatched {
+            room_code: "ABCD23".to_string(),
+            participant_user_ids: vec![alice, bob],
+            media_type: "movie".to_string(),
+            tmdb_id: 550,
+            title: "Fight Club".to_string(),
+            media_item_id: None,
+        };
+        let updated = DomainEvent::MatchmakerRoomUpdated {
+            room_code: "ABCD23".to_string(),
+            participant_user_ids: vec![alice, bob],
+            participant_count: 2,
+            match_count: 1,
+            closed: false,
+        };
+
+        assert!(event_allowed_for_principal(
+            &matched, alice, true, true, false, false, false, false, false
+        ));
+        assert!(event_allowed_for_principal(
+            &updated, bob, true, false, false, false, true, false, false
+        ));
+        // Non-interactive API key rejected even for a joined participant.
+        assert!(!event_allowed_for_principal(
+            &matched, alice, false, true, true, true, true, true, true
+        ));
+        // Non-participant Admin cannot snoop on private room events.
+        assert!(!event_allowed_for_principal(
+            &matched, admin, true, true, true, true, true, true, true
+        ));
+        assert!(!event_allowed_for_principal(
+            &updated, admin, true, true, true, true, true, true, true
         ));
     }
 }

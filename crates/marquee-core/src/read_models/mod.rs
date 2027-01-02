@@ -27,8 +27,10 @@ mod calendar;
 mod dashboard;
 mod discover;
 mod lookup;
+mod matchmaker;
 mod mobile;
 mod people;
+mod rewind;
 mod taste;
 mod types;
 mod wanted;
@@ -39,9 +41,17 @@ pub(super) const MAX_PAGE_NUMBER: u64 = 10_000;
 pub use analytics::{
     AnalyticsBucket, AnalyticsOutlierRow, LibraryAnalyticsView, LibraryStorageSummary,
 };
+pub use matchmaker::{
+    MatchmakerHouseholdUser, MatchmakerOverlapItem, MatchmakerOverlapQuery,
+    MatchmakerOverlapResponseView, user_shares_watch_profile,
+};
 pub use mobile::{
     MobileAdminSummaryView, MobileHomeView, MobileInFlightRequestView, MobileLeavingSoonView,
     MobileResolvedUrlView,
+};
+pub use rewind::{
+    PersonalRewindView, RewindBingeHighlight, RewindCrowdPleaser, RewindFormatBucket,
+    RewindGenreBucket, RewindPersonHighlight, RewindTastemakerView, RewindTitleHighlight,
 };
 pub use taste::{PersonalTasteResponseView, PersonalTasteShelfView, TasteShelfKind};
 pub use types::{

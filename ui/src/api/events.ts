@@ -67,6 +67,21 @@ export interface SseEventMap {
     total_bandwidth_kbps: number;
     monitor_count: number;
   };
+  'matchmaker.room_updated': {
+    type: 'matchmaker_room_updated';
+    room_code: string;
+    participant_count: number;
+    match_count: number;
+    closed: boolean;
+  };
+  'matchmaker.matched': {
+    type: 'matchmaker_matched';
+    room_code: string;
+    media_type: string;
+    tmdb_id: number;
+    title: string;
+    media_item_id: string | null;
+  };
   /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */
   'system.resync': { resync: boolean };
 }
@@ -90,6 +105,8 @@ export const SSE_EVENT_NAMES: SseEventName[] = [
   'watchlist.updated',
   'import_list.synced',
   'activity.updated',
+  'matchmaker.room_updated',
+  'matchmaker.matched',
   'system.resync',
 ];
 

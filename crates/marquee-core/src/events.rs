@@ -103,6 +103,26 @@ pub enum DomainEvent {
         total_bandwidth_kbps: u64,
         monitor_count: u64,
     },
+    /// Summary-only Movie Night Matchmaker room update. `participant_user_ids` is used strictly
+    /// server-side for SSE authorization filtering and omitted from JSON wire payloads.
+    MatchmakerRoomUpdated {
+        room_code: String,
+        #[serde(skip_serializing)]
+        participant_user_ids: Vec<UserId>,
+        participant_count: u32,
+        match_count: u32,
+        closed: bool,
+    },
+    /// Emitted when every participant in a Movie Night Matchmaker swipe room votes `Yes`.
+    MatchmakerMatched {
+        room_code: String,
+        #[serde(skip_serializing)]
+        participant_user_ids: Vec<UserId>,
+        media_type: String,
+        tmdb_id: i32,
+        title: String,
+        media_item_id: Option<MediaItemId>,
+    },
 }
 
 impl DomainEvent {
@@ -124,6 +144,8 @@ impl DomainEvent {
             Self::WatchlistUpdated { .. } => "watchlist.updated",
             Self::ImportListSynced { .. } => "import_list.synced",
             Self::ActivityUpdated { .. } => "activity.updated",
+            Self::MatchmakerRoomUpdated { .. } => "matchmaker.room_updated",
+            Self::MatchmakerMatched { .. } => "matchmaker.matched",
         }
     }
 }

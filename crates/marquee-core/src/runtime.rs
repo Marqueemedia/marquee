@@ -58,6 +58,7 @@ use crate::jobs::{
     HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JOB_MOBILE_CLEANUP, JobEngine,
 };
 use crate::libraries::LibraryService;
+use crate::matchmaker::MatchmakerService;
 use crate::activity_monitors::ActivityMonitorService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
 use crate::mobile_push::{MobileCleanupJobHandler, MobilePushOutboxHandler, MobilePushService};
@@ -130,6 +131,7 @@ pub struct AppRuntime {
     pub settings: SettingsService,
     pub system: SystemService,
     pub read_models: ReadModelService,
+    pub matchmaker: MatchmakerService,
     pub requests: RequestService,
     pub watchlist: WatchlistService,
     pub retention: RetentionService,
@@ -381,6 +383,7 @@ impl AppRuntime {
                 .with_data_dir(data_dir.clone())
                 .with_settings(settings.clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
+        let matchmaker = MatchmakerService::new(db.clone(), read_models.clone(), events.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
         // auth/RBAC/identity operations strictly one-way onto Core contracts.
@@ -605,6 +608,7 @@ impl AppRuntime {
             settings,
             system,
             read_models,
+            matchmaker,
             requests,
             watchlist,
             retention,

@@ -14,7 +14,7 @@
 | **Pillar 2: Lifecycle & Storage Retention** | [`V3_RETENTION_TECH_SPEC.md`](./V3_RETENTION_TECH_SPEC.md) | **Maintainerr** + **Janitorr** |
 | **Pillar 3: Seeding Reaper & Orphan Hygiene** | [`V3_SEEDING_HYGIENE_TECH_SPEC.md`](./V3_SEEDING_HYGIENE_TECH_SPEC.md) | **`qbit_manage`** + **`tqm`** |
 | **Pillar 4: Media Issues & 1-Click Replace** | [`V3_ISSUES_TECH_SPEC.md`](./V3_ISSUES_TECH_SPEC.md) | **Overseerr / Seerr Issues** |
-| **Pillar 5: Codec Analytics & Ecosystem Adapter Pack** | Inline (§6 below) | **Tautulli-stats** lite + **IMDb / Slack / Matrix / Notifiarr / Aria2 / Flood** |
+| **Pillar 5: Library Codec & Health Analytics** | Inline (§6 below) | **Tautulli-stats** lite *(Ecosystem Adapter Pack moved to `v3.1 Labs`)* |
 | **Pillar 6: Personal Taste, Matchmaker & Rewind** | [`V3_DISCOVERY_TECH_SPEC.md`](./V3_DISCOVERY_TECH_SPEC.md) | **SuggestArr** + **Recommendarr** (deterministic) + **Wrapperr** |
 
 ---
@@ -120,14 +120,13 @@ Marquee v2 *already* implements per-indexer `seed_ratio_limit`, `seed_time_limit
 
 ---
 
-## 6. Pillar 5 — Library Codec Analytics & Ecosystem Adapter Pack
+## 6. Pillar 5 — Library Codec & Storage Health Analytics
 
 1. **Library Codec, Bitrate & Health Analytics (`read_models/analytics.rs` — `ReadDb` Only, Zero New Tables):**
    - SQL pushdown breakdown across libraries over existing `media_files` `ffprobe` telemetry: Video codecs (`AV1` / `HEVC` / `H.264` / legacy `MPEG-2` & `VC-1`), Dynamic Range (`Dolby Vision` / `HDR10+` / `HDR10` / `SDR`), Audio (`TrueHD Atmos` / `DTS-HD MA` / `EAC3` / `Stereo`), top space/MB-per-minute outliers (*"1-click jump to search HEVC upgrade"*), corrupt `ffprobe` failures, and missing-audio/subtitle coverage matrix.
-2. **Ecosystem Adapter Pack (`marquee-integrations` — 1 File Each):**
-   - **`lists/imdb.rs`:** Direct public IMDb List (`ls...`) & Watchlist (`ur...`) sync without requiring Trakt/MDBList.
-   - **`notifications/{slack.rs, matrix.rs, notifiarr.rs}`:** Native Slack Block Kit, Matrix room messages, and Notifiarr webhook passthrough.
-   - **`downloads/{aria2.rs, flood.rs}`:** JSON-RPC Aria2 and Flood torrent UI adapters.
+
+> [!NOTE]
+> The **Ecosystem Adapter Pack** (`lists/imdb.rs`, `notifications/{slack,matrix,notifiarr}.rs`, `downloads/{aria2,flood}.rs`) has been moved to **§10 Back-Burner / `v3.1 Labs` Stretch Track** so Core v3.0 stays lean.
 
 ---
 
@@ -167,7 +166,7 @@ Following [`AGENTS.md`](../AGENTS.md) §3.3 & §5 (Audit System v2 — scope-bas
 
 | Milestone | Wave Breakdown (Each `<= 1,500` Non-Test Prod Lines, Tests Excluded) | Ecosystem Tools Retired / Bridged |
 | :--- | :--- | :--- |
-| **v3.0-M1: Issues, Time-to-Couch, Analytics & Adapters** | **W1:** `FileLifecycleHook` + Codec/Bitrate/Storage Health Analytics `ReadDb` queries & UI<br>**W2:** `requests/issues/` (zero-gap 1-Click Replace & auto-resolve) + sanitized **Live Time-to-Couch Request Pill** over SSE<br>**W3:** `lists/imdb.rs` + `notifications/{slack,matrix,notifiarr}.rs` + `downloads/{aria2,flood}.rs` | **Overseerr/Seerr Issues** + **Tautulli-stats** lite + **Adapter Pack** |
+| **v3.0-M1: Issues, Time-to-Couch & Analytics** | **W1:** `FileLifecycleHook` + Codec/Bitrate/Storage Health Analytics `ReadDb` queries & UI<br>**W2:** `requests/issues/` (zero-gap 1-Click Replace & auto-resolve) + sanitized **Live Time-to-Couch Request Pill** over SSE | **Overseerr/Seerr Issues** + **Tautulli-stats** lite |
 | **v3.0-M2: Seeding Reaper & Orphan Hygiene** | **W4:** Cross-seed-safe payload removal (`delete_files = false` on shared leaf paths) + cross-client dead-tracker reaper (`Transmission`/`Deluge`/`rTorrent`)<br>**W5:** Fail-closed Orphan `/downloads` scanner (`nlink` accounting, manual 1-click delete, health banner) & Storage Hygiene UI | **`qbit_manage` / `tqm`** |
 | **v3.0-M3: Lifecycle & Storage Retention (`retention/`)** | **W6:** Direct `MediaServerClient::fetch_watch_activity` (Plex, Jellyfin/Emby, Silo) + `media_watch_state` sync job<br>**W7:** `marquee-domain::retention` rule engine, 5 safety gates, and `ReadDb` dry-run preview API<br>**W8:** "Leaving Soon" Watchlist-rescue workflow, `DowngradeToSibling`, ghost-free prune, `RequestStatus::Archived` & Retention UI | **Maintainerr** + **Janitorr** |
 | **v3.0-M4: Native Subtitles & Timing Sync (`subtitles/`)** | **W9:** Rich `ffprobe` dispositions + **unflagged sparse embedded forced-track extractor** + schema + `FileLifecycleHook` inventory<br>**W10:** Domain `moviehash`/release/`foreign_parts_only` scorer, UTF-8/ad/SDH scrubbers + OpenSubtitles, SubDL, Gestdown & Podnapisi<br>**W11:** Anime providers (`jimaku`/`animetosho`) + pure-Rust `alass` audio timing sync (bundled `ffmpeg`) + `subtitles/` orchestrator, jobs, `/api/v1/subtitles/*` & Subtitle Picker UI | **Bazarr** |
@@ -187,6 +186,8 @@ Non-core bridges and optional AI/MCP integrations sit explicitly on the **`v3.1 
    - External Whisper speech-to-text generation (`whisper_asr` PCM + `openai_stt` `24 kbps` Opus with `silencedetect` chunking) and SDH-masked `5.1` Center-channel foreign-dialogue forced-sub synthesis remain parked in `v3.1 Labs`.
 3. **Optional AI & Agent Extensions — BYO-LLM "Vibe Search" & Native Scoped MCP (`POST /api/v1/mcp` — [`V3_DISCOVERY_TECH_SPEC.md` §6](./V3_DISCOVERY_TECH_SPEC.md)):**
    - Optional OpenAI-compatible/Ollama natural-language "Vibe Search" (grounded against TMDB `/search` to drop hallucinations) and the Streamable HTTP JSON-RPC 2.0 `/api/v1/mcp` endpoint (`AuthMethod::ApiKey` only, `SessionCookie` rejected, `GET → 405`, notifications `202`) are parked in `v3.1 Labs`.
+4. **Ecosystem Adapter Pack (`marquee-integrations` — Deferred / Maybe):**
+   - Optional community adapters (`lists/imdb.rs` public IMDb `ls...`/`ur...` sync, `notifications/{slack,matrix,notifiarr}.rs`, and `downloads/{aria2,flood}.rs`) moved out of Core v3.0 into `v3.1 Labs` until requested by users.
 
 ---
 

@@ -101,6 +101,8 @@ const CORE_TO_SIDECAR_ALLOWLIST: &[&str] = &[
     "runtime.rs",
     "read_models/discover.rs",
     "read_models/mobile.rs",
+    "read_models/matchmaker.rs",
+    "read_models/rewind.rs",
     "read_models/taste.rs",
     "read_models/taste_tests.rs",
     "tags.rs",
