@@ -1359,3 +1359,209 @@ async fn wave6c_invite_audit_redaction_and_email_status_public_url() {
         "expected trimmed public_url in email-status: {raw_email_status}"
     );
 }
+
+#[tokio::test]
+async fn wave1_http_update_delegate_search_requesters_and_bulk() {
+    let (_dir, rt, app) = boot_test_env("requests_wave1_http.sqlite").await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.unwrap();
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let (st, _, _, policies) = send(
+        &app,
+        Method::GET,
+        "/api/v1/iam/roles/request-policies",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let requester_role_id = json_id(
+        &policies
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["role_name"] == ROLE_REQUESTER)
+            .unwrap()["role_id"],
+    );
+
+    // Create alice (Requester).
+    let (st, _, raw, alice_created) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "alice",
+            "password": "AlicePassword123!",
+            "role_ids": [requester_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create alice failed: {raw}");
+    let alice_id = alice_created["id"].as_str().unwrap().to_string();
+
+    let (st, alice_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "alice", "password": "AlicePassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_cookie = alice_cookie.unwrap();
+    let alice_hdrs = [
+        ("Cookie", alice_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Pick any movie quality profile and grant to Requester (manual approve).
+    let prof_id = rt
+        .quality
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.media_type == marquee_domain::VirtualMediaType::Movie)
+        .expect("seeded movie profile")
+        .id
+        .as_i64();
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/iam/roles/{requester_role_id}/request-policy"),
+        &admin_hdrs,
+        Some(json!({
+            "profile_grants": [{
+                "media_type": "movie",
+                "quality_profile_id": prof_id.to_string(),
+                "auto_approve": false
+            }],
+            "quota": {}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "grant policy failed: {raw}");
+
+    // Requester denied on /requesters and /bulk.
+    let (st, _, _, _) = send(&app, Method::GET, "/api/v1/requests/requesters", &alice_hdrs, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/requests/bulk",
+        &alice_hdrs,
+        Some(json!({ "action": "decline", "request_ids": ["1"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin sees alice in /requesters.
+    let (st, _, raw, req_users) =
+        send(&app, Method::GET, "/api/v1/requests/requesters", &admin_hdrs, None).await;
+    assert_eq!(st, StatusCode::OK, "list requesters failed: {raw}");
+    assert!(
+        req_users
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["user_id"].as_str() == Some(alice_id.as_str()))
+    );
+
+    // Alice creates a pending movie request.
+    let (st, _, raw, created) = send(
+        &app,
+        Method::POST,
+        "/api/v1/requests",
+        &alice_hdrs,
+        Some(json!({
+            "media_type": "movie",
+            "tmdb_id": 880_001,
+            "title": "Searchable Wave One",
+            "year": 2025,
+            "quality_profile_id": prof_id.to_string(),
+            "note": "initial"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create request failed: {raw}");
+    let req_id = created["id"].as_str().unwrap().to_string();
+
+    // Alice updates her pending request note.
+    let (st, _, raw, updated) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/requests/{req_id}"),
+        &alice_hdrs,
+        Some(json!({ "note": "updated via PUT" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update request failed: {raw}");
+    assert_eq!(updated["note"].as_str(), Some("updated via PUT"));
+
+    // Admin searches with ?q=.
+    let (st, _, raw, search_res) = send(
+        &app,
+        Method::GET,
+        "/api/v1/requests?q=wave%20one",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "search requests failed: {raw}");
+    assert_eq!(search_res["items"].as_array().unwrap().len(), 1);
+
+    // Admin bulk declines -> succeeds.
+    let (st, _, raw, bulk_res) = send(
+        &app,
+        Method::POST,
+        "/api/v1/requests/bulk",
+        &admin_hdrs,
+        Some(json!({
+            "action": "decline",
+            "request_ids": [req_id],
+            "decline_reason": "HTTP bulk test"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bulk decline failed: {raw}");
+    assert_eq!(bulk_res["succeeded"], 1);
+    assert_eq!(bulk_res["failed"], 0);
+
+    // Admin submits on behalf of alice.
+    let (st, _, raw, delegated) = send(
+        &app,
+        Method::POST,
+        "/api/v1/requests",
+        &admin_hdrs,
+        Some(json!({
+            "media_type": "movie",
+            "tmdb_id": 880_002,
+            "title": "Delegated HTTP Movie",
+            "year": 2025,
+            "quality_profile_id": prof_id.to_string(),
+            "on_behalf_of_user_id": alice_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "delegated create failed: {raw}");
+    assert_eq!(delegated["user_id"].as_str(), Some(alice_id.as_str()));
+}

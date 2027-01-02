@@ -29,12 +29,14 @@ pub(crate) use policy::{
     validate_quota_override,
 };
 pub use types::{
-    ApproveRequestInput, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,
-    MediaRequestView, MissingPrequelView, QuotaBucketUsage, RequestFilter, RequestOptionsView, RequestSeasonView,
-    RequestSettings, RequestSummaryView, RoleRequestPolicyView, SeasonProfileStatus,
-    SeasonRequestOption, SeasonRequestOptionStatus, UpdateRequestSettingsInput,
-    UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
-    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
+    ApproveRequestInput, BulkRequestAction, BulkRequestActionInput, BulkRequestActionItemResult,
+    BulkRequestActionResult, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,
+    MediaRequestView, MissingPrequelView, QuotaBucketUsage, RequestFilter, RequestOptionsView,
+    RequestSeasonView, RequestSettings, RequestSummaryView, RequesterOptionView,
+    RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
+    UpdateRequestInput, UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput,
+    UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput, UserQuotaStatus,
+    UserRequestPolicyView, UserRequestPreferencesView,
 };
 
 use marquee_db::DbPools;

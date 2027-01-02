@@ -138,6 +138,7 @@ impl RequestDispatchContext {
             note: Some(format!("Imported from list: {}", list.name)),
             source: RequestSource::ImportList,
             also_request_prequel_tmdb_ids: Vec::new(),
+            on_behalf_of_user_id: None,
         };
         match service
             .requests

@@ -224,6 +224,7 @@ async fn missing_prequels_and_atomic_batch_request_validation() {
                     note: None,
                     source: RequestSource::Manual,
                     also_request_prequel_tmdb_ids: bad,
+                    on_behalf_of_user_id: None,
                 },
             )
             .await
@@ -252,6 +253,7 @@ async fn missing_prequels_and_atomic_batch_request_validation() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: vec![170, 1562],
+                on_behalf_of_user_id: None,
             },
         )
         .await

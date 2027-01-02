@@ -15,14 +15,15 @@ use axum::{
 use serde_json::json;
 
 use marquee_core::{
-    ApproveRequestInput, CreateRequestInput, DeclineRequestInput, PageRequest, Paginated,
-    RequestFilter,
+    ApproveRequestInput, BulkRequestActionInput, CreateRequestInput, DeclineRequestInput,
+    PageRequest, Paginated, RequestFilter, UpdateRequestInput,
 };
 use marquee_domain::{MediaRequestId, RequestSource};
 
 use super::dto::{
-    ApproveRequestBody, CreateRequestBody, DeclineRequestBody, ListRequestsQuery,
-    MediaRequestResponse, RequestOptionsQuery, RequestOptionsResponse, RequestSummaryResponse,
+    ApproveRequestBody, BulkRequestActionBody, BulkRequestActionResponse, CreateRequestBody,
+    DeclineRequestBody, ListRequestsQuery, MediaRequestResponse, RequestOptionsQuery,
+    RequestOptionsResponse, RequestSummaryResponse, RequesterOptionResponse, UpdateRequestBody,
     UserQuotaStatusResponse,
 };
 use super::{MAX_SEASONS_INPUT, RequireRequestAccess, require_request_access};
@@ -59,6 +60,7 @@ pub(super) async fn list_requests(
                 user_id: q.user_id,
                 mine: q.mine,
                 tmdb_id: q.tmdb_id,
+                q: q.q,
             },
             PageRequest {
                 page: q.page,
@@ -224,6 +226,7 @@ pub(super) async fn create_request(
                 note: body.note,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: body.also_request_prequel_tmdb_ids,
+                on_behalf_of_user_id: body.on_behalf_of_user_id,
             },
         )
         .await?;
@@ -239,10 +242,149 @@ pub(super) async fn create_request(
                 "tmdb_id": created.tmdb_id,
                 "quality_profile_id": created.quality_profile_id.as_i64(),
                 "status": created.status.as_str(),
+                "on_behalf_of_user_id": body.on_behalf_of_user_id.map(|u| u.to_string()),
             }),
         )
         .await;
     Ok((StatusCode::CREATED, Json(created.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/requests/requesters",
+    tag = "Requests",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Users available for request filtering and delegation", body = [RequesterOptionResponse]),
+        (status = 403, description = "Missing requests.manage permission", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn list_requesters(
+    State(state): State<Arc<ServerState>>,
+    RequireRequestsManage(principal): RequireRequestsManage,
+) -> Result<Json<Vec<RequesterOptionResponse>>, ApiError> {
+    let users = state.runtime.requests.list_requesters(&principal).await?;
+    Ok(Json(users.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/requests/{id}",
+    tag = "Requests",
+    params(("id" = MediaRequestId, Path, description = "Request ID")),
+    request_body = UpdateRequestBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Pending request updated", body = MediaRequestResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Invalid state or conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rolling request quota exceeded", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn update_request(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    RequireRequestAccess(principal): RequireRequestAccess,
+    Path(id): Path<i64>,
+    JsonObject(body): JsonObject<UpdateRequestBody>,
+) -> Result<Json<MediaRequestResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("requests.update", principal.user_id)
+        .await?;
+    if body
+        .seasons
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_SEASONS_INPUT)
+    {
+        return Err(ApiError::validation(
+            "seasons",
+            format!("seasons cannot exceed {MAX_SEASONS_INPUT} items"),
+        ));
+    }
+    let updated = state
+        .runtime
+        .requests
+        .update_request(
+            &principal,
+            MediaRequestId::new(id),
+            UpdateRequestInput {
+                quality_profile_id: body.quality_profile_id,
+                target_library_id: body.target_library_id,
+                clear_target_library: body.clear_target_library,
+                seasons: body.seasons,
+                monitor_future_seasons: body.monitor_future_seasons,
+                note: body.note,
+                clear_note: body.clear_note,
+            },
+        )
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "requests.updated",
+            Some("requests"),
+            &ctx,
+            json!({
+                "request_id": id,
+                "quality_profile_id": updated.quality_profile_id.as_i64(),
+                "target_library_id": updated.target_library_id.map(|l| l.as_i64()),
+            }),
+        )
+        .await;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/requests/bulk",
+    tag = "Requests",
+    request_body = BulkRequestActionBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Bulk moderation results", body = BulkRequestActionResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 403, description = "Missing requests.manage permission", body = ErrorEnvelope),
+        (status = 404, description = "None of the specified requests were found", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn bulk_request_action(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    RequireRequestsManage(principal): RequireRequestsManage,
+    JsonObject(body): JsonObject<BulkRequestActionBody>,
+) -> Result<Json<BulkRequestActionResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("requests.bulk", principal.user_id)
+        .await?;
+    let action_dto = body.action;
+    let res = state
+        .runtime
+        .requests
+        .bulk_request_action(
+            &principal,
+            BulkRequestActionInput {
+                action: action_dto.into(),
+                request_ids: body.request_ids,
+                decline_reason: body.decline_reason,
+            },
+        )
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "requests.bulk_action",
+            Some("requests"),
+            &ctx,
+            json!({
+                "action": action_dto,
+                "succeeded": res.succeeded,
+                "failed": res.failed,
+            }),
+        )
+        .await;
+    Ok(Json(res.into()))
 }
 
 #[utoipa::path(

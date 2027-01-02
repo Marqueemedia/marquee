@@ -109,6 +109,7 @@ async fn watchlist_local_crud_dedup_with_plex_and_library_request_hydration() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1138,6 +1139,7 @@ async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await

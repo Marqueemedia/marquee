@@ -50,6 +50,10 @@ vi.mock('@/api/requests', () => ({
   declineRequest: vi.fn(),
   cancelOrDeleteRequest: vi.fn(),
   retryRequest: vi.fn(),
+  updateRequest: vi.fn(),
+  bulkRequestAction: vi.fn(),
+  listRequestRequesters: vi.fn().mockResolvedValue([]),
+  getRequestOptions: vi.fn(),
 }));
 
 function makeIssue(overrides: Partial<MediaIssueResponse> = {}): MediaIssueResponse {

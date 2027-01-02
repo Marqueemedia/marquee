@@ -151,6 +151,7 @@ vi.mock('@/api/requests', () => ({
     in_watchlist: false,
   }),
   createRequest: vi.fn(),
+  listRequestRequesters: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/api/watchlist', () => ({

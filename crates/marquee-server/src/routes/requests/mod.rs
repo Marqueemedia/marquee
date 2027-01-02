@@ -173,10 +173,13 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(handlers::list_requests, handlers::create_request))
         .routes(routes!(handlers::get_requests_summary))
+        .routes(routes!(handlers::list_requesters))
+        .routes(routes!(handlers::bulk_request_action))
         .routes(routes!(handlers::get_my_quota))
         .routes(routes!(handlers::get_request_options))
         .routes(routes!(
             handlers::get_request,
+            handlers::update_request,
             handlers::delete_or_cancel_request
         ))
         .routes(routes!(handlers::approve_request))

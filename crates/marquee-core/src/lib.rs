@@ -226,16 +226,17 @@ pub use read_models::{
     user_shares_watch_profile,
 };
 pub use requests::{
-    ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateMediaIssueInput, CreateRequestInput,
-    DeclineRequestInput, GrantedProfileOption, MediaIssueCategory, MediaIssueCommentView,
-    MediaIssueCreateResult, MediaIssueListFilter, MediaIssueReplaceResult, MediaIssueStatus,
-    MediaIssueSummaryView, MediaIssueView, MediaRequestView, MissingPrequelView, QuotaBucketUsage,
-    ReplaceIssueReleaseInput, RequestFileLifecycleHook, RequestFilter, RequestOptionsView,
-    RequestSeasonView, RequestService, RequestSettings, RequestSummaryView,
-    ResolveMediaIssueInput, RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption,
-    SeasonRequestOptionStatus, UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput,
-    UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput, UserQuotaStatus,
-    UserRequestPolicyView, UserRequestPreferencesView,
+    ApproveRequestInput, BulkRequestAction, BulkRequestActionInput, BulkRequestActionItemResult,
+    BulkRequestActionResult, CONFIG_KEY_REQUESTS_SETTINGS, CreateMediaIssueInput,
+    CreateRequestInput, DeclineRequestInput, GrantedProfileOption, MediaIssueCategory,
+    MediaIssueCommentView, MediaIssueCreateResult, MediaIssueListFilter, MediaIssueReplaceResult,
+    MediaIssueStatus, MediaIssueSummaryView, MediaIssueView, MediaRequestView, MissingPrequelView,
+    QuotaBucketUsage, ReplaceIssueReleaseInput, RequestFileLifecycleHook, RequestFilter,
+    RequestOptionsView, RequestSeasonView, RequestService, RequestSettings, RequestSummaryView,
+    RequesterOptionView, ResolveMediaIssueInput, RoleRequestPolicyView, SeasonProfileStatus,
+    SeasonRequestOption, SeasonRequestOptionStatus, UpdateRequestInput, UpdateRequestSettingsInput,
+    UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
+    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
 };
 pub use routing::{
     CONFIG_KEY_VERSIONS_SETTINGS, CreateRoutingRuleInput, EvaluateRoutingInput,

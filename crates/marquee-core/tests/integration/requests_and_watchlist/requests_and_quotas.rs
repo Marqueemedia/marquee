@@ -42,6 +42,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -95,6 +96,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -162,6 +164,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 note: Some("Please get the 4K remaster".to_string()),
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -199,6 +202,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -337,6 +341,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -368,6 +373,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -406,6 +412,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -452,6 +459,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -483,6 +491,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -671,6 +680,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -726,6 +736,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -752,6 +763,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -946,6 +958,7 @@ async fn routing_rule_fulfilled_request_failure_retry_and_import_flow_reconcile(
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1072,6 +1085,7 @@ async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1123,6 +1137,7 @@ async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1351,6 +1366,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1382,6 +1398,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1728,6 +1745,7 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -1752,6 +1770,7 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -1849,6 +1868,7 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await;
@@ -2297,6 +2317,7 @@ async fn wave6b_policy_moderation_settings_and_import_list_fks() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -2337,6 +2358,7 @@ async fn wave6b_policy_moderation_settings_and_import_list_fks() {
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -2955,6 +2977,7 @@ async fn request_fulfillment_uses_profile_default_label_and_respects_rule_overri
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
@@ -3003,10 +3026,561 @@ async fn request_fulfillment_uses_profile_default_label_and_respects_rule_overri
                 note: None,
                 source: RequestSource::Manual,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             },
         )
         .await
         .unwrap();
     let vt2 = rt.targets.get_target(req2.version_target_id.unwrap()).await.unwrap();
     assert_eq!(vt2.summary.label, "UHD Rule");
+}
+
+#[tokio::test]
+async fn wave1_update_delegation_search_requesters_and_bulk_actions() {
+    use marquee_core::{
+        BulkRequestAction, BulkRequestActionInput, CoreError, UpdateRequestInput,
+        UpdateRoleRequestPolicyInput, UpdateRequestSettingsInput,
+    };
+    use marquee_domain::{
+        MediaRequestId, RoleProfileGrantSpec, TvQuotaMode,
+    };
+
+    let (dir, rt) = test_runtime_without_ffprobe("req_wave1_seerr.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let other_user = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "other_req".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("OtherPassword123!".to_string())),
+                role_ids: vec![req_role_id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (other_principal, _) = rt
+        .auth
+        .login_local("other_req", "OtherPassword123!", None, None)
+        .await
+        .unwrap();
+
+    // Create moderator role (requests.manage + requests.create, NOT Admin).
+    let mod_role = rt
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "ReqMod".to_string(),
+                description: Some("Request moderator".to_string()),
+                permissions: vec![
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                    "requests.manage".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.iam
+        .create_user(
+            CreateUserInput {
+                username: "mod_user".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("ModPassword123!".to_string())),
+                role_ids: vec![mod_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (mod_principal, _) = rt
+        .auth
+        .login_local("mod_user", "ModPassword123!", None, None)
+        .await
+        .unwrap();
+
+    let p_1080 = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+    let p_4k = create_simple_profile(&rt, "Movies 4K", VirtualMediaType::Movie).await;
+    let p_tv = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+
+    let m_root = dir.path().join("movies");
+    let m_root2 = dir.path().join("movies_alt");
+    let t_root = dir.path().join("tv");
+    std::fs::create_dir_all(&m_root).unwrap();
+    std::fs::create_dir_all(&m_root2).unwrap();
+    std::fs::create_dir_all(&t_root).unwrap();
+    let lib1 = create_test_library(
+        &rt,
+        "Movies Main",
+        MediaType::Movie,
+        Some(p_1080),
+        vec![m_root.to_string_lossy().to_string()],
+    )
+    .await;
+    let lib2 = create_test_library(
+        &rt,
+        "Movies Alt",
+        MediaType::Movie,
+        Some(p_4k),
+        vec![m_root2.to_string_lossy().to_string()],
+    )
+    .await;
+    create_test_library(
+        &rt,
+        "TV Main",
+        MediaType::Series,
+        Some(p_tv),
+        vec![t_root.to_string_lossy().to_string()],
+    )
+    .await;
+
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_1080,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_4k,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Series,
+                        quality_profile_id: p_tv,
+                        auto_approve: Some(false),
+                    },
+                ],
+                quota: Default::default(),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            mod_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: Some(false),
+                }],
+                quota: Default::default(),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .update_settings_for_actor(
+            &admin,
+            UpdateRequestSettingsInput {
+                tv_quota_mode: Some(TvQuotaMode::Season),
+                tv_limit: Some(2),
+                tv_window_days: Some(7),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Requester creates a pending movie request with a wildcard title to test `q` escaping too.
+    let pending_movie = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 700_001,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("100%_Literal_Title".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: Some("original note".to_string()),
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending_movie.status, RequestStatus::Pending);
+
+    // 2. Non-owner cannot edit.
+    let err = rt
+        .requests
+        .update_request(
+            &other_principal,
+            pending_movie.id,
+            UpdateRequestInput {
+                note: Some("hijack".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Forbidden(_)));
+
+    // 3. Requester cannot set target_library_id.
+    let err = rt
+        .requests
+        .update_request(
+            &requester,
+            pending_movie.id,
+            UpdateRequestInput {
+                target_library_id: Some(lib2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Forbidden(_)));
+
+    // 4. Requester can edit profile and note on own pending request.
+    let edited = rt
+        .requests
+        .update_request(
+            &requester,
+            pending_movie.id,
+            UpdateRequestInput {
+                quality_profile_id: Some(p_4k),
+                note: Some("updated note".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.quality_profile_id, p_4k);
+    assert_eq!(edited.note.as_deref(), Some("updated note"));
+
+    // 5. Manager can set and clear target_library_id.
+    let with_lib = rt
+        .requests
+        .update_request(
+            &admin,
+            pending_movie.id,
+            UpdateRequestInput {
+                target_library_id: Some(lib1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_lib.target_library_id, Some(lib1));
+    let cleared_lib = rt
+        .requests
+        .update_request(
+            &admin,
+            pending_movie.id,
+            UpdateRequestInput {
+                clear_target_library: true,
+                clear_note: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared_lib.target_library_id, None);
+    assert_eq!(cleared_lib.note, None);
+
+    // 6. Season quota increase enforced on update_request.
+    let tv_req = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 700_002,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Quota Show".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let err = rt
+        .requests
+        .update_request(
+            &requester,
+            tv_req.id,
+            UpdateRequestInput {
+                seasons: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::TooManyRequests(_)));
+
+    // 7. Request on behalf of another user: delegation, anti-escalation, non-manager blocked.
+    let err = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 700_003,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Blocked Delegation".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: Some(other_user.id),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Forbidden(_)));
+
+    // Non-admin moderator cannot delegate to Admin.
+    let err = rt
+        .requests
+        .create_request(
+            &mod_principal,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 700_003,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Admin Impersonation".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: Some(admin.user_id),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Forbidden(_)));
+
+    // Missing target user rejected with validation error.
+    let err = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 700_003,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Missing User".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: Some(marquee_domain::UserId::new(uuid::Uuid::new_v4())),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Validation { .. }));
+
+    // Admin submits on behalf of other_user -> attributed to other_user.
+    let delegated = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 700_003,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Delegated Movie".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: Some(other_user.id),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(delegated.user_id, other_user.id);
+
+    // 8. Title search `q` (case-insensitive + literal `%`/`_` escaping) and list_requesters RBAC.
+    let search_hit = rt
+        .requests
+        .list_requests(
+            &admin,
+            RequestFilter {
+                q: Some("100%_literal".to_string()),
+                ..Default::default()
+            },
+            PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_hit.items.len(), 1);
+    assert_eq!(search_hit.items[0].id, pending_movie.id);
+
+    let search_wildcard = rt
+        .requests
+        .list_requests(
+            &admin,
+            RequestFilter {
+                q: Some("100%Xliteral".to_string()),
+                ..Default::default()
+            },
+            PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert!(search_wildcard.items.is_empty());
+
+    assert!(matches!(
+        rt.requests.list_requesters(&requester).await,
+        Err(CoreError::Forbidden(_))
+    ));
+    let requesters = rt.requests.list_requesters(&admin).await.unwrap();
+    assert!(requesters.iter().any(|u| u.user_id == other_user.id));
+
+    // 9. Bulk request actions — 4-case ID-array contract + decline + delete.
+    let err = rt
+        .requests
+        .bulk_request_action(
+            &admin,
+            BulkRequestActionInput {
+                action: BulkRequestAction::Decline,
+                request_ids: Vec::new(),
+                decline_reason: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Validation { .. }));
+
+    let err = rt
+        .requests
+        .bulk_request_action(
+            &admin,
+            BulkRequestActionInput {
+                action: BulkRequestAction::Decline,
+                request_ids: vec![MediaRequestId::new(999_999_999)],
+                decline_reason: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)));
+
+    // Duplicate ID deduplicated.
+    let res = rt
+        .requests
+        .bulk_request_action(
+            &admin,
+            BulkRequestActionInput {
+                action: BulkRequestAction::Decline,
+                request_ids: vec![pending_movie.id, pending_movie.id],
+                decline_reason: Some("Bulk declined".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.succeeded, 1);
+    assert_eq!(res.failed, 0);
+
+    // Non-pending cannot be edited anymore (409).
+    let err = rt
+        .requests
+        .update_request(
+            &requester,
+            pending_movie.id,
+            UpdateRequestInput {
+                note: Some("too late".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+
+    // Mixed valid + already-declined -> succeeded: 1, failed: 1.
+    let res2 = rt
+        .requests
+        .bulk_request_action(
+            &admin,
+            BulkRequestActionInput {
+                action: BulkRequestAction::Decline,
+                request_ids: vec![tv_req.id, pending_movie.id],
+                decline_reason: Some("Cleanup".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.succeeded, 1);
+    assert_eq!(res2.failed, 1);
+
+    // Bulk delete removes both.
+    let res3 = rt
+        .requests
+        .bulk_request_action(
+            &admin,
+            BulkRequestActionInput {
+                action: BulkRequestAction::Delete,
+                request_ids: vec![pending_movie.id, tv_req.id],
+                decline_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3.succeeded, 2);
+    assert_eq!(res3.failed, 0);
 }

@@ -16,8 +16,11 @@ import {
   Film,
   Inbox,
   Loader2,
+  Pencil,
   RefreshCw,
   RotateCcw,
+  Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Tv,
@@ -26,23 +29,27 @@ import {
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import IssuesTabPanel from '@/components/activity/IssuesTabPanel.vue';
+import EditOrApproveRequestModal from '@/components/media/EditOrApproveRequestModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
-import UiSelect from '@/components/primitives/UiSelect.vue';
+import UiSelect, { type UiSelectOption } from '@/components/primitives/UiSelect.vue';
 import type { PageTabItem } from '@/components/primitives/types';
 import { getIssueSummary, type MediaIssueSummaryResponse } from '@/api/issues';
 import {
   approveRequest,
+  bulkRequestAction,
   cancelOrDeleteRequest,
   declineRequest,
   getMyRequestQuota,
   getRequestsSummary,
+  listRequestRequesters,
   listRequests,
   retryRequest,
   type MediaRequestResponse,
   type RequestStatus,
   type RequestSummaryResponse,
+  type RequesterOptionResponse,
   type UserQuotaStatusResponse,
 } from '@/api/requests';
 import { useSseEvent } from '@/composables/useSseEvent';
@@ -91,6 +98,10 @@ function requestHref(req: MediaRequestResponse): string | null {
 const activeTab = ref<RequestTabId>(auth.hasPermission('requests.manage') ? 'pending' : 'mine');
 const statusFilter = ref<string>('');
 const mediaTypeFilter = ref<string>('');
+const requesterFilter = ref<string>('');
+const searchQuery = ref<string>('');
+const debouncedSearch = ref<string>('');
+const requesters = ref<RequesterOptionResponse[]>([]);
 
 const loading = ref(true);
 const loadError = ref('');
@@ -104,6 +115,18 @@ const issueSummary = ref<MediaIssueSummaryResponse | null>(null);
 const quota = ref<UserQuotaStatusResponse | null>(null);
 const liveProgress = ref<Record<string, LiveProgressState>>({});
 
+// Bulk selection state
+const selectedIds = ref<Set<string>>(new Set());
+const bulkBusy = ref(false);
+const bulkDeclineOpen = ref(false);
+const bulkDeclineReason = ref('');
+const bulkDeleteOpen = ref(false);
+
+// Edit / Approve-with-overrides modal state
+const editApproveOpen = ref(false);
+const editApproveMode = ref<'edit' | 'approve'>('edit');
+const editApproveTarget = ref<MediaRequestResponse | null>(null);
+
 // Decline modal state
 const declineTarget = ref<MediaRequestResponse | null>(null);
 const declineReason = ref('');
@@ -112,6 +135,94 @@ const declining = ref(false);
 // Delete/Cancel confirm state
 const deleteTarget = ref<MediaRequestResponse | null>(null);
 const deleting = ref(false);
+
+const requesterFilterOptions = computed<UiSelectOption[]>(() => [
+  { value: '', label: 'All requesters' },
+  ...requesters.value.map((u) => ({
+    value: String(u.user_id),
+    label: u.disabled ? `${u.username} (disabled)` : u.username,
+  })),
+]);
+
+const selectedRequests = computed(() =>
+  items.value.filter((i) => selectedIds.value.has(String(i.id))),
+);
+const allVisibleSelected = computed(
+  () => items.value.length > 0 && items.value.every((i) => selectedIds.value.has(String(i.id))),
+);
+const hasSelectedPending = computed(() =>
+  selectedRequests.value.some((i) => i.status === 'pending'),
+);
+
+function clearSelection(): void {
+  selectedIds.value = new Set();
+}
+
+function toggleSelect(id: string | number): void {
+  const key = String(id);
+  const next = new Set(selectedIds.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  selectedIds.value = next;
+}
+
+function toggleSelectAll(): void {
+  if (allVisibleSelected.value) {
+    clearSelection();
+  } else {
+    selectedIds.value = new Set(items.value.map((i) => String(i.id)));
+  }
+}
+
+function openEditApproveModal(req: MediaRequestResponse, mode: 'edit' | 'approve'): void {
+  editApproveTarget.value = req;
+  editApproveMode.value = mode;
+  editApproveOpen.value = true;
+}
+
+function handleModalSaved(updated: MediaRequestResponse): void {
+  toasts.success(
+    editApproveMode.value === 'approve' ? 'Request approved' : 'Request updated',
+    updated.title,
+  );
+  void shell.refreshRequestsSummary();
+  void loadData(false);
+}
+
+async function runBulkAction(
+  action: 'approve' | 'decline' | 'delete',
+  declineReasonVal?: string | null,
+): Promise<void> {
+  if (bulkBusy.value || selectedIds.value.size === 0) return;
+  bulkBusy.value = true;
+  actionError.value = '';
+  try {
+    const res = await bulkRequestAction({
+      action,
+      request_ids: Array.from(selectedIds.value),
+      decline_reason: declineReasonVal ?? null,
+    });
+    if (res.failed > 0) {
+      toasts.info(
+        `Bulk ${action}: ${res.succeeded} succeeded, ${res.failed} failed`,
+      );
+    } else {
+      toasts.success(`Bulk ${action}: ${res.succeeded} updated`);
+    }
+    bulkDeclineOpen.value = false;
+    bulkDeclineReason.value = '';
+    bulkDeleteOpen.value = false;
+    clearSelection();
+    void shell.refreshRequestsSummary();
+    await loadData(false);
+  } catch (err) {
+    const msg = errorMessage(err, `Bulk ${action} failed.`);
+    actionError.value = msg;
+    toasts.error(`Bulk ${action} failed`, msg);
+  } finally {
+    bulkBusy.value = false;
+  }
+}
 
 const activeIssueCount = computed(
   () => (issueSummary.value?.open ?? 0) + (issueSummary.value?.remediating ?? 0),
@@ -172,10 +283,14 @@ async function refreshIssueSummary(): Promise<void> {
 
 let loadSeq = 0;
 let sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function loadData(resetPage = false): Promise<void> {
   if (activeTab.value === 'issues') return;
-  if (resetPage) page.value = 1;
+  if (resetPage) {
+    page.value = 1;
+    clearSelection();
+  }
   const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
@@ -184,9 +299,12 @@ async function loadData(resetPage = false): Promise<void> {
       activeTab.value === 'pending'
         ? 'pending'
         : ((statusFilter.value || undefined) as RequestStatus | undefined);
+    const isMine = activeTab.value === 'mine' || !auth.hasPermission('requests.manage');
     const [listRes, sumRes, quotaRes] = await Promise.all([
       listRequests({
-        mine: activeTab.value === 'mine' || !auth.hasPermission('requests.manage'),
+        mine: isMine,
+        user_id: !isMine && requesterFilter.value ? requesterFilter.value : undefined,
+        q: debouncedSearch.value.trim() || undefined,
         status: queryStatus,
         media_type: (mediaTypeFilter.value || undefined) as 'movie' | 'series' | 'anime' | undefined,
         page: page.value,
@@ -218,13 +336,41 @@ async function loadData(resetPage = false): Promise<void> {
   }
 }
 
-watch([activeTab, statusFilter, mediaTypeFilter], () => {
+watch(searchQuery, (val) => {
+  if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    debouncedSearch.value = val;
+  }, 250);
+});
+
+watch([activeTab, statusFilter, mediaTypeFilter, requesterFilter, debouncedSearch], () => {
   void loadData(true);
+});
+
+watch(page, () => {
+  clearSelection();
 });
 
 onMounted(() => {
   void loadData(true);
   void refreshIssueSummary();
+  if (canManage.value) {
+    void listRequestRequesters()
+      .then((list) => {
+        requesters.value = list;
+      })
+      .catch(() => {
+        // Non-blocking: requester filter stays hidden if unavailable.
+      });
+  }
+});
+
+onUnmounted(() => {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
 });
 
 function scheduleSseReload(): void {
@@ -484,6 +630,27 @@ function formatDate(iso: string): string {
 
       <template #actions>
         <div v-if="activeTab !== 'issues'" class="flex flex-wrap items-center gap-2">
+          <div class="relative w-full sm:w-44">
+            <Search
+              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-subtle"
+            />
+            <input
+              v-model="searchQuery"
+              type="search"
+              aria-label="Search requests by title"
+              placeholder="Search titles…"
+              class="w-full rounded-md border border-border bg-card pl-8 pr-2.5 py-1.5 text-base sm:text-xs text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+            />
+          </div>
+
+          <UiSelect
+            v-if="canManage && activeTab !== 'mine' && requesterFilterOptions.length > 1"
+            v-model="requesterFilter"
+            :options="requesterFilterOptions"
+            aria-label="Filter by requester"
+            size="sm"
+          />
+
           <UiSelect
             v-if="activeTab !== 'pending'"
             v-model="statusFilter"
@@ -610,14 +777,81 @@ function formatDate(iso: string): string {
       </RouterLink>
     </div>
 
+    <!-- Bulk selection bar (managers only) -->
+    <div
+      v-if="canManage && items.length > 0"
+      data-bulk-requests-bar
+      class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+    >
+      <label class="inline-flex items-center gap-2 text-fg cursor-pointer select-none">
+        <input
+          type="checkbox"
+          :checked="allVisibleSelected"
+          aria-label="Select all visible requests"
+          class="h-4 w-4 rounded border-border accent-accent"
+          @change="toggleSelectAll"
+        />
+        <span>
+          {{ selectedIds.size > 0 ? `${selectedIds.size} selected` : 'Select all' }}
+        </span>
+      </label>
+
+      <div v-if="selectedIds.size > 0" class="flex flex-wrap items-center gap-1.5">
+        <button
+          v-if="hasSelectedPending"
+          type="button"
+          class="inline-flex items-center gap-1 rounded-md border border-ok/40 bg-ok-soft px-2.5 py-1 text-xs font-medium text-ok hover:bg-ok/20 disabled:opacity-50 cursor-pointer"
+          :disabled="bulkBusy"
+          @click="runBulkAction('approve')"
+        >
+          <Check class="h-3.5 w-3.5" />
+          <span>Approve</span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-md border border-err/40 bg-err-soft px-2.5 py-1 text-xs font-medium text-err hover:opacity-90 disabled:opacity-50 cursor-pointer"
+          :disabled="bulkBusy"
+          @click="bulkDeclineOpen = true"
+        >
+          <X class="h-3.5 w-3.5" />
+          <span>Decline</span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-md border border-border bg-obi px-2.5 py-1 text-xs font-medium text-muted hover:text-err hover:border-err/40 disabled:opacity-50 cursor-pointer"
+          :disabled="bulkBusy"
+          @click="bulkDeleteOpen = true"
+        >
+          <Trash2 class="h-3.5 w-3.5" />
+          <span>Delete</span>
+        </button>
+        <button
+          type="button"
+          class="rounded-md px-2 py-1 text-xs text-muted hover:text-fg cursor-pointer"
+          :disabled="bulkBusy"
+          @click="clearSelection"
+        >
+          Clear
+        </button>
+      </div>
+    </div>
+
     <!-- Request cards -->
-    <div v-else class="space-y-2.5">
+    <div v-if="items.length > 0" class="space-y-2.5">
       <article
         v-for="req in items"
         :key="String(req.id)"
         class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 sm:flex-row sm:items-start sm:justify-between"
       >
         <div class="flex items-start gap-3 min-w-0 flex-1">
+          <input
+            v-if="canManage"
+            type="checkbox"
+            :checked="selectedIds.has(String(req.id))"
+            :aria-label="`Select request ${req.title}`"
+            class="mt-1 h-4 w-4 shrink-0 rounded border-border accent-accent cursor-pointer"
+            @change="toggleSelect(req.id)"
+          />
           <!-- Poster -->
           <component
             :is="requestHref(req) ? RouterLink : 'div'"
@@ -728,6 +962,24 @@ function formatDate(iso: string): string {
             </button>
             <button
               type="button"
+              class="inline-flex items-center gap-1 rounded-md border border-border bg-obi px-2.5 py-1.5 text-xs font-medium text-fg hover:border-accent disabled:opacity-50 cursor-pointer"
+              :disabled="isBusy(req.id)"
+              @click="openEditApproveModal(req, 'approve')"
+            >
+              <SlidersHorizontal class="h-3.5 w-3.5" />
+              <span>Options</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-muted hover:text-fg hover:border-accent disabled:opacity-50 cursor-pointer"
+              :disabled="isBusy(req.id)"
+              @click="openEditApproveModal(req, 'edit')"
+            >
+              <Pencil class="h-3.5 w-3.5" />
+              <span>Edit</span>
+            </button>
+            <button
+              type="button"
               class="inline-flex items-center gap-1 rounded-md border border-err/40 bg-err-soft px-3 py-1.5 text-xs font-medium text-err hover:opacity-90 disabled:opacity-50 cursor-pointer"
               :disabled="isBusy(req.id)"
               @click="openDecline(req)"
@@ -749,6 +1001,21 @@ function formatDate(iso: string): string {
               <span>Retry</span>
             </button>
           </template>
+
+          <button
+            v-if="
+              !canManage &&
+              req.status === 'pending' &&
+              auth.canWrite &&
+              String(req.user_id) === String(auth.principal?.user_id)
+            "
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-fg hover:border-accent cursor-pointer"
+            @click="openEditApproveModal(req, 'edit')"
+          >
+            <Pencil class="h-3.5 w-3.5" />
+            <span>Edit</span>
+          </button>
 
           <button
             v-if="!canManage && req.status === 'pending' && auth.canWrite"
@@ -846,6 +1113,71 @@ function formatDate(iso: string): string {
         </div>
       </template>
     </ArchitecturalModal>
+
+    <!-- Edit / Edit & Approve Modal -->
+    <EditOrApproveRequestModal
+      :open="editApproveOpen"
+      :mode="editApproveMode"
+      :request="editApproveTarget"
+      @close="editApproveOpen = false"
+      @saved="handleModalSaved"
+    />
+
+    <!-- Bulk Decline Modal -->
+    <ArchitecturalModal
+      :open="bulkDeclineOpen"
+      title="Decline Selected Requests"
+      :subtitle="`${selectedIds.size} request(s)`"
+      size="sm"
+      :busy="bulkBusy"
+      @close="bulkDeclineOpen = false"
+    >
+      <div class="space-y-2">
+        <label for="bulk-decline-reason-input" class="text-xs font-medium text-fg">
+          Reason <span class="font-normal text-muted">(optional, applied to all selected)</span>
+        </label>
+        <textarea
+          id="bulk-decline-reason-input"
+          v-model="bulkDeclineReason"
+          rows="3"
+          maxlength="500"
+          class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+        />
+      </div>
+      <template #footer>
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="rounded-md border border-border bg-card px-3 py-1.5 text-sm text-fg hover:bg-obi cursor-pointer"
+            :disabled="bulkBusy"
+            @click="bulkDeclineOpen = false"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-md border border-err/45 bg-err-soft px-3.5 py-1.5 text-sm font-medium text-err hover:bg-err/20 disabled:opacity-50 cursor-pointer"
+            :disabled="bulkBusy"
+            @click="runBulkAction('decline', bulkDeclineReason.trim() || null)"
+          >
+            <Loader2 v-if="bulkBusy" class="h-4 w-4 animate-spin" />
+            <span>Decline Selected</span>
+          </button>
+        </div>
+      </template>
+    </ArchitecturalModal>
+
+    <!-- Bulk Delete Confirm Modal -->
+    <ConfirmModal
+      :open="bulkDeleteOpen"
+      title="Delete Selected Requests"
+      :message="`Delete ${selectedIds.size} selected request(s)? Existing library files will not be touched.`"
+      confirm-label="Delete"
+      danger
+      :busy="bulkBusy"
+      @close="bulkDeleteOpen = false"
+      @confirm="runBulkAction('delete')"
+    />
 
     <!-- Cancel / Delete Confirm Modal -->
     <ConfirmModal

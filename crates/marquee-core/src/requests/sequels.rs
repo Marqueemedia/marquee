@@ -539,6 +539,7 @@ impl RequestService {
                     note: Some("Auto-queued by Sequel Warm-Up".to_string()),
                     source: RequestSource::Manual,
                     also_request_prequel_tmdb_ids: Vec::new(),
+                    on_behalf_of_user_id: None,
                 },
             )
             .await

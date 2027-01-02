@@ -15,7 +15,7 @@ use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
     RequestSource, RequestStatus, UserId, VersionTargetId,
 };
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Func, LikeExpr};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect,
@@ -24,12 +24,28 @@ use sea_orm::{
 use super::super::RequestService;
 use super::super::policy::is_unrestricted_manager;
 use super::super::types::{
-    MediaRequestView, RequestFilter, RequestSeasonView, RequestSummaryView,
+    MediaRequestView, RequestFilter, RequestSeasonView, RequestSummaryView, RequesterOptionView,
 };
 use super::SQL_IN_CHUNK_SIZE;
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 use crate::iam::IamService;
+
+fn escape_like_contains(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 4);
+    out.push('%');
+    for ch in needle.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
 
 fn add_status_count(summary: &mut RequestSummaryView, status: &str, count: i64) {
     let n = u64::try_from(count).unwrap_or(0);
@@ -107,6 +123,17 @@ impl RequestService {
         }
         if let Some(tmdb_id) = filter.tmdb_id {
             cond = cond.add(media_requests::Column::TmdbId.eq(tmdb_id));
+        }
+        if let Some(ref raw_q) = filter.q {
+            let trimmed: String = raw_q.trim().chars().take(100).collect();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_lowercase();
+                let pattern = escape_like_contains(&lower);
+                cond = cond.add(
+                    Expr::expr(Func::lower(Expr::col(media_requests::Column::Title)))
+                        .like(LikeExpr::new(pattern).escape('\\')),
+                );
+            }
         }
 
         let paginator = media_requests::Entity::find()
@@ -187,6 +214,24 @@ impl RequestService {
         views.pop().ok_or_else(|| {
             CoreError::Internal(anyhow::anyhow!("Failed to hydrate request {}", id.as_i64()))
         })
+    }
+
+    /// Lists user accounts for request manager filter and on-behalf-of pickers (`ReadDb` only).
+    pub async fn list_requesters(
+        &self,
+        principal: &AuthPrincipal,
+    ) -> Result<Vec<RequesterOptionView>, CoreError> {
+        principal.require_permission("requests.manage")?;
+        let summaries =
+            IamService::batch_user_rbac_summaries_conn(self.db.read().conn()).await?;
+        Ok(summaries
+            .into_iter()
+            .map(|u| RequesterOptionView {
+                user_id: u.id,
+                username: u.username,
+                disabled: u.disabled,
+            })
+            .collect())
     }
 
     /// Returns whether `principal` is an unrestricted manager (`Admin` or `requests.manage` +

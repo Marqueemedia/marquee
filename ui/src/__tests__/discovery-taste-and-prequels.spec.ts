@@ -18,6 +18,7 @@ const mockCreateRequest = vi.fn();
 vi.mock('@/api/requests', () => ({
   getRequestOptions: (...a: unknown[]) => mockGetRequestOptions(...a),
   createRequest: (...a: unknown[]) => mockCreateRequest(...a),
+  listRequestRequesters: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/api/watchlist', () => ({

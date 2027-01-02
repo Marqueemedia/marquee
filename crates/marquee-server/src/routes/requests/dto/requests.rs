@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use marquee_core::{
-    GrantedProfileOption, MediaRequestView, QuotaBucketUsage, RequestOptionsView,
-    RequestSeasonView, RequestSummaryView, SeasonProfileStatus, SeasonRequestOption,
-    SeasonRequestOptionStatus, UserQuotaStatus,
+    BulkRequestAction, BulkRequestActionItemResult, BulkRequestActionResult, GrantedProfileOption,
+    MediaRequestView, QuotaBucketUsage, RequestOptionsView, RequestSeasonView, RequestSummaryView,
+    RequesterOptionView, SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
+    UserQuotaStatus,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
@@ -329,6 +330,7 @@ pub struct ListRequestsQuery {
     #[serde(default)]
     pub mine: bool,
     pub tmdb_id: Option<i32>,
+    pub q: Option<String>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
 }
@@ -359,6 +361,110 @@ pub struct CreateRequestBody {
     pub note: Option<String>,
     #[serde(default)]
     pub also_request_prequel_tmdb_ids: Vec<i32>,
+    pub on_behalf_of_user_id: Option<UserId>,
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateRequestBody {
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub target_library_id: Option<LibraryId>,
+    #[serde(default)]
+    pub clear_target_library: bool,
+    pub seasons: Option<Vec<i32>>,
+    pub monitor_future_seasons: Option<bool>,
+    pub note: Option<String>,
+    #[serde(default)]
+    pub clear_note: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkRequestActionDto {
+    Approve,
+    Decline,
+    Delete,
+}
+
+impl From<BulkRequestActionDto> for BulkRequestAction {
+    fn from(v: BulkRequestActionDto) -> Self {
+        match v {
+            BulkRequestActionDto::Approve => Self::Approve,
+            BulkRequestActionDto::Decline => Self::Decline,
+            BulkRequestActionDto::Delete => Self::Delete,
+        }
+    }
+}
+
+impl From<BulkRequestAction> for BulkRequestActionDto {
+    fn from(v: BulkRequestAction) -> Self {
+        match v {
+            BulkRequestAction::Approve => Self::Approve,
+            BulkRequestAction::Decline => Self::Decline,
+            BulkRequestAction::Delete => Self::Delete,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BulkRequestActionBody {
+    pub action: BulkRequestActionDto,
+    pub request_ids: Vec<MediaRequestId>,
+    pub decline_reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BulkRequestActionItemResponse {
+    pub request_id: MediaRequestId,
+    pub ok: bool,
+    pub status: Option<RequestStatus>,
+    pub error: Option<String>,
+}
+
+impl From<BulkRequestActionItemResult> for BulkRequestActionItemResponse {
+    fn from(v: BulkRequestActionItemResult) -> Self {
+        Self {
+            request_id: v.request_id,
+            ok: v.ok,
+            status: v.status,
+            error: v.error,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BulkRequestActionResponse {
+    pub action: BulkRequestActionDto,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub results: Vec<BulkRequestActionItemResponse>,
+}
+
+impl From<BulkRequestActionResult> for BulkRequestActionResponse {
+    fn from(v: BulkRequestActionResult) -> Self {
+        Self {
+            action: v.action.into(),
+            succeeded: v.succeeded,
+            failed: v.failed,
+            results: v.results.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RequesterOptionResponse {
+    pub user_id: UserId,
+    pub username: String,
+    pub disabled: bool,
+}
+
+impl From<RequesterOptionView> for RequesterOptionResponse {
+    fn from(v: RequesterOptionView) -> Self {
+        Self {
+            user_id: v.user_id,
+            username: v.username,
+            disabled: v.disabled,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]

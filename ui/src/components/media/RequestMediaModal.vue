@@ -17,16 +17,20 @@ import {
   Zap,
 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import UiSelect, { type UiSelectOption } from '@/components/primitives/UiSelect.vue';
 import {
   createRequest,
   getRequestOptions,
+  listRequestRequesters,
   type GrantedProfileOptionResponse,
   type MediaRequestResponse,
   type RequestOptionsResponse,
+  type RequesterOptionResponse,
   type SeasonRequestOptionStatusDto,
 } from '@/api/requests';
 import { addWatchlistItem, removeWatchlistItem } from '@/api/watchlist';
 import { errorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
 const props = withDefaults(
@@ -60,6 +64,7 @@ const emit = defineEmits<{
   watchlistChanged: [inWatchlist: boolean];
 }>();
 
+const auth = useAuthStore();
 const shell = useShellStore();
 
 const loading = ref(false);
@@ -71,8 +76,22 @@ const showSpecials = ref(false);
 const monitorFutureSeasons = ref(false);
 const includeMissingPrequels = ref(false);
 const note = ref('');
+const requesters = ref<RequesterOptionResponse[]>([]);
+const onBehalfOfUserId = ref('');
 const submitting = ref(false);
 const submitError = ref('');
+
+const canDelegate = computed(() => auth.canManageRequests);
+const requesterOptions = computed<UiSelectOption[]>(() => {
+  const selfId = auth.principal?.user_id ?? '';
+  const selfLabel = auth.principal?.username ? `Myself (${auth.principal.username})` : 'Myself';
+  return [
+    { value: '', label: selfLabel },
+    ...requesters.value
+      .filter((u) => !u.disabled && String(u.user_id) !== String(selfId))
+      .map((u) => ({ value: String(u.user_id), label: u.username })),
+  ];
+});
 
 const inWatchlist = ref(false);
 const watchlistBusy = ref(false);
@@ -202,12 +221,16 @@ async function loadOptions(): Promise<void> {
   monitorFutureSeasons.value = false;
   includeMissingPrequels.value = false;
   showSpecials.value = false;
+  onBehalfOfUserId.value = '';
   inWatchlist.value = props.initialInWatchlist;
   try {
-    const res = await getRequestOptions({
-      media_type: reqMediaType,
-      tmdb_id: reqTmdbId,
-    });
+    const [res, reqList] = await Promise.all([
+      getRequestOptions({
+        media_type: reqMediaType,
+        tmdb_id: reqTmdbId,
+      }),
+      canDelegate.value ? listRequestRequesters().catch(() => []) : Promise.resolve([]),
+    ]);
     if (
       seq !== loadSeq ||
       !props.open ||
@@ -217,6 +240,7 @@ async function loadOptions(): Promise<void> {
       return;
     }
     options.value = res;
+    requesters.value = reqList;
     selectedProfileId.value = pickDefaultProfile(res);
     initializeSeasonSelection();
   } catch (err) {
@@ -335,6 +359,7 @@ async function handleSubmit(): Promise<void> {
         includeMissingPrequels.value && missingPrequels.value.length > 0
           ? missingPrequels.value.map((p) => p.tmdb_id)
           : [],
+      on_behalf_of_user_id: onBehalfOfUserId.value || null,
     });
     void shell.refreshRequestsSummary();
     emit('requested', created);
@@ -648,6 +673,20 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
             />
             <span>Also monitor future seasons when announced</span>
           </label>
+        </div>
+
+        <!-- Optional request-on-behalf-of picker for managers -->
+        <div
+          v-if="canDelegate && requesterOptions.length > 1 && options.profiles.length > 0"
+          class="space-y-1.5"
+        >
+          <label class="text-xs font-medium text-fg">Request on behalf of</label>
+          <UiSelect
+            v-model="onBehalfOfUserId"
+            :options="requesterOptions"
+            aria-label="Request on behalf of"
+            class="w-full"
+          />
         </div>
 
         <!-- Optional requester note -->

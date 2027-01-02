@@ -10367,6 +10367,97 @@
         ]
       }
     },
+    "/api/v1/files/rescan": {
+      "post": {
+        "tags": [
+          "Files"
+        ],
+        "operationId": "rescan_file_path",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RescanFilePathBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Path rescan job queued (reconciles in-place transcoder stem swaps)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RescanFilePathResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path or request body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden or path outside configured library root folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No tracked version target found for path",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/files/{id}": {
       "get": {
         "tags": [
@@ -25167,6 +25258,17 @@
             }
           },
           {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "page",
             "in": "query",
             "required": false,
@@ -25307,6 +25409,77 @@
         ]
       }
     },
+    "/api/v1/requests/bulk": {
+      "post": {
+        "tags": [
+          "Requests"
+        ],
+        "operationId": "bulk_request_action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkRequestActionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Bulk moderation results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkRequestActionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing requests.manage permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "None of the specified requests were found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/requests/options": {
       "get": {
         "tags": [
@@ -25418,6 +25591,50 @@
         ]
       }
     },
+    "/api/v1/requests/requesters": {
+      "get": {
+        "tags": [
+          "Requests"
+        ],
+        "operationId": "list_requesters",
+        "responses": {
+          "200": {
+            "description": "Users available for request filtering and delegation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequesterOptionResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing requests.manage permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/requests/summary": {
       "get": {
         "tags": [
@@ -25499,6 +25716,106 @@
           },
           "404": {
             "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Requests"
+        ],
+        "operationId": "update_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Request ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaRequestId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pending request updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Invalid state or conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rolling request quota exceeded",
             "content": {
               "application/json": {
                 "schema": {
@@ -37163,6 +37480,97 @@
           }
         }
       },
+      "BulkRequestActionBody": {
+        "type": "object",
+        "required": [
+          "action",
+          "request_ids"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/BulkRequestActionDto"
+          },
+          "decline_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaRequestId"
+            }
+          }
+        }
+      },
+      "BulkRequestActionDto": {
+        "type": "string",
+        "enum": [
+          "approve",
+          "decline",
+          "delete"
+        ]
+      },
+      "BulkRequestActionItemResponse": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "ok"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/MediaRequestId"
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "BulkRequestActionResponse": {
+        "type": "object",
+        "required": [
+          "action",
+          "succeeded",
+          "failed",
+          "results"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/BulkRequestActionDto"
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BulkRequestActionItemResponse"
+            }
+          },
+          "succeeded": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "BulkSearchTargetsBody": {
         "type": "object",
         "required": [
@@ -38556,6 +38964,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "on_behalf_of_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "poster_url": {
@@ -53393,6 +53811,82 @@
           }
         }
       },
+      "RequesterOptionResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "username",
+          "disabled"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "user_id": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "RescanFilePathBody": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "force_reprobe": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "prune_missing": {
+            "type": "boolean"
+          },
+          "refresh_media_servers": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RescanFilePathResponse": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "deduplicated",
+          "version_target_id",
+          "media_item_id",
+          "library_id",
+          "root_folder_id"
+        ],
+        "properties": {
+          "additional_target_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          },
+          "deduplicated": {
+            "type": "boolean"
+          },
+          "job_id": {
+            "$ref": "#/components/schemas/JobId"
+          },
+          "library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
       "ResolveMediaIssueBody": {
         "type": "object",
         "required": [
@@ -60308,6 +60802,59 @@
             "type": [
               "string",
               "null"
+            ]
+          }
+        }
+      },
+      "UpdateRequestBody": {
+        "type": "object",
+        "properties": {
+          "clear_note": {
+            "type": "boolean"
+          },
+          "clear_target_library": {
+            "type": "boolean"
+          },
+          "monitor_future_seasons": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasons": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "target_library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         }

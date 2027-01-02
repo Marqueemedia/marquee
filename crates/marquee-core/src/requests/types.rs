@@ -254,6 +254,61 @@ pub struct CreateRequestInput {
     /// Optional earlier franchise/prequel TMDB IDs requested atomically with the primary item.
     #[serde(default)]
     pub also_request_prequel_tmdb_ids: Vec<i32>,
+    /// Optional target user when a manager (`requests.manage`) submits on behalf of someone else.
+    #[serde(default)]
+    pub on_behalf_of_user_id: Option<UserId>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateRequestInput {
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub target_library_id: Option<LibraryId>,
+    #[serde(default)]
+    pub clear_target_library: bool,
+    pub seasons: Option<Vec<i32>>,
+    pub monitor_future_seasons: Option<bool>,
+    pub note: Option<String>,
+    #[serde(default)]
+    pub clear_note: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkRequestAction {
+    Approve,
+    Decline,
+    Delete,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BulkRequestActionInput {
+    pub action: BulkRequestAction,
+    pub request_ids: Vec<MediaRequestId>,
+    #[serde(default)]
+    pub decline_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkRequestActionItemResult {
+    pub request_id: MediaRequestId,
+    pub ok: bool,
+    pub status: Option<RequestStatus>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkRequestActionResult {
+    pub action: BulkRequestAction,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub results: Vec<BulkRequestActionItemResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequesterOptionView {
+    pub user_id: UserId,
+    pub username: String,
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -277,6 +332,8 @@ pub struct RequestFilter {
     #[serde(default)]
     pub mine: bool,
     pub tmdb_id: Option<i32>,
+    #[serde(default)]
+    pub q: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

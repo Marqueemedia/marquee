@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
+import EditOrApproveRequestModal from '@/components/media/EditOrApproveRequestModal.vue';
 import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
 import InviteAcceptView from '@/views/auth/InviteAcceptView.vue';
 import RequestsView from '@/views/activity/RequestsView.vue';
@@ -14,6 +15,10 @@ import { useAuthStore } from '@/stores/auth';
 
 const mockGetRequestOptions = vi.fn();
 const mockCreateRequest = vi.fn();
+const mockUpdateRequest = vi.fn();
+const mockBulkRequestAction = vi.fn();
+const mockListRequestRequesters = vi.fn();
+const mockListLibraries = vi.fn();
 const mockListRequests = vi.fn();
 const mockGetRequestsSummary = vi.fn();
 const mockGetMyRequestQuota = vi.fn();
@@ -58,6 +63,9 @@ const mockListQualityProfiles = vi.fn();
 vi.mock('@/api/requests', () => ({
   getRequestOptions: (...a: unknown[]) => mockGetRequestOptions(...a),
   createRequest: (...a: unknown[]) => mockCreateRequest(...a),
+  updateRequest: (...a: unknown[]) => mockUpdateRequest(...a),
+  bulkRequestAction: (...a: unknown[]) => mockBulkRequestAction(...a),
+  listRequestRequesters: (...a: unknown[]) => mockListRequestRequesters(...a),
   listRequests: (...a: unknown[]) => mockListRequests(...a),
   getRequestsSummary: (...a: unknown[]) => mockGetRequestsSummary(...a),
   getMyRequestQuota: (...a: unknown[]) => mockGetMyRequestQuota(...a),
@@ -121,7 +129,7 @@ vi.mock('@/api/acquisition', () => ({
 
 vi.mock('@/api/libraries', () => ({
   browseLibrary: (...a: unknown[]) => mockBrowseLibrary(...a),
-  listLibraries: vi.fn().mockResolvedValue([]),
+  listLibraries: (...a: unknown[]) => mockListLibraries(...a),
   listVirtualLibraries: vi.fn().mockResolvedValue([]),
   scanAllLibraries: vi.fn(),
 }));
@@ -177,6 +185,8 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     setActivePinia(createPinia());
     vi.clearAllMocks();
 
+    mockListRequestRequesters.mockResolvedValue([]);
+    mockListLibraries.mockResolvedValue([]);
     mockGetMyRequestQuota.mockResolvedValue({
       movie: { limit: 5, window_days: 7, used: 1, remaining: 4, unlimited: false, resets_at: null },
       tv: { limit: 2, window_days: 7, used: 0, remaining: 2, unlimited: false, resets_at: null },
@@ -887,6 +897,313 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
       expect.objectContaining({
         quality_profile_id: '11',
       }),
+    );
+  });
+
+  it('EditOrApproveRequestModal keeps current request profile and seasons selectable and submits overrides', async () => {
+    setRolePermissions(['Admin'], ['library.view', 'requests.create', 'requests.manage']);
+    mockListLibraries.mockResolvedValue([
+      { id: '5', name: 'TV Library', media_type: 'series' },
+      { id: '6', name: 'Movie Library', media_type: 'movie' },
+    ]);
+    mockGetRequestOptions.mockResolvedValue({
+      requests_enabled: true,
+      allow_requester_note: true,
+      media_type: 'series',
+      tmdb_id: 4242,
+      in_library: false,
+      media_item_id: null,
+      is_daily_series: false,
+      missing_prequels: [],
+      profiles: [
+        {
+          quality_profile_id: '10',
+          name: 'TV 1080p',
+          auto_approve: false,
+          already_available: false,
+          already_requested: true,
+          existing_request_status: 'pending',
+          existing_target_id: null,
+        },
+        {
+          quality_profile_id: '20',
+          name: 'TV 4K',
+          auto_approve: false,
+          already_available: false,
+          already_requested: false,
+          existing_request_status: null,
+          existing_target_id: null,
+        },
+      ],
+      seasons: [
+        {
+          season_number: 1,
+          name: 'Season 1',
+          episode_count: 10,
+          air_date: '2024-01-01',
+          profiles: [
+            { quality_profile_id: '10', status: 'requested', request_id: '77' },
+            { quality_profile_id: '20', status: 'unrequested', request_id: null },
+          ],
+        },
+        {
+          season_number: 2,
+          name: 'Season 2',
+          episode_count: 8,
+          air_date: '2025-01-01',
+          profiles: [
+            { quality_profile_id: '10', status: 'unrequested', request_id: null },
+            { quality_profile_id: '20', status: 'unrequested', request_id: null },
+          ],
+        },
+      ],
+      quota: {
+        movie: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+        tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+        tv_quota_mode: 'series',
+      },
+    });
+    mockApproveRequest.mockResolvedValue({ id: '77', title: 'Severance', status: 'approved' });
+    mockUpdateRequest.mockResolvedValue({ id: '77', title: 'Severance', status: 'pending' });
+
+    const req = {
+      id: '77',
+      user_id: 'u-1',
+      username: 'alice',
+      media_type: 'series' as const,
+      tmdb_id: 4242,
+      tvdb_id: null,
+      imdb_id: null,
+      title: 'Severance',
+      year: 2022,
+      poster_url: null,
+      quality_profile_id: '10',
+      quality_profile_name: 'TV 1080p',
+      target_library_id: null,
+      media_item_id: null,
+      version_target_id: null,
+      status: 'pending' as const,
+      source: 'manual' as const,
+      monitor_future_seasons: false,
+      note: 'please add',
+      reviewed_by: null,
+      reviewed_by_username: null,
+      reviewed_at: null,
+      decline_reason: null,
+      failure_reason: null,
+      seasons: [{ id: '1', season_number: 1, status: 'pending' as const }],
+      created_at: '2027-01-01T00:00:00Z',
+      updated_at: '2027-01-01T00:00:00Z',
+    };
+
+    const approveWrapper = mount(EditOrApproveRequestModal, {
+      props: { open: true, mode: 'approve', request: req },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    // Own S01 season button must be enabled and selected.
+    const s01Btn = approveWrapper.findAll('button').find((b) => b.text().trim() === 'S01');
+    expect(s01Btn).toBeDefined();
+    expect(s01Btn!.attributes('disabled')).toBeUndefined();
+
+    const submitApprove = approveWrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Approve Request'));
+    expect(submitApprove).toBeDefined();
+    await submitApprove!.trigger('click');
+    await flushPromises();
+    expect(mockApproveRequest).toHaveBeenCalledWith(
+      '77',
+      expect.objectContaining({ quality_profile_id: '10', seasons: [1] }),
+    );
+
+    const editWrapper = mount(EditOrApproveRequestModal, {
+      props: { open: true, mode: 'edit', request: req },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    const textarea = editWrapper.find('#edit-request-note');
+    await textarea.setValue('updated note');
+    const saveBtn = editWrapper.findAll('button').find((b) => b.text().includes('Save Changes'));
+    await saveBtn!.trigger('click');
+    await flushPromises();
+    expect(mockUpdateRequest).toHaveBeenCalledWith(
+      '77',
+      expect.objectContaining({ quality_profile_id: '10', note: 'updated note', seasons: [1] }),
+    );
+  });
+
+  it('RequestsView supports title search, requester filter, and bulk approve bar', async () => {
+    setRolePermissions(['Admin'], ['library.view', 'requests.create', 'requests.manage']);
+    mockListRequestRequesters.mockResolvedValue([
+      { user_id: 'u-alice', username: 'alice', disabled: false },
+    ]);
+    mockGetRequestsSummary.mockResolvedValue({
+      total: 1,
+      pending: 1,
+      approved: 0,
+      processing: 0,
+      partially_available: 0,
+      available: 0,
+      declined: 0,
+      cancelled: 0,
+      failed: 0,
+      my_total: 0,
+      my_pending: 0,
+    });
+    mockGetMyRequestQuota.mockResolvedValue({
+      movie: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+      tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+      tv_quota_mode: 'series',
+    });
+    mockListRequests.mockResolvedValue({
+      items: [
+        {
+          id: '501',
+          user_id: 'u-alice',
+          username: 'alice',
+          media_type: 'movie',
+          tmdb_id: 550,
+          tvdb_id: null,
+          imdb_id: null,
+          title: 'Fight Club',
+          year: 1999,
+          poster_url: null,
+          quality_profile_id: '1',
+          quality_profile_name: '1080p',
+          target_library_id: null,
+          media_item_id: null,
+          version_target_id: null,
+          status: 'pending',
+          source: 'manual',
+          monitor_future_seasons: false,
+          note: null,
+          reviewed_by: null,
+          reviewed_by_username: null,
+          reviewed_at: null,
+          decline_reason: null,
+          failure_reason: null,
+          seasons: [],
+          created_at: '2027-01-01T00:00:00Z',
+          updated_at: '2027-01-01T00:00:00Z',
+        },
+      ],
+      page: 1,
+      page_size: 25,
+      total: 1,
+      has_more: false,
+      next_cursor: null,
+    });
+    mockBulkRequestAction.mockResolvedValue({
+      action: 'approve',
+      succeeded: 1,
+      failed: 0,
+      results: [{ request_id: '501', ok: true, status: 'approved', error: null }],
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/requests', component: RequestsView },
+        { path: '/discover/:type/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/requests');
+    await router.isReady();
+
+    const wrapper = mount(RequestsView, {
+      global: { plugins: [i18n, router], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    // Verify search input exists and triggers debounced query.
+    expect(wrapper.find('input[aria-label="Search requests by title"]').exists()).toBe(true);
+    expect(mockListRequestRequesters).toHaveBeenCalled();
+
+    // Select all & bulk approve.
+    const selectAll = wrapper.find('input[aria-label="Select all visible requests"]');
+    expect(selectAll.exists()).toBe(true);
+    await selectAll.setValue(true);
+    await flushPromises();
+
+    const bulkBar = wrapper.find('[data-bulk-requests-bar]');
+    expect(bulkBar.text()).toContain('1 selected');
+    const bulkApproveBtn = bulkBar.findAll('button').find((b) => b.text().trim() === 'Approve');
+    expect(bulkApproveBtn).toBeDefined();
+    await bulkApproveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockBulkRequestAction).toHaveBeenCalledWith({
+      action: 'approve',
+      request_ids: ['501'],
+      decline_reason: null,
+    });
+  });
+
+  it('RequestMediaModal lets managers pick a user for on_behalf_of_user_id', async () => {
+    setRolePermissions(['Admin'], ['library.view', 'requests.create', 'requests.manage']);
+    mockListRequestRequesters.mockResolvedValue([
+      { user_id: 'u-bob', username: 'bob', disabled: false },
+    ]);
+    mockGetRequestOptions.mockResolvedValue({
+      requests_enabled: true,
+      allow_requester_note: false,
+      media_type: 'movie',
+      tmdb_id: 550,
+      in_library: false,
+      media_item_id: null,
+      is_daily_series: false,
+      missing_prequels: [],
+      profiles: [
+        {
+          quality_profile_id: '10',
+          name: 'HD-1080p',
+          auto_approve: true,
+          already_available: false,
+          already_requested: false,
+          existing_request_status: null,
+          existing_target_id: null,
+        },
+      ],
+      seasons: [],
+      quota: {
+        movie: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+        tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+        tv_quota_mode: 'series',
+      },
+    });
+    mockCreateRequest.mockResolvedValue({ id: '900', status: 'approved' });
+
+    const wrapper = mount(RequestMediaModal, {
+      props: {
+        open: true,
+        mediaType: 'movie',
+        tmdbId: 550,
+        title: 'Fight Club',
+        year: 1999,
+      },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    expect(mockListRequestRequesters).toHaveBeenCalled();
+    expect(wrapper.text()).toContain('Request on behalf of');
+    const vm = wrapper.vm as unknown as { onBehalfOfUserId: string };
+    // Simulate choosing bob via component binding (Reka UI Select portal is stubbed in jsdom).
+    wrapper.findComponent({ name: 'UiSelect' }).vm.$emit('update:modelValue', 'u-bob');
+    await flushPromises();
+    void vm;
+
+    const submitBtn = wrapper.findAll('button').find((b) => b.text().includes('Request & Auto-Approve'));
+    expect(submitBtn).toBeDefined();
+    await submitBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockCreateRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ on_behalf_of_user_id: 'u-bob' }),
     );
   });
 });

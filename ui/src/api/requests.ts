@@ -18,6 +18,12 @@ export type SeasonProfileStatusResponse = Schema<'SeasonProfileStatusResponse'>;
 export type SeasonRequestOptionResponse = Schema<'SeasonRequestOptionResponse'>;
 export type RequestOptionsResponse = Schema<'RequestOptionsResponse'>;
 export type CreateRequestBody = Schema<'CreateRequestBody'>;
+export type UpdateRequestBody = Schema<'UpdateRequestBody'>;
+export type BulkRequestActionDto = Schema<'BulkRequestActionDto'>;
+export type BulkRequestActionBody = Schema<'BulkRequestActionBody'>;
+export type BulkRequestActionItemResponse = Schema<'BulkRequestActionItemResponse'>;
+export type BulkRequestActionResponse = Schema<'BulkRequestActionResponse'>;
+export type RequesterOptionResponse = Schema<'RequesterOptionResponse'>;
 export type ApproveRequestBody = Schema<'ApproveRequestBody'>;
 export type DeclineRequestBody = Schema<'DeclineRequestBody'>;
 export type RequestSettingsResponse = Schema<'RequestSettingsResponse'>;
@@ -69,6 +75,25 @@ export function getRequest(id: string, signal?: AbortSignal): Promise<MediaReque
 
 export function createRequest(body: CreateRequestBody): Promise<MediaRequestResponse> {
   return api.post('/api/v1/requests', { body });
+}
+
+export function updateRequest(
+  id: string,
+  body: UpdateRequestBody,
+): Promise<MediaRequestResponse> {
+  return api.put('/api/v1/requests/{id}', { path: { id }, body });
+}
+
+export function bulkRequestAction(
+  body: BulkRequestActionBody,
+): Promise<BulkRequestActionResponse> {
+  return api.post('/api/v1/requests/bulk', { body });
+}
+
+export function listRequestRequesters(
+  signal?: AbortSignal,
+): Promise<RequesterOptionResponse[]> {
+  return api.get('/api/v1/requests/requesters', { signal });
 }
 
 export function approveRequest(

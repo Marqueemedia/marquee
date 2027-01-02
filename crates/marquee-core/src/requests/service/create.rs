@@ -15,7 +15,9 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrde
 use serde_json::json;
 
 use super::super::RequestService;
-use super::super::policy::{compute_user_quota_conn, resolve_principal_profile_grants_conn};
+use super::super::policy::{
+    compute_user_quota_conn, is_unlimited_quota, resolve_principal_profile_grants_conn,
+};
 use super::super::types::{CreateRequestInput, MediaRequestView};
 use super::{
     MAX_NOTE_CHARS, MAX_TITLE_CHARS, clean_opt_multiline, clean_opt_single_line,
@@ -119,6 +121,11 @@ impl RequestService {
             ));
         }
 
+        let delegated_target_uid = input
+            .on_behalf_of_user_id
+            .filter(|&uid| uid != principal.user_id);
+        let is_delegated = delegated_target_uid.is_some();
+
         // Cheap ReadDb pre-check before hitting external TMDB endpoints so disabled, revoked,
         // unauthorized, or quota-exhausted callers cannot burn external API quota.
         {
@@ -143,6 +150,30 @@ impl RequestService {
                     "Missing required permission 'requests.create'".to_string(),
                 ));
             }
+            let pre_owner = if let Some(target_uid) = delegated_target_uid {
+                if !pre_live.has_permission("requests.manage") {
+                    return Err(CoreError::Forbidden(
+                        "Only request managers can submit requests on behalf of another user"
+                            .to_string(),
+                    ));
+                }
+                let Some(target_pre) =
+                    IamService::load_active_principal_conn(conn, target_uid).await?
+                else {
+                    return Err(CoreError::validation(
+                        "Selected user does not exist or is disabled",
+                        Some("on_behalf_of_user_id"),
+                    ));
+                };
+                if target_pre.is_effective_admin() && !pre_live.is_effective_admin() {
+                    return Err(CoreError::Forbidden(
+                        "Only Admins can submit requests on behalf of an Admin user".to_string(),
+                    ));
+                }
+                target_pre
+            } else {
+                pre_live.clone()
+            };
             let (pre_grants, _) =
                 resolve_principal_profile_grants_conn(conn, &pre_live, input.media_type).await?;
             if !pre_grants
@@ -154,30 +185,35 @@ impl RequestService {
                     input.quality_profile_id.as_i64()
                 )));
             }
-            let pre_quota = compute_user_quota_conn(conn, &pre_live, &settings, Utc::now()).await?;
-            let (bucket, min_cost, label) = match input.media_type {
-                MediaType::Movie => (
-                    &pre_quota.movie,
-                    1i32.saturating_add(i32::try_from(prequel_ids.len()).unwrap_or(0)),
-                    "movie",
-                ),
-                MediaType::Series | MediaType::Anime => {
-                    let c = match settings.tv_quota_mode {
-                        TvQuotaMode::Series => {
-                            1i32.saturating_add(i32::try_from(prequel_ids.len()).unwrap_or(0))
-                        }
-                        TvQuotaMode::Season => {
-                            i32::try_from(pre_seasons.len().max(1)).unwrap_or(i32::MAX)
-                        }
-                    };
-                    (&pre_quota.tv, c, "TV")
+            let skip_quota_precheck = is_delegated
+                && (is_unlimited_quota(&pre_live) || is_unlimited_quota(&pre_owner));
+            if !skip_quota_precheck {
+                let pre_quota =
+                    compute_user_quota_conn(conn, &pre_owner, &settings, Utc::now()).await?;
+                let (bucket, min_cost, label) = match input.media_type {
+                    MediaType::Movie => (
+                        &pre_quota.movie,
+                        1i32.saturating_add(i32::try_from(prequel_ids.len()).unwrap_or(0)),
+                        "movie",
+                    ),
+                    MediaType::Series | MediaType::Anime => {
+                        let c = match settings.tv_quota_mode {
+                            TvQuotaMode::Series => {
+                                1i32.saturating_add(i32::try_from(prequel_ids.len()).unwrap_or(0))
+                            }
+                            TvQuotaMode::Season => {
+                                i32::try_from(pre_seasons.len().max(1)).unwrap_or(i32::MAX)
+                            }
+                        };
+                        (&pre_quota.tv, c, "TV")
+                    }
+                };
+                if !bucket.unlimited && bucket.used.saturating_add(min_cost) > bucket.limit {
+                    return Err(CoreError::TooManyRequests(format!(
+                        "You have reached your {label} request limit ({}/{} per {} days)",
+                        bucket.used, bucket.limit, bucket.window_days
+                    )));
                 }
-            };
-            if !bucket.unlimited && bucket.used.saturating_add(min_cost) > bucket.limit {
-                return Err(CoreError::TooManyRequests(format!(
-                    "You have reached your {label} request limit ({}/{} per {} days)",
-                    bucket.used, bucket.limit, bucket.window_days
-                )));
             }
         }
 
@@ -254,14 +290,16 @@ impl RequestService {
                 let resolved_seasons = resolved_seasons.clone();
                 let validated_note = validated_note.clone();
                 Box::pin(async move {
-                    // 0. Serialize concurrent requests per user (quota) and normalized target scope.
-                    let user_lock = format!("marquee:req:user:{}", principal.user_id);
+                    // 0. Serialize concurrent requests per actor/owner (quota) and normalized target scope.
+                    let actor_user_lock = format!("marquee:req:user:{}", principal.user_id);
+                    let owner_user_lock =
+                        delegated_target_uid.map(|uid| format!("marquee:req:user:{uid}"));
                     let target_lock = request_target_lock_key(media_type, tmdb_id);
-                    marquee_db::acquire_tx_advisory_locks(
-                        tx,
-                        &[user_lock.as_str(), target_lock.as_str()],
-                    )
-                    .await?;
+                    let mut lock_refs = vec![actor_user_lock.as_str(), target_lock.as_str()];
+                    if let Some(ref ol) = owner_user_lock {
+                        lock_refs.push(ol.as_str());
+                    }
+                    marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
 
                     // 1. Re-verify live `!user.disabled` and live permissions inside write_tx.
                     let live_principal =
@@ -272,6 +310,32 @@ impl RequestService {
                             "Missing required permission 'requests.create'".to_string(),
                         ));
                     }
+                    let owner_principal = if let Some(target_uid) = delegated_target_uid {
+                        if !can_manage {
+                            return Err(CoreError::Forbidden(
+                                "Only request managers can submit requests on behalf of another user"
+                                    .to_string(),
+                            ));
+                        }
+                        let Some(target_live) =
+                            IamService::load_active_principal_conn(tx, target_uid).await?
+                        else {
+                            return Err(CoreError::validation(
+                                "Selected user does not exist or is disabled",
+                                Some("on_behalf_of_user_id"),
+                            ));
+                        };
+                        if target_live.is_effective_admin() && !live_principal.is_effective_admin()
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can submit requests on behalf of an Admin user"
+                                    .to_string(),
+                            ));
+                        }
+                        target_live
+                    } else {
+                        live_principal.clone()
+                    };
                     let note = if settings.allow_requester_note || can_manage {
                         validated_note
                     } else {
@@ -283,7 +347,7 @@ impl RequestService {
                         None
                     };
 
-                    // 2. Validate quality profile access grant against live principal.
+                    // 2. Validate quality profile access grant against live acting principal.
                     let (grants, _) =
                         resolve_principal_profile_grants_conn(tx, &live_principal, media_type)
                             .await?;
@@ -317,31 +381,39 @@ impl RequestService {
                     .await?;
 
                     // 4. Enforce rolling-window quota atomically inside write_tx.
-                    let quota =
-                        compute_user_quota_conn(tx, &live_principal, &settings, now_utc).await?;
-                    let (bucket, cost, label) = match media_type {
-                        MediaType::Movie => (
-                            &quota.movie,
-                            1i32.saturating_add(prequel_count_for_quota),
-                            "movie",
-                        ),
-                        MediaType::Series | MediaType::Anime => {
-                            let c = match settings.tv_quota_mode {
-                                TvQuotaMode::Series => {
-                                    1i32.saturating_add(prequel_count_for_quota)
-                                }
-                                TvQuotaMode::Season => {
-                                    i32::try_from(resolved_seasons.len()).unwrap_or(i32::MAX)
-                                }
-                            };
-                            (&quota.tv, c, "TV")
+                    let bypass_quota = is_delegated && is_unlimited_quota(&live_principal);
+                    if !bypass_quota {
+                        let quota = compute_user_quota_conn(
+                            tx,
+                            &owner_principal,
+                            &settings,
+                            now_utc,
+                        )
+                        .await?;
+                        let (bucket, cost, label) = match media_type {
+                            MediaType::Movie => (
+                                &quota.movie,
+                                1i32.saturating_add(prequel_count_for_quota),
+                                "movie",
+                            ),
+                            MediaType::Series | MediaType::Anime => {
+                                let c = match settings.tv_quota_mode {
+                                    TvQuotaMode::Series => {
+                                        1i32.saturating_add(prequel_count_for_quota)
+                                    }
+                                    TvQuotaMode::Season => {
+                                        i32::try_from(resolved_seasons.len()).unwrap_or(i32::MAX)
+                                    }
+                                };
+                                (&quota.tv, c, "TV")
+                            }
+                        };
+                        if !bucket.unlimited && bucket.used.saturating_add(cost) > bucket.limit {
+                            return Err(CoreError::TooManyRequests(format!(
+                                "You have reached your {label} request limit ({}/{} per {} days)",
+                                bucket.used, bucket.limit, bucket.window_days
+                            )));
                         }
-                    };
-                    if !bucket.unlimited && bucket.used.saturating_add(cost) > bucket.limit {
-                        return Err(CoreError::TooManyRequests(format!(
-                            "You have reached your {label} request limit ({}/{} per {} days)",
-                            bucket.used, bucket.limit, bucket.window_days
-                        )));
                     }
 
                     // 5. Insert request + season rows.
@@ -351,7 +423,7 @@ impl RequestService {
                         RequestStatus::Pending
                     };
                     let inserted = media_requests::ActiveModel {
-                        user_id: Set(live_principal.user_id.to_string()),
+                        user_id: Set(owner_principal.user_id.to_string()),
                         media_type: Set(media_type.as_str().to_string()),
                         tmdb_id: Set(tmdb_id),
                         tvdb_id: Set(tvdb_id),
@@ -405,11 +477,11 @@ impl RequestService {
                                 payload: json!({
                                     "event": "request_pending",
                                     "request_id": inserted.id,
-                                    "user_id": live_principal.user_id.to_string(),
-                                    "username": live_principal.username,
+                                    "user_id": owner_principal.user_id.to_string(),
+                                    "username": owner_principal.username,
                                     "media_type": media_type.as_str(),
                                     "title": format!("New Request: {resolved_title}"),
-                                    "message": format!("{} requested '{}'", live_principal.username, resolved_title),
+                                    "message": format!("{} requested '{}'", owner_principal.username, resolved_title),
                                 }),
                             },
                         )
@@ -420,7 +492,7 @@ impl RequestService {
                             &crate::mobile_push::MobileNotificationInput {
                                 category: "request_pending".to_string(),
                                 title: format!("New Request: {resolved_title}"),
-                                body: format!("{} requested '{resolved_title}'", live_principal.username),
+                                body: format!("{} requested '{resolved_title}'", owner_principal.username),
                                 deep_link: Some(format!("marquee://request/{}", inserted.id)),
                                 metadata: crate::mobile_push::MobileNotificationMetadata {
                                     request_id: Some(inserted.id),
@@ -435,7 +507,7 @@ impl RequestService {
                     Ok::<_, CoreError>((
                         MediaRequestId::new(inserted.id),
                         grant.auto_approve,
-                        live_principal.user_id,
+                        owner_principal.user_id,
                     ))
                 })
             })
@@ -486,6 +558,7 @@ impl RequestService {
                     note: validated_note.clone(),
                     source,
                     also_request_prequel_tmdb_ids: Vec::new(),
+                    on_behalf_of_user_id: input.on_behalf_of_user_id,
                 };
                 match Box::pin(self.create_request(principal, prequel_input)).await {
                     Ok(_) | Err(CoreError::Conflict(_)) => {}

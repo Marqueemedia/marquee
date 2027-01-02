@@ -1908,6 +1908,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/rescan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["rescan_file_path"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/{id}": {
         parameters: {
             query?: never;
@@ -4260,6 +4276,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/requests/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["bulk_request_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/requests/options": {
         parameters: {
             query?: never;
@@ -4292,6 +4324,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/requests/requesters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_requesters"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/requests/summary": {
         parameters: {
             query?: never;
@@ -4316,7 +4364,7 @@ export interface paths {
             cookie?: never;
         };
         get: operations["get_request"];
-        put?: never;
+        put: operations["update_request"];
         post?: never;
         delete: operations["delete_or_cancel_request"];
         options?: never;
@@ -6920,6 +6968,25 @@ export interface components {
             failed: string[];
             removed: number;
         };
+        BulkRequestActionBody: {
+            action: components["schemas"]["BulkRequestActionDto"];
+            decline_reason?: string | null;
+            request_ids: components["schemas"]["MediaRequestId"][];
+        };
+        /** @enum {string} */
+        BulkRequestActionDto: "approve" | "decline" | "delete";
+        BulkRequestActionItemResponse: {
+            error?: string | null;
+            ok: boolean;
+            request_id: components["schemas"]["MediaRequestId"];
+            status?: components["schemas"]["RequestStatus"] | null;
+        };
+        BulkRequestActionResponse: {
+            action: components["schemas"]["BulkRequestActionDto"];
+            failed: number;
+            results: components["schemas"]["BulkRequestActionItemResponse"][];
+            succeeded: number;
+        };
         BulkSearchTargetsBody: {
             target_ids: components["schemas"]["VersionTargetId"][];
         };
@@ -7250,6 +7317,7 @@ export interface components {
             media_type: components["schemas"]["MediaType"];
             monitor_future_seasons?: boolean;
             note?: string | null;
+            on_behalf_of_user_id?: components["schemas"]["UserId"] | null;
             poster_url?: string | null;
             quality_profile_id: components["schemas"]["QualityProfileId"];
             seasons?: number[];
@@ -10994,6 +11062,26 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        RequesterOptionResponse: {
+            disabled: boolean;
+            user_id: components["schemas"]["UserId"];
+            username: string;
+        };
+        RescanFilePathBody: {
+            force_reprobe?: boolean;
+            path: string;
+            prune_missing?: boolean;
+            refresh_media_servers?: boolean;
+        };
+        RescanFilePathResponse: {
+            additional_target_ids?: components["schemas"]["VersionTargetId"][];
+            deduplicated: boolean;
+            job_id: components["schemas"]["JobId"];
+            library_id: components["schemas"]["LibraryId"];
+            media_item_id: components["schemas"]["MediaItemId"];
+            root_folder_id: components["schemas"]["RootFolderId"];
+            version_target_id: components["schemas"]["VersionTargetId"];
+        };
         ResolveMediaIssueBody: {
             resolution_note?: string | null;
             status: components["schemas"]["MediaIssueStatus"];
@@ -12757,6 +12845,15 @@ export interface components {
         UpdateQualitySyncSettingsBody: {
             clear_github_token?: boolean;
             github_token?: string | null;
+        };
+        UpdateRequestBody: {
+            clear_note?: boolean;
+            clear_target_library?: boolean;
+            monitor_future_seasons?: boolean | null;
+            note?: string | null;
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            seasons?: number[] | null;
+            target_library_id?: components["schemas"]["LibraryId"] | null;
         };
         UpdateRequestSettingsBody: {
             allow_requester_note?: boolean | null;
@@ -20531,6 +20628,75 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    rescan_file_path: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RescanFilePathBody"];
+            };
+        };
+        responses: {
+            /** @description Path rescan job queued (reconciles in-place transcoder stem swaps) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RescanFilePathResponse"];
+                };
+            };
+            /** @description Invalid path or request body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden or path outside configured library root folders */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No tracked version target found for path */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30711,6 +30877,7 @@ export interface operations {
                 user_id?: components["schemas"]["UserId"] | null;
                 mine?: boolean;
                 tmdb_id?: number | null;
+                q?: string | null;
                 page?: number | null;
                 page_size?: number | null;
             };
@@ -30800,6 +30967,57 @@ export interface operations {
             };
         };
     };
+    bulk_request_action: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkRequestActionBody"];
+            };
+        };
+        responses: {
+            /** @description Bulk moderation results */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkRequestActionResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing requests.manage permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description None of the specified requests were found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_request_options: {
         parameters: {
             query: {
@@ -30860,6 +31078,35 @@ export interface operations {
                 };
             };
             /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_requesters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Users available for request filtering and delegation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequesterOptionResponse"][];
+                };
+            };
+            /** @description Missing requests.manage permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -30931,6 +31178,78 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                id: components["schemas"]["MediaRequestId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Pending request updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invalid state or conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rolling request quota exceeded */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

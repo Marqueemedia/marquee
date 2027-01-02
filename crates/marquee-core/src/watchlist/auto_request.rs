@@ -198,6 +198,7 @@ impl WatchlistService {
                 note: note.map(ToString::to_string),
                 source,
                 also_request_prequel_tmdb_ids: Vec::new(),
+                on_behalf_of_user_id: None,
             };
 
             match self.requests.create_request(&principal, input).await {
