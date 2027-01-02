@@ -311,18 +311,22 @@ mod tests {
         assert!(c3.is_empty());
     }
 
-    async fn setup_test_runtime(name: &str) -> (tempfile::TempDir, AppRuntime) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join(name).display());
-        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
-        let rt = AppRuntime::new(db, Arc::new(SecretKey::ephemeral_for_tests()));
-        let mut media_cfg = MediaManagementConfig::preset_trash();
-        media_cfg.use_ffprobe = false;
-        rt.importer
-            .update_media_management_config(media_cfg)
-            .await
-            .unwrap();
-        (dir, rt)
+    async fn setup_test_runtime(name: &str) -> (tempfile::TempDir, Arc<AppRuntime>) {
+        let name = name.to_string();
+        Box::pin(async move {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db_url = format!("sqlite://{}?mode=rwc", dir.path().join(name).display());
+            let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+            let rt = Arc::new(AppRuntime::new(db, Arc::new(SecretKey::ephemeral_for_tests())));
+            let mut media_cfg = MediaManagementConfig::preset_trash();
+            media_cfg.use_ffprobe = false;
+            rt.importer
+                .update_media_management_config(media_cfg)
+                .await
+                .unwrap();
+            (dir, rt)
+        })
+        .await
     }
 
     #[tokio::test]
