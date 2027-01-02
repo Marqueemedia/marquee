@@ -57,7 +57,7 @@ impl MigrationTrait for Migration {
                     )
                     .col(
                         ColumnDef::new(ActivityMonitors::BaseUrl)
-                            .string_len(512)
+                            .text()
                             .not_null(),
                     )
                     .col(
@@ -94,7 +94,7 @@ impl MigrationTrait for Migration {
                     )
                     .col(
                         ColumnDef::new(ActivityMonitors::LastError)
-                            .string_len(512)
+                            .text()
                             .null(),
                     )
                     .col(
