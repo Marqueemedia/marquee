@@ -95,12 +95,31 @@ impl AcquisitionService {
                 continue;
             };
             let cid = c.id;
+            let cname = c.name.clone();
             let base_url = c.base_url.clone();
             list_futs.push(async move {
-                let items = tokio::time::timeout(StdDuration::from_secs(8), adapter.list_queue())
-                    .await
-                    .ok()?
-                    .ok()?;
+                let items =
+                    match tokio::time::timeout(StdDuration::from_secs(8), adapter.list_queue()).await
+                    {
+                        Ok(Ok(items)) => items,
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                client_id = cid,
+                                client_name = %cname,
+                                error = %redact_secrets_in_text(&format!("{err:#}")),
+                                "list_queue failed to poll download client"
+                            );
+                            return None;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                client_id = cid,
+                                client_name = %cname,
+                                "list_queue timed out after 8s polling download client"
+                            );
+                            return None;
+                        }
+                    };
                 Some((cid, base_url, items))
             });
         }
@@ -397,7 +416,7 @@ impl AcquisitionService {
                         "Failed removing download '{}' from '{}': {}",
                         external_id,
                         c_row.name,
-                        redact_secrets_in_text(&e.to_string())
+                        redact_secrets_in_text(&format!("{e:#}"))
                     ))
                 })?;
         }

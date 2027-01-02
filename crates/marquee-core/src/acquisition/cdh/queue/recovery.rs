@@ -128,7 +128,7 @@ impl AcquisitionService {
                     tracing::warn!(
                         client_id = cid,
                         client_name = %client_row.name,
-                        error = %redact_secrets_in_text(&err.to_string()),
+                        error = %redact_secrets_in_text(&format!("{err:#}")),
                         "recover_stale_submitting failed to initialize download client adapter"
                     );
                     continue;
@@ -143,7 +143,7 @@ impl AcquisitionService {
                         tracing::warn!(
                             client_id = cid_val,
                             client_name = %cname,
-                            error = %redact_secrets_in_text(&err.to_string()),
+                            error = %redact_secrets_in_text(&format!("{err:#}")),
                             "recover_stale_submitting failed to poll enabled download client"
                         );
                         None

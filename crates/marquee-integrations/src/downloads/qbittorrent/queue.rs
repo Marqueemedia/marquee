@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
-use super::auth::{apply_auth, clean_base, send_authed, validate_qbit_hash};
+use super::auth::{apply_auth, clean_base, send_authed_read, validate_qbit_hash};
 use super::truncate_redacted;
 use crate::downloads::{
     ClientConnection, QueueItem, TorrentFileEntry, is_fatal_tracker_error, join_safe_output_path,
@@ -132,7 +132,7 @@ pub(super) async fn fetch_queue_paginated(
         let offset = page * page_size;
         let limit_str = page_size.to_string();
         let offset_str = offset.to_string();
-        let (res, _) = match send_authed(http, factory, conn, |a| {
+        let (res, _) = match send_authed_read(http, factory, conn, |a| {
             apply_auth(
                 http.get(&url).query(&[
                     ("sort", "added_on"),
@@ -262,7 +262,7 @@ pub async fn fetch_torrent_files(
     let url = format!("{}/api/v2/torrents/files", clean_base(conn));
     let cb_key = format!("qbittorrent:{}", clean_base(conn));
     resilience.check_circuit(&cb_key).await?;
-    let (res, _) = send_authed(http, factory, conn, |a| {
+    let (res, _) = send_authed_read(http, factory, conn, |a| {
         apply_auth(http.get(&url).query(&[("hash", hash.as_str())]), a)
     })
     .await
@@ -297,7 +297,7 @@ pub async fn fetch_fatal_tracker_error(
     let url = format!("{}/api/v2/torrents/trackers", clean_base(conn));
     let cb_key = format!("qbittorrent:{}", clean_base(conn));
     resilience.check_circuit(&cb_key).await?;
-    let (res, _) = send_authed(http, factory, conn, |a| {
+    let (res, _) = send_authed_read(http, factory, conn, |a| {
         apply_auth(http.get(&url).query(&[("hash", hash.as_str())]), a)
     })
     .await

@@ -497,7 +497,10 @@ impl AcquisitionService {
                 (test_res, err)
             }
             Err(err) => {
-                let msg = redact_secrets_in_text(&err.to_string());
+                let msg: String = redact_secrets_in_text(&format!("{err:#}"))
+                    .chars()
+                    .take(1000)
+                    .collect();
                 let ctype = row
                     .client_type
                     .parse::<DownloadClientType>()
@@ -630,7 +633,7 @@ impl AcquisitionService {
                 ok: false,
                 client_type,
                 version: None,
-                message: redact_secrets_in_text(&err.to_string()),
+                message: redact_secrets_in_text(&format!("{err:#}")),
             }),
         }
     }

@@ -28,7 +28,7 @@ use marquee_domain::{DownloadClientType, QbitContentLayout};
 
 use self::auth::{
     QbitAuth, apply_auth, clean_base, send_authed, send_authed_preserve_business_403,
-    validate_qbit_hash,
+    send_authed_read, validate_qbit_hash,
 };
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, extract_magnet_infohash,
@@ -65,7 +65,8 @@ pub async fn test(
     let url = format!("{}/api/v2/app/version", clean_base(conn));
     let cb_key = format!("qbittorrent:{}", clean_base(conn));
     resilience.check_circuit(&cb_key).await?;
-    let (res, auth) = match send_authed(http, factory, conn, |a| apply_auth(http.get(&url), a)).await {
+    let (res, auth) =
+        match send_authed_read(http, factory, conn, |a| apply_auth(http.get(&url), a)).await {
         Ok(ok) => ok,
         Err(err) => {
             resilience.record_circuit_failure(&cb_key).await;
@@ -231,7 +232,7 @@ async fn set_force_start_with_retry(
     let info_url = format!("{}/api/v2/torrents/info", clean_base(conn));
     // libtorrent registers newly added torrents asynchronously; retry once if not yet visible.
     for attempt in 0..2 {
-        let (check, _) = send_authed(http, factory, conn, |a| {
+        let (check, _) = send_authed_read(http, factory, conn, |a| {
             apply_auth(http.get(&info_url).query(&[("hashes", hash.as_str())]), a)
         })
         .await?;
@@ -423,7 +424,7 @@ async fn fetch_existing_share_limits(
     hash: &str,
 ) -> Result<Option<QbitShareLimitsSnapshot>> {
     let url = format!("{}/api/v2/torrents/info", clean_base(conn));
-    let (res, _) = send_authed(http, factory, conn, |a| {
+    let (res, _) = send_authed_read(http, factory, conn, |a| {
         apply_auth(http.get(&url).query(&[("hashes", hash)]), a)
     })
     .await

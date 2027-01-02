@@ -1,10 +1,15 @@
 //! qBittorrent WebUI session authentication, single-flight login lock, and hash validation.
 //!
-//! Owns `QbitAuth`, `authenticate`, `send_authed`, `send_authed_checked`, and `validate_qbit_hash`.
+//! Owns `QbitAuth`, `authenticate`, `send_authed`, `send_authed_read`,
+//! `send_authed_preserve_business_403`, and `validate_qbit_hash`.
 //! Does *not* own torrent queue/add/relocate/limit operations (`qbittorrent::mod`).
 //! Invariants: serializes logins under `HttpClientFactory::session_lock` to prevent concurrent
-//! IP bans; rejects empty `SID=` / `QBT_SID_<port>=` cookies; skips cookie eviction on business
-//! `403` responses (e.g. `setLocation` filesystem permission errors).
+//! IP bans; rejects empty `SID=` / `QBT_SID_<port>=` cookies; attaches `Referer` on cookie/no-auth
+//! requests for CSRF-protected instances; retries read-only calls once on transient non-timeout
+//! transport drops (never on mutations); skips cookie eviction on business `403` responses
+//! (e.g. `setLocation` filesystem permission errors).
+
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
@@ -12,8 +17,8 @@ use reqwest::header::{COOKIE, REFERER, SET_COOKIE};
 
 use crate::downloads::{ClientConnection, validate_torrent_hash};
 use crate::http::{
-    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, cache_secret_digest, read_limited_text,
-    redact_url_secrets,
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, cache_secret_digest, is_ssrf_blocked_error,
+    read_limited_text, redact_url_secrets,
 };
 
 #[derive(Clone)]
@@ -39,6 +44,54 @@ pub(super) fn apply_auth(req: reqwest::RequestBuilder, auth: &QbitAuth) -> reqwe
         QbitAuth::None => req,
         QbitAuth::Cookie(c) => req.header(COOKIE, c),
         QbitAuth::Bearer(key) => req.bearer_auth(key),
+    }
+}
+
+fn attach_csrf_referer(
+    req: reqwest::RequestBuilder,
+    auth: &QbitAuth,
+    conn: &ClientConnection,
+) -> reqwest::RequestBuilder {
+    match auth {
+        QbitAuth::Bearer(_) => req,
+        QbitAuth::None | QbitAuth::Cookie(_) => req.header(REFERER, clean_base(conn)),
+    }
+}
+
+fn is_retryable_read_transport_error(err: &reqwest::Error) -> bool {
+    !is_ssrf_blocked_error(err) && !err.is_builder() && !err.is_timeout()
+}
+
+fn is_stale_socket_login_error(err: &reqwest::Error) -> bool {
+    !is_ssrf_blocked_error(err) && !err.is_builder() && !err.is_timeout() && !err.is_connect()
+}
+
+async fn send_once_read_retry<F>(
+    auth: &QbitAuth,
+    conn: &ClientConnection,
+    build_req: &mut F,
+) -> Result<reqwest::Response>
+where
+    F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
+{
+    match attach_csrf_referer(build_req(auth), auth, conn)
+        .send()
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(err) if is_retryable_read_transport_error(&err) => {
+            tracing::debug!(
+                error = %err.without_url(),
+                "qBittorrent read request failed with transient transport error; retrying once"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let res = attach_csrf_referer(build_req(auth), auth, conn)
+                .send()
+                .await
+                .map_err(|e| e.without_url())?;
+            Ok(res)
+        }
+        Err(err) => Err(err.without_url().into()),
     }
 }
 
@@ -93,19 +146,30 @@ pub(super) async fn authenticate(
 
     let base = clean_base(conn);
     let url = format!("{base}/api/v2/auth/login");
-    let res = http
-        .post(&url)
-        .header(REFERER, base)
-        .form(&[("username", username), ("password", secret)])
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .with_context(|| {
-            format!(
-                "qBittorrent login request failed at {}",
-                redact_url_secrets(&url)
-            )
-        })?;
+    let send_login = || {
+        http.post(&url)
+            .header(REFERER, base)
+            .form(&[("username", username), ("password", secret)])
+            .send()
+    };
+    let res = match send_login().await {
+        Ok(res) => Ok(res),
+        Err(e) if is_stale_socket_login_error(&e) => {
+            tracing::debug!(
+                error = %e.without_url(),
+                "qBittorrent login hit stale socket error; retrying once"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send_login().await.map_err(|e| e.without_url())
+        }
+        Err(e) => Err(e.without_url()),
+    }
+    .with_context(|| {
+        format!(
+            "qBittorrent login request failed at {}",
+            redact_url_secrets(&url)
+        )
+    })?;
 
     let status = res.status();
     if !status.is_success() {
@@ -155,7 +219,7 @@ where
     F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
 {
     let auth = authenticate(http, factory, conn, false).await?;
-    let res = build_req(&auth)
+    let res = attach_csrf_referer(build_req(&auth), &auth, conn)
         .send()
         .await
         .map_err(|e| e.without_url())?;
@@ -173,10 +237,43 @@ where
             }
             other => other,
         };
-        let retry_res = build_req(&fresh)
+        let retry_res = attach_csrf_referer(build_req(&fresh), &fresh, conn)
             .send()
             .await
             .map_err(|e| e.without_url())?;
+        return Ok((retry_res, fresh));
+    }
+    Ok((res, auth))
+}
+
+/// Variant of `send_authed` for safe/read-only qBittorrent endpoints that retries once on
+/// transient non-timeout transport drops (such as closed keep-alive sockets).
+pub(super) async fn send_authed_read<F>(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    mut build_req: F,
+) -> Result<(reqwest::Response, QbitAuth)>
+where
+    F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
+{
+    let auth = authenticate(http, factory, conn, false).await?;
+    let res = send_once_read_retry(&auth, conn, &mut build_req).await?;
+    if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && let QbitAuth::Cookie(ref failed_cookie) = auth
+    {
+        let cache_key = session_cache_key(conn);
+        let evicted = factory
+            .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
+            .await;
+        let fresh = authenticate(http, factory, conn, evicted).await?;
+        let fresh = match fresh {
+            QbitAuth::Cookie(ref c) if c == failed_cookie => {
+                authenticate(http, factory, conn, true).await?
+            }
+            other => other,
+        };
+        let retry_res = send_once_read_retry(&fresh, conn, &mut build_req).await?;
         return Ok((retry_res, fresh));
     }
     Ok((res, auth))
@@ -194,7 +291,7 @@ where
     F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
 {
     let auth = authenticate(http, factory, conn, false).await?;
-    let res = build_req(&auth)
+    let res = attach_csrf_referer(build_req(&auth), &auth, conn)
         .send()
         .await
         .map_err(|e| e.without_url())?;
@@ -210,7 +307,7 @@ where
                 .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
                 .await;
             let fresh = authenticate(http, factory, conn, evicted).await?;
-            let retry_res = build_req(&fresh)
+            let retry_res = attach_csrf_referer(build_req(&fresh), &fresh, conn)
                 .send()
                 .await
                 .map_err(|e| e.without_url())?;
@@ -226,7 +323,7 @@ where
             .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
             .await;
         let fresh = authenticate(http, factory, conn, evicted).await?;
-        let retry_res = build_req(&fresh)
+        let retry_res = attach_csrf_referer(build_req(&fresh), &fresh, conn)
             .send()
             .await
             .map_err(|e| e.without_url())?;

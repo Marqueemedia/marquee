@@ -137,7 +137,7 @@ impl AcquisitionService {
             let adapter = match self.build_client_adapter(c) {
                 Ok(a) => a,
                 Err(e) => {
-                    let msg = redact_secrets_in_text(&e.to_string());
+                    let msg = redact_secrets_in_text(&format!("{e:#}"));
                     init_errors.push(ClientPollOutcome::InitError {
                         client_id: c.id,
                         client_name: c.name.clone(),
@@ -169,10 +169,14 @@ impl AcquisitionService {
                 let mut items = match list_res {
                     Ok(Ok(items)) => items,
                     Ok(Err(err)) => {
+                        let msg = redact_secrets_in_text(&format!("{err:#}"))
+                            .chars()
+                            .take(1000)
+                            .collect();
                         return ClientPollOutcome::PollError {
                             client_id: c_owned.id,
                             client_name: c_owned.name,
-                            msg: redact_secrets_in_text(&err.to_string()),
+                            msg,
                             now,
                         };
                     }
@@ -225,7 +229,7 @@ impl AcquisitionService {
                             tracing::warn!(
                                 client_id = c_owned.id,
                                 client_name = %c_owned.name,
-                                error = %redact_secrets_in_text(&err.to_string()),
+                                error = %redact_secrets_in_text(&format!("{err:#}")),
                                 "CDH lookup_missing_ids failed; deferring vanish removal for missing IDs"
                             );
                             unverified = missing_ids;

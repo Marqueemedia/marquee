@@ -406,7 +406,7 @@ impl AcquisitionService {
                 CoreError::BadRequest(format!(
                     "Orphan scan aborted (fail-closed): download client '{}' could not be initialized: {}",
                     c.name,
-                    redact_secrets_in_text(&err.to_string())
+                    redact_secrets_in_text(&format!("{err:#}"))
                 ))
             })?;
             let mut items = match tokio::select! {
@@ -418,7 +418,7 @@ impl AcquisitionService {
                     return Err(CoreError::BadRequest(format!(
                         "Orphan scan aborted (fail-closed): download client '{}' is unreachable: {}",
                         c.name,
-                        redact_secrets_in_text(&err.to_string())
+                        redact_secrets_in_text(&format!("{err:#}"))
                     )));
                 }
                 Err(_) => {
@@ -475,7 +475,7 @@ impl AcquisitionService {
                                 "Orphan scan aborted (fail-closed): failed listing files for '{}' on client '{}': {}",
                                 item.title,
                                 c.name,
-                                redact_secrets_in_text(&err.to_string())
+                                redact_secrets_in_text(&format!("{err:#}"))
                             )));
                         }
                         Err(_) => {

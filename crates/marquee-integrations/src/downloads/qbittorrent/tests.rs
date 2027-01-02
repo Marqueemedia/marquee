@@ -813,3 +813,167 @@ async fn fetch_fatal_tracker_error_requires_all_active_trackers_fatal_and_flags_
     assert!(items[0].output_path_is_shared_root);
     assert!(!items[1].output_path_is_shared_root);
 }
+
+#[tokio::test]
+async fn cookie_mode_sends_referer_on_torrents_info_and_bearer_omits_it() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let cookie_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .and(header("referer", cookie_srv.uri().as_str()))
+        .respond_with(
+            ResponseTemplate::new(204)
+                .insert_header("set-cookie", "QBT_SID_8080=tok; HttpOnly; path=/"),
+        )
+        .expect(1)
+        .mount(&cookie_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(header("cookie", "QBT_SID_8080=tok"))
+        .and(header("referer", cookie_srv.uri().as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&cookie_srv)
+        .await;
+
+    let cookie_conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: cookie_srv.uri(),
+        username: Some("admin".to_string()),
+        secret: Some("pass".to_string()),
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let items = fetch_queue(
+        &http,
+        &factory,
+        &cookie_conn,
+        &HttpResilience::new(),
+        "1",
+        "qBit Cookie",
+    )
+    .await
+    .unwrap();
+    assert!(items.is_empty());
+
+    let bearer_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(header("authorization", "Bearer secret-key"))
+        .and(|req: &Request| !req.headers.contains_key("referer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&bearer_srv)
+        .await;
+
+    let bearer_conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: bearer_srv.uri(),
+        username: None,
+        secret: Some("secret-key".to_string()),
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let items = fetch_queue(
+        &http,
+        &factory,
+        &bearer_conn,
+        &HttpResilience::new(),
+        "2",
+        "qBit Bearer",
+    )
+    .await
+    .unwrap();
+    assert!(items.is_empty());
+}
+
+#[tokio::test]
+async fn fetch_queue_retries_once_on_dropped_keep_alive_connection() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count);
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            conn_count_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            if attempt == 0 {
+                let _ = sock.shutdown().await;
+                drop(sock);
+            } else {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        }
+    });
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: format!("http://{addr}"),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let items = fetch_queue(&http, &factory, &conn, &HttpResilience::new(), "1", "qBit")
+        .await
+        .unwrap();
+    assert!(items.is_empty());
+    server.await.unwrap();
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn fetch_queue_error_chain_preserves_underlying_cause() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: Some("admin".to_string()),
+        secret: Some("pass".to_string()),
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let err = fetch_queue(&http, &factory, &conn, &HttpResilience::new(), "1", "qBit")
+        .await
+        .unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("qBittorrent queue fetch failed"),
+        "expected outer context in error chain, got: {chain}"
+    );
+    assert!(
+        chain.contains("HTTP 403"),
+        "expected root cause in error chain, got: {chain}"
+    );
+}
