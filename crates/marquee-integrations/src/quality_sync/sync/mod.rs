@@ -25,6 +25,7 @@ pub use self::dto::{
     CatalogKind, CatalogProfileEntry, ParsedRawPayload, QualitySyncResult, SyncedCustomFormat,
     SyncedQualityProfile,
 };
+pub(crate) use self::mapper::{ArrCfSpecInput, convert_arr_cf_specs};
 pub use self::mapper::{map_arr_numeric_field, map_trash_implementation, slug_from_url, slugify};
 
 use self::dto::SourceListing;

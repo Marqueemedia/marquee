@@ -18,6 +18,7 @@ pub use bad_groups::{
 pub use seadex::{
     DEFAULT_SEADEX_BASE_URL, SeaDexClient, SeaDexEntry, SeaDexRelease, match_release_to_seadex,
 };
+pub(crate) use sync::{ArrCfSpecInput, convert_arr_cf_specs};
 pub use sync::{
     CatalogKind, CatalogProfileEntry, ParsedRawPayload, QualitySyncClient, QualitySyncResult,
     SyncedCustomFormat, SyncedQualityProfile, map_arr_numeric_field, map_trash_implementation,

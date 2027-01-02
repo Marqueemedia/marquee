@@ -17,12 +17,30 @@ use crate::quality_sync::sync::dto::{
     SyncedCustomFormat, SyncedQualityProfile, TrashCustomFormat, TrashQualityProfile,
 };
 
-pub(in crate::quality_sync::sync) fn convert_trash_cf(
-    cf: &TrashCustomFormat,
+pub(crate) struct ArrCfSpecInput {
+    pub(crate) name: String,
+    pub(crate) implementation: String,
+    pub(crate) negate: bool,
+    pub(crate) required: bool,
+    pub(crate) fields: serde_json::Map<String, serde_json::Value>,
+}
+
+pub(crate) struct ConvertedArrCfSpecs {
+    pub(crate) conditions: Vec<FormatCondition>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) skipped_required: Option<String>,
+}
+
+/// Converts TRaSH Guides or live Sonarr/Radarr `/api/v3/customformat` specifications into
+/// Marquee [`FormatCondition`]s, honoring Radarr v5 vs. Sonarr v4 numeric enum divergence.
+pub(crate) fn convert_arr_cf_specs(
+    cf_name: &str,
+    specs: &[ArrCfSpecInput],
     is_sonarr: bool,
-) -> std::result::Result<SyncedCustomFormat, String> {
-    let mut conditions = Vec::with_capacity(cf.specifications.len());
-    for spec in &cf.specifications {
+) -> ConvertedArrCfSpecs {
+    let mut conditions = Vec::with_capacity(specs.len());
+    let mut warnings = Vec::new();
+    for spec in specs {
         if spec
             .implementation
             .eq_ignore_ascii_case("YearSpecification")
@@ -33,12 +51,20 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
                 let pattern = match (min, max) {
                     (Some(a), Some(b)) if b >= a => format!("{a}..{b}"),
                     (Some(a), Some(b)) => {
+                        let msg = format!(
+                            "YearSpecification '{}' has inverted bounds ({a}..{b})",
+                            spec.name
+                        );
                         if spec.required {
-                            return Err(format!(
-                                "Skipped TRaSH CF '{}': required YearSpecification '{}' has inverted bounds ({a}..{b})",
-                                cf.name, spec.name
-                            ));
+                            return ConvertedArrCfSpecs {
+                                conditions,
+                                warnings,
+                                skipped_required: Some(format!(
+                                    "Skipped CF '{cf_name}': required {msg}"
+                                )),
+                            };
                         }
+                        warnings.push(format!("CF '{cf_name}': skipped optional {msg}"));
                         continue;
                     }
                     (Some(a), None) => format!("{a}.."),
@@ -74,12 +100,20 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
                 let pattern = match max {
                     Some(max_v) if max_v > 0.0 && max_v >= min_v => format!("{min_v}..{max_v}"),
                     Some(max_v) if max_v > 0.0 && max_v < min_v => {
+                        let msg = format!(
+                            "SizeSpecification '{}' has inverted bounds ({min_v}..{max_v})",
+                            spec.name
+                        );
                         if spec.required {
-                            return Err(format!(
-                                "Skipped TRaSH CF '{}': required SizeSpecification '{}' has inverted bounds ({min_v}..{max_v})",
-                                cf.name, spec.name
-                            ));
+                            return ConvertedArrCfSpecs {
+                                conditions,
+                                warnings,
+                                skipped_required: Some(format!(
+                                    "Skipped CF '{cf_name}': required {msg}"
+                                )),
+                            };
                         }
+                        warnings.push(format!("CF '{cf_name}': skipped optional {msg}"));
                         continue;
                     }
                     _ => format!("{min_v}.."),
@@ -109,12 +143,18 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
         };
 
         let Some((condition_type, pattern)) = mapped else {
+            let msg = format!(
+                "specification '{}' ({}) could not be mapped",
+                spec.name, spec.implementation
+            );
             if spec.required {
-                return Err(format!(
-                    "Skipped TRaSH CF '{}': required specification '{}' could not be mapped",
-                    cf.name, spec.name
-                ));
+                return ConvertedArrCfSpecs {
+                    conditions,
+                    warnings,
+                    skipped_required: Some(format!("Skipped CF '{cf_name}': required {msg}")),
+                };
             }
+            warnings.push(format!("CF '{cf_name}': skipped optional {msg}"));
             continue;
         };
 
@@ -143,12 +183,39 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
         });
     }
 
+    ConvertedArrCfSpecs {
+        conditions,
+        warnings,
+        skipped_required: None,
+    }
+}
+
+pub(in crate::quality_sync::sync) fn convert_trash_cf(
+    cf: &TrashCustomFormat,
+    is_sonarr: bool,
+) -> std::result::Result<SyncedCustomFormat, String> {
+    let inputs: Vec<ArrCfSpecInput> = cf
+        .specifications
+        .iter()
+        .map(|s| ArrCfSpecInput {
+            name: s.name.clone(),
+            implementation: s.implementation.clone(),
+            negate: s.negate,
+            required: s.required,
+            fields: s.fields.as_object().cloned().unwrap_or_default(),
+        })
+        .collect();
+    let converted = convert_arr_cf_specs(&cf.name, &inputs, is_sonarr);
+    if let Some(reason) = converted.skipped_required {
+        return Err(reason);
+    }
+
     Ok(SyncedCustomFormat {
         external_id: format!("trash:{}", cf.trash_id),
         name: cf.name.clone(),
         description: Some(format!("Synced from TRaSH Guides ({})", cf.trash_id)),
         include_when_renaming: cf.include_when_renaming,
-        conditions,
+        conditions: converted.conditions,
         source: "trash".to_string(),
         trash_scores: cf.trash_scores.clone(),
     })

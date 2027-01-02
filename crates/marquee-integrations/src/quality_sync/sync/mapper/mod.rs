@@ -13,6 +13,7 @@ use marquee_domain::quality::{CANONICAL_QUALITIES, QualityTierConfig};
 
 pub(super) use self::profilarr::{convert_profilarr_cf, convert_profilarr_profile};
 pub(super) use self::trash::{convert_trash_cf, convert_trash_profile};
+pub(crate) use self::trash::{ArrCfSpecInput, convert_arr_cf_specs};
 pub use self::trash::{map_arr_numeric_field, map_trash_implementation};
 
 pub(super) fn is_sonarr_media_type(media_type: &str) -> bool {

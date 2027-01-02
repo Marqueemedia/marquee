@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod activity_monitors;
+pub mod arr_import;
 pub mod artwork;
 pub mod auth_providers;
 pub mod cross_seed;
@@ -35,6 +36,19 @@ pub use activity_monitors::{
     TautulliMonitorClient, TerminateStreamRequest, TerminateStreamResult, TopMediaItem,
     TopUserItem, TracearrMonitorClient, activity_monitor_capabilities,
     build_activity_monitor_client, validate_relative_artwork_path, validate_stream_id,
+};
+pub use arr_import::{
+    ArrBlocklistPage, ArrBlocklistRecord, ArrCollection, ArrConnectionSummary, ArrCoreSnapshot,
+    ArrCustomFormat, ArrDelayProfile, ArrEpisode, ArrEpisodeFile, ArrImportClient,
+    ArrImportExclusion, ArrInspectSnapshot, ArrMediaManagementConfig, ArrMovie, ArrMovieFile,
+    ArrNamingConfig, ArrQualityDefinition, ArrQualityProfile, ArrReleaseProfile,
+    ArrRemotePathMapping, ArrRootFolder, ArrSeries, ArrSourceKind, ArrSystemStatus, ArrTag,
+    MappedArrCustomFormat, MappedArrDelayProfile, MappedArrMediaFile, MappedArrNamingOverlay,
+    MappedArrQualityProfile, MappedArrReleaseProfile, count_prowlarr_managed_indexers,
+    decode_indexer_flags_bitmask, map_arr_custom_format, map_arr_delay_profile,
+    map_arr_media_file_fields, map_arr_naming_and_management, map_arr_quality_profile,
+    map_arr_release_profile, normalize_arr_minimum_availability, remap_arr_folder_path,
+    validate_arr_naming_template,
 };
 pub use artwork::{
     ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, ArtworkFetchPolicy, BANNER_MAX_H, BANNER_MAX_W,

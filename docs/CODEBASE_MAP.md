@@ -54,6 +54,7 @@ Each multi-provider directory keeps its trait, declarative `*Capabilities`, shar
 | Download Clients | `downloads/` | `mod.rs`, `types.rs`, `infohash.rs`, `path_mapping.rs`, `payload.rs`, `qbittorrent/{mod,auth,queue,tests}.rs`, `sabnzbd/{mod,tests}.rs`, `nzbget/{mod,tests}.rs`, `transmission.rs`, `deluge/{mod,rpc,tests}.rs`, `rtorrent/{mod,xmlrpc,tests}.rs`, `blackhole/{mod,scan,tests}.rs` |
 | Media Servers | `media_servers/` | `plex/{mod,headers,watchlist}.rs`, `plex/cloud/{mod,types,client,discovery,users,tests}.rs`, `jellyfin.rs`, `silo.rs` |
 | Activity Monitors | `activity_monitors/` | `mod.rs`, `tracearr.rs`, `tautulli.rs` |
+| Arr Live Migration | `arr_import/` | `mod.rs`, `dto.rs`, `mapping.rs`, `tests.rs` (read-only SSRF-safe Sonarr v3/v4 & Radarr v3/v4/v5 client + mappers; delegates CF spec conversion to `quality_sync::convert_arr_cf_specs`) |
 | Notifications | `notifications/` | `mod.rs`, `capabilities.rs`, `types.rs`, `formatting.rs`, `discord.rs`, `ntfy.rs`, `gotify.rs`, `pushover.rs`, `telegram.rs`, `webhook.rs`, `apprise.rs`, `custom_script.rs`, `email.rs` |
 | Import Lists | `lists/` | `http_fetch/{mod,tests}.rs`, `relay_oauth/{mod,types,tests}.rs`, `rss_parser/{mod,extract}.rs`, `mdblist.rs`, `trakt.rs`, `tmdb/{mod,config,tests}.rs`, `plex.rs`, `simkl.rs`, `anilist.rs`, `myanimelist.rs`, `letterboxd.rs`, `custom_json.rs`, `custom_rss.rs` |
 | Auth Providers | `auth_providers/` | `oidc.rs` (plus Plex/Jellyfin/Silo helpers in `media_servers/`) |
