@@ -43,7 +43,16 @@ pub use self::mapping::{
     map_arr_custom_format, map_arr_delay_profile, map_arr_media_file_fields,
     map_arr_naming_and_management, map_arr_quality_profile, map_arr_release_profile,
     normalize_arr_minimum_availability, remap_arr_folder_path, validate_arr_naming_template,
+    validate_arr_relative_path,
 };
+
+/// Typed error returned when the connected `*arr` server kind differs from the requested kind.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Connected to {}, but expected {}", detected.display_name(), expected.display_name())]
+pub struct SourceKindMismatchError {
+    pub detected: ArrSourceKind,
+    pub expected: ArrSourceKind,
+}
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const BULK_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -127,6 +136,22 @@ impl ArrImportClient {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<T> {
+        self.get_json_limited_cancellable(path, max_bytes, timeout, None)
+            .await
+    }
+
+    async fn get_json_limited_cancellable<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<T> {
+        if let Some(tok) = cancel
+            && tok.is_cancelled()
+        {
+            bail!("Arr migration cancelled");
+        }
         let url = format!("{}{path}", self.base_url);
         reject_cloud_metadata_url(&url)?;
         let client = self
@@ -134,22 +159,27 @@ impl ArrImportClient {
             .get_or_build_no_redirects(self.allow_insecure_tls, None)
             .await?;
         let api_key = self.api_key.expose_secret().trim();
-        let res = self
-            .resilience
-            .send_with_retry("arr_import", || {
-                client
-                    .get(&url)
-                    .header("X-Api-Key", api_key)
-                    .timeout(timeout)
-            })
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to reach source server at {}: {}",
-                    redact_url_secrets(&url),
-                    self.redact_error(&e.to_string())
-                )
-            })?;
+        let req_fut = self.resilience.send_with_retry("arr_import", || {
+            client
+                .get(&url)
+                .header("X-Api-Key", api_key)
+                .timeout(timeout)
+        });
+        let res = match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                () = tok.cancelled() => bail!("Arr migration cancelled"),
+                out = req_fut => out,
+            },
+            None => req_fut.await,
+        }
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to reach source server at {}: {}",
+                redact_url_secrets(&url),
+                self.redact_error(&e.to_string())
+            )
+        })?;
 
         let status = res.status();
         if status.is_redirection() {
@@ -160,9 +190,21 @@ impl ArrImportClient {
         if !status.is_success() {
             bail!("Source server {path} returned HTTP {status}");
         }
-        read_limited_json(res, max_bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("Invalid JSON from {path}: {}", self.redact_error(&e.to_string())))
+        let read_fut = read_limited_json(res, max_bytes);
+        match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                () = tok.cancelled() => bail!("Arr migration cancelled"),
+                out = read_fut => out,
+            },
+            None => read_fut.await,
+        }
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid JSON from {path}: {}",
+                self.redact_error(&e.to_string())
+            )
+        })
     }
 
     async fn get_json_optional<T: serde::de::DeserializeOwned>(
@@ -170,12 +212,30 @@ impl ArrImportClient {
         path: &str,
         warnings: &mut Vec<String>,
     ) -> Option<T> {
+        self.get_json_optional_cancellable(path, warnings, None)
+            .await
+    }
+
+    async fn get_json_optional_cancellable<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        warnings: &mut Vec<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<T> {
+        if let Some(tok) = cancel
+            && tok.is_cancelled()
+        {
+            return None;
+        }
         match self
-            .get_json_limited::<T>(path, DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT)
+            .get_json_limited_cancellable::<T>(path, DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT, cancel)
             .await
         {
             Ok(val) => Some(val),
             Err(err) => {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return None;
+                }
                 warnings.push(format!(
                     "Optional endpoint {path} unavailable: {}",
                     self.redact_error(&err.to_string())
@@ -206,11 +266,11 @@ impl ArrImportClient {
         if let Some(exp) = expected
             && exp != detected
         {
-            bail!(
-                "Connected to {}, but expected {}",
-                detected.display_name(),
-                exp.display_name()
-            );
+            return Err(SourceKindMismatchError {
+                detected,
+                expected: exp,
+            }
+            .into());
         }
         Ok(detected)
     }
@@ -364,9 +424,12 @@ impl ArrImportClient {
             }
             let path = format!("/api/v3/blocklist?page={page}&pageSize={BLOCKLIST_PAGE_SIZE}");
             let Some(resp) = self
-                .get_json_optional::<ArrBlocklistPage>(&path, warnings)
+                .get_json_optional_cancellable::<ArrBlocklistPage>(&path, warnings, Some(cancel))
                 .await
             else {
+                if cancel.is_cancelled() {
+                    bail!("Arr migration cancelled while fetching blocklist");
+                }
                 break;
             };
             let fetched = resp.records.len();
@@ -400,48 +463,56 @@ impl ArrImportClient {
         if cancel.is_cancelled() {
             bail!("Arr migration cancelled");
         }
-        let (detected, status) = self.test_and_detect().await?;
+        let (detected, status) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => bail!("Arr migration cancelled"),
+            out = self.test_and_detect() => out?,
+        };
         let source_kind = Self::resolve_expected_kind(detected, expected_kind)?;
         let mut warnings = Vec::new();
+        let c = Some(cancel);
 
         let root_folders: Vec<ArrRootFolder> = self
-            .get_json_limited("/api/v3/rootfolder", DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT)
+            .get_json_limited_cancellable("/api/v3/rootfolder", DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT, c)
             .await?;
         let tags: Vec<ArrTag> = self
-            .get_json_limited("/api/v3/tag", DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT)
+            .get_json_limited_cancellable("/api/v3/tag", DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT, c)
             .await?;
         let quality_definitions: Vec<ArrQualityDefinition> = self
-            .get_json_optional("/api/v3/qualitydefinition", &mut warnings)
+            .get_json_optional_cancellable("/api/v3/qualitydefinition", &mut warnings, c)
             .await
             .unwrap_or_default();
         let custom_formats: Vec<ArrCustomFormat> = self
-            .get_json_optional("/api/v3/customformat", &mut warnings)
+            .get_json_optional_cancellable("/api/v3/customformat", &mut warnings, c)
             .await
             .unwrap_or_default();
         let quality_profiles: Vec<ArrQualityProfile> = self
-            .get_json_limited("/api/v3/qualityprofile", DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT)
+            .get_json_limited_cancellable("/api/v3/qualityprofile", DEFAULT_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT, c)
             .await?;
         let delay_profiles: Vec<ArrDelayProfile> = self
-            .get_json_optional("/api/v3/delayprofile", &mut warnings)
+            .get_json_optional_cancellable("/api/v3/delayprofile", &mut warnings, c)
             .await
             .unwrap_or_default();
         let release_profiles: Vec<ArrReleaseProfile> = if source_kind.is_sonarr() {
-            self.get_json_optional("/api/v3/releaseprofile", &mut warnings)
+            self.get_json_optional_cancellable("/api/v3/releaseprofile", &mut warnings, c)
                 .await
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
         let remote_path_mappings: Vec<ArrRemotePathMapping> = self
-            .get_json_optional("/api/v3/remotepathmapping", &mut warnings)
+            .get_json_optional_cancellable("/api/v3/remotepathmapping", &mut warnings, c)
             .await
             .unwrap_or_default();
         let naming_config: Option<ArrNamingConfig> = self
-            .get_json_optional("/api/v3/config/naming", &mut warnings)
+            .get_json_optional_cancellable("/api/v3/config/naming", &mut warnings, c)
             .await;
         let media_management_config: Option<ArrMediaManagementConfig> = self
-            .get_json_optional("/api/v3/config/mediamanagement", &mut warnings)
+            .get_json_optional_cancellable("/api/v3/config/mediamanagement", &mut warnings, c)
             .await;
+        if cancel.is_cancelled() {
+            bail!("Arr migration cancelled");
+        }
 
         let mut collections = Vec::new();
         let mut movies = Vec::new();
@@ -452,7 +523,7 @@ impl ArrImportClient {
 
         if source_kind.is_sonarr() {
             series = self
-                .get_json_limited("/api/v3/series", BULK_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT)
+                .get_json_limited_cancellable("/api/v3/series", BULK_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT, c)
                 .await?;
             let total = series.len();
             let series_ids: Vec<i64> = series.iter().map(|s| s.id).collect();
@@ -461,24 +532,20 @@ impl ArrImportClient {
                 let client = self.clone();
                 let tok = cancel.clone();
                 async move {
-                    if tok.is_cancelled() {
-                        bail!("Arr migration cancelled while fetching Sonarr series details");
-                    }
                     let eps: Vec<ArrEpisode> = client
-                        .get_json_limited(
+                        .get_json_limited_cancellable(
                             &format!("/api/v3/episode?seriesId={sid}"),
                             BULK_MAX_RESPONSE_BYTES,
                             REQUEST_TIMEOUT,
+                            Some(&tok),
                         )
                         .await?;
-                    if tok.is_cancelled() {
-                        bail!("Arr migration cancelled while fetching Sonarr episode files");
-                    }
                     let files: Vec<ArrEpisodeFile> = client
-                        .get_json_limited(
+                        .get_json_limited_cancellable(
                             &format!("/api/v3/episodefile?seriesId={sid}"),
                             BULK_MAX_RESPONSE_BYTES,
                             REQUEST_TIMEOUT,
+                            Some(&tok),
                         )
                         .await?;
                     Ok::<_, anyhow::Error>((sid, eps, files))
@@ -495,21 +562,24 @@ impl ArrImportClient {
             }
 
             exclusions = self
-                .get_json_optional("/api/v3/importlistexclusion", &mut warnings)
+                .get_json_optional_cancellable("/api/v3/importlistexclusion", &mut warnings, c)
                 .await
                 .unwrap_or_default();
         } else {
             movies = self
-                .get_json_limited("/api/v3/movie", BULK_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT)
+                .get_json_limited_cancellable("/api/v3/movie", BULK_MAX_RESPONSE_BYTES, REQUEST_TIMEOUT, c)
                 .await?;
             collections = self
-                .get_json_optional("/api/v3/collection", &mut warnings)
+                .get_json_optional_cancellable("/api/v3/collection", &mut warnings, c)
                 .await
                 .unwrap_or_default();
             exclusions = self
-                .get_json_optional("/api/v3/exclusions", &mut warnings)
+                .get_json_optional_cancellable("/api/v3/exclusions", &mut warnings, c)
                 .await
                 .unwrap_or_default();
+        }
+        if cancel.is_cancelled() {
+            bail!("Arr migration cancelled");
         }
 
         let blocklist = self.fetch_blocklist_paginated(cancel, &mut warnings).await?;

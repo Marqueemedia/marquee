@@ -72,7 +72,7 @@ pub(super) fn paths_equal_or_nested(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-pub(super) fn check_root_folder_lexical_overlap_sync(
+pub(crate) fn check_root_folder_lexical_overlap_sync(
     candidate: &str,
     existing_paths: &[String],
     field: &str,
@@ -122,7 +122,7 @@ pub(super) fn check_root_folder_overlap_sync(
     Ok(())
 }
 
-pub(super) async fn ensure_no_root_folder_overlap_async(
+pub(crate) async fn ensure_no_root_folder_overlap_async(
     candidate: &str,
     existing_paths: &[String],
     field: &str,
@@ -140,7 +140,7 @@ pub(super) async fn ensure_no_root_folder_overlap_async(
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Root overlap check task failed: {e}")))?
 }
 
-pub(super) async fn validate_root_folder_path_async(
+pub(crate) async fn validate_root_folder_path_async(
     raw: &str,
     data_dir: Option<&Path>,
     field: &str,
@@ -173,7 +173,7 @@ pub(super) async fn validate_root_folder_path_async(
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Root validation task failed: {e}")))?
 }
 
-pub(super) async fn load_configured_recycle_bin_path(
+pub(crate) async fn load_configured_recycle_bin_path(
     config_store: Option<&ConfigStore>,
 ) -> Result<Option<String>, CoreError> {
     let Some(store) = config_store else {

@@ -29,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    FileScoreExtra, extract_file_metadata_with_extra, load_media_management_config,
+    ExistingFileProvenance, FileScoreExtra, extract_file_metadata_with_extra,
+    load_media_management_config,
 };
 
 use super::discovery::{
@@ -610,6 +611,26 @@ impl ScannerService {
             let ep_count = (item.matched_episode_ids.len() as i64).max(1);
             let effective_size = item.file.size_bytes / ep_count;
 
+            let fallback_provenance = existing_opt
+                .filter(|e| e.size_bytes == item.file.size_bytes)
+                .map(|e| {
+                    let rg_suspect = e.release_group.as_deref().is_some_and(|rg| {
+                        is_suspect_release_group(
+                            rg,
+                            e.video_codec.as_deref(),
+                            e.audio_codec.as_deref(),
+                            e.resolution.as_deref(),
+                        )
+                    });
+                    ExistingFileProvenance {
+                        release_group: (!rg_suspect).then_some(e.release_group.as_deref()).flatten(),
+                        quality_source: e.quality_source.as_deref(),
+                        quality_tier: e.quality_tier.as_deref(),
+                        edition: e.edition.as_deref(),
+                        revision: e.revision.as_deref(),
+                    }
+                });
+
             let meta = extract_file_metadata_with_extra(
                 &item.file.relative_path,
                 Some(&item.source_name),
@@ -625,6 +646,7 @@ impl ScannerService {
                     community_bad_groups: bad_groups,
                     is_anime_content: ctx.is_anime_content,
                     is_daily_series: ctx.is_daily_series,
+                    fallback_provenance,
                 },
             );
 

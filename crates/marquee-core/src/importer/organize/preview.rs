@@ -110,6 +110,7 @@ pub(super) fn compute_organize_preview_items(
                     .series_detail
                     .as_ref()
                     .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily")),
+                fallback_provenance: None,
             },
         );
 

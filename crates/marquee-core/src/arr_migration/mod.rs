@@ -13,10 +13,11 @@ mod execute;
 mod preview;
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,7 +28,7 @@ use marquee_db::DbPools;
 use marquee_db::entities::{libraries, root_folders};
 use marquee_domain::{JobId, LibraryId, QueueClass, RootFolderId, UserId};
 use marquee_integrations::arr_import::{
-    ArrImportClient, ArrRootFolder, ArrSourceKind, ArrSystemStatus,
+    ArrImportClient, ArrRootFolder, ArrSourceKind, ArrSystemStatus, SourceKindMismatchError,
 };
 use marquee_integrations::http::{HttpClientFactory, redact_url_secrets};
 use marquee_integrations::resilience::HttpResilience;
@@ -35,6 +36,11 @@ use marquee_integrations::resilience::HttpResilience;
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::jobs::{EnqueueJobRequest, JobEngine};
+use crate::libraries::validation::{
+    check_root_folder_lexical_overlap_sync, ensure_no_root_folder_overlap_async,
+    load_configured_recycle_bin_path, validate_root_folder_path_async,
+};
+use crate::media_fs::ensure_recycle_bin_disjoint_from_root_async;
 use crate::quality::QualityService;
 use crate::settings::SettingsService;
 
@@ -42,6 +48,32 @@ pub use self::execute::ArrMigrationJobHandler;
 
 pub const JOB_ARR_MIGRATION: &str = "arr_migration";
 const MAX_ACTIVE_EPHEMERAL_CREDS: usize = 8;
+const EPHEMERAL_CRED_TTL: Duration = Duration::from_secs(30 * 60);
+pub const MAX_ROOT_MAPPINGS: usize = 64;
+
+pub(super) fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        raw.chars().take(max_chars).collect()
+    }
+}
+
+pub(super) fn truncate_opt(raw: Option<String>, max_chars: usize) -> Option<String> {
+    raw.map(|s| {
+        let t = s.trim();
+        truncate_chars(t, max_chars)
+    })
+    .filter(|s| !s.is_empty())
+}
+
+pub(super) fn map_arr_client_error(err: anyhow::Error) -> CoreError {
+    if let Some(mismatch) = err.downcast_ref::<SourceKindMismatchError>() {
+        CoreError::validation(mismatch.to_string(), Some("source_kind"))
+    } else {
+        CoreError::External(err.to_string())
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +263,7 @@ pub(super) struct EphemeralArrCredentials {
     pub(super) base_url: String,
     pub(super) api_key: SecretString,
     pub(super) allow_insecure_tls: bool,
+    pub(super) inserted_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,8 +355,25 @@ impl ArrMigrationService {
     ) -> Result<(Vec<String>, Vec<String>), CoreError> {
         let mut issues = Vec::new();
         let mut warnings = Vec::new();
+        if mappings.len() > MAX_ROOT_MAPPINGS {
+            issues.push(format!(
+                "Too many root folder mappings ({}); maximum is {MAX_ROOT_MAPPINGS}",
+                mappings.len()
+            ));
+            return Ok((issues, warnings));
+        }
+
         let mut seen_src = BTreeSet::new();
+        let mut seen_create_paths: HashMap<String, i64> = HashMap::new();
         let conn = self.db.read().conn();
+        let all_existing_root_paths: Vec<String> = root_folders::Entity::find()
+            .select_only()
+            .column(root_folders::Column::Path)
+            .into_tuple::<String>()
+            .all(conn)
+            .await?;
+        let configured_recycle_bin =
+            load_configured_recycle_bin_path(Some(&self.config_store)).await?;
 
         for m in mappings {
             let src = m.source_root_path.trim();
@@ -331,14 +381,48 @@ impl ArrMigrationService {
                 issues.push("Source root folder path must not be empty".to_string());
                 continue;
             }
-            if src.split(['/', '\\']).any(|seg| seg == "..") {
-                issues.push(format!("Source root path '{src}' must not contain '..'"));
+            if src.chars().any(char::is_control)
+                || src.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                issues.push(format!(
+                    "Source root path '{src}' must not contain '..' or control characters"
+                ));
                 continue;
             }
             let src_key = src.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
             if !seen_src.insert(src_key) {
                 issues.push(format!("Duplicate mapping for source root '{src}'"));
                 continue;
+            }
+
+            let p_from = m.path_prefix_from.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let p_to = m.path_prefix_to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            match (p_from, p_to) {
+                (Some(from), Some(to)) => {
+                    if from.chars().any(char::is_control)
+                        || from.split(['/', '\\']).any(|seg| seg == "..")
+                    {
+                        issues.push(format!(
+                            "path_prefix_from '{from}' for '{src}' must not contain '..' or control characters"
+                        ));
+                        continue;
+                    }
+                    if to.chars().any(char::is_control)
+                        || to.split(['/', '\\']).any(|seg| seg == "..")
+                    {
+                        issues.push(format!(
+                            "path_prefix_to '{to}' for '{src}' must not contain '..' or control characters"
+                        ));
+                        continue;
+                    }
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    issues.push(format!(
+                        "Both path_prefix_from and path_prefix_to must be specified together for '{src}'"
+                    ));
+                    continue;
+                }
+                (None, None) => {}
             }
 
             let Some(lib) = libraries::Entity::find_by_id(m.library_id.as_i64())
@@ -367,7 +451,13 @@ impl ArrMigrationService {
                 continue;
             }
 
-            match (m.target_root_folder_id, m.create_target_root_path.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+            match (
+                m.target_root_folder_id,
+                m.create_target_root_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
                 (Some(rf_id), _) => {
                     let Some(rf) = root_folders::Entity::find_by_id(rf_id.as_i64())
                         .one(conn)
@@ -385,21 +475,73 @@ impl ArrMigrationService {
                         ));
                     }
                 }
-                (None, Some(new_path)) => {
-                    if new_path.split(['/', '\\']).any(|seg| seg == "..") {
-                        issues.push(format!("Target root path '{new_path}' must not contain '..'"));
+                (None, Some(raw_new_path)) => {
+                    let clean_new = match validate_root_folder_path_async(
+                        raw_new_path,
+                        Some(self.data_dir.as_path()),
+                        "create_target_root_path",
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            issues.push(format!("Target root path '{raw_new_path}': {e}"));
+                            continue;
+                        }
+                    };
+                    if let Some(&prev_lib_id) = seen_create_paths.get(&clean_new) {
+                        if prev_lib_id != lib.id {
+                            issues.push(format!(
+                                "Target root path '{clean_new}' is mapped to multiple different libraries in this plan"
+                            ));
+                        }
                         continue;
                     }
-                    if let Some(existing) = root_folders::Entity::find()
-                        .filter(root_folders::Column::Path.eq(new_path))
+                    let existing_same = root_folders::Entity::find()
+                        .filter(root_folders::Column::Path.eq(&clean_new))
                         .one(conn)
-                        .await?
-                        && existing.library_id != lib.id
-                    {
-                        issues.push(format!(
-                            "Root folder path '{new_path}' is already assigned to another library"
-                        ));
+                        .await?;
+                    if let Some(existing) = existing_same {
+                        if existing.library_id != lib.id {
+                            issues.push(format!(
+                                "Root folder path '{clean_new}' is already assigned to another library"
+                            ));
+                            continue;
+                        }
+                    } else {
+                        if let Err(e) = ensure_no_root_folder_overlap_async(
+                            &clean_new,
+                            &all_existing_root_paths,
+                            "create_target_root_path",
+                        )
+                        .await
+                        {
+                            issues.push(format!("Target root path '{clean_new}': {e}"));
+                            continue;
+                        }
+                        let batch_others: Vec<String> =
+                            seen_create_paths.keys().cloned().collect();
+                        if let Err(e) = check_root_folder_lexical_overlap_sync(
+                            &clean_new,
+                            &batch_others,
+                            "create_target_root_path",
+                        ) {
+                            issues.push(format!("Target root path '{clean_new}': {e}"));
+                            continue;
+                        }
+                        if let Some(ref bin) = configured_recycle_bin
+                            && let Err(e) = ensure_recycle_bin_disjoint_from_root_async(
+                                Path::new(bin),
+                                Path::new(&clean_new),
+                                "create_target_root_path",
+                            )
+                            .await
+                        {
+                            issues.push(format!("Target root path '{clean_new}': {e}"));
+                            continue;
+                        }
                     }
+                    seen_create_paths.insert(clean_new, lib.id);
                 }
                 (None, None) => {
                     issues.push(format!(
@@ -468,6 +610,7 @@ impl ArrMigrationService {
         let cred_id = Uuid::new_v4().to_string();
         {
             let mut guard = self.creds.lock().await;
+            guard.retain(|_, v| v.inserted_at.elapsed() < EPHEMERAL_CRED_TTL);
             if guard.len() >= MAX_ACTIVE_EPHEMERAL_CREDS {
                 return Err(CoreError::Conflict(
                     "Too many concurrent migration jobs are already queued".to_string(),
@@ -479,6 +622,7 @@ impl ArrMigrationService {
                     base_url: client.base_url().to_string(),
                     api_key: req.api_key,
                     allow_insecure_tls: req.allow_insecure_tls,
+                    inserted_at: Instant::now(),
                 },
             );
         }
@@ -519,6 +663,13 @@ impl ArrMigrationService {
             }
         };
 
+        if enq.deduplicated {
+            self.creds.lock().await.remove(&cred_id);
+            return Err(CoreError::Conflict(
+                "A migration job for this source app is already queued or running".to_string(),
+            ));
+        }
+
         Ok(ArrMigrationStartResponse {
             job_id: enq.job_id,
             source_kind,
@@ -529,7 +680,9 @@ impl ArrMigrationService {
         &self,
         cred_id: &str,
     ) -> Option<(EphemeralArrCredentials, EphemeralCredGuard)> {
-        let cred = self.creds.lock().await.remove(cred_id)?;
+        let mut guard_map = self.creds.lock().await;
+        guard_map.retain(|_, v| v.inserted_at.elapsed() < EPHEMERAL_CRED_TTL);
+        let cred = guard_map.remove(cred_id)?;
         let guard = EphemeralCredGuard {
             store: self.creds.clone(),
             cred_id: cred_id.to_string(),

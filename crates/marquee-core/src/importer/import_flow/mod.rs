@@ -180,6 +180,7 @@ impl ImportService {
                     .series_detail
                     .as_ref()
                     .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily")),
+                fallback_provenance: None,
             },
         );
 
@@ -242,6 +243,7 @@ impl ImportService {
                         .series_detail
                         .as_ref()
                         .is_some_and(|sd| sd.series_type.eq_ignore_ascii_case("daily")),
+                    fallback_provenance: None,
                 },
             );
             old_root_path = PathBuf::from(&ctx.root_folder.path);

@@ -29,6 +29,7 @@ use super::{
     count_prowlarr_managed_indexers, decode_indexer_flags_bitmask, map_arr_custom_format,
     map_arr_media_file_fields, map_arr_naming_and_management, map_arr_quality_profile,
     map_arr_release_profile, normalize_arr_minimum_availability, remap_arr_folder_path,
+    validate_arr_relative_path,
 };
 
 #[test]
@@ -771,4 +772,94 @@ async fn security_guards_block_metadata_credentials_redirects_and_redact_key() {
     let err = client.test_and_detect().await.unwrap_err().to_string();
     assert!(err.contains("redirect"));
     assert!(!err.contains(secret));
+}
+
+#[test]
+fn merge_profile_tier_avoids_inverted_bounds_and_preserves_preferred_mb() {
+    let defs = vec![
+        ArrQualityDefinition {
+            id: 1,
+            title: "SDTV".to_string(),
+            quality: ArrQualityRef {
+                id: 1,
+                name: "SDTV".to_string(),
+                source: Some("television".to_string()),
+                resolution: Some(480),
+                modifier: None,
+            },
+            min_size: Some(0.0),
+            max_size: Some(12.0),
+            preferred_size: Some(8.0),
+        },
+        ArrQualityDefinition {
+            id: 2,
+            title: "Bluray-480p".to_string(),
+            quality: ArrQualityRef {
+                id: 2,
+                name: "Bluray-480p".to_string(),
+                source: Some("bluray".to_string()),
+                resolution: Some(480),
+                modifier: None,
+            },
+            min_size: Some(15.0),
+            max_size: Some(2000.0),
+            preferred_size: Some(30.0),
+        },
+    ];
+    let profile = ArrQualityProfile {
+        id: 1,
+        name: "SD Test".to_string(),
+        upgrade_allowed: true,
+        cutoff: 2,
+        items: vec![
+            ArrQualityProfileItem {
+                id: None,
+                name: None,
+                quality: Some(defs[0].quality.clone()),
+                items: vec![],
+                allowed: false,
+            },
+            ArrQualityProfileItem {
+                id: None,
+                name: None,
+                quality: Some(defs[1].quality.clone()),
+                items: vec![],
+                allowed: true,
+            },
+        ],
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_format_score: 1,
+        format_items: vec![],
+        language: None,
+    };
+
+    let (mapped, _) = map_arr_quality_profile(&profile, &defs, ArrSourceKind::Radarr);
+    let sd = mapped.qualities.iter().find(|q| q.name == "SD").unwrap();
+    assert!(sd.allowed);
+    assert_eq!(sd.min_mb_per_min, Some(15.0));
+    assert_eq!(sd.max_mb_per_min, None);
+    assert_eq!(sd.preferred_mb_per_min, Some(30.0));
+
+    // Also test two allowed sub-tiers widening to union bounds without min > max inversion.
+    let mut profile_both = profile;
+    profile_both.items[0].allowed = true;
+    let (mapped_both, _) = map_arr_quality_profile(&profile_both, &defs, ArrSourceKind::Radarr);
+    let sd_both = mapped_both.qualities.iter().find(|q| q.name == "SD").unwrap();
+    assert_eq!(sd_both.min_mb_per_min, None);
+    assert_eq!(sd_both.max_mb_per_min, None);
+    assert_eq!(sd_both.preferred_mb_per_min, Some(30.0));
+}
+
+#[test]
+fn validate_arr_relative_path_rejects_traversal_and_empty() {
+    assert!(validate_arr_relative_path("../../etc/passwd").is_err());
+    assert!(validate_arr_relative_path("/").is_err());
+    assert!(validate_arr_relative_path("   ").is_err());
+    assert!(validate_arr_relative_path("C:\\movies\\a.mkv").is_err());
+    assert!(validate_arr_relative_path("foo\0bar.mkv").is_err());
+    assert_eq!(
+        validate_arr_relative_path("/Season 01\\ep01.mkv").unwrap(),
+        "Season 01/ep01.mkv"
+    );
 }

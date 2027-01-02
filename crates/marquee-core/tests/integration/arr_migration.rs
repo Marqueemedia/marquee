@@ -207,7 +207,8 @@ async fn mount_radarr_mock(instance_name: &str, root: &str, label_res: &str, cf_
                         "videoDynamicRangeType": "DV HDR10",
                         "audioCodec": "TrueHD Atmos",
                         "audioChannels": 7.1,
-                        "resolution": "3840x2160"
+                        "resolution": "3840x2160",
+                        "subtitles": "eng/spa/fra/deu/ita/por/jpn/kor/zho/rus/ara/hin/".repeat(8)
                     }
                 }
             }
@@ -230,7 +231,7 @@ async fn mount_radarr_mock(instance_name: &str, root: &str, label_res: &str, cf_
             "records": [{
                 "id": 1,
                 "movieId": 50,
-                "sourceTitle": "Dune.2021.CAM-BAD",
+                "sourceTitle": format!("Dune.2021.CAM-BAD.{}", "LONG.".repeat(120)),
                 "protocol": "torrent",
                 "indexer": "MockIdx",
                 "message": "bad encode"
@@ -666,14 +667,20 @@ async fn sonarr_v4_migration_preserves_episode_monitoring_files_release_profiles
 #[tokio::test]
 async fn postgres_parity_arr_migration_radarr_and_sonarr() {
     let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
-        if std::env::var("REQUIRE_POSTGRES_PARITY").as_deref() == Ok("1") {
-            panic!("REQUIRE_POSTGRES_PARITY=1 but TEST_POSTGRES_URL is unset");
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
         }
         return;
     };
-    let db = marquee_db::DbPools::connect_and_migrate(&pg_url)
+    let (iso_url, db_name) = marquee_db::create_isolated_postgres_test_db(&pg_url, "arr_mig")
         .await
-        .expect("connect pg");
+        .expect("create isolated pg db");
+    let db = marquee_core::connect_migrate_and_bootstrap(&iso_url)
+        .await
+        .expect("connect and migrate pg");
     let key = Arc::new(SecretKey::from_bytes([7u8; 32], marquee_core::SecretKeySource::EnvVar));
     let rt = Arc::new(AppRuntime::new(db, key));
 
@@ -734,4 +741,404 @@ async fn postgres_parity_arr_migration_radarr_and_sonarr() {
     let job = wait_job(&rt, start.job_id).await;
     assert_eq!(job.state, JobState::Succeeded, "pg migration failed: {:?}", job.error_message);
     assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
+    drop(rt);
+    let _ = marquee_db::drop_isolated_postgres_test_db(&pg_url, &db_name).await;
+}
+
+#[tokio::test]
+async fn wave5_hardening_creds_reuse_degradation_cutoff_anime_and_scanner_provenance() {
+    let (_dir, rt) = test_runtime().await;
+    let movie_root = _dir.path().join("movies_scan");
+    std::fs::create_dir_all(movie_root.join("Dune (2021)")).unwrap();
+    std::fs::write(
+        movie_root.join("Dune (2021)").join("Dune.2021.mkv"),
+        b"fake video bytes for scan",
+    )
+    .unwrap();
+
+    let movies_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies W5".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![movie_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let movies_rf = movies_lib.root_folders[0].id;
+
+    let anime_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Anime W5".to_string(),
+            media_type: MediaType::Anime,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/data/anime-w5".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let anime_rf = anime_lib.root_folders[0].id;
+
+    // Mock Radarr with: colliding "HD-1080p" profile (Ultra-HD cutoff vs HDTV-720p file),
+    // invalid remote recycleBin/chownGroup, long subtitle_languages & blocklist title, and
+    // two case-differing tags ("anime" + "Anime").
+    let radarr = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/v3/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Radarr", "instanceName": "Radarr-W5", "version": "5.16.0"
+        }))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/rootfolder"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "path": "/movies", "freeSpace": 1000 }
+        ]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "label": "anime" },
+            { "id": 2, "label": "Anime" }
+        ]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/qualitydefinition"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/customformat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/qualityprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1,
+                "name": "SharedProfile",
+                "upgradeAllowed": true,
+                "cutoff": 9,
+                "items": [
+                    { "quality": { "id": 4, "name": "HDTV-720p" }, "allowed": true },
+                    { "quality": { "id": 9, "name": "Bluray-1080p" }, "allowed": true }
+                ],
+                "minFormatScore": 0,
+                "cutoffFormatScore": 0,
+                "minUpgradeFormatScore": 1,
+                "formatItems": []
+            }
+        ]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/delayprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/remotepathmapping"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/mediamanagement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "recycleBin": "C:\\BadRecycle",
+            "chownGroup": "domain users",
+            "chmodFolder": "invalid-mode"
+        }))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/collection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/exclusions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    let long_subs = "eng/spa/fra/deu/ita/por/jpn/kor/zho/rus/ara/hin/".repeat(8);
+    let long_title = "Very.Long.Release.Title.".repeat(30);
+    Mock::given(method("GET")).and(path("/api/v3/movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1,
+                "title": "Dune",
+                "year": 2021,
+                "tmdbId": 438631,
+                "monitored": true,
+                "minimumAvailability": "released",
+                "qualityProfileId": 1,
+                "path": "/movies/Dune (2021)",
+                "rootFolderPath": "/movies",
+                "tags": [1, 2],
+                "hasFile": true,
+                "movieFile": {
+                    "id": 1,
+                    "movieId": 1,
+                    "relativePath": "Dune.2021.mkv",
+                    "size": 25,
+                    "sceneName": "",
+                    "releaseGroup": "DON",
+                    "edition": "Extended",
+                    "quality": {
+                        "quality": { "id": 4, "name": "HDTV-720p", "source": "television", "resolution": 720 },
+                        "revision": { "version": 2, "isRepack": true }
+                    },
+                    "customFormatScore": 450,
+                    "mediaInfo": {
+                        "subtitles": long_subs
+                    }
+                }
+            }
+        ]))).mount(&radarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/blocklist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 1, "pageSize": 250, "totalRecords": 1,
+            "records": [{ "id": 1, "movieId": 1, "sourceTitle": long_title, "protocol": "torrent" }]
+        }))).mount(&radarr).await;
+    for p in ["/api/v3/downloadclient", "/api/v3/indexer", "/api/v3/notification", "/api/v3/importlist"] {
+        Mock::given(method("GET")).and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&radarr).await;
+    }
+
+    let make_radarr_req = |cutover| ArrMigrationPlanRequest {
+        source_kind: None,
+        base_url: radarr.uri(),
+        api_key: SecretString::from("k".to_string()),
+        allow_insecure_tls: false,
+        root_mappings: vec![ArrRootFolderMappingInput {
+            source_root_path: "/movies".to_string(),
+            library_id: movies_lib.id,
+            target_root_folder_id: Some(movies_rf),
+            create_target_root_path: None,
+            path_prefix_from: Some("/movies".to_string()),
+            path_prefix_to: Some(movie_root.to_string_lossy().to_string()),
+            version_label: None,
+        }],
+        conflict_policy: ArrConflictPolicy::ReuseIdentical,
+        cutover_mode: cutover,
+        scope: ArrMigrationScope {
+            enqueue_metadata_refresh: false,
+            ..Default::default()
+        },
+    };
+
+    let s1 = rt
+        .arr_migration
+        .start_migration(make_radarr_req(ArrCutoverMode::EnableReadOnlyMode), None)
+        .await
+        .unwrap();
+
+    // Dedup conflict must clean up ephemeral cred_id even across > MAX_ACTIVE_EPHEMERAL_CREDS calls.
+    for _ in 0..10 {
+        let err = rt
+            .arr_migration
+            .start_migration(make_radarr_req(ArrCutoverMode::Normal), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, marquee_core::CoreError::Conflict(_)));
+    }
+
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let j1 = wait_job(&rt, s1.job_id).await;
+    assert_eq!(j1.state, JobState::Succeeded, "job1 failed: {:?}", j1.error_message);
+    let rep1: ArrMigrationReport = serde_json::from_value(j1.result.unwrap()).unwrap();
+    assert!(rep1.read_only_mode_enabled);
+    assert!(rep1.warnings.iter().any(|w| w.contains("recycle_bin_path")));
+    assert!(rep1.warnings.iter().any(|w| w.contains("chown_group")));
+
+    let conn = rt.db.read().conn();
+    let mm = marquee_core::media_fs::load_media_management_config(&rt.config_store)
+        .await
+        .unwrap();
+    assert!(mm.read_only_mode);
+
+    // Below-cutoff migrated file MUST be cutoff_met = false!
+    let vt = version_targets::Entity::find().one(conn).await.unwrap().unwrap();
+    assert!(!vt.cutoff_met, "HDTV-720p under Bluray-1080p cutoff must not be cutoff_met");
+
+    let mf = media_files::Entity::find().one(conn).await.unwrap().unwrap();
+    assert!(mf.subtitle_languages.as_deref().unwrap().chars().count() <= 255);
+    assert_eq!(mf.custom_format_score, Some(450));
+
+    // Re-running a disk scan on the renamed file preserves migrated provenance fields.
+    let _ = rt
+        .scanner
+        .scan_target(
+            marquee_domain::VersionTargetId::new(vt.id),
+            marquee_core::ScanOptions::default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mf_after = media_files::Entity::find_by_id(mf.id).one(conn).await.unwrap().unwrap();
+    assert_eq!(mf_after.release_group.as_deref(), Some("DON"));
+    assert_eq!(mf_after.edition.as_deref(), Some("Extended"));
+    assert_eq!(mf_after.quality_source.as_deref(), Some("television"));
+    assert_eq!(mf_after.revision.as_deref(), Some("REPACK"));
+
+    // Multi-instance Radarr-4K into same library WITHOUT custom version_label disambiguates cleanly.
+    let radarr4k = mount_radarr_mock("Radarr-4K", "/movies-4k", "Remux-2160p", 2400, false).await;
+    let s4k = rt
+        .arr_migration
+        .start_migration(
+            ArrMigrationPlanRequest {
+                source_kind: None,
+                base_url: radarr4k.uri(),
+                api_key: SecretString::from("k4".to_string()),
+                allow_insecure_tls: false,
+                root_mappings: vec![ArrRootFolderMappingInput {
+                    source_root_path: "/movies-4k".to_string(),
+                    library_id: movies_lib.id,
+                    target_root_folder_id: None,
+                    create_target_root_path: Some("/data/movies-4k-w5".to_string()),
+                    path_prefix_from: Some("/movies-4k".to_string()),
+                    path_prefix_to: Some("/data/movies-4k-w5".to_string()),
+                    version_label: None,
+                }],
+                conflict_policy: ArrConflictPolicy::ReuseIdentical,
+                cutover_mode: ArrCutoverMode::Normal,
+                scope: ArrMigrationScope { enqueue_metadata_refresh: false, ..Default::default() },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let j4k = wait_job(&rt, s4k.job_id).await;
+    assert_eq!(j4k.state, JobState::Succeeded, "j4k failed: {:?}", j4k.error_message);
+    assert_eq!(version_targets::Entity::find().all(conn).await.unwrap().len(), 2);
+
+    // Sonarr with colliding "SharedProfile" name + anime library + unmonitored season.
+    let sonarr = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/v3/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Sonarr", "instanceName": "Sonarr-Anime", "version": "4.0.9"
+        }))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/rootfolder"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "path": "/anime", "freeSpace": 1000 }
+        ]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/qualitydefinition"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/customformat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/qualityprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1,
+                "name": "SharedProfile",
+                "upgradeAllowed": true,
+                "cutoff": 9,
+                "items": [{ "quality": { "id": 9, "name": "Bluray-1080p" }, "allowed": true }],
+                "minFormatScore": 0,
+                "cutoffFormatScore": 0,
+                "minUpgradeFormatScore": 1,
+                "formatItems": []
+            }
+        ]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/delayprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/releaseprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/remotepathmapping"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/mediamanagement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 10,
+                "title": "Frieren",
+                "tvdbId": 424536,
+                "seriesType": "anime",
+                "monitored": true,
+                "qualityProfileId": 1,
+                "path": "/anime/Frieren",
+                "rootFolderPath": "/anime",
+                "seasons": [{ "seasonNumber": 1, "monitored": false }],
+                "tags": []
+            }
+        ]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/episode")).and(query_param("seriesId", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 100, "seriesId": 10, "seasonNumber": 1, "episodeNumber": 1, "monitored": true, "hasFile": false }
+        ]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/episodefile")).and(query_param("seriesId", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/importlistexclusion"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "tvdbId": 99999, "title": "Skip Anime" }
+        ]))).mount(&sonarr).await;
+    Mock::given(method("GET")).and(path("/api/v3/blocklist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "page": 1, "pageSize": 250, "totalRecords": 0, "records": [] }))).mount(&sonarr).await;
+
+    let make_sonarr_req = || ArrMigrationPlanRequest {
+        source_kind: None,
+        base_url: sonarr.uri(),
+        api_key: SecretString::from("ks".to_string()),
+        allow_insecure_tls: false,
+        root_mappings: vec![ArrRootFolderMappingInput {
+            source_root_path: "/anime".to_string(),
+            library_id: anime_lib.id,
+            target_root_folder_id: Some(anime_rf),
+            create_target_root_path: None,
+            path_prefix_from: Some("/anime".to_string()),
+            path_prefix_to: Some("/data/anime-w5".to_string()),
+            version_label: None,
+        }],
+        conflict_policy: ArrConflictPolicy::ReuseIdentical,
+        cutover_mode: ArrCutoverMode::Normal,
+        scope: ArrMigrationScope { enqueue_metadata_refresh: false, ..Default::default() },
+    };
+
+    let s_an1 = rt.arr_migration.start_migration(make_sonarr_req(), None).await.unwrap();
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let j_an1 = wait_job(&rt, s_an1.job_id).await;
+    assert_eq!(j_an1.state, JobState::Succeeded, "j_an1 failed: {:?}", j_an1.error_message);
+    let rep_an1: ArrMigrationReport = serde_json::from_value(j_an1.result.unwrap()).unwrap();
+    assert_eq!(rep_an1.quality_profiles.to_rename, 1, "must not reuse Radarr movie profile for Sonarr series");
+
+    let anime_item = media_items::Entity::find()
+        .filter(media_items::Column::Title.eq("Frieren"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(anime_item.media_type, "anime");
+    let anime_vt = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.eq(anime_item.id))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    let anime_qp = quality_profiles::Entity::find_by_id(anime_vt.quality_profile_id.unwrap())
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(anime_qp.media_type, "series");
+    assert_eq!(anime_qp.name, "[Sonarr] SharedProfile");
+    let anime_ep = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(anime_vt.id))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!anime_ep.monitored, "unmonitored season must gate episode monitoring");
+
+    // Re-running Sonarr under ReuseIdentical must reuse `[Sonarr] SharedProfile` (never mint `(2)`).
+    let s_an2 = rt.arr_migration.start_migration(make_sonarr_req(), None).await.unwrap();
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let j_an2 = wait_job(&rt, s_an2.job_id).await;
+    assert_eq!(j_an2.state, JobState::Succeeded);
+    let rep_an2: ArrMigrationReport = serde_json::from_value(j_an2.result.unwrap()).unwrap();
+    assert_eq!(rep_an2.quality_profiles.to_merge_or_reuse, 1);
+    assert_eq!(rep_an2.quality_profiles.to_rename, 0);
 }

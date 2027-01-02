@@ -5,12 +5,14 @@
 //! Invariants: uses `ReadDb` only; aggregates compatibility warnings from `marquee-integrations`
 //! mappers before committing anything.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sea_orm::EntityTrait;
 
 use marquee_db::entities::{
-    custom_formats, delay_profiles, quality_profiles, release_profiles, remote_path_mappings, tags,
+    custom_formats, delay_profile_tags, delay_profiles, quality_profile_format_scores,
+    quality_profile_items, quality_profiles, release_profile_tags, release_profiles,
+    remote_path_mappings, root_folders, tags,
 };
 use marquee_integrations::arr_import::{
     map_arr_custom_format, map_arr_delay_profile, map_arr_naming_and_management,
@@ -19,9 +21,14 @@ use marquee_integrations::arr_import::{
 
 use crate::error::CoreError;
 
+use super::commit_rules::{
+    dp_sig_from_db, dp_sig_from_mapped, qp_sig_from_db, qp_sig_from_mapped, rp_sig_from_db,
+    rp_sig_from_mapped, validate_remote_management_overlay,
+};
 use super::{
     ArrConflictPolicy, ArrInspectRequest, ArrInspectResponse, ArrMigrationEntityDiff,
     ArrMigrationPlanRequest, ArrMigrationPreview, ArrMigrationService, ArrPhase2InfraCounts,
+    map_arr_client_error, truncate_chars,
 };
 
 impl ArrMigrationService {
@@ -32,7 +39,7 @@ impl ArrMigrationService {
         let snap = client
             .inspect(req.source_kind)
             .await
-            .map_err(|e| CoreError::External(e.to_string()))?;
+            .map_err(map_arr_client_error)?;
         Ok(ArrInspectResponse {
             source_kind: snap.source_kind,
             status: snap.status,
@@ -71,43 +78,90 @@ impl ArrMigrationService {
         let snap = client
             .inspect(req.source_kind)
             .await
-            .map_err(|e| CoreError::External(e.to_string()))?;
+            .map_err(map_arr_client_error)?;
         let mut warnings = snap.warnings;
-        let (root_mapping_issues, map_warnings) = self
+        let (mut root_mapping_issues, map_warnings) = self
             .validate_root_mappings(snap.source_kind, &req.root_mappings)
             .await?;
+        if req.scope.import_catalog_and_files && req.root_mappings.is_empty() {
+            root_mapping_issues.push(
+                "At least one root folder mapping is required to import catalog and files"
+                    .to_string(),
+            );
+        }
         warnings.extend(map_warnings);
 
         let conn = self.db.read().conn();
-        let existing_tags: BTreeSet<String> = tags::Entity::find()
-            .all(conn)
-            .await?
-            .into_iter()
+        let tag_rows = tags::Entity::find().all(conn).await?;
+        let existing_tags: BTreeSet<String> = tag_rows
+            .iter()
             .map(|r| r.name.to_ascii_lowercase())
             .collect();
-        let existing_cfs: BTreeMap<String, String> = custom_formats::Entity::find()
-            .all(conn)
-            .await?
+        let tag_names_by_id: HashMap<i64, String> = tag_rows
+            .into_iter()
+            .map(|r| (r.id, r.name.to_ascii_lowercase()))
+            .collect();
+        let cf_rows = custom_formats::Entity::find().all(conn).await?;
+        let cf_names_by_id: HashMap<i64, String> = cf_rows
+            .iter()
+            .map(|r| (r.id, r.name.clone()))
+            .collect();
+        let existing_cfs: BTreeMap<String, String> = cf_rows
             .into_iter()
             .map(|r| (r.name.to_ascii_lowercase(), r.conditions_json))
             .collect();
-        let existing_qps: BTreeSet<String> = quality_profiles::Entity::find()
-            .all(conn)
-            .await?
+        let qp_rows = quality_profiles::Entity::find().all(conn).await?;
+        let qp_items = quality_profile_items::Entity::find().all(conn).await?;
+        let qp_scores = quality_profile_format_scores::Entity::find().all(conn).await?;
+        let mut items_by_qp: HashMap<i64, Vec<quality_profile_items::Model>> = HashMap::new();
+        for item in qp_items {
+            items_by_qp.entry(item.quality_profile_id).or_default().push(item);
+        }
+        let mut scores_by_qp: HashMap<i64, Vec<quality_profile_format_scores::Model>> = HashMap::new();
+        for score in qp_scores {
+            scores_by_qp.entry(score.quality_profile_id).or_default().push(score);
+        }
+        let existing_qps: HashMap<String, _> = qp_rows
             .into_iter()
-            .map(|r| r.name.to_ascii_lowercase())
+            .map(|r| {
+                let sig = qp_sig_from_db(
+                    &r,
+                    items_by_qp.get(&r.id).map(Vec::as_slice).unwrap_or(&[]),
+                    scores_by_qp.get(&r.id).map(Vec::as_slice).unwrap_or(&[]),
+                    &cf_names_by_id,
+                );
+                (r.name.to_ascii_lowercase(), sig)
+            })
             .collect();
-        let existing_dps: BTreeSet<String> = delay_profiles::Entity::find()
-            .all(conn)
-            .await?
+        let dp_rows = delay_profiles::Entity::find().all(conn).await?;
+        let dp_tags = delay_profile_tags::Entity::find().all(conn).await?;
+        let mut tags_by_dp: HashMap<i64, BTreeSet<String>> = HashMap::new();
+        for dt in dp_tags {
+            if let Some(tn) = tag_names_by_id.get(&dt.tag_id) {
+                tags_by_dp.entry(dt.delay_profile_id).or_default().insert(tn.clone());
+            }
+        }
+        let existing_dps: HashMap<String, _> = dp_rows
             .into_iter()
-            .map(|r| r.name.to_ascii_lowercase())
+            .map(|r| {
+                let sig = dp_sig_from_db(&r, tags_by_dp.remove(&r.id).unwrap_or_default());
+                (r.name.to_ascii_lowercase(), sig)
+            })
             .collect();
-        let existing_rps: BTreeSet<String> = release_profiles::Entity::find()
-            .all(conn)
-            .await?
+        let rp_rows = release_profiles::Entity::find().all(conn).await?;
+        let rp_tags = release_profile_tags::Entity::find().all(conn).await?;
+        let mut tags_by_rp: HashMap<i64, BTreeSet<String>> = HashMap::new();
+        for rt in rp_tags {
+            if let Some(tn) = tag_names_by_id.get(&rt.tag_id) {
+                tags_by_rp.entry(rt.release_profile_id).or_default().insert(tn.clone());
+            }
+        }
+        let existing_rps: HashMap<String, _> = rp_rows
             .into_iter()
-            .map(|r| r.name.to_ascii_lowercase())
+            .map(|r| {
+                let sig = rp_sig_from_db(&r, tags_by_rp.remove(&r.id).unwrap_or_default());
+                (r.name.to_ascii_lowercase(), sig)
+            })
             .collect();
         let existing_rpms: BTreeSet<(String, String)> = remote_path_mappings::Entity::find()
             .all(conn)
@@ -115,10 +169,27 @@ impl ArrMigrationService {
             .into_iter()
             .map(|r| (r.host.to_ascii_lowercase(), r.remote_path.to_ascii_lowercase()))
             .collect();
+        let existing_root_paths: Vec<String> = root_folders::Entity::find()
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+
+        let src_tag_names: HashMap<i32, String> = snap
+            .tags
+            .iter()
+            .map(|t| (t.id, truncate_chars(t.label.trim(), 64).to_ascii_lowercase()))
+            .collect();
+        let src_cf_names: HashMap<i32, String> = snap
+            .custom_formats
+            .iter()
+            .map(|c| (c.id, truncate_chars(c.name.trim(), 128).to_ascii_lowercase()))
+            .collect();
 
         let mut tags_diff = ArrMigrationEntityDiff::default();
         for t in &snap.tags {
-            let key = t.label.trim().to_ascii_lowercase();
+            let key = truncate_chars(t.label.trim(), 64).to_ascii_lowercase();
             if key.is_empty() {
                 tags_diff.to_skip += 1;
             } else if existing_tags.contains(&key) {
@@ -130,12 +201,18 @@ impl ArrMigrationService {
 
         let mut cf_diff = ArrMigrationEntityDiff::default();
         let mut qp_diff = ArrMigrationEntityDiff::default();
+        let pref_prefix = format!("[{}] ", snap.source_kind.display_name());
         if req.scope.import_quality_and_cfs {
             for cf in &snap.custom_formats {
                 match map_arr_custom_format(cf, snap.source_kind) {
                     Ok((mapped, w)) => {
                         warnings.extend(w);
-                        let key = mapped.name.to_ascii_lowercase();
+                        let name = truncate_chars(mapped.name.trim(), 128);
+                        if name.is_empty() {
+                            cf_diff.to_skip += 1;
+                            continue;
+                        }
+                        let key = name.to_ascii_lowercase();
                         let cond_json =
                             serde_json::to_string(&mapped.conditions).unwrap_or_default();
                         match existing_cfs.get(&key) {
@@ -144,8 +221,16 @@ impl ArrMigrationService {
                                 ArrConflictPolicy::ReuseIdentical if existing_json == &cond_json => {
                                     cf_diff.to_merge_or_reuse += 1;
                                 }
-                                ArrConflictPolicy::ReuseIdentical
-                                | ArrConflictPolicy::PrefixWithSource => cf_diff.to_rename += 1,
+                                ArrConflictPolicy::ReuseIdentical => {
+                                    let avail = 128usize.saturating_sub(pref_prefix.chars().count());
+                                    let pref_key = format!("{pref_prefix}{}", truncate_chars(&name, avail)).to_ascii_lowercase();
+                                    if existing_cfs.get(&pref_key) == Some(&cond_json) {
+                                        cf_diff.to_merge_or_reuse += 1;
+                                    } else {
+                                        cf_diff.to_rename += 1;
+                                    }
+                                }
+                                ArrConflictPolicy::PrefixWithSource => cf_diff.to_rename += 1,
                                 ArrConflictPolicy::Skip => cf_diff.to_skip += 1,
                             },
                         }
@@ -161,15 +246,31 @@ impl ArrMigrationService {
                 let (mapped, w) =
                     map_arr_quality_profile(qp, &snap.quality_definitions, snap.source_kind);
                 warnings.extend(w);
-                let key = mapped.name.to_ascii_lowercase();
-                if existing_qps.contains(&key) {
-                    match req.conflict_policy {
-                        ArrConflictPolicy::ReuseIdentical => qp_diff.to_merge_or_reuse += 1,
+                let name = truncate_chars(mapped.name.trim(), 128);
+                if name.is_empty() {
+                    qp_diff.to_skip += 1;
+                    continue;
+                }
+                let sig = qp_sig_from_mapped(&mapped, &|cid| src_cf_names.get(&cid).cloned());
+                let key = name.to_ascii_lowercase();
+                match existing_qps.get(&key) {
+                    None => qp_diff.to_create += 1,
+                    Some(existing_sig) => match req.conflict_policy {
+                        ArrConflictPolicy::ReuseIdentical if existing_sig == &sig => {
+                            qp_diff.to_merge_or_reuse += 1;
+                        }
+                        ArrConflictPolicy::ReuseIdentical => {
+                            let avail = 128usize.saturating_sub(pref_prefix.chars().count());
+                            let pref_key = format!("{pref_prefix}{}", truncate_chars(&name, avail)).to_ascii_lowercase();
+                            if existing_qps.get(&pref_key) == Some(&sig) {
+                                qp_diff.to_merge_or_reuse += 1;
+                            } else {
+                                qp_diff.to_rename += 1;
+                            }
+                        }
                         ArrConflictPolicy::PrefixWithSource => qp_diff.to_rename += 1,
                         ArrConflictPolicy::Skip => qp_diff.to_skip += 1,
-                    }
-                } else {
-                    qp_diff.to_create += 1;
+                    },
                 }
             }
         }
@@ -179,33 +280,59 @@ impl ArrMigrationService {
         if req.scope.import_delay_and_release_profiles {
             for dp in &snap.delay_profiles {
                 let mapped = map_arr_delay_profile(dp, snap.source_kind);
-                if existing_dps.contains(&mapped.name.to_ascii_lowercase()) {
-                    match req.conflict_policy {
-                        ArrConflictPolicy::ReuseIdentical => dp_diff.to_merge_or_reuse += 1,
+                let name = truncate_chars(mapped.name.trim(), 128);
+                let sig = dp_sig_from_mapped(&mapped, &|tid| src_tag_names.get(&tid).cloned());
+                let key = name.to_ascii_lowercase();
+                match existing_dps.get(&key) {
+                    None => dp_diff.to_create += 1,
+                    Some(existing_sig) => match req.conflict_policy {
+                        ArrConflictPolicy::ReuseIdentical if existing_sig == &sig => {
+                            dp_diff.to_merge_or_reuse += 1;
+                        }
+                        ArrConflictPolicy::ReuseIdentical => {
+                            let avail = 128usize.saturating_sub(pref_prefix.chars().count());
+                            let pref_key = format!("{pref_prefix}{}", truncate_chars(&name, avail)).to_ascii_lowercase();
+                            if existing_dps.get(&pref_key) == Some(&sig) {
+                                dp_diff.to_merge_or_reuse += 1;
+                            } else {
+                                dp_diff.to_rename += 1;
+                            }
+                        }
                         ArrConflictPolicy::PrefixWithSource => dp_diff.to_rename += 1,
                         ArrConflictPolicy::Skip => dp_diff.to_skip += 1,
-                    }
-                } else {
-                    dp_diff.to_create += 1;
+                    },
                 }
             }
             for rp in &snap.release_profiles {
                 let (mapped, w) = map_arr_release_profile(rp);
                 warnings.extend(w);
+                let name = truncate_chars(mapped.name.trim(), 128);
                 if mapped.source_indexer_id.is_some() {
                     warnings.push(format!(
                         "Release Profile '{}': indexer scope will be cleared until Phase 2 migrates indexers",
-                        mapped.name
+                        name
                     ));
                 }
-                if existing_rps.contains(&mapped.name.to_ascii_lowercase()) {
-                    match req.conflict_policy {
-                        ArrConflictPolicy::ReuseIdentical => rp_diff.to_merge_or_reuse += 1,
+                let sig = rp_sig_from_mapped(&mapped, &|tid| src_tag_names.get(&tid).cloned());
+                let key = name.to_ascii_lowercase();
+                match existing_rps.get(&key) {
+                    None => rp_diff.to_create += 1,
+                    Some(existing_sig) => match req.conflict_policy {
+                        ArrConflictPolicy::ReuseIdentical if existing_sig == &sig => {
+                            rp_diff.to_merge_or_reuse += 1;
+                        }
+                        ArrConflictPolicy::ReuseIdentical => {
+                            let avail = 128usize.saturating_sub(pref_prefix.chars().count());
+                            let pref_key = format!("{pref_prefix}{}", truncate_chars(&name, avail)).to_ascii_lowercase();
+                            if existing_rps.get(&pref_key) == Some(&sig) {
+                                rp_diff.to_merge_or_reuse += 1;
+                            } else {
+                                rp_diff.to_rename += 1;
+                            }
+                        }
                         ArrConflictPolicy::PrefixWithSource => rp_diff.to_rename += 1,
                         ArrConflictPolicy::Skip => rp_diff.to_skip += 1,
-                    }
-                } else {
-                    rp_diff.to_create += 1;
+                    },
                 }
             }
         }
@@ -226,12 +353,29 @@ impl ArrMigrationService {
         }
 
         if req.scope.import_naming_and_management {
-            let (_, w) = map_arr_naming_and_management(
+            if snap
+                .media_management_config
+                .as_ref()
+                .is_some_and(|m| m.use_script_import == Some(true))
+            {
+                warnings.push(
+                    "Source server has custom script import enabled; Marquee does not execute external import scripts"
+                        .to_string(),
+                );
+            }
+            let (mut overlay, w) = map_arr_naming_and_management(
                 snap.naming_config.as_ref(),
                 snap.media_management_config.as_ref(),
                 snap.source_kind,
             );
             warnings.extend(w);
+            validate_remote_management_overlay(
+                &mut overlay,
+                self.data_dir.as_path(),
+                &existing_root_paths,
+                &mut warnings,
+            )
+            .await;
         }
 
         if snap.prowlarr_indexers_count > 0 {

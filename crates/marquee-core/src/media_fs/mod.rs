@@ -29,7 +29,7 @@ pub use crate::outbox::{
 };
 
 pub use metadata::{
-    ExtractedFileMetadata, FileScoreExtra, extract_file_metadata,
+    ExistingFileProvenance, ExtractedFileMetadata, FileScoreExtra, extract_file_metadata,
     extract_file_metadata_with_context, extract_file_metadata_with_extra,
 };
 pub use paths::{

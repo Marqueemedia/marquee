@@ -36,6 +36,18 @@ pub struct ExtractedFileMetadata {
     pub media_info_json: Option<String>,
 }
 
+/// Previously persisted file provenance used as fallback during same-size rescans so
+/// migrated `*arr` metadata (`release_group`, `quality_source`, `quality_tier`, `edition`,
+/// `revision`) is not wiped when a renamed filename lacks original scene tokens.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExistingFileProvenance<'a> {
+    pub release_group: Option<&'a str>,
+    pub quality_source: Option<&'a str>,
+    pub quality_tier: Option<&'a str>,
+    pub edition: Option<&'a str>,
+    pub revision: Option<&'a str>,
+}
+
 /// Optional Simple Profile / Custom Format scoring inputs for file metadata extraction so
 /// `importer/` and `scanner/` persist `custom_format_score` and `{Custom Formats}` rename tags
 /// identically to `marquee-db::rollups` and live `acquisition::search`.
@@ -44,6 +56,7 @@ pub struct FileScoreExtra<'a> {
     pub community_bad_groups: &'a [String],
     pub is_anime_content: bool,
     pub is_daily_series: bool,
+    pub fallback_provenance: Option<ExistingFileProvenance<'a>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,6 +192,48 @@ pub fn extract_file_metadata_with_extra(
         media_info_json = serde_json::to_string(info).ok();
     }
 
+    if let Some(prov) = extra.fallback_provenance {
+        if parsed.release_group.is_none() {
+            parsed.release_group = prov
+                .release_group
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if parsed.quality_source.is_none() {
+            parsed.quality_source = prov
+                .quality_source
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if parsed.edition.is_none() {
+            parsed.edition = prov
+                .edition
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if parsed.revision == marquee_domain::parser::ReleaseRevision::default()
+            && let Some(rev) = prov.revision.map(str::trim).filter(|s| !s.is_empty())
+        {
+            match rev.to_ascii_lowercase().as_str() {
+                "repack" => {
+                    parsed.revision.version = 2;
+                    parsed.revision.is_repack = true;
+                }
+                "proper" => {
+                    parsed.revision.version = 2;
+                }
+                "real" => {
+                    parsed.revision.version = 2;
+                    parsed.revision.real = 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
     if parsed.release_group.as_deref().is_some_and(|rg| {
         is_suspect_release_group(
             rg,
@@ -190,7 +245,19 @@ pub fn extract_file_metadata_with_extra(
         parsed.release_group = None;
     }
 
-    let quality_tier = Some(resolve_quality_name(&parsed));
+    let resolved_tier = resolve_quality_name(&parsed);
+    let quality_tier = if (resolved_tier.eq_ignore_ascii_case("Unknown")
+        || parsed.quality_source.is_none())
+        && let Some(prov_tier) = extra
+            .fallback_provenance
+            .and_then(|p| p.quality_tier)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Unknown"))
+    {
+        Some(prov_tier.to_string())
+    } else {
+        Some(resolved_tier)
+    };
 
     let (custom_format_score, rename_custom_formats) = match (profile, ruleset) {
         (Some(prof), Some(rs)) => {
@@ -239,7 +306,18 @@ pub fn extract_file_metadata_with_extra(
 
     let audio_languages_csv = join_csv(&audio_languages);
     let subtitle_languages_csv = join_csv(&subtitle_languages);
-    let revision = parsed.revision.label().map(str::to_string);
+    let revision = parsed
+        .revision
+        .label()
+        .map(str::to_string)
+        .or_else(|| {
+            extra
+                .fallback_provenance
+                .and_then(|p| p.revision)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
     ExtractedFileMetadata {
         resolution: parsed.resolution.clone(),

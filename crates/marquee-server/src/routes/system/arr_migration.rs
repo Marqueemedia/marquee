@@ -402,6 +402,16 @@ fn parse_pos_id(raw: &str, field: &'static str) -> Result<i64, ApiError> {
 }
 
 fn parse_plan_request(body: ArrMigrationPlanBody) -> Result<ArrMigrationPlanRequest, ApiError> {
+    if body.root_mappings.len() > marquee_core::arr_migration::MAX_ROOT_MAPPINGS {
+        return Err(ApiError::validation(
+            "root_mappings",
+            format!(
+                "Too many root folder mappings ({}); maximum is {}",
+                body.root_mappings.len(),
+                marquee_core::arr_migration::MAX_ROOT_MAPPINGS
+            ),
+        ));
+    }
     let mut mappings = Vec::with_capacity(body.root_mappings.len());
     for m in body.root_mappings {
         let library_id = LibraryId::new(parse_pos_id(&m.library_id, "root_mappings.library_id")?);

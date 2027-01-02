@@ -311,3 +311,99 @@ async fn arr_migration_http_rbac_validation_and_redaction() {
     assert!(audit.to_string().contains("system.arr_migration_started"));
     assert!(runtime.shutdown_gracefully(Duration::from_secs(5)).await);
 }
+
+#[tokio::test]
+async fn arr_migration_http_four_case_validation_parity() {
+    let (_dir, runtime, app, _admin, _api_key) =
+        boot_admin_env("arr_migration_http_val.sqlite", ProxyConfig::default()).await;
+    let lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/data/movies-val".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+    let server = mount_radarr_stub().await;
+    let secret_key = "radarr-http-val-secret";
+    let admin_cookie = web_login_cookie(&app, "admin", "StrongPassword123!").await;
+    let admin_headers = [("Cookie", admin_cookie.as_str()), ("X-Requested-With", "Marquee")];
+
+    // source_kind mismatch -> 400 on inspect
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/system/migrations/arr/inspect",
+        &admin_headers,
+        Some(json!({ "source_kind": "sonarr", "base_url": server.uri(), "api_key": secret_key })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // empty root_mappings flagged on preview
+    let (st, _, empty_prev) = send(
+        &app,
+        Method::POST,
+        "/api/v1/system/migrations/arr/preview",
+        &admin_headers,
+        Some(json!({ "base_url": server.uri(), "api_key": secret_key, "root_mappings": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!empty_prev["root_mapping_issues"].as_array().unwrap().is_empty());
+
+    // half-specified prefix -> 400 on start
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/system/migrations/arr/start",
+        &admin_headers,
+        Some(json!({
+            "base_url": server.uri(),
+            "api_key": secret_key,
+            "root_mappings": [{
+                "source_root_path": "/movies",
+                "library_id": lib.id.as_i64().to_string(),
+                "target_root_folder_id": rf_id.as_i64().to_string(),
+                "path_prefix_from": "/movies"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // >64 root_mappings -> 400 on start
+    let too_many: Vec<_> = (0..65)
+        .map(|i| json!({
+            "source_root_path": format!("/movies-{i}"),
+            "library_id": lib.id.as_i64().to_string(),
+            "target_root_folder_id": rf_id.as_i64().to_string(),
+        }))
+        .collect();
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/system/migrations/arr/start",
+        &admin_headers,
+        Some(json!({ "base_url": server.uri(), "api_key": secret_key, "root_mappings": too_many })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    assert!(runtime.shutdown_gracefully(Duration::from_secs(5)).await);
+}

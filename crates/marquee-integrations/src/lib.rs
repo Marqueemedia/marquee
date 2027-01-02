@@ -44,11 +44,11 @@ pub use arr_import::{
     ArrNamingConfig, ArrQualityDefinition, ArrQualityProfile, ArrReleaseProfile,
     ArrRemotePathMapping, ArrRootFolder, ArrSeries, ArrSourceKind, ArrSystemStatus, ArrTag,
     MappedArrCustomFormat, MappedArrDelayProfile, MappedArrMediaFile, MappedArrNamingOverlay,
-    MappedArrQualityProfile, MappedArrReleaseProfile, count_prowlarr_managed_indexers,
-    decode_indexer_flags_bitmask, map_arr_custom_format, map_arr_delay_profile,
-    map_arr_media_file_fields, map_arr_naming_and_management, map_arr_quality_profile,
-    map_arr_release_profile, normalize_arr_minimum_availability, remap_arr_folder_path,
-    validate_arr_naming_template,
+    MappedArrQualityProfile, MappedArrReleaseProfile, SourceKindMismatchError,
+    count_prowlarr_managed_indexers, decode_indexer_flags_bitmask, map_arr_custom_format,
+    map_arr_delay_profile, map_arr_media_file_fields, map_arr_naming_and_management,
+    map_arr_quality_profile, map_arr_release_profile, normalize_arr_minimum_availability,
+    remap_arr_folder_path, validate_arr_naming_template, validate_arr_relative_path,
 };
 pub use artwork::{
     ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, ArtworkFetchPolicy, BANNER_MAX_H, BANNER_MAX_W,

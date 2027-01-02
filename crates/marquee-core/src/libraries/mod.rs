@@ -8,7 +8,7 @@
 
 mod crud;
 mod root_folders;
-mod validation;
+pub(crate) mod validation;
 mod virtual_libraries;
 
 use std::collections::{BTreeSet, HashMap};
@@ -36,7 +36,7 @@ pub(crate) use virtual_libraries::vl_to_view;
 
 pub(super) const MAX_ROOT_FOLDERS_PER_LIBRARY: usize = 64;
 pub(super) const SQL_IN_CHUNK_SIZE: usize = 500;
-pub(super) const ROOT_FOLDERS_GLOBAL_LOCK: &str = "root_folders:global";
+pub(crate) const ROOT_FOLDERS_GLOBAL_LOCK: &str = "root_folders:global";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryTagRef {

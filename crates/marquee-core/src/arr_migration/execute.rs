@@ -51,9 +51,31 @@ impl JobHandler for ArrMigrationJobHandler {
             )
             .await;
 
-        let snap = client
-            .fetch_core_snapshot(Some(payload.source_kind), &ctx.cancel, |_, _| {})
-            .await?;
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<(i32, String)>(4);
+        let snap = {
+            let fetch_fut = client.fetch_core_snapshot(
+                Some(payload.source_kind),
+                &ctx.cancel,
+                move |done, total| {
+                    if total > 0 && (done == total || done.is_multiple_of(10)) {
+                        let pct = (5 + ((done as f64 / total as f64) * 35.0) as i32).min(40);
+                        let _ = prog_tx
+                            .try_send((pct, format!("Fetching source catalog ({done}/{total})...")));
+                    }
+                },
+            );
+            tokio::pin!(fetch_fut);
+            loop {
+                tokio::select! {
+                    res = &mut fetch_fut => break res?,
+                    maybe_prog = prog_rx.recv() => {
+                        if let Some((pct, msg)) = maybe_prog {
+                            let _ = ctx.report_progress(pct, 100, Some(msg)).await;
+                        }
+                    }
+                }
+            }
+        };
 
         if ctx.cancel.is_cancelled() {
             bail!("Arr migration cancelled before committing rules");
@@ -84,7 +106,19 @@ impl JobHandler for ArrMigrationJobHandler {
         .await?;
         svc.quality.invalidate_ruleset();
 
+        let ruleset = crate::quality::load_compiled_ruleset_from_db(svc.db.read().conn())
+            .await
+            .ok();
+        let profiles_map: HashMap<i64, marquee_domain::quality::QualityProfile> = svc
+            .quality
+            .list_profiles()
+            .await?
+            .into_iter()
+            .map(|pv| (pv.id.as_i64(), crate::quality::profile_view_to_domain(&pv)))
+            .collect();
+
         apply_naming_and_management(
+            &svc.db,
             &svc.config_store,
             &svc.settings,
             &svc.data_dir,
@@ -102,6 +136,11 @@ impl JobHandler for ArrMigrationJobHandler {
         let mut media_id_map: HashMap<i64, i64> = HashMap::new();
         let mut ep_id_map: HashMap<i64, i64> = HashMap::new();
         let mut need_refresh_ids: Vec<i64> = Vec::new();
+        let mut exclusion_media_type: &'static str = if snap.source_kind.is_sonarr() {
+            "series"
+        } else {
+            "movie"
+        };
 
         if payload.scope.import_catalog_and_files {
             let _ = ctx
@@ -112,6 +151,12 @@ impl JobHandler for ArrMigrationJobHandler {
                 )
                 .await;
             let mappings = resolve_or_create_root_folders(&svc.db, &payload.root_mappings).await?;
+            if snap.source_kind.is_sonarr()
+                && !mappings.is_empty()
+                && mappings.iter().all(|m| m.library_media_type == "anime")
+            {
+                exclusion_media_type = "anime";
+            }
             let col_map =
                 commit_collections(&svc.db, &snap.collections, &mappings, &rules, &mut report)
                     .await?;
@@ -138,6 +183,8 @@ impl JobHandler for ArrMigrationJobHandler {
                         &snap.series_episode_files,
                         &mappings,
                         &rules,
+                        &profiles_map,
+                        ruleset.as_ref(),
                         payload.cutover_mode,
                         &mut report,
                     )
@@ -167,6 +214,8 @@ impl JobHandler for ArrMigrationJobHandler {
                         &mappings,
                         &rules,
                         &col_map,
+                        &profiles_map,
+                        ruleset.as_ref(),
                         payload.cutover_mode,
                         &mut report,
                     )
@@ -191,6 +240,7 @@ impl JobHandler for ArrMigrationJobHandler {
             commit_exclusions_and_blocklist(
                 &svc.db,
                 snap.source_kind,
+                exclusion_media_type,
                 &snap.exclusions,
                 &snap.blocklist,
                 &media_id_map,
@@ -208,7 +258,7 @@ impl JobHandler for ArrMigrationJobHandler {
                     Some("Scheduling background metadata refresh...".to_string()),
                 )
                 .await;
-            let limit = need_refresh_ids.len().min(500);
+            let limit = need_refresh_ids.len().clamp(1, 5000);
             let _ = svc
                 .jobs
                 .enqueue(EnqueueJobRequest {

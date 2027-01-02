@@ -187,16 +187,19 @@ pub fn map_arr_custom_format(
     ))
 }
 
-fn def_mb_limits(def: Option<&ArrQualityDefinition>) -> (Option<f64>, Option<f64>) {
+fn def_mb_limits(def: Option<&ArrQualityDefinition>) -> (Option<f64>, Option<f64>, Option<f64>) {
     let Some(d) = def else {
-        return (None, None);
+        return (None, None, None);
     };
-    let min = d.min_size.filter(|&v| v.is_finite() && v > 0.0);
+    let min = d.min_size.filter(|&v| v.is_finite() && v > 0.0 && v < 1999.0);
     // `*arr` uses 0 or >= 1999 MB/min as the sentinel for "unlimited".
     let max = d
         .max_size
         .filter(|&v| v.is_finite() && v > 0.0 && v < 1999.0);
-    (min, max)
+    let preferred = d
+        .preferred_size
+        .filter(|&v| v.is_finite() && v > 0.0 && v < 1999.0);
+    (min, max, preferred)
 }
 
 fn is_collapsed_sd_tier(raw: &str) -> bool {
@@ -220,6 +223,7 @@ fn canonical_tier_rank(name: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_profile_tier(
     order: &mut Vec<String>,
     map: &mut BTreeMap<String, QualityTierConfig>,
@@ -227,6 +231,7 @@ fn merge_profile_tier(
     allowed: bool,
     min_mb: Option<f64>,
     max_mb: Option<f64>,
+    pref_mb: Option<f64>,
     group: Option<String>,
 ) {
     if let Some(existing) = map.get_mut(&canon) {
@@ -237,21 +242,50 @@ fn merge_profile_tier(
                 order.remove(pos);
             }
             order.push(canon);
-            if min_mb.is_some() {
-                existing.min_mb_per_min = min_mb;
-            }
-            if max_mb.is_some() {
-                existing.max_mb_per_min = max_mb;
-            }
+            // Replace bounds unconditionally so a previously disabled sub-tier never leaves
+            // stale limits that invert `min_mb_per_min > max_mb_per_min`.
+            existing.min_mb_per_min = min_mb;
+            existing.max_mb_per_min = max_mb;
+            existing.preferred_mb_per_min = pref_mb;
             if group.is_some() {
                 existing.group = group;
             }
-        } else {
+        } else if allowed && was_allowed {
+            // Widen to the union of both allowed sub-tiers (None = unbounded).
+            existing.min_mb_per_min = match (existing.min_mb_per_min, min_mb) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            };
+            existing.max_mb_per_min = match (existing.max_mb_per_min, max_mb) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+            existing.preferred_mb_per_min = match (existing.preferred_mb_per_min, pref_mb) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+            .map(|p| {
+                let mut v = p;
+                if let Some(lo) = existing.min_mb_per_min {
+                    v = v.max(lo);
+                }
+                if let Some(hi) = existing.max_mb_per_min {
+                    v = v.min(hi);
+                }
+                v
+            });
+            if existing.group.is_none() {
+                existing.group = group;
+            }
+        } else if !was_allowed {
             if existing.min_mb_per_min.is_none() {
                 existing.min_mb_per_min = min_mb;
             }
             if existing.max_mb_per_min.is_none() {
                 existing.max_mb_per_min = max_mb;
+            }
+            if existing.preferred_mb_per_min.is_none() {
+                existing.preferred_mb_per_min = pref_mb;
             }
             if existing.group.is_none() {
                 existing.group = group;
@@ -266,7 +300,7 @@ fn merge_profile_tier(
                 allowed,
                 min_mb_per_min: min_mb,
                 max_mb_per_min: max_mb,
-                preferred_mb_per_min: None,
+                preferred_mb_per_min: pref_mb,
                 group,
             },
         );
@@ -303,8 +337,17 @@ pub fn map_arr_quality_profile(
             collapsed_sd.insert(qref.name.clone());
         }
         let canon = normalize_external_quality(&qref.name)?;
-        let (min_mb, max_mb) = def_mb_limits(defs_by_id.get(&qref.id).copied());
-        merge_profile_tier(order, tiers_map, canon.clone(), allowed, min_mb, max_mb, group);
+        let (min_mb, max_mb, pref_mb) = def_mb_limits(defs_by_id.get(&qref.id).copied());
+        merge_profile_tier(
+            order,
+            tiers_map,
+            canon.clone(),
+            allowed,
+            min_mb,
+            max_mb,
+            pref_mb,
+            group,
+        );
         if qref.id != 0 {
             cutoff_map.insert(qref.id, canon.clone());
         }
@@ -346,10 +389,12 @@ pub fn map_arr_quality_profile(
         }
     }
 
-    // Build ordered tier list preserving `*arr` order, then append any missing canonical tiers disabled.
+    // Build ordered tier list reversing `*arr`'s lowest-to-highest order into Marquee's
+    // highest-to-lowest rank order (index 0 = highest quality), then append any missing
+    // canonical tiers disabled.
     let mut qualities = Vec::with_capacity(CANONICAL_QUALITIES.len());
     let mut seen = BTreeSet::new();
-    for name in &order {
+    for name in order.iter().rev() {
         if let Some(cfg) = tiers_map.get(name)
             && seen.insert(cfg.name.to_ascii_lowercase())
         {
@@ -845,7 +890,7 @@ pub fn map_arr_media_file_fields(
         .map(|c| format!("{c:.1}"));
 
     MappedArrMediaFile {
-        relative_path: relative_path.replace('\\', "/").trim_start_matches('/').to_string(),
+        relative_path: validate_arr_relative_path(relative_path).unwrap_or_default(),
         size_bytes: size_bytes.max(0),
         original_filename,
         release_group: non_empty_opt(release_group),
@@ -863,6 +908,40 @@ pub fn map_arr_media_file_fields(
         audio_languages: media_info.and_then(|m| non_empty_opt(m.audio_languages.as_deref())),
         subtitle_languages: media_info.and_then(|m| non_empty_opt(m.subtitles.as_deref())),
     }
+}
+
+/// Validates and normalizes a relative media file path from `*arr` (`movieFile.relativePath`
+/// or `episodeFile.relativePath`), rejecting traversal (`..`), drive prefixes, control chars,
+/// and empty paths.
+pub fn validate_arr_relative_path(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("relative path contains control characters".to_string());
+    }
+    let norm = raw.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches('/');
+    if stripped.is_empty() {
+        return Err("relative path is empty".to_string());
+    }
+    if stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        return Err("relative path must not contain a Windows drive prefix".to_string());
+    }
+    let mut comps = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("relative path contains '..' traversal".to_string());
+        }
+        comps.push(seg);
+    }
+    if comps.is_empty() {
+        return Err("relative path is empty".to_string());
+    }
+    Ok(comps.join("/"))
 }
 
 fn split_normalized_components(path: &str) -> Result<(bool, String, Vec<String>), String> {

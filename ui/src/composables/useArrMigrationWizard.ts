@@ -172,6 +172,8 @@ export function useArrMigrationWizard() {
     };
   }
 
+  let pollSeq = 0;
+
   async function runInspect(): Promise<void> {
     error.value = '';
     if (!baseUrl.value.trim() || !apiKey.value.trim()) {
@@ -189,6 +191,7 @@ export function useArrMigrationWizard() {
       if (disposed) return;
       inspectResult.value = res;
       previewResult.value = null;
+      rootMappings.value = [];
     } catch (err) {
       if (disposed) return;
       error.value = errorMessage(err, 'Failed to connect to source server.');
@@ -215,8 +218,8 @@ export function useArrMigrationWizard() {
           target_mode: defaultRf ? 'existing' : 'create',
           target_root_folder_id: defaultRf ? String(defaultRf.id) : '',
           create_target_root_path: defaultRf ? '' : rf.path,
-          path_prefix_from: rf.path,
-          path_prefix_to: defaultRf ? defaultRf.path : rf.path,
+          path_prefix_from: '',
+          path_prefix_to: '',
           version_label: 'Standard',
         }));
       }
@@ -238,7 +241,6 @@ export function useArrMigrationWizard() {
     if (firstRf) {
       row.target_mode = 'existing';
       row.target_root_folder_id = String(firstRf.id);
-      row.path_prefix_to = firstRf.path;
     } else {
       row.target_mode = 'create';
       row.target_root_folder_id = '';
@@ -267,10 +269,13 @@ export function useArrMigrationWizard() {
 
   async function refreshActiveJob(): Promise<void> {
     const id = activeJobId.value;
-    if (!id || disposed) return;
+    if (!id || disposed || isTerminalJobState(jobState.value)) return;
+    const seq = ++pollSeq;
     try {
       const job = await getJob(id);
-      if (disposed || activeJobId.value !== id) return;
+      if (disposed || activeJobId.value !== id || seq !== pollSeq || isTerminalJobState(jobState.value)) {
+        return;
+      }
       jobState.value = job.state;
       if (job.progress_total > 0) {
         progressPct.value = Math.min(100, Math.round((job.progress_current / job.progress_total) * 100));
@@ -279,15 +284,18 @@ export function useArrMigrationWizard() {
         progressMessage.value = job.progress_message;
       }
       if (job.state === 'succeeded') {
+        jobError.value = '';
         progressPct.value = 100;
         finalReport.value = (job.result ?? null) as ArrMigrationReportSummary | null;
         stopPolling();
       } else if (job.state === 'failed' || job.state === 'cancelled') {
         jobError.value = job.error_message || `Migration job ${job.state}.`;
         stopPolling();
+      } else {
+        jobError.value = '';
       }
     } catch (err) {
-      if (disposed) return;
+      if (disposed || seq !== pollSeq || isTerminalJobState(jobState.value)) return;
       jobError.value = errorMessage(err, 'Failed to poll migration job status.');
     }
   }
@@ -303,6 +311,7 @@ export function useArrMigrationWizard() {
       if (disposed) return;
       // Clear secret immediately once accepted by server memory vault.
       clearSecret();
+      pollSeq = 0;
       activeJobId.value = res.job_id;
       jobState.value = 'queued';
       progressPct.value = 0;
@@ -337,6 +346,7 @@ export function useArrMigrationWizard() {
   function resetWizard(): void {
     stopPolling();
     clearSecret();
+    pollSeq = 0;
     step.value = 1;
     error.value = '';
     baseUrl.value = '';
@@ -356,7 +366,7 @@ export function useArrMigrationWizard() {
   }
 
   useSseEvent('job.progress', (ev) => {
-    if (activeJobId.value && ev.job_id === activeJobId.value) {
+    if (activeJobId.value && ev.job_id === activeJobId.value && !isTerminalJobState(jobState.value)) {
       if (ev.total > 0) {
         progressPct.value = Math.min(100, Math.round((ev.current / ev.total) * 100));
       }

@@ -11,28 +11,34 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
 
-use marquee_db::DbPools;
-use marquee_db::entities::{
-    collections, download_blocklist, download_blocklist_episodes, episodes, import_exclusions,
-    media_external_ids, media_file_episodes, media_files, media_items, root_folders, seasons,
-    series_details, version_target_episodes, version_target_tags, version_targets,
+use marquee_db::{
+    DbPools, acquire_tx_advisory_locks,
+    entities::{
+        collections, download_blocklist, download_blocklist_episodes, episodes, import_exclusions,
+        libraries, media_external_ids, media_file_episodes, media_files, media_items, root_folders,
+        seasons, series_details, version_target_episodes, version_target_tags, version_targets,
+    },
+    rollups::recompute_target_rollups_with_policy,
 };
-use marquee_db::rollups::recompute_target_rollups_with_policy;
 use marquee_domain::VersionTargetId;
+use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_integrations::arr_import::{
     ArrBlocklistRecord, ArrCollection, ArrEpisode, ArrEpisodeFile, ArrImportExclusion, ArrMovie,
     ArrSeries, ArrSourceKind, MappedArrMediaFile, map_arr_media_file_fields,
-    normalize_arr_minimum_availability, remap_arr_folder_path,
+    normalize_arr_minimum_availability, remap_arr_folder_path, validate_arr_relative_path,
 };
 
 use crate::error::CoreError;
+use crate::libraries::ROOT_FOLDERS_GLOBAL_LOCK;
+use crate::libraries::validation::check_root_folder_lexical_overlap_sync;
 use super::commit_rules::RuleCommitMaps;
-use super::{ArrCutoverMode, ArrMigrationReport, ArrRootFolderMappingInput};
+use super::{ArrCutoverMode, ArrMigrationReport, ArrRootFolderMappingInput, truncate_chars, truncate_opt};
 
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedRootMapping {
     pub(super) source_root: String,
     pub(super) library_id: i64,
+    pub(super) library_media_type: String,
     pub(super) root_folder_id: i64,
     pub(super) target_root_path: String,
     pub(super) prefix_from: Option<String>,
@@ -91,18 +97,100 @@ fn clean_opt_str(raw: Option<String>) -> Option<String> {
     raw.filter(|s| !s.trim().is_empty())
 }
 
-async fn find_media_item_by_ext(tx: &DatabaseTransaction, lookups: &[(&'static str, String)]) -> Result<Option<i64>, CoreError> {
+async fn find_media_item_by_ext(
+    tx: &DatabaseTransaction,
+    lookups: &[(&'static str, String)],
+    expected_media_type: &str,
+    source_tvdb_id: Option<i32>,
+) -> Result<Option<i64>, CoreError> {
     for (provider, ext_id) in lookups {
-        if let Some(row) = media_external_ids::Entity::find()
+        let rows = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::Provider.eq(*provider))
             .filter(media_external_ids::Column::ExternalId.eq(ext_id.as_str()))
-            .one(tx)
-            .await?
-        {
-            return Ok(Some(row.media_item_id));
+            .all(tx)
+            .await?;
+        for row in rows {
+            let Some(item) = media_items::Entity::find_by_id(row.media_item_id)
+                .one(tx)
+                .await?
+            else {
+                continue;
+            };
+            let mt_ok = item.media_type == expected_media_type;
+            if !mt_ok {
+                continue;
+            }
+            // Prevent split-cour anime with distinct TVDB IDs (but shared TMDB/IMDB) from colliding.
+            if let Some(src_tvdb) = source_tvdb_id
+                && *provider != "tvdb"
+                && let Some(existing_tvdb) = media_external_ids::Entity::find()
+                    .filter(media_external_ids::Column::MediaItemId.eq(item.id))
+                    .filter(media_external_ids::Column::Provider.eq("tvdb"))
+                    .one(tx)
+                    .await?
+                && existing_tvdb.external_id.trim() != src_tvdb.to_string()
+            {
+                continue;
+            }
+            return Ok(Some(item.id));
         }
     }
     Ok(None)
+}
+
+async fn resolve_target_for_mapping_tx(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    media_item_id: i64,
+    root_folder_id: i64,
+    folder_path: &str,
+    preferred_label: &str,
+    source_kind: ArrSourceKind,
+) -> Result<(Option<i64>, String), CoreError> {
+    let existing = version_targets::Entity::find()
+        .filter(version_targets::Column::LibraryId.eq(library_id))
+        .filter(version_targets::Column::MediaItemId.eq(media_item_id))
+        .all(tx)
+        .await?;
+    // First reuse an exact (root_folder_id, folder_path) match so re-runs are strictly idempotent.
+    if let Some(exact) = existing
+        .iter()
+        .find(|vt| vt.root_folder_id == root_folder_id && vt.folder_path == folder_path)
+    {
+        return Ok((Some(exact.id), exact.label.clone()));
+    }
+    let taken: BTreeSet<String> = existing
+        .iter()
+        .map(|vt| vt.label.to_ascii_lowercase())
+        .collect();
+    let base = truncate_chars(preferred_label.trim(), 64);
+    let base = if base.is_empty() { "Standard".to_string() } else { base };
+    if !taken.contains(&base.to_ascii_lowercase()) {
+        return Ok((None, base));
+    }
+    let prefix = format!("[{}] ", source_kind.display_name());
+    let cand = format!("{prefix}{}", truncate_chars(&base, 64usize.saturating_sub(prefix.chars().count())));
+    if !taken.contains(&cand.to_ascii_lowercase()) {
+        return Ok((None, cand));
+    }
+    for n in 2..=999 {
+        let suffix = format!(" ({n})");
+        let numbered = format!(
+            "{}{suffix}",
+            truncate_chars(&base, 64usize.saturating_sub(suffix.chars().count()))
+        );
+        if !taken.contains(&numbered.to_ascii_lowercase()) {
+            return Ok((None, numbered));
+        }
+    }
+    let suffix = format!(" ({})", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    Ok((
+        None,
+        format!(
+            "{}{suffix}",
+            truncate_chars(&base, 64usize.saturating_sub(suffix.chars().count()))
+        ),
+    ))
 }
 
 async fn ensure_external_id_tx(tx: &DatabaseTransaction, media_item_id: i64, provider: &str, external_id: &str) -> Result<(), CoreError> {
@@ -126,7 +214,7 @@ async fn ensure_external_id_tx(tx: &DatabaseTransaction, media_item_id: i64, pro
 }
 
 async fn attach_target_tags_tx(tx: &DatabaseTransaction, target_id: i64, src_tags: &[i32], tag_map: &HashMap<i32, i64>) -> Result<(), CoreError> {
-    let existing: BTreeSet<i64> = version_target_tags::Entity::find()
+    let mut existing: BTreeSet<i64> = version_target_tags::Entity::find()
         .filter(version_target_tags::Column::VersionTargetId.eq(target_id))
         .all(tx)
         .await?
@@ -134,7 +222,7 @@ async fn attach_target_tags_tx(tx: &DatabaseTransaction, target_id: i64, src_tag
         .map(|r| r.tag_id)
         .collect();
     for src_tid in src_tags {
-        if let Some(&local_tid) = tag_map.get(src_tid) && !existing.contains(&local_tid) {
+        if let Some(&local_tid) = tag_map.get(src_tid) && existing.insert(local_tid) {
             version_target_tags::ActiveModel { version_target_id: Set(target_id), tag_id: Set(local_tid) }.insert(tx).await?;
         }
     }
@@ -162,21 +250,21 @@ async fn insert_or_reuse_media_file_tx(
         version_target_id: Set(target_id),
         relative_path: Set(mapped.relative_path),
         size_bytes: Set(mapped.size_bytes),
-        resolution: Set(mapped.resolution),
-        video_codec: Set(mapped.video_codec),
-        hdr_format: Set(mapped.hdr_format),
-        audio_codec: Set(mapped.audio_codec),
-        audio_channels: Set(mapped.audio_channels),
-        audio_languages: Set(mapped.audio_languages),
-        subtitle_languages: Set(mapped.subtitle_languages),
-        release_group: Set(mapped.release_group),
-        quality_source: Set(mapped.quality_source),
-        quality_tier: Set(mapped.quality_tier),
+        resolution: Set(truncate_opt(mapped.resolution, 32)),
+        video_codec: Set(truncate_opt(mapped.video_codec, 32)),
+        hdr_format: Set(truncate_opt(mapped.hdr_format, 32)),
+        audio_codec: Set(truncate_opt(mapped.audio_codec, 32)),
+        audio_channels: Set(truncate_opt(mapped.audio_channels, 16)),
+        audio_languages: Set(truncate_opt(mapped.audio_languages, 255)),
+        subtitle_languages: Set(truncate_opt(mapped.subtitle_languages, 255)),
+        release_group: Set(truncate_opt(mapped.release_group, 64)),
+        quality_source: Set(truncate_opt(mapped.quality_source, 32)),
+        quality_tier: Set(truncate_opt(mapped.quality_tier, 64)),
         custom_format_score: Set(mapped.custom_format_score),
-        edition: Set(mapped.edition),
-        original_filename: Set(mapped.original_filename),
+        edition: Set(truncate_opt(mapped.edition, 128)),
+        original_filename: Set(truncate_opt(mapped.original_filename, 512)),
         indexer_flags_json: Set(flags_json),
-        revision: Set(mapped.revision),
+        revision: Set(truncate_opt(mapped.revision, 32)),
         discovered_at: Set(discovered_at),
         ..Default::default()
     }
@@ -190,27 +278,47 @@ pub(super) async fn resolve_or_create_root_folders(db: &DbPools, inputs: &[ArrRo
     db.write_tx_retry(|tx| {
         let owned = owned.clone();
         Box::pin(async move {
+            acquire_tx_advisory_locks(tx, &[ROOT_FOLDERS_GLOBAL_LOCK]).await?;
             let now = Utc::now().fixed_offset();
             let mut out = Vec::with_capacity(owned.len());
             for m in owned {
+                let lib = libraries::Entity::find_by_id(m.library_id.as_i64())
+                    .one(tx)
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound(format!("Library {} not found", m.library_id)))?;
                 let (rf_id, tgt_path) = if let Some(existing_id) = m.target_root_folder_id {
                     let row = root_folders::Entity::find_by_id(existing_id.as_i64())
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Root folder {existing_id} not found")))?;
+                    if row.library_id != lib.id {
+                        return Err(CoreError::Conflict(format!("Root folder {existing_id} does not belong to library '{}'", lib.name)));
+                    }
                     (row.id, row.path)
                 } else {
                     let new_path = m.create_target_root_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
                         .ok_or_else(|| CoreError::validation(format!("Missing target root folder for '{}'", m.source_root_path), Some("root_mappings")))?;
-                    if let Some(existing) = root_folders::Entity::find().filter(root_folders::Column::Path.eq(new_path)).one(tx).await? {
-                        if existing.library_id != m.library_id.as_i64() {
-                            return Err(CoreError::Conflict(format!("Root folder '{new_path}' belongs to another library")));
+                    let norm_path = if new_path.len() > 1 {
+                        new_path.trim_end_matches(['/', '\\']).to_string()
+                    } else {
+                        new_path.to_string()
+                    };
+                    if let Some(existing) = root_folders::Entity::find().filter(root_folders::Column::Path.eq(&norm_path)).one(tx).await? {
+                        if existing.library_id != lib.id {
+                            return Err(CoreError::Conflict(format!("Root folder '{norm_path}' belongs to another library")));
                         }
                         (existing.id, existing.path)
                     } else {
+                        let all_existing: Vec<String> = root_folders::Entity::find()
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|r| r.path)
+                            .collect();
+                        check_root_folder_lexical_overlap_sync(&norm_path, &all_existing, "create_target_root_path")?;
                         let inserted = root_folders::ActiveModel {
-                            library_id: Set(m.library_id.as_i64()),
-                            path: Set(new_path.to_string()),
+                            library_id: Set(lib.id),
+                            path: Set(norm_path),
                             is_default: Set(false),
                             created_at: Set(now),
                             ..Default::default()
@@ -218,10 +326,14 @@ pub(super) async fn resolve_or_create_root_folders(db: &DbPools, inputs: &[ArrRo
                         (inserted.id, inserted.path)
                     }
                 };
-                let label = m.version_label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Standard").to_string();
+                let label = truncate_chars(
+                    m.version_label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Standard"),
+                    64,
+                );
                 out.push(ResolvedRootMapping {
                     source_root: m.source_root_path.trim().to_string(),
-                    library_id: m.library_id.as_i64(),
+                    library_id: lib.id,
+                    library_media_type: lib.media_type,
                     root_folder_id: rf_id,
                     target_root_path: tgt_path,
                     prefix_from: m.path_prefix_from,
@@ -258,7 +370,7 @@ pub(super) async fn commit_collections(
                 let rf = c.root_folder_path.as_deref().and_then(|rp| find_mapping(&maps, Some(rp), rp));
                 let inserted = collections::ActiveModel {
                     tmdb_id: Set(c.tmdb_id),
-                    title: Set(c.title.trim().to_string()),
+                    title: Set(truncate_chars(c.title.trim(), 255)),
                     overview: Set(clean_opt_str(c.overview)),
                     monitored: Set(c.monitored),
                     library_id: Set(rf.map(|m| m.library_id)),
@@ -289,18 +401,36 @@ pub(super) async fn commit_movies_chunk(
     mappings: &[ResolvedRootMapping],
     rules: &RuleCommitMaps,
     col_map: &HashMap<i32, i64>,
+    profiles: &HashMap<i64, QualityProfile>,
+    ruleset: Option<&CompiledRuleset>,
     cutover_mode: ArrCutoverMode,
     report: &mut ArrMigrationReport,
 ) -> Result<(HashMap<i64, i64>, Vec<i64>), CoreError> {
-    let (movies, maps, tag_map, prof_map, prof_langs, cols) = (
+    let (movies, maps, tag_map, prof_map, prof_langs, cols, profs, rs) = (
         chunk.to_vec(), mappings.to_vec(), rules.tag_map.clone(),
         rules.profile_map.clone(), rules.profile_languages.clone(), col_map.clone(),
+        profiles.clone(), ruleset.cloned(),
     );
     let (movie_id_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns) = db.write_tx_retry(|tx| {
-        let (movies, maps, tag_map, prof_map, prof_langs, cols) = (
-            movies.clone(), maps.clone(), tag_map.clone(), prof_map.clone(), prof_langs.clone(), cols.clone(),
+        let (movies, maps, tag_map, prof_map, prof_langs, cols, profs, rs) = (
+            movies.clone(), maps.clone(), tag_map.clone(), prof_map.clone(), prof_langs.clone(),
+            cols.clone(), profs.clone(), rs.clone(),
         );
         Box::pin(async move {
+            let mut lock_keys: Vec<String> = Vec::new();
+            for m in &movies {
+                if m.tmdb_id > 0 { lock_keys.push(format!("catalog:ext:tmdb_movie:{}", m.tmdb_id)); }
+                if let Some(imdb) = m.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    lock_keys.push(format!("catalog:ext:imdb:{imdb}"));
+                }
+            }
+            lock_keys.sort();
+            lock_keys.dedup();
+            if !lock_keys.is_empty() {
+                let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+                acquire_tx_advisory_locks(tx, &lock_refs).await?;
+            }
+
             let now = Utc::now().fixed_offset();
             let (mut mid_map, mut need_refresh, mut warns) = (HashMap::new(), Vec::new(), Vec::new());
             let (mut ic, mut ir, mut tc, mut tr, mut fc, mut fr, mut sk) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
@@ -311,21 +441,21 @@ pub(super) async fn commit_movies_chunk(
                     sk += 1; continue;
                 };
                 let folder_path = match remap_arr_folder_path(&m.path, &mapping.source_root, &mapping.target_root_path, mapping.prefix_from.as_deref(), mapping.prefix_to.as_deref()) {
-                    Ok(fp) => fp,
+                    Ok(fp) => truncate_chars(&fp, 512),
                     Err(e) => { warns.push(format!("Skipped movie '{}': {e}", m.title)); sk += 1; continue; }
                 };
                 let mut lookups = Vec::new();
                 if m.tmdb_id > 0 { lookups.push(("tmdb_movie", m.tmdb_id.to_string())); }
                 if let Some(imdb) = m.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) { lookups.push(("imdb", imdb.to_string())); }
 
-                let media_item_id = if let Some(id) = find_media_item_by_ext(tx, &lookups).await? { ir += 1; id } else {
+                let media_item_id = if let Some(id) = find_media_item_by_ext(tx, &lookups, "movie", None).await? { ir += 1; id } else {
                     let sort_title = m.sort_title.as_deref().map(str::trim).filter(|s| !s.is_empty())
                         .map(str::to_ascii_lowercase).unwrap_or_else(|| m.title.to_ascii_lowercase());
                     let inserted = media_items::ActiveModel {
                         media_type: Set("movie".to_string()),
-                        title: Set(m.title.trim().to_string()),
-                        original_title: Set(clean_opt_str(m.original_title)),
-                        sort_title: Set(sort_title),
+                        title: Set(truncate_chars(m.title.trim(), 255)),
+                        original_title: Set(truncate_opt(clean_opt_str(m.original_title), 255)),
+                        sort_title: Set(truncate_chars(&sort_title, 255)),
                         year: Set(m.year.filter(|&y| y > 0)),
                         overview: Set(clean_opt_str(m.overview)),
                         status: Set(normalize_movie_status(m.status.as_deref())),
@@ -339,19 +469,19 @@ pub(super) async fn commit_movies_chunk(
                 };
                 mid_map.insert(m.id, media_item_id);
 
-                let existing_vt = version_targets::Entity::find()
-                    .filter(version_targets::Column::LibraryId.eq(mapping.library_id))
-                    .filter(version_targets::Column::MediaItemId.eq(media_item_id))
-                    .filter(version_targets::Column::Label.eq(mapping.version_label.as_str()))
-                    .one(tx).await?;
-                let target_id = if let Some(vt) = existing_vt { tr += 1; vt.id } else {
+                let (existing_vt_id, resolved_label) = resolve_target_for_mapping_tx(
+                    tx, mapping.library_id, media_item_id, mapping.root_folder_id,
+                    &folder_path, &mapping.version_label, ArrSourceKind::Radarr,
+                ).await?;
+                let local_qp_id = prof_map.get(&m.quality_profile_id).copied();
+                let target_id = if let Some(vt_id) = existing_vt_id { tr += 1; vt_id } else {
                     let inserted = version_targets::ActiveModel {
                         media_item_id: Set(media_item_id),
                         library_id: Set(mapping.library_id),
                         root_folder_id: Set(mapping.root_folder_id),
-                        label: Set(mapping.version_label.clone()),
+                        label: Set(resolved_label),
                         folder_path: Set(folder_path),
-                        quality_profile_id: Set(prof_map.get(&m.quality_profile_id).copied()),
+                        quality_profile_id: Set(local_qp_id),
                         monitored: Set(m.monitored && cutover_mode != ArrCutoverMode::ImportUnmonitored),
                         monitor_preset: Set("all".to_string()),
                         monitor_new_items: Set("all".to_string()),
@@ -369,16 +499,25 @@ pub(super) async fn commit_movies_chunk(
                 attach_target_tags_tx(tx, target_id, &m.tags, &tag_map).await?;
 
                 if let Some(mf) = &m.movie_file {
-                    let mapped = map_arr_media_file_fields(
-                        &mf.relative_path, mf.size, mf.scene_name.as_deref(), mf.original_file_path.as_deref(),
-                        mf.release_group.as_deref(), mf.edition.as_deref(), &mf.quality, mf.custom_format_score,
-                        &mf.indexer_flags.0, mf.media_info.as_ref(),
-                    );
-                    let (_, created) = insert_or_reuse_media_file_tx(tx, target_id, mapped, parse_rfc3339_opt(mf.date_added.as_deref()).unwrap_or(now)).await?;
-                    if created { fc += 1; } else { fr += 1; }
+                    match validate_arr_relative_path(&mf.relative_path) {
+                        Ok(rel) if rel.chars().count() <= 512 => {
+                            let mapped = map_arr_media_file_fields(
+                                &rel, mf.size, mf.scene_name.as_deref(), mf.original_file_path.as_deref(),
+                                mf.release_group.as_deref(), mf.edition.as_deref(), &mf.quality, mf.custom_format_score,
+                                &mf.indexer_flags.0, mf.media_info.as_ref(),
+                            );
+                            let (_, created) = insert_or_reuse_media_file_tx(tx, target_id, mapped, parse_rfc3339_opt(mf.date_added.as_deref()).unwrap_or(now)).await?;
+                            if created { fc += 1; } else { fr += 1; }
+                        }
+                        Ok(_) => warns.push(format!("Skipped movie file for '{}': relative_path exceeds 512 chars", m.title)),
+                        Err(reason) => warns.push(format!("Skipped movie file for '{}': {reason}", m.title)),
+                    }
                 }
-                // rescore_files=false preserves migrated custom_format_score values verbatim.
-                let _ = recompute_target_rollups_with_policy(tx, VersionTargetId::new(target_id), None, None, false, None).await?;
+                let eff_qp = version_targets::Entity::find_by_id(target_id)
+                    .one(tx).await?.and_then(|v| v.quality_profile_id)
+                    .and_then(|pid| profs.get(&pid));
+                // rescore_files=false preserves migrated custom_format_score while computing accurate cutoff_met.
+                let _ = recompute_target_rollups_with_policy(tx, VersionTargetId::new(target_id), eff_qp, rs.as_ref(), false, None).await?;
             }
             Ok::<_, CoreError>((mid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns))
         })
@@ -399,22 +538,40 @@ pub(super) async fn commit_series_chunk(
     files_by_series: &HashMap<i64, Vec<ArrEpisodeFile>>,
     mappings: &[ResolvedRootMapping],
     rules: &RuleCommitMaps,
+    profiles: &HashMap<i64, QualityProfile>,
+    ruleset: Option<&CompiledRuleset>,
     cutover_mode: ArrCutoverMode,
     report: &mut ArrMigrationReport,
 ) -> Result<(HashMap<i64, i64>, HashMap<i64, i64>, Vec<i64>), CoreError> {
-    let (series_vec, maps, tag_map, prof_map, prof_langs) = (
+    let (series_vec, maps, tag_map, prof_map, prof_langs, profs, rs) = (
         chunk.to_vec(), mappings.to_vec(), rules.tag_map.clone(),
         rules.profile_map.clone(), rules.profile_languages.clone(),
+        profiles.clone(), ruleset.cloned(),
     );
     let local_eps: HashMap<i64, Vec<ArrEpisode>> = chunk.iter().filter_map(|s| eps_by_series.get(&s.id).map(|v| (s.id, v.clone()))).collect();
     let local_files: HashMap<i64, Vec<ArrEpisodeFile>> = chunk.iter().filter_map(|s| files_by_series.get(&s.id).map(|v| (s.id, v.clone()))).collect();
 
     let (sid_map, eid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns) = db.write_tx_retry(|tx| {
-        let (series_vec, maps, tag_map, prof_map, prof_langs, local_eps, local_files) = (
+        let (series_vec, maps, tag_map, prof_map, prof_langs, local_eps, local_files, profs, rs) = (
             series_vec.clone(), maps.clone(), tag_map.clone(), prof_map.clone(),
-            prof_langs.clone(), local_eps.clone(), local_files.clone(),
+            prof_langs.clone(), local_eps.clone(), local_files.clone(), profs.clone(), rs.clone(),
         );
         Box::pin(async move {
+            let mut lock_keys: Vec<String> = Vec::new();
+            for s in &series_vec {
+                if s.tvdb_id > 0 { lock_keys.push(format!("catalog:ext:tvdb:{}", s.tvdb_id)); }
+                if let Some(tid) = s.tmdb_id.filter(|&id| id > 0) { lock_keys.push(format!("catalog:ext:tmdb_tv:{tid}")); }
+                if let Some(imdb) = s.imdb_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    lock_keys.push(format!("catalog:ext:imdb:{imdb}"));
+                }
+            }
+            lock_keys.sort();
+            lock_keys.dedup();
+            if !lock_keys.is_empty() {
+                let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+                acquire_tx_advisory_locks(tx, &lock_refs).await?;
+            }
+
             let now = Utc::now().fixed_offset();
             let (mut sid_map, mut eid_map, mut need_refresh, mut warns) = (HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
             let (mut ic, mut ir, mut tc, mut tr, mut fc, mut fr, mut sk) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
@@ -425,7 +582,7 @@ pub(super) async fn commit_series_chunk(
                     sk += 1; continue;
                 };
                 let folder_path = match remap_arr_folder_path(&s.path, &mapping.source_root, &mapping.target_root_path, mapping.prefix_from.as_deref(), mapping.prefix_to.as_deref()) {
-                    Ok(fp) => fp,
+                    Ok(fp) => truncate_chars(&fp, 512),
                     Err(e) => { warns.push(format!("Skipped series '{}': {e}", s.title)); sk += 1; continue; }
                 };
                 let mut lookups = Vec::new();
@@ -433,13 +590,15 @@ pub(super) async fn commit_series_chunk(
                 if let Some(tid) = s.tmdb_id.filter(|&id| id > 0) { lookups.push(("tmdb_tv", tid.to_string())); }
                 if let Some(imdb) = s.imdb_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) { lookups.push(("imdb", imdb.to_string())); }
 
-                let media_item_id = if let Some(id) = find_media_item_by_ext(tx, &lookups).await? { ir += 1; id } else {
+                let item_mt = if mapping.library_media_type == "anime" { "anime" } else { "series" };
+                let src_tvdb = (s.tvdb_id > 0).then_some(s.tvdb_id);
+                let media_item_id = if let Some(id) = find_media_item_by_ext(tx, &lookups, item_mt, src_tvdb).await? { ir += 1; id } else {
                     let sort_title = s.sort_title.as_deref().map(str::trim).filter(|v| !v.is_empty())
                         .map(str::to_ascii_lowercase).unwrap_or_else(|| s.title.to_ascii_lowercase());
                     let inserted = media_items::ActiveModel {
-                        media_type: Set("series".to_string()),
-                        title: Set(s.title.trim().to_string()),
-                        sort_title: Set(sort_title),
+                        media_type: Set(item_mt.to_string()),
+                        title: Set(truncate_chars(s.title.trim(), 255)),
+                        sort_title: Set(truncate_chars(&sort_title, 255)),
                         year: Set(s.year.filter(|&y| y > 0)),
                         overview: Set(clean_opt_str(s.overview)),
                         status: Set(normalize_series_status(s.status.as_deref())),
@@ -451,8 +610,8 @@ pub(super) async fn commit_series_chunk(
                     series_details::ActiveModel {
                         media_item_id: Set(inserted.id),
                         series_type: Set(normalize_series_type(&s.series_type).to_string()),
-                        network_name: Set(clean_opt_str(s.network)),
-                        air_time: Set(clean_opt_str(s.air_time)),
+                        network_name: Set(truncate_opt(clean_opt_str(s.network), 128)),
+                        air_time: Set(truncate_opt(clean_opt_str(s.air_time), 32)),
                         episode_ordering: Set("tvdb_aired".to_string()),
                         ..Default::default()
                     }.insert(tx).await?;
@@ -460,18 +619,17 @@ pub(super) async fn commit_series_chunk(
                 };
                 sid_map.insert(s.id, media_item_id);
 
-                let existing_vt = version_targets::Entity::find()
-                    .filter(version_targets::Column::LibraryId.eq(mapping.library_id))
-                    .filter(version_targets::Column::MediaItemId.eq(media_item_id))
-                    .filter(version_targets::Column::Label.eq(mapping.version_label.as_str()))
-                    .one(tx).await?;
+                let (existing_vt_id, resolved_label) = resolve_target_for_mapping_tx(
+                    tx, mapping.library_id, media_item_id, mapping.root_folder_id,
+                    &folder_path, &mapping.version_label, ArrSourceKind::Sonarr,
+                ).await?;
                 let monitor_new_items = match s.monitor_new_items.as_deref().map(str::to_ascii_lowercase).as_deref() { Some("none") => "none", _ => "all" };
-                let target_id = if let Some(vt) = existing_vt { tr += 1; vt.id } else {
+                let target_id = if let Some(vt_id) = existing_vt_id { tr += 1; vt_id } else {
                     let inserted = version_targets::ActiveModel {
                         media_item_id: Set(media_item_id),
                         library_id: Set(mapping.library_id),
                         root_folder_id: Set(mapping.root_folder_id),
-                        label: Set(mapping.version_label.clone()),
+                        label: Set(resolved_label),
                         folder_path: Set(folder_path),
                         quality_profile_id: Set(prof_map.get(&s.quality_profile_id).copied()),
                         monitored: Set(s.monitored && cutover_mode != ArrCutoverMode::ImportUnmonitored),
@@ -490,6 +648,7 @@ pub(super) async fn commit_series_chunk(
                 };
                 attach_target_tags_tx(tx, target_id, &s.tags, &tag_map).await?;
 
+                let season_monitored: HashMap<i32, bool> = s.seasons.iter().map(|sn| (sn.season_number, sn.monitored)).collect();
                 let mut season_ids: HashMap<i32, i64> = seasons::Entity::find().filter(seasons::Column::MediaItemId.eq(media_item_id)).all(tx).await?
                     .into_iter().map(|r| (r.season_number, r.id)).collect();
                 let mut existing_eps: HashMap<(i32, i32), i64> = episodes::Entity::find().filter(episodes::Column::MediaItemId.eq(media_item_id)).all(tx).await?
@@ -508,8 +667,9 @@ pub(super) async fn commit_series_chunk(
                             media_item_id: Set(media_item_id), season_id: Set(season_id),
                             season_number: Set(ep.season_number), episode_number: Set(ep.episode_number),
                             absolute_number: Set(ep.absolute_episode_number),
-                            title: Set(clean_opt_str(ep.title)), overview: Set(clean_opt_str(ep.overview)),
-                            air_date: Set(clean_opt_str(ep.air_date)),
+                            title: Set(truncate_opt(clean_opt_str(ep.title), 255)),
+                            overview: Set(clean_opt_str(ep.overview)),
+                            air_date: Set(truncate_opt(clean_opt_str(ep.air_date), 16)),
                             air_timestamp: Set(parse_rfc3339_opt(ep.air_date_utc.as_deref())),
                             runtime_mins: Set(ep.runtime.filter(|&r| r > 0)),
                             ..Default::default()
@@ -517,10 +677,11 @@ pub(super) async fn commit_series_chunk(
                         existing_eps.insert((ep.season_number, ep.episode_number), created.id); created.id
                     };
                     eid_map.insert(ep.id, local_ep_id);
+                    let s_mon = season_monitored.get(&ep.season_number).copied().unwrap_or(true);
                     if existing_vtes.insert(local_ep_id) {
                         version_target_episodes::ActiveModel {
                             version_target_id: Set(target_id), episode_id: Set(local_ep_id),
-                            monitored: Set(ep.monitored && cutover_mode != ArrCutoverMode::ImportUnmonitored),
+                            monitored: Set(s_mon && ep.monitored && cutover_mode != ArrCutoverMode::ImportUnmonitored),
                             has_file: Set(false), cutoff_met: Set(false),
                         }.insert(tx).await?;
                     }
@@ -530,25 +691,33 @@ pub(super) async fn commit_series_chunk(
                 }
 
                 for ef in local_files.get(&s.id).cloned().unwrap_or_default() {
+                    let rel = match validate_arr_relative_path(&ef.relative_path) {
+                        Ok(r) if r.chars().count() <= 512 => r,
+                        Ok(_) => { warns.push(format!("Skipped episode file for '{}': relative_path exceeds 512 chars", s.title)); continue; }
+                        Err(reason) => { warns.push(format!("Skipped episode file for '{}': {reason}", s.title)); continue; }
+                    };
                     let mapped = map_arr_media_file_fields(
-                        &ef.relative_path, ef.size, ef.scene_name.as_deref(), ef.original_file_path.as_deref(),
+                        &rel, ef.size, ef.scene_name.as_deref(), ef.original_file_path.as_deref(),
                         ef.release_group.as_deref(), None, &ef.quality, ef.custom_format_score,
                         &ef.indexer_flags.0, ef.media_info.as_ref(),
                     );
                     let (local_fid, created) = insert_or_reuse_media_file_tx(tx, target_id, mapped, parse_rfc3339_opt(ef.date_added.as_deref()).unwrap_or(now)).await?;
                     if created { fc += 1; } else { fr += 1; }
                     if let Some(ep_ids) = file_to_local_eps.get(&ef.id) {
-                        let links: BTreeSet<i64> = media_file_episodes::Entity::find()
+                        let mut links: BTreeSet<i64> = media_file_episodes::Entity::find()
                             .filter(media_file_episodes::Column::MediaFileId.eq(local_fid))
                             .all(tx).await?.into_iter().map(|r| r.episode_id).collect();
                         for &eid in ep_ids {
-                            if !links.contains(&eid) {
+                            if links.insert(eid) {
                                 media_file_episodes::ActiveModel { media_file_id: Set(local_fid), episode_id: Set(eid) }.insert(tx).await?;
                             }
                         }
                     }
                 }
-                let _ = recompute_target_rollups_with_policy(tx, VersionTargetId::new(target_id), None, None, false, None).await?;
+                let eff_qp = version_targets::Entity::find_by_id(target_id)
+                    .one(tx).await?.and_then(|v| v.quality_profile_id)
+                    .and_then(|pid| profs.get(&pid));
+                let _ = recompute_target_rollups_with_policy(tx, VersionTargetId::new(target_id), eff_qp, rs.as_ref(), false, None).await?;
             }
             Ok::<_, CoreError>((sid_map, eid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns))
         })
@@ -565,6 +734,7 @@ pub(super) async fn commit_series_chunk(
 pub(super) async fn commit_exclusions_and_blocklist(
     db: &DbPools,
     kind: ArrSourceKind,
+    exclusion_media_type: &'static str,
     exclusions: &[ArrImportExclusion],
     blocklist: &[ArrBlocklistRecord],
     media_id_map: &HashMap<i64, i64>,
@@ -572,7 +742,7 @@ pub(super) async fn commit_exclusions_and_blocklist(
     report: &mut ArrMigrationReport,
 ) -> Result<(), CoreError> {
     let (excl, bl, mid_map, eid_map) = (exclusions.to_vec(), blocklist.to_vec(), media_id_map.clone(), ep_id_map.clone());
-    let mt = if kind.is_sonarr() { "series" } else { "movie" };
+    let mt = exclusion_media_type;
 
     let (ex_c, ex_r, ex_s, bl_c, bl_r, bl_s) = db.write_tx_retry(|tx| {
         let (excl, bl, mid_map, eid_map) = (excl.clone(), bl.clone(), mid_map.clone(), eid_map.clone());
@@ -591,16 +761,16 @@ pub(super) async fn commit_exclusions_and_blocklist(
                 if dup_tmdb || dup_tvdb { ex_r += 1; continue; }
                 import_exclusions::ActiveModel {
                     media_type: Set(mt.to_string()), tmdb_id: Set(tmdb_id), tvdb_id: Set(tvdb_id),
-                    title: Set(ex.title.trim().to_string()), year: Set(ex.movie_year.filter(|&y| y > 0)),
+                    title: Set(truncate_chars(ex.title.trim(), 255)), year: Set(ex.movie_year.filter(|&y| y > 0)),
                     created_at: Set(now), ..Default::default()
                 }.insert(tx).await?;
                 ex_c += 1;
             }
             for b in bl {
-                let title = b.source_title.trim();
+                let title = truncate_chars(b.source_title.trim(), 512);
                 if title.is_empty() { bl_s += 1; continue; }
                 let local_mid = b.movie_id.or(b.series_id).and_then(|sid| mid_map.get(&sid).copied());
-                let mut q = download_blocklist::Entity::find().filter(download_blocklist::Column::ReleaseTitle.eq(title));
+                let mut q = download_blocklist::Entity::find().filter(download_blocklist::Column::ReleaseTitle.eq(title.as_str()));
                 q = match local_mid {
                     Some(mid) => q.filter(download_blocklist::Column::MediaItemId.eq(mid)),
                     None => q.filter(download_blocklist::Column::MediaItemId.is_null()),
@@ -608,16 +778,19 @@ pub(super) async fn commit_exclusions_and_blocklist(
                 if q.one(tx).await?.is_some() { bl_r += 1; continue; }
                 let inserted = download_blocklist::ActiveModel {
                     media_item_id: Set(local_mid),
-                    indexer_name: Set(clean_opt_str(b.indexer)),
+                    indexer_name: Set(truncate_opt(clean_opt_str(b.indexer), 128)),
                     protocol: Set(normalize_blocklist_protocol(&b.protocol).to_string()),
-                    release_title: Set(title.to_string()),
+                    release_title: Set(title),
                     download_id: Set(None),
                     reason: Set(clean_opt_str(b.message).unwrap_or_else(|| format!("Migrated from {}", kind.display_name()))),
                     created_at: Set(parse_rfc3339_opt(b.date.as_deref()).unwrap_or(now)),
                     ..Default::default()
                 }.insert(tx).await?;
+                let mut seen_ep_ids = BTreeSet::new();
                 for src_eid in b.episode_ids {
-                    if let Some(&local_eid) = eid_map.get(&src_eid) {
+                    if let Some(&local_eid) = eid_map.get(&src_eid)
+                        && seen_ep_ids.insert(local_eid)
+                    {
                         download_blocklist_episodes::ActiveModel { blocklist_id: Set(inserted.id), episode_id: Set(local_eid) }.insert(tx).await?;
                     }
                 }
