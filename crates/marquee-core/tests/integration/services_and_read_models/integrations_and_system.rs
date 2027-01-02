@@ -1197,7 +1197,9 @@ async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
 
 #[tokio::test]
 async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
+    Box::pin(async {
     let (runtime, _dir) = boot_runtime().await;
+    let runtime = Box::new(runtime);
     let (admin, _) = runtime
         .auth
         .initial_setup(
@@ -1635,7 +1637,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert_eq!(rot.user_live_activities, 1);
     assert_eq!(rot.activity_monitors, 1);
 
-    let rotated_runtime = AppRuntime::new(runtime.db.clone(), new_key);
+    let rotated_runtime = Box::new(AppRuntime::new(runtime.db.clone(), new_key));
     let meta = rotated_runtime
         .settings
         .get_metadata()
@@ -1737,6 +1739,8 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             "tracearr-rot-secret"
         );
     }
+    })
+    .await;
 }
 
 #[tokio::test]
