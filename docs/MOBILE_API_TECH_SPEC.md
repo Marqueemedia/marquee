@@ -126,7 +126,7 @@ Allows apps to validate compatibility, subpath routing, and push capabilities be
 {
   "instance_id": "0195f3c8-7a2e-7b31-9d4f-8e2c1a0b3c4d",
   "instance_name": "Living Room Marquee",
-  "server_version": "2.1.0-rc.1",
+  "server_version": "3.0.0",
   "api_version": 1,
   "min_ios_version": "0.1.0",
   "min_android_version": "0.1.0",

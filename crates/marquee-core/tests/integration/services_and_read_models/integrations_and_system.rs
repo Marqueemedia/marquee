@@ -2356,7 +2356,7 @@ async fn pg_concurrent_live_activity_and_target_notification_lock_ordering() {
     let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
     let runtime = AppRuntime::new(db, key);
     let tag = uuid::Uuid::new_v4().simple().to_string();
-    let (admin, _) = runtime
+    let admin = match runtime
         .auth
         .initial_setup(
             marquee_core::SetupRequest {
@@ -2368,7 +2368,66 @@ async fn pg_concurrent_live_activity_and_target_notification_lock_ordering() {
             None,
         )
         .await
-        .expect("setup admin");
+    {
+        Ok((p, _)) => p,
+        Err(marquee_core::CoreError::Conflict(_)) => {
+            use marquee_db::entities::{roles, user_roles, users};
+            use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+            let now_fx = chrono::Utc::now().fixed_offset();
+            let uid = uuid::Uuid::new_v4();
+            let uname = format!("pg_la_user_{tag}");
+            runtime
+                .db
+                .write_tx_retry(|tx| {
+                    let uid_s = uid.to_string();
+                    let uname_c = uname.clone();
+                    Box::pin(async move {
+                        let role = roles::Entity::find()
+                            .filter(roles::Column::Name.eq("Admin"))
+                            .one(tx)
+                            .await?
+                            .expect("Admin role seeded");
+                        users::ActiveModel {
+                            id: Set(uid_s.clone()),
+                            username: Set(uname_c),
+                            password_hash: Set(Some("unused".to_string())),
+                            disabled: Set(false),
+                            preferences_json: Set("{}".to_string()),
+                            created_at: Set(now_fx),
+                            updated_at: Set(now_fx),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                        user_roles::ActiveModel {
+                            user_id: Set(uid_s),
+                            role_id: Set(role.id),
+                            source: Set("manual".to_string()),
+                        }
+                        .insert(tx)
+                        .await?;
+                        Ok::<_, sea_orm::DbErr>(())
+                    })
+                })
+                .await
+                .expect("seed isolated pg_la user");
+            marquee_core::AuthPrincipal {
+                user_id: marquee_domain::UserId::from(uid),
+                username: uname,
+                email: None,
+                roles: vec!["Admin".to_string()],
+                permissions: ["library.view".to_string()].into_iter().collect(),
+                auth_method: marquee_core::AuthMethod::Session,
+                api_key_id: None,
+                session_token_hash: None,
+                session_provider: Some("local".to_string()),
+                session_subject: None,
+                credential_expires_at: None,
+                auth_epoch: 0,
+            }
+        }
+        Err(e) => panic!("setup admin failed: {e}"),
+    };
 
     let now = chrono::Utc::now().fixed_offset();
     let (target_id, dev_id) = runtime
@@ -2468,7 +2527,8 @@ async fn pg_concurrent_live_activity_and_target_notification_lock_ordering() {
                         version_target_id: target_id,
                         episode_id: None,
                         push_token: secrecy::SecretString::from(
-                            "aabbccddeeff00112233445566778899".to_string(),
+                            "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+                                .to_string(),
                         ),
                         ttl_hours: Some(4),
                     },

@@ -806,7 +806,7 @@ impl WatchCompletionHook for RequestService {
                 None => self
                     .warmup_movie_sequel(ev, auto_cfg.auto_search_on_add)
                     .await
-                    .map(|ok| usize::from(ok)),
+                    .map(usize::from),
                 Some(eid) => self
                     .warmup_next_season(ev, eid, auto_cfg.auto_search_on_add, remaining_budget)
                     .await,
