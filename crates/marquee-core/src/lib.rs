@@ -163,7 +163,8 @@ pub use activity_monitors::{
     TerminateMonitorStreamInput, aad_activity_monitor_token,
 };
 pub use matchmaker::{
-    CreateMatchmakerRoomInput, MAX_CONCURRENT_ROOMS, MAX_ROOM_PARTICIPANTS, MatchmakerMatchView,
+    CreateMatchmakerRoomInput, MAX_ACTIVE_ROOMS_PER_HOST, MAX_CONCURRENT_ROOMS,
+    MAX_ROOM_PARTICIPANTS, MatchmakerMatchView,
     MatchmakerParticipantView, MatchmakerRoomView, MatchmakerService, MatchmakerVoteChoice,
 };
 pub use media_servers::{

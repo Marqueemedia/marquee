@@ -686,6 +686,18 @@ pub fn same_url_origin(a: &str, b: &str) -> bool {
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
+/// Returns `true` when two HTTP(S) URLs share both origin (scheme, host, port) and normalized path.
+/// Used for origin-and-path-bound secret anti-exfiltration on shared reverse-proxy origins.
+pub fn same_url_origin_and_path(a: &str, b: &str) -> bool {
+    if !same_url_origin(a, b) {
+        return false;
+    }
+    let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/')
+}
+
 #[cfg(test)]
 #[path = "ssrf_tests.rs"]
 mod tests;

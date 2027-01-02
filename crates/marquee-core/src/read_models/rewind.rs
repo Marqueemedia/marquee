@@ -638,14 +638,14 @@ impl ReadModelService {
         for r in &reqs {
             if matches!(r.status.as_str(), "available" | "archived" | "partially_available") {
                 requests_fulfilled += 1;
-            }
-            if let Some(mid) = r.media_item_id {
-                req_media_ids.insert(mid);
-            } else if r.tmdb_id > 0 {
-                if r.media_type.eq_ignore_ascii_case("movie") {
-                    unresolved_movie_tmdbs.push(r.tmdb_id.to_string());
-                } else {
-                    unresolved_tv_tmdbs.push(r.tmdb_id.to_string());
+                if let Some(mid) = r.media_item_id {
+                    req_media_ids.insert(mid);
+                } else if r.tmdb_id > 0 {
+                    if r.media_type.eq_ignore_ascii_case("movie") {
+                        unresolved_movie_tmdbs.push(r.tmdb_id.to_string());
+                    } else {
+                        unresolved_tv_tmdbs.push(r.tmdb_id.to_string());
+                    }
                 }
             }
         }

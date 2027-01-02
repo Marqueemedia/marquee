@@ -130,25 +130,39 @@ pub(super) fn cookie_is_secure(ctx: &RequestContext, proxy: &ProxyConfig) -> boo
     if ctx.is_https {
         return true;
     }
-    let Some(public_origin) = proxy
+    if let Some(public_origin) = proxy
         .public_origin
         .as_deref()
         .filter(|o| o.starts_with("https://"))
-    else {
-        return false;
-    };
-    if ctx
-        .request_origin
-        .as_deref()
-        .is_some_and(|origin| origin.eq_ignore_ascii_case(public_origin))
     {
-        return true;
+        if ctx
+            .request_origin
+            .as_deref()
+            .is_some_and(|origin| origin.eq_ignore_ascii_case(public_origin))
+        {
+            return true;
+        }
+        return ctx
+            .effective_host
+            .as_deref()
+            .and_then(|host| Url::parse(&format!("https://{host}")).ok())
+            .map(|u| u.origin().ascii_serialization())
+            .is_some_and(|https_origin| https_origin.eq_ignore_ascii_case(public_origin));
     }
-    ctx.effective_host
-        .as_deref()
-        .and_then(|host| Url::parse(&format!("https://{host}")).ok())
-        .map(|u| u.origin().ascii_serialization())
-        .is_some_and(|https_origin| https_origin.eq_ignore_ascii_case(public_origin))
+    // Mirror csrf_guard_middleware: in zero-config TLS-terminating reverse proxies (neither
+    // PUBLIC_URL nor TRUSTED_PROXIES configured), honor an https://<effective_host> Origin so
+    // session/OAuth cookies still carry Secure while direct HTTP LAN logins remain non-Secure.
+    if proxy.public_origin.is_none()
+        && proxy.trusted_proxies.is_empty()
+        && let (Some(req_origin), Some(host)) = (
+            ctx.request_origin.as_deref(),
+            ctx.effective_host.as_deref(),
+        )
+        && let Ok(expected) = Url::parse(&format!("https://{host}"))
+    {
+        return req_origin.eq_ignore_ascii_case(&expected.origin().ascii_serialization());
+    }
+    false
 }
 
 pub(super) fn build_session_cookie(
@@ -562,6 +576,32 @@ mod tests {
         assert!(!cookie_is_secure(
             &ctx_for(&no_public_proxy, lan_peer, &[("host", "192.168.0.19:9898")]),
             &no_public_proxy
+        ));
+
+        // 6. Zero-config TLS proxy (no PUBLIC_URL, no TRUSTED_PROXIES) honors https://<host> Origin,
+        // while direct HTTP LAN requests remain non-Secure.
+        let zero_cfg_proxy = ProxyConfig::default();
+        assert!(cookie_is_secure(
+            &ctx_for(
+                &zero_cfg_proxy,
+                lan_peer,
+                &[
+                    ("host", "marquee.local"),
+                    ("origin", "https://marquee.local"),
+                ],
+            ),
+            &zero_cfg_proxy
+        ));
+        assert!(!cookie_is_secure(
+            &ctx_for(
+                &zero_cfg_proxy,
+                lan_peer,
+                &[
+                    ("host", "192.168.0.19:9898"),
+                    ("origin", "http://192.168.0.19:9898"),
+                ],
+            ),
+            &zero_cfg_proxy
         ));
     }
 }

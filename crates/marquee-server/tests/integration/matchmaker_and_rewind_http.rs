@@ -904,6 +904,24 @@ async fn account_rewind_computes_stats_and_privacy_safe_tastemaker() {
                 .insert(tx)
                 .await?;
 
+                // Declined request for a watched series MUST NOT count in Tastemaker plays/viewers.
+                media_requests::ActiveModel {
+                    user_id: Set(alice_id.to_string()),
+                    media_type: Set("series".to_string()),
+                    tmdb_id: Set(250307),
+                    title: Set("The Pitt".to_string()),
+                    quality_profile_id: Set(qp.id),
+                    media_item_id: Set(Some(show.id)),
+                    status: Set("declined".to_string()),
+                    source: Set("manual".to_string()),
+                    monitor_future_seasons: Set(false),
+                    created_at: Set(in_year),
+                    updated_at: Set(in_year),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
                 // Duplicate server sync rows for the same movie + episode must NOT double-count
                 // movies_completed/episodes_completed or inflate distinct household viewers.
                 let srv2 = media_servers::ActiveModel {
@@ -998,4 +1016,120 @@ async fn account_rewind_computes_stats_and_privacy_safe_tastemaker() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn matchmaker_enforces_per_host_active_room_cap() {
+    use marquee_core::MAX_ACTIVE_ROOMS_PER_HOST;
+    use marquee_db::entities::{
+        libraries, media_external_ids, media_items, root_folders, version_targets,
+    };
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (_dir, runtime, app, admin, _admin_key) =
+        boot_admin_env("matchmaker_host_cap.sqlite", ProxyConfig::default()).await;
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let viewer_role = roles.iter().find(|r| r.name == "Viewer").unwrap().id;
+    let (alice_id, alice_cookie) =
+        create_user_session(&runtime, admin.user_id, viewer_role, "alice_cap", None).await;
+    let _ = alice_id;
+
+    let now = Utc::now().fixed_offset();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/tmp/mm_cap".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Cap Film".to_string()),
+                    sort_title: Set("cap film".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_external_ids::ActiveModel {
+                    media_item_id: Set(item.id),
+                    provider: Set("tmdb_movie".to_string()),
+                    external_id: Set("555001".to_string()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set("Cap Film".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    file_count: Set(1),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    for i in 0..MAX_ACTIVE_ROOMS_PER_HOST {
+        let (st, _, resp) = send(
+            &app,
+            Method::POST,
+            "/api/v1/discover/matchmaker/rooms",
+            &[
+                ("Cookie", alice_cookie.as_str()),
+                ("X-Requested-With", "Marquee"),
+            ],
+            Some(json!({ "seed_user_ids": [], "available_only": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "room {i} should succeed: {resp}");
+    }
+
+    let (st, _, resp) = send(
+        &app,
+        Method::POST,
+        "/api/v1/discover/matchmaker/rooms",
+        &[
+            ("Cookie", alice_cookie.as_str()),
+            ("X-Requested-With", "Marquee"),
+        ],
+        Some(json!({ "seed_user_ids": [], "available_only": true })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::TOO_MANY_REQUESTS,
+        "exceeding per-host cap must return 429: {resp}"
+    );
 }

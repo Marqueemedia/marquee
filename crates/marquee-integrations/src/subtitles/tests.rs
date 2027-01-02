@@ -109,6 +109,44 @@ fn unpack_handles_zip_season_pack_xz_and_rejects_rar_7z_and_entry_overflow() {
 }
 
 #[test]
+fn unpack_rejects_oversized_xz_lzma2_dictionary() {
+    fn ieee_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    }
+
+    // Minimal valid XZ stream header (CRC32 verified) with LZMA2 filter requesting a 1 GiB
+    // dictionary (prop byte 0x24 -> well above MAX_XZ_DICT_MEMORY_KIB = 32 MiB).
+    let header_flags = [0x00u8, 0x01u8]; // CRC32 check
+    let mut header = Vec::from([0xFD, b'7', b'z', b'X', b'Z', 0x00]);
+    header.extend_from_slice(&header_flags);
+    header.extend_from_slice(&ieee_crc32(&header_flags).to_le_bytes());
+
+    // Block header: total size = 12 bytes (8-byte body + 4-byte CRC32), encoded as (12/4)-1 = 2.
+    // flags = 0x00 (1 filter, no compressed/uncompressed sizes),
+    // filter id = 0x21 (LZMA2), props len = 0x01, dict prop = 0x24 (1 GiB), 3 pad bytes, CRC32.
+    let bh_body = [0x02u8, 0x00, 0x21, 0x01, 0x24, 0x00, 0x00, 0x00];
+    let mut payload = header;
+    payload.extend_from_slice(&bh_body);
+    payload.extend_from_slice(&ieee_crc32(&bh_body).to_le_bytes());
+    payload.push(0x00);
+
+    let err = extract_subtitle_payload(&payload, Some("bomb.ass.xz"), None, None)
+        .expect_err("oversized LZMA2 dict must be rejected without allocating");
+    assert!(
+        matches!(err, SubtitleProviderError::ArchiveTooLarge(_)),
+        "expected ArchiveTooLarge, got {err:?}"
+    );
+}
+
+#[test]
 fn silencedetect_parser_inverts_silence_intervals_into_speech_spans() {
     let stderr = "\
         [silencedetect @ 0x1] silence_start: 0.0\n\

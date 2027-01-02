@@ -1,7 +1,7 @@
 //! `SubtitleService` CRUD for providers and profiles, plus `SubtitleHealthLookup`.
 //!
 //! Owns DB CRUD and validation for `subtitle_providers` and `subtitle_profiles`, enforcing
-//! origin-bound secret anti-exfiltration (`same_url_origin` + TLS-downgrade guard) on edits/tests.
+//! origin-bound secret anti-exfiltration (`same_url_origin_and_path` + TLS-downgrade guard) on edits/tests.
 //! Does *not* own 3-level assignments/wanted queries (`assignments_queries.rs`) or search/sync (`engine.rs`).
 //! Invariants: all `list_*` / `get_*` methods strictly use `ReadDb`; secrets are encrypted with
 //! ChaCha20-Poly1305 bound to AAD `subtitle_provider:{id}`.
@@ -26,7 +26,7 @@ use marquee_domain::enums::{HearingImpairedPolicy, HiTagStyle, SubtitleProviderT
 use marquee_domain::subtitles::canonicalize_subtitle_language;
 use marquee_integrations::http::{
     HttpClientFactory, is_public_origin_url, redact_secrets_in_text, reject_cloud_metadata_url,
-    same_url_origin,
+    same_url_origin_and_path,
 };
 use marquee_integrations::resilience::HttpResilience;
 use marquee_integrations::subtitles::{
@@ -393,7 +393,7 @@ impl SubtitleService {
                         _ => StoredProviderSecrets::default(),
                     };
 
-                    let origin_changed = !same_url_origin(&existing.base_url, &base_url);
+                    let origin_changed = !same_url_origin_and_path(&existing.base_url, &base_url);
                     let provider_type_changed =
                         existing.provider_type != input.provider_type.as_str();
                     let tls_downgraded = !existing.allow_insecure_tls && input.allow_insecure_tls;
@@ -509,7 +509,7 @@ impl SubtitleService {
                 .or_else(|| (!provider_type_changed).then_some(existing.base_url.as_str()));
             let base_url = self.validate_base_url(input.provider_type, raw_base)?;
             let prev_secrets = self.decrypt_provider_secrets(&existing)?;
-            let origin_changed = !same_url_origin(&existing.base_url, &base_url);
+            let origin_changed = !same_url_origin_and_path(&existing.base_url, &base_url);
             let tls_downgraded = !existing.allow_insecure_tls && input.allow_insecure_tls;
             let reusing_api_key =
                 !input.clear_api_key && new_api_key.is_none() && prev_secrets.api_key.is_some();

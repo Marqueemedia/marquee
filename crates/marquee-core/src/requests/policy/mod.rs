@@ -81,7 +81,7 @@ impl RequestService {
         let store = self.config_store.clone();
         let next = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let store = store.clone();
                 let input = input.clone();
                 let actor_clone = actor_clone.clone();

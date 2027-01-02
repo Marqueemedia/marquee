@@ -347,7 +347,7 @@ pub(super) async fn create_matchmaker_room(
     Json(body): Json<CreateMatchmakerRoomBody>,
 ) -> Result<(StatusCode, Json<MatchmakerRoomResponse>), ApiError> {
     state
-        .check_interactive_rate_limit("matchmaker.room_create", principal.user_id)
+        .check_ops_rate_limit("matchmaker.room_create", principal.user_id)
         .await?;
     if body.seed_user_ids.len() > 16 {
         return Err(ApiError::validation(

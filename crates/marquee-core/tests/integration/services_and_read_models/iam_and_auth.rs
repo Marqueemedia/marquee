@@ -1143,6 +1143,34 @@ async fn auth_and_iam_stage1a_hardening() {
         .expect_err("oversized preferences must fail validation");
     assert!(matches!(pref_err, marquee_core::CoreError::Validation { .. }));
 
+    // 7b. Partial preferences update shallow-merges cleanly (and null removes keys).
+    let merged_1 = runtime
+        .iam
+        .update_user_preferences(admin.user_id, json!({ "email_notifications_enabled": false }))
+        .await
+        .expect("set email preference");
+    assert_eq!(merged_1.get("email_notifications_enabled"), Some(&json!(false)));
+    let merged_2 = runtime
+        .iam
+        .update_user_preferences(
+            admin.user_id,
+            json!({ "share_watch_profile_in_household": false }),
+        )
+        .await
+        .expect("partial update must preserve existing keys");
+    assert_eq!(merged_2.get("email_notifications_enabled"), Some(&json!(false)));
+    assert_eq!(
+        merged_2.get("share_watch_profile_in_household"),
+        Some(&json!(false))
+    );
+    let merged_3 = runtime
+        .iam
+        .update_user_preferences(admin.user_id, json!({ "share_watch_profile_in_household": null }))
+        .await
+        .expect("null removes preference key");
+    assert_eq!(merged_3.get("email_notifications_enabled"), Some(&json!(false)));
+    assert!(merged_3.get("share_watch_profile_in_household").is_none());
+
     // 8. Control chars in username rejected & `iam.user_updated` records forensic change flags.
     let ctrl_err = runtime
         .iam

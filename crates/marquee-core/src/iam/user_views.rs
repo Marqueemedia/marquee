@@ -14,6 +14,7 @@ use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::{Value, json};
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     role_permissions, roles, user_identities, user_permission_overrides, user_roles, users,
 };
@@ -326,39 +327,56 @@ impl IamService {
         id: UserId,
         prefs: Value,
     ) -> Result<Value, CoreError> {
-        if !prefs.is_object() {
+        let Some(incoming) = prefs.as_object().cloned() else {
             return Err(CoreError::validation(
                 "User preferences must be a JSON object",
                 Some("preferences"),
             ));
-        }
-        let raw = serde_json::to_string(&prefs)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing prefs: {e}")))?;
-        if raw.len() > MAX_PREFERENCES_JSON_BYTES {
-            return Err(CoreError::validation(
-                format!("Preferences JSON must not exceed {MAX_PREFERENCES_JSON_BYTES} bytes"),
-                Some("preferences"),
-            ));
-        }
+        };
         let now = Utc::now().fixed_offset();
         let uid_str = id.to_string();
-        self.db
-            .write_tx(|tx| {
+        let merged = self
+            .db
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
-                let raw = raw.clone();
+                let incoming = incoming.clone();
                 Box::pin(async move {
                     let user = users::Entity::find_by_id(&uid_str)
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
+                    let mut map = serde_json::from_str::<serde_json::Map<String, Value>>(
+                        &user.preferences_json,
+                    )
+                    .unwrap_or_default();
+                    for (k, v) in incoming {
+                        if v.is_null() {
+                            map.remove(&k);
+                        } else {
+                            map.insert(k, v);
+                        }
+                    }
+                    let merged_val = Value::Object(map);
+                    let raw = serde_json::to_string(&merged_val).map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!("Failed serializing prefs: {e}"))
+                    })?;
+                    if raw.len() > MAX_PREFERENCES_JSON_BYTES {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Preferences JSON must not exceed {MAX_PREFERENCES_JSON_BYTES} bytes"
+                            ),
+                            Some("preferences"),
+                        ));
+                    }
                     let mut am: users::ActiveModel = user.into();
                     am.preferences_json = Set(raw);
                     am.updated_at = Set(now);
                     am.update(tx).await?;
-                    Ok::<(), CoreError>(())
+                    Ok::<Value, CoreError>(merged_val)
                 })
             })
             .await?;
-        Ok(prefs)
+        Ok(merged)
     }
 }

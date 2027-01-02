@@ -74,7 +74,7 @@ impl RequestService {
         let config_store = self.config_store.clone();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let principal_clone = principal_clone.clone();
                 let override_seasons = override_seasons.clone();
                 let config_store = config_store.clone();
@@ -357,7 +357,7 @@ impl RequestService {
 
         let owner_uid = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let principal_clone = principal_clone.clone();
                 let reason = reason.clone();
                 Box::pin(async move {
@@ -482,7 +482,7 @@ impl RequestService {
 
         let (owner_uid_str, new_status) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let principal_clone = principal_clone.clone();
                 Box::pin(async move {
                     let lock_key = format!("marquee:req:id:{}", id.as_i64());
@@ -576,7 +576,7 @@ impl RequestService {
         let principal_clone = principal.clone();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let principal_clone = principal_clone.clone();
                 Box::pin(async move {
                     let target_lock = request_target_lock_key(peek_mt, peek_tmdb);

@@ -13,7 +13,6 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use secrecy::ExposeSecret;
-use url::Url;
 
 use marquee_db::PgLockExt;
 use marquee_db::entities::activity_monitors;
@@ -23,7 +22,8 @@ use marquee_integrations::activity_monitors::{
     build_activity_monitor_client,
 };
 use marquee_integrations::http::{
-    redact_secrets_in_text, reject_cloud_metadata_url, same_url_origin, validate_base_url,
+    redact_secrets_in_text, reject_cloud_metadata_url, same_url_origin_and_path,
+    validate_base_url,
 };
 
 use crate::error::{CoreError, is_unique_violation};
@@ -79,16 +79,6 @@ fn validate_monitor_url(raw: &str) -> Result<String, CoreError> {
         ));
     }
     Ok(final_url)
-}
-
-fn same_url_origin_and_path(a: &str, b: &str) -> bool {
-    if !same_url_origin(a, b) {
-        return false;
-    }
-    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
-        return false;
-    };
-    ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/')
 }
 
 fn requires_fresh_token(

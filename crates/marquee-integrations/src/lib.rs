@@ -65,7 +65,7 @@ pub use email::{
 pub use http::{
     HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,
     redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url, resolve_and_check_ssrf,
-    same_url_origin, validate_base_url,
+    same_url_origin, same_url_origin_and_path, validate_base_url,
 };
 pub use indexers::{
     HttpIndexerClient, IndexerCapabilities, IndexerCategory, IndexerClient, IndexerConfig,
@@ -160,10 +160,11 @@ pub use resilience::{HttpResilience, is_transient_status};
 pub use subtitles::{
     AnimeToshoProvider, DownloadedSubtitle, JimakuProvider, MAX_ARCHIVE_ENTRIES,
     MAX_COMPRESSED_BYTES, MAX_SUBTITLE_DOWNLOAD_BYTES, MAX_SUBTITLE_JSON_BYTES,
-    MAX_UNCOMPRESSED_BYTES, OpenSubtitlesProvider, ProviderSubtitleHit, SubDlProvider,
-    SubSourceProvider, SubtitleProvider, SubtitleProviderCapabilities, SubtitleProviderConfig,
-    SubtitleProviderError, SubtitleSearchQuery, SubvaultProvider, build_subtitle_provider,
-    extract_audio_speech_spans, extract_subtitle_payload, parse_silencedetect_to_speech_spans,
+    MAX_UNCOMPRESSED_BYTES, MAX_XZ_DICT_MEMORY_KIB, OpenSubtitlesProvider, ProviderSubtitleHit,
+    SubDlProvider, SubSourceProvider, SubtitleProvider, SubtitleProviderCapabilities,
+    SubtitleProviderConfig, SubtitleProviderError, SubtitleSearchQuery, SubvaultProvider,
+    build_subtitle_provider, extract_audio_speech_spans, extract_subtitle_payload,
+    extract_subtitle_payload_async, parse_silencedetect_to_speech_spans,
     subtitle_provider_capabilities,
 };
 pub use update_check::{

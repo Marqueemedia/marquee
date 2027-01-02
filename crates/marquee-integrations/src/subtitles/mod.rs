@@ -47,7 +47,8 @@ pub use self::subdl::SubDlProvider;
 pub use self::subsource::SubSourceProvider;
 pub use self::subvault::SubvaultProvider;
 pub use self::unpack::{
-    MAX_ARCHIVE_ENTRIES, MAX_COMPRESSED_BYTES, MAX_UNCOMPRESSED_BYTES, extract_subtitle_payload,
+    MAX_ARCHIVE_ENTRIES, MAX_COMPRESSED_BYTES, MAX_UNCOMPRESSED_BYTES, MAX_XZ_DICT_MEMORY_KIB,
+    extract_subtitle_payload, extract_subtitle_payload_async,
 };
 
 /// Strict maximum JSON metadata response size (4 MiB).

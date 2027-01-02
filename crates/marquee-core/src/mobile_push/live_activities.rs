@@ -126,6 +126,19 @@ impl MobilePushService {
                 let clean_token = clean_token.clone();
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: lock version_targets BEFORE users to prevent 40P01
+                    // deadlocks against target-locked pipelines that insert into user_notifications
+                    // (acquiring FOR KEY SHARE on users).
+                    let Some(target) = version_targets::Entity::find_by_id(input.version_target_id)
+                        .lock_shared_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            input.version_target_id
+                        )));
+                    };
                     let Some(user) = users::Entity::find_by_id(&uid)
                         .lock_exclusive_pg(tx)
                         .one(tx)
@@ -165,15 +178,6 @@ impl MobilePushService {
                             Some("device_id"),
                         ));
                     }
-                    let Some(target) = version_targets::Entity::find_by_id(input.version_target_id)
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Version target {} not found",
-                            input.version_target_id
-                        )));
-                    };
                     if let Some(ep_id) = input.episode_id {
                         let Some(ep) = episodes::Entity::find_by_id(ep_id).one(tx).await? else {
                             return Err(CoreError::NotFound(format!("Episode {ep_id} not found")));

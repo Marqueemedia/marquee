@@ -1602,6 +1602,20 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             .expect("seed mobile push rows for key rotation")
     };
 
+    // 3d. Activity monitor row encrypted with per-row AAD for rotation coverage.
+    let am_view = runtime
+        .activity_monitors
+        .create(marquee_core::SaveActivityMonitorInput {
+            name: "Rot Tracearr".to_string(),
+            monitor_type: marquee_domain::ActivityMonitorType::Tracearr,
+            base_url: "http://127.0.0.1:3000".to_string(),
+            api_token: Some(secrecy::SecretString::from("tracearr-rot-secret".to_string())),
+            allow_insecure_tls: false,
+            enabled: true,
+        })
+        .await
+        .expect("seed activity monitor for key rotation");
+
     // 4. Atomic secret key rotation from old_key -> new_key; verify fresh runtime with ONLY new_key decrypts everything.
     let new_key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
     let rot = marquee_core::rotate_database_secret_key(
@@ -1619,6 +1633,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert_eq!(rot.subtitle_providers, 1);
     assert_eq!(rot.user_push_devices, 1);
     assert_eq!(rot.user_live_activities, 1);
+    assert_eq!(rot.activity_monitors, 1);
 
     let rotated_runtime = AppRuntime::new(runtime.db.clone(), new_key);
     let meta = rotated_runtime
@@ -1701,6 +1716,25 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 .unwrap()
                 .expose_secret(),
             "live-tok-rot"
+        );
+    }
+    {
+        use marquee_db::entities::activity_monitors;
+        use sea_orm::EntityTrait;
+        use secrecy::ExposeSecret;
+        let am_row = activity_monitors::Entity::find_by_id(am_view.id.as_i64())
+            .one(rotated_runtime.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let am_aad = marquee_core::aad_activity_monitor_token(am_view.id.as_i64());
+        assert_eq!(
+            rotated_runtime
+                .secret_key
+                .decrypt_with_aad(&am_row.api_token_enc, &am_aad)
+                .expect("decrypt rotated activity monitor token")
+                .expose_secret(),
+            "tracearr-rot-secret"
         );
     }
 }
@@ -2305,4 +2339,175 @@ async fn pg_concurrent_library_delete_and_target_relocate_lock_ordering() {
             "{label} must never fail with PG deadlock: {res_str}"
         );
     }
+}
+
+#[tokio::test]
+async fn pg_concurrent_live_activity_and_target_notification_lock_ordering() {
+    use marquee_db::PgLockExt;
+    use marquee_db::entities::{libraries, media_items, root_folders, sessions, user_push_devices, version_targets};
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        return;
+    };
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap pg");
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = AppRuntime::new(db, key);
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            marquee_core::SetupRequest {
+                username: format!("pg_la_admin_{tag}"),
+                email: None,
+                password: secrecy::SecretString::from("StrongPass123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("setup admin");
+
+    let now = chrono::Utc::now().fixed_offset();
+    let (target_id, dev_id) = runtime
+        .db
+        .write_tx_retry(|tx| {
+            let uid = admin.user_id.to_string();
+            let tag = tag.clone();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set(format!("PG LA Lib {tag}")),
+                    media_type: Set("movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(format!("/tmp/pg_la_{tag}")),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set(format!("PG LA Film {tag}")),
+                    sort_title: Set(format!("pg la film {tag}")),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set(format!("PG LA Film {tag}")),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let sess = sessions::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4().to_string()),
+                    user_id: Set(uid.clone()),
+                    token_hash: Set(format!("pg-la-tok-{tag}")),
+                    client_kind: Set("mobile_ios".to_string()),
+                    expires_at: Set(now + chrono::Duration::days(1)),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let dev = user_push_devices::ActiveModel {
+                    user_id: Set(uid),
+                    session_id: Set(sess.id),
+                    platform: Set("ios".to_string()),
+                    transport: Set("relay".to_string()),
+                    push_provider: Set("apns".to_string()),
+                    apns_environment: Set("production".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>((target.id, dev.id))
+            })
+        })
+        .await
+        .expect("seed target & device");
+
+    let rt1 = runtime.clone();
+    let rt2 = runtime.clone();
+    let uid = admin.user_id;
+    let admin_p = admin.clone();
+    let t1 = tokio::spawn(async move {
+        for _ in 0..8 {
+            rt1.mobile_push
+                .register_live_activity(
+                    &admin_p,
+                    marquee_core::RegisterLiveActivityInput {
+                        device_id: dev_id,
+                        version_target_id: target_id,
+                        episode_id: None,
+                        push_token: secrecy::SecretString::from(
+                            "aabbccddeeff00112233445566778899".to_string(),
+                        ),
+                        ttl_hours: Some(4),
+                    },
+                )
+                .await?;
+        }
+        Ok::<_, marquee_core::CoreError>(())
+    });
+    let t2 = tokio::spawn(async move {
+        for i in 0..8 {
+            rt2.db
+                .write_tx_retry(|tx| {
+                    Box::pin(async move {
+                        let _ = version_targets::Entity::find_by_id(target_id)
+                            .lock_exclusive_pg(tx)
+                            .one(tx)
+                            .await?;
+                        let _ = marquee_core::enqueue_mobile_notification_for_users_tx(
+                            tx,
+                            &[uid],
+                            None,
+                            &marquee_core::MobileNotificationInput {
+                                category: "request_available".to_string(),
+                                title: format!("Ready {i}"),
+                                body: "Movie imported".to_string(),
+                                deep_link: None,
+                                metadata: marquee_core::MobileNotificationMetadata::default(),
+                            },
+                        )
+                        .await?;
+                        Ok::<_, marquee_core::CoreError>(())
+                    })
+                })
+                .await?;
+        }
+        Ok::<_, marquee_core::CoreError>(())
+    });
+
+    let (r1, r2) = tokio::join!(t1, t2);
+    r1.unwrap().expect("register_live_activity must not deadlock");
+    r2.unwrap().expect("target notification insert must not deadlock");
 }

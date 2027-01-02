@@ -33,7 +33,7 @@ use marquee_domain::QueueClass;
 use super::safe_attachment_disposition;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
-    AdminSessionSystemSettingsAndUsers, AdminWebSessionSystemSettingsAndUsers, AuthUser,
+    AdminWebSessionSystemSettingsAndUsers, AuthUser, WebSessionUser,
     RequireSystemSettings, ServerState,
 };
 use crate::proxy::RequestContext;
@@ -332,7 +332,7 @@ fn require_sqlite_backup_admin(
 )]
 pub(super) async fn download_backup(
     State(state): State<Arc<ServerState>>,
-    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    AdminWebSessionSystemSettingsAndUsers(principal): AdminWebSessionSystemSettingsAndUsers,
     Path(filename): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
@@ -425,7 +425,7 @@ pub(super) async fn restore_backup_upload(
 pub(super) async fn delete_backup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    crate::middleware::SessionUser(principal): crate::middleware::SessionUser,
+    WebSessionUser(principal): WebSessionUser,
     Path(filename): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;

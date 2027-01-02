@@ -4281,6 +4281,173 @@ async fn migration_000042_activity_monitors_constraints_and_down_up_parity() {
     crate::common::assert_sqlite_migration_down_up_preserves_tables(&url, 1, &[]).await;
 }
 
+#[tokio::test]
+async fn m0043_subtitle_provider_sub_id_text_and_down_dedup() {
+    use marquee_db::entities::{
+        libraries, media_files, media_items, media_subtitles, root_folders, subtitle_blocklist,
+        subtitle_history, version_targets,
+    };
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("m0043.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.expect("connect");
+
+    let now = chrono::Utc::now().fixed_offset();
+    let shared_prefix = "jimaku:".to_string() + &"a".repeat(121);
+    let long_id_1 = format!("{shared_prefix}_first_release_suffix.ass");
+    let long_id_2 = format!("{shared_prefix}_second_release_suffix.ass");
+    assert!(long_id_1.len() > 140 && long_id_2.len() > 140);
+    assert_eq!(&long_id_1[..128], &long_id_2[..128]);
+
+    let (sub_id, hist_id, _bl1, _bl2) = pools
+        .write_tx(|tx| {
+            let long_id_1 = long_id_1.clone();
+            let long_id_2 = long_id_2.clone();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Anime".to_string()),
+                    media_type: Set("anime".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/anime".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("anime".to_string()),
+                    title: Set("Long Sub Test".to_string()),
+                    sort_title: Set("long sub test".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("1080p".to_string()),
+                    folder_path: Set("Long Sub Test".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("pinned".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set("ep01.mkv".to_string()),
+                    size_bytes: Set(1024),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let sub = media_subtitles::ActiveModel {
+                    media_file_id: Set(mf.id),
+                    source: Set("provider".to_string()),
+                    relative_path: Set(Some("ep01.ja.ass".to_string())),
+                    language: Set("ja".to_string()),
+                    format: Set("ass".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    provider_type: Set(Some("jimaku".to_string())),
+                    provider_sub_id: Set(Some(long_id_1.clone())),
+                    is_upgradeable: Set(false),
+                    timing_synced: Set(false),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let hist = subtitle_history::ActiveModel {
+                    media_file_id: Set(Some(mf.id)),
+                    media_item_id: Set(Some(item.id)),
+                    action: Set("downloaded".to_string()),
+                    language: Set("ja".to_string()),
+                    forced: Set(false),
+                    hearing_impaired: Set(false),
+                    provider_type: Set(Some("jimaku".to_string())),
+                    provider_sub_id: Set(Some(long_id_1.clone())),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let bl1 = subtitle_blocklist::ActiveModel {
+                    media_file_id: Set(mf.id),
+                    provider_type: Set("jimaku".to_string()),
+                    provider_sub_id: Set(long_id_1),
+                    language: Set("ja".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let bl2 = subtitle_blocklist::ActiveModel {
+                    media_file_id: Set(mf.id),
+                    provider_type: Set("jimaku".to_string()),
+                    provider_sub_id: Set(long_id_2),
+                    language: Set("ja".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((sub.id, hist.id, bl1.id, bl2.id))
+            })
+        })
+        .await
+        .expect("insert >128 char subtitle IDs");
+
+    pools.close_gracefully().await;
+
+    // Down deduplicates the two colliding truncated blocklist entries and narrows cleanly; up widens back.
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(&url, 1, &[]).await;
+
+    let reopened = DbPools::connect_and_migrate(&url).await.expect("reconnect");
+    let sub_after = media_subtitles::Entity::find_by_id(sub_id)
+        .one(reopened.read().conn())
+        .await
+        .expect("read sub")
+        .expect("sub preserved");
+    assert_eq!(sub_after.provider_sub_id.as_deref(), Some(&long_id_1[..128]));
+    let hist_after = subtitle_history::Entity::find_by_id(hist_id)
+        .one(reopened.read().conn())
+        .await
+        .expect("read hist")
+        .expect("hist preserved");
+    assert_eq!(hist_after.provider_sub_id.as_deref(), Some(&long_id_1[..128]));
+    let bl_after = subtitle_blocklist::Entity::find()
+        .all(reopened.read().conn())
+        .await
+        .expect("read blocklist");
+    assert_eq!(bl_after.len(), 1, "colliding blocklist rows deduplicated on down()");
+    assert_eq!(bl_after[0].provider_sub_id, &long_id_1[..128]);
+    reopened.close_gracefully().await;
+}
+
 
 
 

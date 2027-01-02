@@ -192,6 +192,16 @@ async fn qr_pair_claim_device_session_rbac_and_web_session_only_backups() {
             })),
         ),
         (
+            Method::GET,
+            "/api/v1/system/backups/nonexistent.sqlite/download",
+            None,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/system/backups/nonexistent.json",
+            None,
+        ),
+        (
             Method::POST,
             "/api/v1/system/backups/nonexistent.json/restore",
             None,

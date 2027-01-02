@@ -31,8 +31,10 @@ use crate::mobile_push::{
 use crate::read_models::{MatchmakerOverlapItem, ReadModelService};
 
 pub const MAX_CONCURRENT_ROOMS: usize = 64;
+pub const MAX_ACTIVE_ROOMS_PER_HOST: usize = 3;
 pub const MAX_ROOM_PARTICIPANTS: usize = 8;
 const ROOM_IDLE_TTL_SECS: u64 = 30 * 60;
+const ROOM_MAX_TTL_SECS: u64 = 4 * 60 * 60;
 const ROOM_CODE_LEN: usize = 6;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -198,6 +200,7 @@ impl MatchmakerService {
     pub fn new(db: DbPools, read_models: ReadModelService, events: EventBus) -> Self {
         let rooms = Cache::builder()
             .time_to_idle(Duration::from_secs(ROOM_IDLE_TTL_SECS))
+            .time_to_live(Duration::from_secs(ROOM_MAX_TTL_SECS))
             .build();
         Self {
             inner: Arc::new(MatchmakerServiceInner {
@@ -259,8 +262,8 @@ impl MatchmakerService {
             .map(|(idx, item)| ((item.media_type.clone(), item.tmdb_id), idx))
             .collect();
 
-        // Serialize capacity check, unique code allocation, and insert to prevent TOCTOU eviction
-        // or key overwrite under concurrent room creation (never held across DB queries).
+        // Serialize capacity check, per-host cap, unique code allocation, and insert to prevent
+        // TOCTOU eviction or single-user slot exhaustion (never held across DB queries).
         let (code, room) = {
             let _gate = self.inner.create_gate.lock().await;
             self.inner.rooms.run_pending_tasks().await;
@@ -269,6 +272,18 @@ impl MatchmakerService {
                     "Maximum number of active Matchmaker rooms reached; please try again later"
                         .to_string(),
                 ));
+            }
+            let mut host_active = 0usize;
+            for (_code, existing) in self.inner.rooms.iter() {
+                let guard = existing.read().await;
+                if !guard.closed && guard.host_user_id == actor.user_id {
+                    host_active += 1;
+                }
+            }
+            if host_active >= MAX_ACTIVE_ROOMS_PER_HOST {
+                return Err(CoreError::TooManyRequests(format!(
+                    "You already have {MAX_ACTIVE_ROOMS_PER_HOST} active Matchmaker rooms; close one before creating another"
+                )));
             }
             let mut chosen = None;
             for _ in 0..16 {

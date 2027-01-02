@@ -21,7 +21,7 @@ use super::{
     DownloadedSubtitle, MAX_SUBTITLE_DOWNLOAD_BYTES, MAX_SUBTITLE_JSON_BYTES,
     ProviderSubtitleHit, SubtitleProvider, SubtitleProviderCapabilities, SubtitleProviderConfig,
     SubtitleProviderError, SubtitleSearchQuery, allow_loopback, build_rate_limit_key,
-    build_std_headers, client_for_config, extract_subtitle_payload,
+    build_std_headers, client_for_config, extract_subtitle_payload_async,
     infer_subtitle_format_from_name, map_common_error_status, parse_json_body,
     send_with_manual_redirects, subtitle_provider_capabilities, validate_provider_download_url,
     validate_provider_url,
@@ -244,8 +244,13 @@ impl SubtitleProvider for AnimeToshoProvider {
         if !status.is_success() {
             return Err(map_common_error_status(status, &resp_headers, "AnimeTosho download"));
         }
-        let (raw_bytes, format, filename) =
-            extract_subtitle_payload(&bytes, Some(&hit.release_name), target_season, target_episode)?;
+        let (raw_bytes, format, filename) = extract_subtitle_payload_async(
+            bytes,
+            Some(hit.release_name.clone()),
+            target_season,
+            target_episode,
+        )
+        .await?;
         Ok(DownloadedSubtitle {
             raw_bytes,
             format,

@@ -15,6 +15,8 @@ use super::{SubtitleProviderError, infer_subtitle_format_from_name};
 pub const MAX_COMPRESSED_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum accepted uncompressed subtitle size (16 MiB).
 pub const MAX_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum LZMA2 dictionary memory limit for `.xz` streams (32 MiB, passed as KiB to `lzma-rust2`).
+pub const MAX_XZ_DICT_MEMORY_KIB: u32 = 32 * 1024;
 /// Maximum number of entries inspected inside a `.zip` archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 64;
 
@@ -25,7 +27,21 @@ fn read_bounded(mut reader: impl Read, label: &str) -> Result<Vec<u8>, SubtitleP
         .by_ref()
         .take(limit)
         .read_to_end(&mut buf)
-        .map_err(|e| SubtitleProviderError::Upstream(format!("Failed decompressing {label}: {e}")))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if e.kind() == std::io::ErrorKind::OutOfMemory
+                || lower.contains("memory limit")
+                || lower.contains("mem limit")
+                || lower.contains("dictionary") && lower.contains("limit")
+            {
+                SubtitleProviderError::ArchiveTooLarge(format!(
+                    "{label} stream exceeded memory limit ({MAX_XZ_DICT_MEMORY_KIB} KiB): {msg}"
+                ))
+            } else {
+                SubtitleProviderError::Upstream(format!("Failed decompressing {label}: {msg}"))
+            }
+        })?;
     if buf.len() > MAX_UNCOMPRESSED_BYTES {
         return Err(SubtitleProviderError::ArchiveTooLarge(format!(
             "{label} uncompressed payload exceeds {MAX_UNCOMPRESSED_BYTES} bytes"
@@ -72,7 +88,8 @@ pub fn extract_subtitle_payload(
         ));
     }
     if bytes.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
-        let mut reader = lzma_rust2::XzReader::new(Cursor::new(bytes), false);
+        let mut reader =
+            lzma_rust2::XzReader::new_mem_limit(Cursor::new(bytes), false, MAX_XZ_DICT_MEMORY_KIB);
         let unpacked = read_bounded(&mut reader, "xz")?;
         let cleaned_name = filename_hint.map(|n| n.trim_end_matches(".xz").to_string());
         let format = cleaned_name
@@ -166,4 +183,19 @@ pub fn extract_subtitle_payload(
         .and_then(infer_subtitle_format_from_name)
         .unwrap_or_else(|| infer_format_from_bytes(bytes));
     Ok((bytes.to_vec(), format, filename_hint.map(str::to_string)))
+}
+
+/// Runs [`extract_subtitle_payload`] on Tokio's blocking thread pool so archive decompression
+/// never stalls async runtime workers.
+pub async fn extract_subtitle_payload_async(
+    bytes: Vec<u8>,
+    filename_hint: Option<String>,
+    target_season: Option<u32>,
+    target_episode: Option<u32>,
+) -> Result<(Vec<u8>, SubtitleFormat, Option<String>), SubtitleProviderError> {
+    tokio::task::spawn_blocking(move || {
+        extract_subtitle_payload(&bytes, filename_hint.as_deref(), target_season, target_episode)
+    })
+    .await
+    .map_err(|e| SubtitleProviderError::Upstream(format!("Subtitle unpack worker failed: {e}")))?
 }

@@ -791,6 +791,7 @@ impl SubtitleService {
         match_score: Option<i32>,
         is_upgradeable: bool,
         timing_synced: bool,
+        was_newly_created: bool,
         history_action: SubtitleHistoryAction,
         details: serde_json::Value,
     ) -> Result<MediaSubtitleView, CoreError> {
@@ -921,16 +922,18 @@ impl SubtitleService {
 
         let (saved, hook_events) = match commit_res {
             Ok(v) => v,
-            Err(err @ CoreError::NotFound(_)) => {
-                // Best-effort cleanup of the newly written sidecar if the owning video vanished.
-                let _ = Self::remove_sidecar_file_on_disk(
-                    ctx.root_path.clone(),
-                    ctx.target_dir.join(&rel_path),
-                )
-                .await;
+            Err(err) => {
+                // Best-effort cleanup of a newly created sidecar on any DB commit failure
+                // (e.g. parent deleted, constraint violation, or PG error) so no orphan remains.
+                if was_newly_created {
+                    let _ = Self::remove_sidecar_file_on_disk(
+                        ctx.root_path.clone(),
+                        ctx.target_dir.join(&rel_path),
+                    )
+                    .await;
+                }
                 return Err(err);
             }
-            Err(err) => return Err(err),
         };
 
         self.events.publish(DomainEvent::MediaUpdated {
@@ -954,9 +957,9 @@ impl SubtitleService {
         cancel: &CancellationToken,
     ) -> Result<MediaSubtitleView, CoreError> {
         let (perms, chown_group) = self.require_writable_mode().await?;
-        if input.provider_sub_id.chars().count() > 128 {
+        if input.provider_sub_id.chars().count() > 2048 {
             return Err(CoreError::validation(
-                "provider_sub_id must be at most 128 characters",
+                "provider_sub_id must be at most 2048 characters",
                 Some("provider_sub_id"),
             ));
         }
@@ -1103,7 +1106,7 @@ impl SubtitleService {
         let lang_w = lang.clone();
         let fmt_w = dl.format;
         let bytes = final_text.into_bytes();
-        let rel_path = tokio::task::spawn_blocking(move || -> Result<String, CoreError> {
+        let rel_path = tokio::task::spawn_blocking(move || -> Result<(String, bool), CoreError> {
             let parent = video_abs_w
                 .parent()
                 .ok_or_else(|| CoreError::Internal(anyhow::anyhow!("Video has no parent dir")))?;
@@ -1135,12 +1138,14 @@ impl SubtitleService {
                 ));
             }
             let dest = parent.join(fname);
+            let existed_before = std::fs::symlink_metadata(&dest).is_ok();
             let perms_ref = perms.as_ref().map(|(d, f)| (d.as_str(), f.as_str()));
             write_subtitle_atomic(&root_w, &dest, &bytes, true, perms_ref, chown_group.as_deref())?;
-            Ok(rel)
+            Ok((rel, !existed_before))
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("subtitle write join failed: {e}")))??;
+        let (rel_path, was_newly_created) = rel_path;
 
         let had_existing_slot = ctx
             .existing_subs
@@ -1168,6 +1173,7 @@ impl SubtitleService {
             input.match_score,
             is_upgradeable,
             timing_synced,
+            was_newly_created,
             action,
             json!({ "sync_method": sync_method, "moviehash_match": input.moviehash_match }),
         )
@@ -1223,7 +1229,7 @@ impl SubtitleService {
         let lang_w = lang.clone();
         let fmt_w = input.format;
         let bytes = cleaned.into_bytes();
-        let rel_path = tokio::task::spawn_blocking(move || -> Result<String, CoreError> {
+        let rel_path = tokio::task::spawn_blocking(move || -> Result<(String, bool), CoreError> {
             let parent = video_abs_w
                 .parent()
                 .ok_or_else(|| CoreError::Internal(anyhow::anyhow!("Video has no parent dir")))?;
@@ -1255,12 +1261,14 @@ impl SubtitleService {
                 ));
             }
             let dest = parent.join(fname);
+            let existed_before = std::fs::symlink_metadata(&dest).is_ok();
             let perms_ref = perms.as_ref().map(|(d, f)| (d.as_str(), f.as_str()));
             write_subtitle_atomic(&root_w, &dest, &bytes, true, perms_ref, chown_group.as_deref())?;
-            Ok(rel)
+            Ok((rel, !existed_before))
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("manual upload write join failed: {e}")))??;
+        let (rel_path, was_newly_created) = rel_path;
 
         self.commit_installed_sidecar(
             &ctx,
@@ -1276,6 +1284,7 @@ impl SubtitleService {
             None,
             false,
             true,
+            was_newly_created,
             SubtitleHistoryAction::Uploaded,
             json!({ "size_bytes": input.raw_bytes.len() }),
         )
