@@ -1275,6 +1275,153 @@ async fn direct_lan_access_through_docker_gateway_works_alongside_public_url_and
     assert_eq!(proxied_mismatch_res.status(), StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn login_cookie_secure_flag_matches_lan_http_vs_https_public_origin() {
+    use axum::extract::ConnectInfo;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn has_secure_attr(set_cookie: &str) -> bool {
+        set_cookie
+            .split(';')
+            .any(|part| part.trim().eq_ignore_ascii_case("Secure"))
+    }
+
+    let proxy = ProxyConfig::from_env_values_and_general(
+        Some("https://marquee.example.com"),
+        Some("172.16.0.0/12"),
+        None,
+        false,
+        None,
+    );
+    let (_dir, _runtime, app, _admin, _api_key) =
+        boot_admin_env("lan_cookie_secure.sqlite", proxy).await;
+    let login_body = || {
+        serde_json::to_vec(&json!({
+            "username": "admin",
+            "password": "StrongPassword123!"
+        }))
+        .unwrap()
+    };
+    let docker_gw = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)), 43211);
+    let lan_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 50)), 43212);
+
+    // 1. Direct HTTP LAN login omits Secure so browsers retain the session cookie.
+    let mut lan_login = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header("x-requested-with", "Marquee")
+        .header("host", "192.168.0.19:9898")
+        .header("origin", "http://192.168.0.19:9898")
+        .header("content-type", "application/json")
+        .body(Body::from(login_body()))
+        .unwrap();
+    lan_login.extensions_mut().insert(ConnectInfo(docker_gw));
+    let lan_login_res = app.clone().oneshot(lan_login).await.unwrap();
+    assert_eq!(lan_login_res.status(), StatusCode::OK);
+    let lan_set_cookie = lan_login_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header")
+        .to_string();
+    assert!(lan_set_cookie.contains("HttpOnly"), "{lan_set_cookie}");
+    assert!(lan_set_cookie.contains("SameSite=Lax"), "{lan_set_cookie}");
+    assert!(
+        !has_secure_attr(&lan_set_cookie),
+        "direct HTTP LAN login must not set Secure: {lan_set_cookie}"
+    );
+    let cookie_pair = lan_set_cookie.split(';').next().unwrap().to_string();
+
+    // Session works on subsequent GET /api/v1/auth/me.
+    let mut me_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header("cookie", &cookie_pair)
+        .header("host", "192.168.0.19:9898")
+        .body(Body::empty())
+        .unwrap();
+    me_req.extensions_mut().insert(ConnectInfo(docker_gw));
+    assert_eq!(
+        app.clone().oneshot(me_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // Logout clears cookie without Secure on direct HTTP LAN.
+    let mut lan_logout = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/logout")
+        .header("cookie", &cookie_pair)
+        .header("x-requested-with", "Marquee")
+        .header("host", "192.168.0.19:9898")
+        .header("origin", "http://192.168.0.19:9898")
+        .body(Body::empty())
+        .unwrap();
+    lan_logout.extensions_mut().insert(ConnectInfo(docker_gw));
+    let lan_logout_res = app.clone().oneshot(lan_logout).await.unwrap();
+    assert_eq!(lan_logout_res.status(), StatusCode::NO_CONTENT);
+    let logout_set_cookie = lan_logout_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("logout Set-Cookie");
+    assert!(
+        !has_secure_attr(logout_set_cookie),
+        "direct HTTP LAN logout must clear cookie without Secure: {logout_set_cookie}"
+    );
+
+    // 2. Trusted HTTPS proxy login sets Secure.
+    let mut trusted_login = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header("x-requested-with", "Marquee")
+        .header("host", "marquee.example.com")
+        .header("origin", "https://marquee.example.com")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "203.0.113.20")
+        .header("content-type", "application/json")
+        .body(Body::from(login_body()))
+        .unwrap();
+    trusted_login
+        .extensions_mut()
+        .insert(ConnectInfo(docker_gw));
+    let trusted_res = app.clone().oneshot(trusted_login).await.unwrap();
+    assert_eq!(trusted_res.status(), StatusCode::OK);
+    let trusted_cookie = trusted_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("trusted Set-Cookie");
+    assert!(
+        has_secure_attr(trusted_cookie),
+        "trusted HTTPS proxy login must set Secure: {trusted_cookie}"
+    );
+
+    // 3. Untrusted HTTPS proxy matching PUBLIC_URL origin also sets Secure.
+    let mut untrusted_public = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header("x-requested-with", "Marquee")
+        .header("host", "192.168.0.19:9898")
+        .header("origin", "https://marquee.example.com")
+        .header("content-type", "application/json")
+        .body(Body::from(login_body()))
+        .unwrap();
+    untrusted_public
+        .extensions_mut()
+        .insert(ConnectInfo(lan_peer));
+    let untrusted_res = app.clone().oneshot(untrusted_public).await.unwrap();
+    assert_eq!(untrusted_res.status(), StatusCode::OK);
+    let untrusted_cookie = untrusted_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("untrusted public Set-Cookie");
+    assert!(
+        has_secure_attr(untrusted_cookie),
+        "untrusted HTTPS proxy targeting PUBLIC_URL must set Secure: {untrusted_cookie}"
+    );
+}
+
 
 
 

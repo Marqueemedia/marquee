@@ -120,12 +120,35 @@ impl From<AuthPrincipal> for PrincipalResponse {
 }
 
 
+/// Returns `true` when session and auth-flow cookies should carry the `Secure` attribute.
+///
+/// Sets `Secure` whenever the request arrived over verified HTTPS (`ctx.is_https`) OR when
+/// `PUBLIC_URL` is `https://` and this request targets that public origin/host (protecting
+/// deployments behind a reverse proxy before `TRUSTED_PROXIES` is configured while allowing
+/// direct HTTP LAN access like `http://192.168.x.x:9898` to store host-only cookies).
 pub(super) fn cookie_is_secure(ctx: &RequestContext, proxy: &ProxyConfig) -> bool {
-    ctx.is_https
-        || proxy
-            .public_origin
-            .as_deref()
-            .is_some_and(|o| o.starts_with("https://"))
+    if ctx.is_https {
+        return true;
+    }
+    let Some(public_origin) = proxy
+        .public_origin
+        .as_deref()
+        .filter(|o| o.starts_with("https://"))
+    else {
+        return false;
+    };
+    if ctx
+        .request_origin
+        .as_deref()
+        .is_some_and(|origin| origin.eq_ignore_ascii_case(public_origin))
+    {
+        return true;
+    }
+    ctx.effective_host
+        .as_deref()
+        .and_then(|host| Url::parse(&format!("https://{host}")).ok())
+        .map(|u| u.origin().ascii_serialization())
+        .is_some_and(|https_origin| https_origin.eq_ignore_ascii_case(public_origin))
 }
 
 pub(super) fn build_session_cookie(
@@ -436,4 +459,109 @@ pub fn router(
             account_invites::update_my_preferences
         ))
         .merge(limited)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn ctx_for(proxy: &ProxyConfig, peer: IpAddr, headers: &[(&str, &str)]) -> RequestContext {
+        let mut map = HeaderMap::new();
+        for (k, v) in headers {
+            map.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        RequestContext::from_headers(proxy, peer, &map)
+    }
+
+    #[test]
+    fn cookie_is_secure_allows_direct_lan_http_while_protecting_https_public_url() {
+        let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 50));
+        let docker_gw = IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1));
+        let proxy = ProxyConfig::from_env_values_and_general(
+            Some("https://marquee.example.com"),
+            Some("172.16.0.0/12"),
+            None,
+            false,
+            None,
+        );
+
+        // 1. Trusted HTTPS proxy -> Secure.
+        let trusted_https = ctx_for(
+            &proxy,
+            docker_gw,
+            &[
+                ("host", "marquee.example.com"),
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-for", "203.0.113.10"),
+            ],
+        );
+        assert!(cookie_is_secure(&trusted_https, &proxy));
+
+        // 2. Direct LAN HTTP (both untrusted peer and Docker NAT gateway with no X-Forwarded-*) -> not Secure.
+        let direct_lan_untrusted = ctx_for(
+            &proxy,
+            lan_peer,
+            &[
+                ("host", "192.168.0.19:9898"),
+                ("origin", "http://192.168.0.19:9898"),
+            ],
+        );
+        assert!(!cookie_is_secure(&direct_lan_untrusted, &proxy));
+
+        let direct_lan_docker = ctx_for(
+            &proxy,
+            docker_gw,
+            &[
+                ("host", "192.168.0.19:9898"),
+                ("origin", "http://192.168.0.19:9898"),
+            ],
+        );
+        assert!(!cookie_is_secure(&direct_lan_docker, &proxy));
+
+        // 3. Untrusted/misconfigured HTTPS proxy forwarding public Origin -> Secure.
+        let untrusted_public_origin = ctx_for(
+            &proxy,
+            lan_peer,
+            &[
+                ("host", "192.168.0.19:9898"),
+                ("origin", "https://marquee.example.com"),
+            ],
+        );
+        assert!(cookie_is_secure(&untrusted_public_origin, &proxy));
+
+        // 4. Untrusted proxy forwarding public Host (with or without default :443) -> Secure.
+        let untrusted_public_host = ctx_for(&proxy, lan_peer, &[("host", "marquee.example.com")]);
+        assert!(cookie_is_secure(&untrusted_public_host, &proxy));
+        let untrusted_public_host_443 =
+            ctx_for(&proxy, lan_peer, &[("host", "marquee.example.com:443")]);
+        assert!(cookie_is_secure(&untrusted_public_host_443, &proxy));
+
+        // 5. HTTP PUBLIC_URL or None -> only Secure when ctx.is_https.
+        let http_proxy = ProxyConfig::from_env_values_and_general(
+            Some("http://192.168.0.19:9898"),
+            Some("172.16.0.0/12"),
+            None,
+            false,
+            None,
+        );
+        assert!(!cookie_is_secure(
+            &ctx_for(&http_proxy, lan_peer, &[("host", "192.168.0.19:9898")]),
+            &http_proxy
+        ));
+        let no_public_proxy = ProxyConfig::from_env_values_and_general(
+            None,
+            Some("172.16.0.0/12"),
+            None,
+            false,
+            None,
+        );
+        assert!(!cookie_is_secure(
+            &ctx_for(&no_public_proxy, lan_peer, &[("host", "192.168.0.19:9898")]),
+            &no_public_proxy
+        ));
+    }
 }

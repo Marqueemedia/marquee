@@ -313,7 +313,9 @@
       "password": "Password",
       "submit": "Sign In",
       "signingIn": "Signing in…",
-      "failed": "Sign in failed. Verify your username and password."
+      "failed": "Sign in failed. Verify your username and password.",
+      "cookieRejected": "Sign-in succeeded, but your browser did not keep the session cookie. Check that cookies are enabled and that you are accessing Marquee over a matching HTTP or HTTPS URL.",
+      "sessionLost": "Your session could not be established. Please try signing in again."
     },
     "setup": {
       "title": "Initialize Marquee v2",

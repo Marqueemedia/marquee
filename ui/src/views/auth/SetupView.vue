@@ -36,6 +36,7 @@ import { listLibraries, scanAllLibraries, type LibraryResponse } from '@/api/lib
 import type { MediaType } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
+import { i18n } from '@/i18n';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -123,6 +124,10 @@ async function submitAdmin(payload: { username: string; email: string | null; pa
   try {
     await auth.setup(payload);
     await shell.initShellTelemetry();
+    if (!auth.isAuthenticated) {
+      adminError.value = i18n.global.t('auth.login.sessionLost');
+      return;
+    }
     phase.value = 'wizard';
     currentStep.value = 'metadata';
     await router.replace('/setup?wizard=1');

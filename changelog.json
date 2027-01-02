@@ -24,6 +24,7 @@
       "Added dead-tracker reaper controls and grace-period validation under Settings → Downloads → Download Handling"
     ],
     "fixed": [
+      "Fixed direct HTTP LAN login when PUBLIC_URL uses HTTPS by only marking session cookies Secure on HTTPS requests or requests targeting the HTTPS public origin/host, and verified session cookies via /api/v1/auth/me before entering the app so dropped or rate-limited cookies show a clear error instead of failing silently or loading an unauthenticated shell",
       "Fixed zero-gap force_replace searches parking in Delay Profiles (where they were superseded by the still-present broken file) and ensured whole-series force_replace queries all monitored seasons",
       "Fixed Prowlarr config backup normalization to strip retired download-client sync fields on restore and default omitted sync_indexers to true",
       "Hardened context-aware Settings modals (Routing Rules, Delay Profiles, Retention Rules, and Virtual Libraries) to preserve visible legacy cross-type selections on open while cleanly pruning incompatible or disabled-protocol fields on interactive edits and save",

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, header},
     middleware::Next,
     response::Response,
 };
@@ -28,6 +28,7 @@ pub struct RequestContext {
     pub is_trusted_proxy: bool,
     pub effective_scheme: String,
     pub effective_host: Option<String>,
+    pub request_origin: Option<String>,
     pub is_https: bool,
     pub user_agent: Option<String>,
 }
@@ -118,6 +119,7 @@ impl RequestContext {
             raw_host.as_deref().and_then(sanitize_host)
         };
 
+        let request_origin = extract_request_origin(headers);
         let is_https = effective_scheme == "https";
 
         Self {
@@ -126,6 +128,7 @@ impl RequestContext {
             is_trusted_proxy,
             effective_scheme,
             effective_host,
+            request_origin,
             is_https,
             user_agent,
         }
@@ -230,6 +233,43 @@ fn resolve_trusted_scheme(headers: &HeaderMap, trusted_hops: usize) -> String {
         Some(bytes) if bytes.eq_ignore_ascii_case(b"https") => "https".to_string(),
         _ => "http".to_string(),
     }
+}
+
+fn extract_request_origin(headers: &HeaderMap) -> Option<String> {
+    let origin_headers: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+    if !origin_headers.is_empty() {
+        if origin_headers.len() > 1 {
+            return None;
+        }
+        let raw = origin_headers[0].to_str().ok()?.trim();
+        let parsed = Url::parse(raw).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || (parsed.path() != "/" && !parsed.path().is_empty())
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        return (origin != "null").then_some(origin);
+    }
+
+    let referer_headers: Vec<_> = headers.get_all(header::REFERER).iter().collect();
+    if referer_headers.len() != 1 {
+        return None;
+    }
+    let raw = referer_headers[0].to_str().ok()?.trim();
+    let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
 }
 
 fn sanitize_host(raw: &str) -> Option<String> {

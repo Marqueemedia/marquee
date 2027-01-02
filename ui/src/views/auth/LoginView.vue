@@ -94,9 +94,14 @@ onBeforeUnmount(() => {
 });
 
 async function finishLogin(principal: PrincipalResponse): Promise<void> {
-  auth.adoptPrincipal(principal);
+  await auth.verifyAndAdoptSession(principal);
+  if (isDisposed) return;
   await shell.initShellTelemetry();
-  if (isDisposed || !auth.isAuthenticated) return;
+  if (isDisposed) return;
+  if (!auth.isAuthenticated) {
+    errorMsg.value = t('auth.login.sessionLost');
+    return;
+  }
   await router.replace(sanitizeRedirectPath(route.query.redirect));
 }
 
@@ -120,7 +125,11 @@ async function submit(): Promise<void> {
       });
       if (isDisposed) return;
       await shell.initShellTelemetry();
-      if (isDisposed || !auth.isAuthenticated) return;
+      if (isDisposed) return;
+      if (!auth.isAuthenticated) {
+        errorMsg.value = t('auth.login.sessionLost');
+        return;
+      }
       await router.replace(sanitizeRedirectPath(route.query.redirect));
     }
   } catch (err) {
@@ -233,7 +242,10 @@ async function beginForwardAuthLogin(silent = false): Promise<void> {
     if (isDisposed) return;
     await finishLogin(principal);
   } catch (err) {
-    if (!isDisposed && !silent) {
+    if (
+      !isDisposed &&
+      (!silent || (err instanceof ApiClientError && err.code === 'session_cookie_rejected'))
+    ) {
       errorMsg.value =
         err instanceof ApiClientError ? err.message : 'Forward-Auth sign-in failed.';
     }

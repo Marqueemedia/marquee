@@ -409,3 +409,55 @@ fn host_rejects_port_zero() {
     let ctx = RequestContext::from_headers(&cfg, IpAddr::V4(Ipv4Addr::LOCALHOST), &headers);
     assert_eq!(ctx.effective_host, None);
 }
+
+#[test]
+fn request_origin_normalizes_origin_falls_back_to_referer_and_rejects_ambiguous_origin() {
+    let cfg = ProxyConfig::default();
+    let peer = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 19));
+
+    let mut valid = HeaderMap::new();
+    valid.insert("origin", "https://marquee.example.com:443".parse().unwrap());
+    assert_eq!(
+        RequestContext::from_headers(&cfg, peer, &valid)
+            .request_origin
+            .as_deref(),
+        Some("https://marquee.example.com")
+    );
+
+    let mut lan = HeaderMap::new();
+    lan.insert("origin", "http://192.168.0.19:9898".parse().unwrap());
+    assert_eq!(
+        RequestContext::from_headers(&cfg, peer, &lan)
+            .request_origin
+            .as_deref(),
+        Some("http://192.168.0.19:9898")
+    );
+
+    // Duplicate or malformed Origin must not fall back to Referer.
+    let mut dup = HeaderMap::new();
+    dup.append("origin", "http://192.168.0.19:9898".parse().unwrap());
+    dup.append("origin", "https://marquee.example.com".parse().unwrap());
+    dup.insert("referer", "https://marquee.example.com/login".parse().unwrap());
+    assert_eq!(RequestContext::from_headers(&cfg, peer, &dup).request_origin, None);
+
+    let mut malformed = HeaderMap::new();
+    malformed.insert("origin", "https://marquee.example.com/path".parse().unwrap());
+    malformed.insert("referer", "https://marquee.example.com/login".parse().unwrap());
+    assert_eq!(
+        RequestContext::from_headers(&cfg, peer, &malformed).request_origin,
+        None
+    );
+
+    // Referer fallback applies when Origin is absent.
+    let mut ref_only = HeaderMap::new();
+    ref_only.insert(
+        "referer",
+        "https://marquee.example.com:443/login?redirect=/".parse().unwrap(),
+    );
+    assert_eq!(
+        RequestContext::from_headers(&cfg, peer, &ref_only)
+            .request_origin
+            .as_deref(),
+        Some("https://marquee.example.com")
+    );
+}

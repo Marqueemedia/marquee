@@ -25,6 +25,7 @@ import {
   type PrincipalResponse,
   type PublicInvitePreviewResponse,
 } from '@/api/auth';
+import { i18n } from '@/i18n';
 import { ApiClientError } from '@/lib/api';
 import { isSafeHttpUrl } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
@@ -93,8 +94,14 @@ onBeforeUnmount(() => {
 });
 
 async function finishOnboarding(principal: PrincipalResponse): Promise<void> {
-  auth.adoptPrincipal(principal);
+  await auth.verifyAndAdoptSession(principal);
+  if (isDisposed) return;
   await shell.initShellTelemetry();
+  if (isDisposed) return;
+  if (!auth.isAuthenticated) {
+    actionError.value = i18n.global.t('auth.login.sessionLost');
+    return;
+  }
   await router.replace('/');
 }
 

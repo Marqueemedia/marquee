@@ -10,6 +10,7 @@ import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';
 import { completeOidcCallback } from '@/api/auth';
+import { i18n } from '@/i18n';
 import { ApiClientError } from '@/lib/api';
 import { sanitizeRedirectPath } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
@@ -46,8 +47,13 @@ onMounted(async () => {
 
   try {
     const principal = await completeOidcCallback(state, code);
-    auth.adoptPrincipal(principal);
+    await auth.verifyAndAdoptSession(principal);
     await shell.initShellTelemetry();
+    if (!auth.isAuthenticated) {
+      status.value = 'error';
+      errorMessage.value = i18n.global.t('auth.login.sessionLost');
+      return;
+    }
     let storedRedirect: string | null = null;
     try {
       storedRedirect = sessionStorage.getItem('marquee_oidc_redirect');

@@ -24,6 +24,7 @@ import {
   getMediaManagementRuntime,
   getNamingReference,
 } from '@/api/mediaManagement';
+import { i18n } from '@/i18n';
 import { ApiClientError } from '@/lib/api';
 import { useAppearanceStore } from './appearance';
 import { useDashboardStore } from './dashboard';
@@ -261,10 +262,34 @@ export const useAuthStore = defineStore('auth', () => {
     return bootstrapPromise;
   }
 
+  /** Verifies that the browser retained the session cookie before adopting the principal. */
+  async function verifyAndAdoptSession(fallback: PrincipalResponse): Promise<PrincipalResponse> {
+    let live: unknown;
+    try {
+      live = await getCurrentUser();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        throw new ApiClientError(
+          401,
+          i18n.global.t('auth.login.cookieRejected'),
+          'session_cookie_rejected',
+          err.requestId,
+          err.details,
+        );
+      }
+      throw err;
+    }
+    const resolved =
+      live && typeof live === 'object' && 'user_id' in live && typeof live.user_id === 'string'
+        ? (live as PrincipalResponse)
+        : fallback;
+    adoptPrincipal(resolved);
+    return resolved;
+  }
+
   async function login(body: LoginBody): Promise<PrincipalResponse> {
     const user = await loginLocal(body);
-    adoptPrincipal(user);
-    return user;
+    return verifyAndAdoptSession(user);
   }
 
   /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth, Invite). */
@@ -282,8 +307,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function setup(body: SetupBody): Promise<PrincipalResponse> {
     const user = await setupInitialAdmin(body);
-    adoptPrincipal(user);
-    return user;
+    return verifyAndAdoptSession(user);
   }
 
   async function logout(): Promise<void> {
@@ -336,6 +360,7 @@ export const useAuthStore = defineStore('auth', () => {
     hasAnyPermission,
     bootstrap,
     login,
+    verifyAndAdoptSession,
     adoptPrincipal,
     syncPrincipal,
     setup,
