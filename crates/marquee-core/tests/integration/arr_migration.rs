@@ -1142,3 +1142,574 @@ async fn wave5_hardening_creds_reuse_degradation_cutoff_anime_and_scanner_proven
     assert_eq!(rep_an2.quality_profiles.to_merge_or_reuse, 1);
     assert_eq!(rep_an2.quality_profiles.to_rename, 0);
 }
+
+async fn mount_phase2_sonarr_mock() -> MockServer {
+    let server = MockServer::start().await;
+    let recent = chrono::Utc::now() - chrono::Duration::days(10);
+    let old = chrono::Utc::now() - chrono::Duration::days(200);
+    let long_title = format!("Show.S01E01.1080p.{}", "X".repeat(600));
+
+    Mock::given(method("GET")).and(path("/api/v3/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Sonarr", "instanceName": "Sonarr-P2", "version": "4.0.9.2244"
+        }))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/rootfolder"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "path": "/tv-p2", "freeSpace": 999999 }
+        ]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "label": "p2tag" }
+        ]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/qualitydefinition"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/customformat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/qualityprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1, "name": "P2 Profile", "upgradeAllowed": true, "cutoff": 9,
+                "items": [{ "quality": { "id": 9, "name": "Bluray-1080p" }, "allowed": true }],
+                "minFormatScore": 0, "cutoffFormatScore": 0, "minUpgradeFormatScore": 1, "formatItems": []
+            }
+        ]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/delayprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/releaseprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "name": "Scoped To Torznab", "enabled": true, "required": ["x265"], "ignored": [], "indexerId": 20, "tags": [1] },
+            { "id": 2, "name": "Scoped To Prowlarr", "enabled": true, "required": ["HEVC"], "ignored": [], "indexerId": 21, "tags": [] }
+        ]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/remotepathmapping"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/mediamanagement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 10, "title": "Severance", "tvdbId": 371980, "seriesType": "standard",
+                "monitored": true, "qualityProfileId": 1, "path": "/tv-p2/Severance", "rootFolderPath": "/tv-p2",
+                "seasons": [{ "seasonNumber": 1, "monitored": true }], "tags": [1]
+            }
+        ]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/episode")).and(query_param("seriesId", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 101, "seriesId": 10, "seasonNumber": 1, "episodeNumber": 1, "monitored": true, "hasFile": false }
+        ]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/episodefile")).and(query_param("seriesId", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/importlistexclusion"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/blocklist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "page": 1, "pageSize": 250, "totalRecords": 0, "records": [] }))).mount(&server).await;
+
+    Mock::given(method("GET")).and(path("/api/v3/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1, "name": "qBit Main", "enable": true, "priority": 1, "implementation": "QBittorrent",
+                "removeCompletedDownloads": true, "removeFailedDownloads": true, "tags": [1],
+                "fields": [
+                    { "name": "host", "value": "qbit.local" },
+                    { "name": "port", "value": 8080 },
+                    { "name": "username", "value": "admin" },
+                    { "name": "password", "value": "super-secret-qbit-pw" },
+                    { "name": "tvCategory", "value": "tv-sonarr" }
+                ]
+            },
+            {
+                "id": 2, "name": "SAB Masked", "enable": true, "priority": 2, "implementation": "Sabnzbd",
+                "tags": [],
+                "fields": [
+                    { "name": "host", "value": "sab.local" },
+                    { "name": "port", "value": 8085 },
+                    { "name": "apiKey", "value": "********" }
+                ]
+            },
+            {
+                "id": 3, "name": "Unsupported DC", "enable": true, "priority": 5, "implementation": "FakeClient", "fields": []
+            }
+        ]))).mount(&server).await;
+
+    Mock::given(method("GET")).and(path("/api/v3/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 20, "name": "Real Torznab", "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true,
+                "priority": 10, "downloadClientId": 1, "implementation": "Torznab", "tags": [1],
+                "fields": [
+                    { "name": "baseUrl", "value": "http://jackett.local:9117" },
+                    { "name": "apiKey", "value": "plain-torznab-api-key" },
+                    { "name": "apiPath", "value": "/api/v2.0/indexers/all/results/torznab" },
+                    { "name": "additionalParameters", "value": "&secret=topsecretparam" },
+                    { "name": "categories", "value": [5000] },
+                    { "name": "minimumSeeders", "value": 2 }
+                ]
+            },
+            {
+                "id": 21, "name": "Tracker (Prowlarr)", "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true,
+                "priority": 15, "implementation": "Torznab", "tags": [],
+                "fields": [{ "name": "baseUrl", "value": "http://prowlarr.local:9696/4/api" }]
+            },
+            {
+                "id": 22, "name": "Masked Newznab", "enableRss": true, "enableAutomaticSearch": false, "enableInteractiveSearch": true,
+                "priority": 20, "implementation": "Newznab", "tags": [],
+                "fields": [
+                    { "name": "baseUrl", "value": "https://nzb.example.com" },
+                    { "name": "apiKey", "value": "********" }
+                ]
+            }
+        ]))).mount(&server).await;
+
+    Mock::given(method("GET")).and(path("/api/v3/notification"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1, "name": "Plex Masked", "implementation": "PlexServer",
+                "onDownload": true, "onUpgrade": true, "tags": [1],
+                "fields": [
+                    { "name": "host", "value": "plex.local" },
+                    { "name": "port", "value": 32400 },
+                    { "name": "authToken", "value": "********" }
+                ]
+            },
+            {
+                "id": 2, "name": "Jellyfin Live", "implementation": "Jellyfin",
+                "onDownload": true, "onUpgrade": true, "tags": [1],
+                "fields": [
+                    { "name": "host", "value": "jf.local" },
+                    { "name": "port", "value": 8096 },
+                    { "name": "apiKey", "value": "plain-jf-token" }
+                ]
+            },
+            {
+                "id": 3, "name": "Discord Masked", "implementation": "Discord",
+                "onGrab": true, "onDownload": true, "tags": [],
+                "fields": [{ "name": "webHookUrl", "value": "********" }]
+            },
+            {
+                "id": 4, "name": "Hook Token URL", "implementation": "Webhook",
+                "onGrab": true, "onDownload": true, "tags": [1],
+                "fields": [
+                    { "name": "url", "value": "https://hooks.example.com/notify?token=plain-url-secret" },
+                    { "name": "password", "value": "plain-hook-pass" }
+                ]
+            },
+            {
+                "id": 5, "name": "Unsupported Notif", "implementation": "SlackFake", "fields": []
+            }
+        ]))).mount(&server).await;
+
+    Mock::given(method("GET")).and(path("/api/v3/importlist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1, "name": "TMDB Popular TV", "enabled": true, "rootFolderPath": "/tv-p2",
+                "qualityProfileId": 1, "searchOnAdd": true, "implementation": "TmdbPopularImport", "tags": [1],
+                "fields": []
+            },
+            {
+                "id": 2, "name": "Trakt Masked", "enabled": true, "rootFolderPath": "/tv-p2",
+                "qualityProfileId": 1, "implementation": "TraktUserImport", "tags": [],
+                "fields": [{ "name": "accessToken", "value": "********" }]
+            },
+            {
+                "id": 3, "name": "Plex Plain", "enabled": true, "rootFolderPath": "/tv-p2",
+                "qualityProfileId": 1, "implementation": "PlexImport", "tags": [1],
+                "fields": [{ "name": "accessToken", "value": "plain-plex-list-token" }]
+            }
+        ]))).mount(&server).await;
+
+    Mock::given(method("GET")).and(path("/api/v3/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 1,
+            "pageSize": 250,
+            "totalRecords": 3,
+            "records": [
+                {
+                    "id": 900, "seriesId": 10, "episodeId": 101,
+                    "sourceTitle": long_title,
+                    "quality": { "quality": { "id": 9, "name": "Bluray-1080p" } },
+                    "customFormatScore": 150,
+                    "date": recent.to_rfc3339(),
+                    "eventType": "grabbed",
+                    "data": { "protocol": "torrent", "indexer": "Real Torznab", "downloadClientName": "qBit Main", "apiKey": "must-be-scrubbed" }
+                },
+                {
+                    "id": 901, "seriesId": 10, "episodeId": 101,
+                    "sourceTitle": "Severance.S01E01.1080p.WEB",
+                    "date": recent.to_rfc3339(),
+                    "eventType": "unknownFutureEvent",
+                    "data": {}
+                },
+                {
+                    "id": 902, "seriesId": 10, "episodeId": 101,
+                    "sourceTitle": "Very.Old.Release",
+                    "date": old.to_rfc3339(),
+                    "eventType": "grabbed",
+                    "data": {}
+                }
+            ]
+        }))).mount(&server).await;
+
+    server
+}
+
+async fn assert_phase2_behavior(rt: &Arc<AppRuntime>) {
+    use marquee_db::entities::{
+        activity_history, activity_history_episodes, download_client_tags, download_clients,
+        import_list_tags, import_lists, indexer_tags, indexers, media_server_tags, media_servers,
+        notification_channel_tags, notification_channels,
+    };
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV P2".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/data/tv-p2".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+    let sonarr = mount_phase2_sonarr_mock().await;
+    let p2_scope = ArrMigrationScope {
+        import_catalog_and_files: true,
+        import_quality_and_cfs: true,
+        import_delay_and_release_profiles: true,
+        import_exclusions_and_blocklist: false,
+        import_remote_path_mappings: false,
+        import_naming_and_management: false,
+        enqueue_metadata_refresh: false,
+        import_download_clients: true,
+        import_indexers: true,
+        import_media_servers: true,
+        import_notifications: true,
+        import_import_lists: true,
+        history_window: marquee_core::ArrHistoryWindow::Days90,
+    };
+    let req = || ArrMigrationPlanRequest {
+        source_kind: None,
+        base_url: sonarr.uri(),
+        api_key: SecretString::from("super-secret-arr-key".to_string()),
+        allow_insecure_tls: false,
+        root_mappings: vec![ArrRootFolderMappingInput {
+            source_root_path: "/tv-p2".to_string(),
+            library_id: lib.id,
+            target_root_folder_id: Some(rf_id),
+            create_target_root_path: None,
+            path_prefix_from: Some("/tv-p2".to_string()),
+            path_prefix_to: Some("/data/tv-p2".to_string()),
+            version_label: Some("Standard".to_string()),
+        }],
+        conflict_policy: ArrConflictPolicy::ReuseIdentical,
+        cutover_mode: ArrCutoverMode::Normal,
+        scope: p2_scope.clone(),
+    };
+
+    // Inspect & Preview check
+    let preview = rt.arr_migration.preview(req()).await.unwrap();
+    assert_eq!(preview.phase2_infra.media_servers, 2);
+    assert_eq!(preview.phase2_infra.notifications, 3);
+    assert_eq!(preview.download_clients.to_create, 2);
+    assert_eq!(preview.download_clients.to_skip, 1);
+    assert_eq!(preview.indexers.to_create, 2);
+    assert_eq!(preview.indexers.to_skip, 1);
+    assert_eq!(preview.media_servers.to_create, 2);
+    assert_eq!(preview.notifications.to_create, 2);
+    assert_eq!(preview.notifications.to_skip, 1);
+    assert_eq!(preview.import_lists.to_create, 3);
+
+    // Run 1
+    let start1 = rt.arr_migration.start_migration(req(), None).await.unwrap();
+    rt.jobs.dispatch_due_once(rt).await.unwrap();
+    let job1 = wait_job(rt, start1.job_id).await;
+    assert_eq!(job1.state, JobState::Succeeded, "job1 failed: {:?}", job1.error_message);
+    let rep1: ArrMigrationReport = serde_json::from_value(job1.result.clone().unwrap()).unwrap();
+    assert_eq!(rep1.download_clients.to_create, 2);
+    assert_eq!(rep1.download_clients.to_skip, 1);
+    assert_eq!(rep1.indexers.to_create, 2);
+    assert_eq!(rep1.indexers.to_skip, 1);
+    assert_eq!(rep1.media_servers.to_create, 2);
+    assert_eq!(rep1.notifications.to_create, 2);
+    assert_eq!(rep1.notifications.to_skip, 1);
+    assert_eq!(rep1.import_lists.to_create, 3);
+    assert_eq!(rep1.history.to_create, 1, "old & unknown events must be filtered");
+    assert_eq!(rep1.history.to_skip, 1);
+
+    // Credentials Needed checklist
+    assert_eq!(rep1.credentials_needed.len(), 5);
+    let routes: std::collections::BTreeSet<&str> = rep1
+        .credentials_needed
+        .iter()
+        .map(|s| s.settings_route.as_str())
+        .collect();
+    assert_eq!(
+        routes,
+        std::collections::BTreeSet::from([
+            "/settings/downloads",
+            "/settings/import-lists",
+            "/settings/indexers",
+            "/settings/media-servers",
+            "/settings/notifications",
+        ])
+    );
+
+    // Verify no secret leaked in job payload or result
+    let raw_job = jobs::Entity::find_by_id(start1.job_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let blob = format!("{} {}", raw_job.payload_json, raw_job.result_json.unwrap_or_default());
+    for needle in [
+        "super-secret-arr-key",
+        "super-secret-qbit-pw",
+        "plain-torznab-api-key",
+        "topsecretparam",
+        "plain-jf-token",
+        "plain-url-secret",
+        "plain-hook-pass",
+        "plain-plex-list-token",
+        "must-be-scrubbed",
+    ] {
+        assert!(!blob.contains(needle), "secret leaked in job row: {needle}");
+    }
+
+    let conn = rt.db.read().conn();
+    // Download clients & tags
+    let qbit = download_clients::Entity::find()
+        .filter(download_clients::Column::Name.eq("qBit Main"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(qbit.enabled);
+    assert_eq!(qbit.category_tv, "tv-sonarr");
+    assert!(qbit.secret_enc.is_some());
+    assert_eq!(
+        download_client_tags::Entity::find()
+            .filter(download_client_tags::Column::DownloadClientId.eq(qbit.id))
+            .all(conn)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let sab = download_clients::Entity::find()
+        .filter(download_clients::Column::Name.eq("SAB Masked"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!sab.enabled);
+    assert!(sab.secret_enc.is_none());
+
+    // Indexers & additional_params encryption & release profile linkage
+    let torznab = indexers::Entity::find()
+        .filter(indexers::Column::Name.eq("Real Torznab"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(torznab.protocol, "torznab");
+    assert_eq!(torznab.download_client_id, Some(qbit.id));
+    assert!(torznab.additional_params.as_deref().unwrap().starts_with("enc:"));
+    let idx_view = rt
+        .acquisition
+        .get_indexer(marquee_domain::IndexerId::new(torznab.id))
+        .await
+        .unwrap();
+    assert!(idx_view.has_api_key);
+    assert!(idx_view.additional_params.is_some());
+    assert!(!idx_view.additional_params.as_deref().unwrap().contains("topsecretparam"));
+    assert_eq!(
+        indexer_tags::Entity::find()
+            .filter(indexer_tags::Column::IndexerId.eq(torznab.id))
+            .all(conn)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let rp_linked = release_profiles::Entity::find()
+        .filter(release_profiles::Column::Name.eq("Scoped To Torznab"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rp_linked.indexer_id, Some(torznab.id));
+    let rp_prowlarr = release_profiles::Entity::find()
+        .filter(release_profiles::Column::Name.eq("Scoped To Prowlarr"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rp_prowlarr.indexer_id, None);
+
+    // Media servers & notifications & enc: URL
+    let plex_ms = media_servers::Entity::find()
+        .filter(media_servers::Column::Name.eq("Plex Masked"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!plex_ms.enabled);
+    assert_eq!(
+        media_server_tags::Entity::find()
+            .filter(media_server_tags::Column::MediaServerId.eq(plex_ms.id))
+            .all(conn)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let jf_ms = media_servers::Entity::find()
+        .filter(media_servers::Column::Name.eq("Jellyfin Live"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(jf_ms.enabled);
+    assert!(jf_ms.api_token_enc.is_some());
+
+    let hook_nt = notification_channels::Entity::find()
+        .filter(notification_channels::Column::Name.eq("Hook Token URL"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hook_nt.config_json.contains("\"enc:"));
+    assert_eq!(
+        notification_channel_tags::Entity::find()
+            .filter(notification_channel_tags::Column::ChannelId.eq(hook_nt.id))
+            .all(conn)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Import lists via hook
+    let plex_il = import_lists::Entity::find()
+        .filter(import_lists::Column::Name.eq("Plex Plain"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plex_il.enabled);
+    assert!(plex_il.secret_enc.is_some());
+    assert_eq!(
+        import_list_tags::Entity::find()
+            .filter(import_list_tags::Column::ImportListId.eq(plex_il.id))
+            .all(conn)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let trakt_il = import_lists::Entity::find()
+        .filter(import_lists::Column::Name.eq("Trakt Masked"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!trakt_il.enabled);
+
+    // History row, truncation, episode link, and scrubbed details_json
+    let hist = activity_history::Entity::find().all(conn).await.unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].source_title.chars().count(), 512);
+    assert!(hist[0].media_item_id.is_some());
+    assert!(hist[0].version_target_id.is_some());
+    assert!(hist[0].episode_id.is_some());
+    assert!(!hist[0].details_json.contains("must-be-scrubbed"));
+    assert_eq!(
+        activity_history_episodes::Entity::find().all(conn).await.unwrap().len(),
+        1
+    );
+
+    // Prove 100% AEAD AAD parity via offline key rotation
+    let new_key = SecretKey::from_bytes([0x5au8; 32], marquee_core::SecretKeySource::EnvVar);
+    let rot = marquee_core::rotate_database_secret_key(&rt.db, &rt.secret_key, &new_key)
+        .await
+        .expect("rotate_database_secret_key must decrypt every migrated secret");
+    assert!(rot.download_clients >= 1);
+    assert!(rot.indexers >= 1);
+    assert!(rot.media_servers >= 1);
+    assert!(rot.notification_channels >= 1);
+    assert!(rot.import_lists >= 1);
+    // Rotate back to rt.secret_key so subsequent calls using rt's in-memory key stay consistent
+    let _ = marquee_core::rotate_database_secret_key(&rt.db, &new_key, &rt.secret_key)
+        .await
+        .expect("rotate back to runtime secret_key");
+
+    // Re-run idempotency under ReuseIdentical
+    let start2 = rt.arr_migration.start_migration(req(), None).await.unwrap();
+    rt.jobs.dispatch_due_once(rt).await.unwrap();
+    let job2 = wait_job(rt, start2.job_id).await;
+    assert_eq!(job2.state, JobState::Succeeded, "job2 failed: {:?}", job2.error_message);
+    let rep2: ArrMigrationReport = serde_json::from_value(job2.result.unwrap()).unwrap();
+    assert_eq!(rep2.download_clients.to_create, 0);
+    assert_eq!(rep2.download_clients.to_merge_or_reuse, 2);
+    assert_eq!(rep2.indexers.to_create, 0);
+    assert_eq!(rep2.indexers.to_merge_or_reuse, 2);
+    assert_eq!(rep2.media_servers.to_create, 0);
+    assert_eq!(rep2.media_servers.to_merge_or_reuse, 2);
+    assert_eq!(rep2.notifications.to_create, 0);
+    assert_eq!(rep2.notifications.to_merge_or_reuse, 2);
+    assert_eq!(rep2.import_lists.to_create, 0);
+    assert_eq!(rep2.import_lists.to_merge_or_reuse, 3);
+    assert_eq!(rep2.history.to_create, 0);
+    assert_eq!(rep2.history.to_merge_or_reuse, 1);
+    assert!(rep2.credentials_needed.is_empty());
+}
+
+#[tokio::test]
+async fn phase2_infrastructure_history_secrets_and_idempotency() {
+    let (_tmp, rt) = test_runtime().await;
+    assert_phase2_behavior(&rt).await;
+}
+
+#[tokio::test]
+async fn postgres_parity_arr_migration_phase2() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+    let (iso_url, db_name) = marquee_db::create_isolated_postgres_test_db(&pg_url, "arr_mig_p2")
+        .await
+        .expect("create isolated PG test DB");
+    let db = marquee_core::connect_migrate_and_bootstrap(&iso_url)
+        .await
+        .expect("connect and migrate PG");
+    let key = Arc::new(SecretKey::from_bytes(
+        [0x43u8; 32],
+        marquee_core::SecretKeySource::EnvVar,
+    ));
+    let rt = Arc::new(AppRuntime::new(db, key));
+
+    assert_phase2_behavior(&rt).await;
+
+    drop(rt);
+    marquee_db::drop_isolated_postgres_test_db(&pg_url, &db_name)
+        .await
+        .expect("drop isolated PG test DB");
+}

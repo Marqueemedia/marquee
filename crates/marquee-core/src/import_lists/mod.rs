@@ -5,6 +5,7 @@
 //! Invariant: operates as a strictly one-way sidecar delegating to Core services (`CatalogService`, `TargetService`, `RoutingService`).
 
 mod jobs;
+mod migration_hook;
 mod oauth;
 mod personal;
 mod provider_factory;

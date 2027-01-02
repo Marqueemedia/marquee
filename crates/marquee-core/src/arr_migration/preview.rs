@@ -10,20 +10,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use sea_orm::EntityTrait;
 
 use marquee_db::entities::{
-    custom_formats, delay_profile_tags, delay_profiles, quality_profile_format_scores,
-    quality_profile_items, quality_profiles, release_profile_tags, release_profiles,
-    remote_path_mappings, root_folders, tags,
+    custom_formats, delay_profile_tags, delay_profiles, download_clients, indexers, media_servers,
+    notification_channels, quality_profile_format_scores, quality_profile_items, quality_profiles,
+    release_profile_tags, release_profiles, remote_path_mappings, root_folders, tags,
 };
 use marquee_integrations::arr_import::{
-    map_arr_custom_format, map_arr_delay_profile, map_arr_naming_and_management,
-    map_arr_quality_profile, map_arr_release_profile,
+    ArrHistoryWindow, MappedArrConnectionOutcome, MappedArrIndexerOutcome, map_arr_connection,
+    map_arr_custom_format, map_arr_delay_profile, map_arr_download_client, map_arr_import_list,
+    map_arr_indexer, map_arr_naming_and_management, map_arr_quality_profile,
+    map_arr_release_profile,
 };
 
 use crate::error::CoreError;
+use crate::notifications::decrypt_notification_public_config_for_id;
 
 use super::commit_rules::{
-    dp_sig_from_db, dp_sig_from_mapped, qp_sig_from_db, qp_sig_from_mapped, rp_sig_from_db,
-    rp_sig_from_mapped, validate_remote_management_overlay,
+    dp_sig_from_db, dp_sig_from_mapped, prefixed_name, qp_sig_from_db, qp_sig_from_mapped,
+    rp_sig_from_db, rp_sig_from_mapped, validate_remote_management_overlay,
 };
 use super::{
     ArrConflictPolicy, ArrInspectRequest, ArrInspectResponse, ArrMigrationEntityDiff,
@@ -62,6 +65,7 @@ impl ArrMigrationService {
                 download_clients: snap.download_clients_count,
                 indexers: snap.indexers_count,
                 prowlarr_indexers: snap.prowlarr_indexers_count,
+                media_servers: snap.media_servers_count,
                 notifications: snap.notifications_count,
                 import_lists: snap.import_lists_count,
             },
@@ -307,9 +311,9 @@ impl ArrMigrationService {
                 let (mapped, w) = map_arr_release_profile(rp);
                 warnings.extend(w);
                 let name = truncate_chars(mapped.name.trim(), 128);
-                if mapped.source_indexer_id.is_some() {
+                if mapped.source_indexer_id.is_some() && !req.scope.import_indexers {
                     warnings.push(format!(
-                        "Release Profile '{}': indexer scope will be cleared until Phase 2 migrates indexers",
+                        "Release Profile '{}': indexer scope will be cleared (enable Indexers import to link)",
                         name
                     ));
                 }
@@ -396,6 +400,308 @@ impl ArrMigrationService {
             snap.movie_files_count
         };
 
+        // Phase 2 dry-run diffs (`ReadDb` only)
+        let mut dc_diff = ArrMigrationEntityDiff::default();
+        if req.scope.import_download_clients && !snap.phase2.download_clients.is_empty() {
+            let existing_dcs: HashMap<String, (String, String, String)> =
+                download_clients::Entity::find()
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.name.to_ascii_lowercase(),
+                            (
+                                r.client_type,
+                                r.protocol,
+                                r.base_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+                            ),
+                        )
+                    })
+                    .collect();
+            for c in &snap.phase2.download_clients {
+                match map_arr_download_client(c, snap.source_kind) {
+                    Ok(m) => {
+                        warnings.extend(m.warnings);
+                        let name = truncate_chars(m.name.trim(), 128);
+                        let base_url = truncate_chars(m.base_url.trim(), 512);
+                        if name.is_empty() || base_url.is_empty() {
+                            dc_diff.to_skip += 1;
+                            continue;
+                        }
+                        let sig = (
+                            m.client_type.as_str().to_string(),
+                            m.protocol,
+                            base_url.trim_end_matches('/').to_ascii_lowercase(),
+                        );
+                        match existing_dcs.get(&name.to_ascii_lowercase()) {
+                            None => dc_diff.to_create += 1,
+                            Some(ex) => match req.conflict_policy {
+                                ArrConflictPolicy::ReuseIdentical if ex == &sig => {
+                                    dc_diff.to_merge_or_reuse += 1;
+                                }
+                                ArrConflictPolicy::ReuseIdentical => {
+                                    let pref = prefixed_name(&name, snap.source_kind, 128)
+                                        .to_ascii_lowercase();
+                                    if existing_dcs.get(&pref) == Some(&sig) {
+                                        dc_diff.to_merge_or_reuse += 1;
+                                    } else {
+                                        dc_diff.to_rename += 1;
+                                    }
+                                }
+                                ArrConflictPolicy::PrefixWithSource => dc_diff.to_rename += 1,
+                                ArrConflictPolicy::Skip => dc_diff.to_skip += 1,
+                            },
+                        }
+                    }
+                    Err(reason) => {
+                        warnings.push(reason);
+                        dc_diff.to_skip += 1;
+                    }
+                }
+            }
+        }
+
+        let mut idx_diff = ArrMigrationEntityDiff::default();
+        if req.scope.import_indexers && !snap.phase2.indexers.is_empty() {
+            let existing_idxs: HashMap<String, (String, String, String)> =
+                indexers::Entity::find()
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.name.to_ascii_lowercase(),
+                            (
+                                r.protocol,
+                                r.base_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+                                r.api_path.trim().trim_end_matches('/').to_ascii_lowercase(),
+                            ),
+                        )
+                    })
+                    .collect();
+            for idx in &snap.phase2.indexers {
+                match map_arr_indexer(idx) {
+                    MappedArrIndexerOutcome::Mapped(m) => {
+                        warnings.extend(m.warnings);
+                        let name = truncate_chars(m.name.trim(), 128);
+                        let base_url = truncate_chars(m.base_url.trim(), 512);
+                        let api_path = truncate_chars(
+                            if m.api_path.trim().is_empty() { "/api" } else { m.api_path.trim() },
+                            128,
+                        );
+                        if name.is_empty() || base_url.is_empty() {
+                            idx_diff.to_skip += 1;
+                            continue;
+                        }
+                        let sig = (
+                            m.protocol,
+                            base_url.trim_end_matches('/').to_ascii_lowercase(),
+                            api_path.trim_end_matches('/').to_ascii_lowercase(),
+                        );
+                        match existing_idxs.get(&name.to_ascii_lowercase()) {
+                            None => idx_diff.to_create += 1,
+                            Some(ex) => match req.conflict_policy {
+                                ArrConflictPolicy::ReuseIdentical if ex == &sig => {
+                                    idx_diff.to_merge_or_reuse += 1;
+                                }
+                                ArrConflictPolicy::ReuseIdentical => {
+                                    let pref = prefixed_name(&name, snap.source_kind, 128)
+                                        .to_ascii_lowercase();
+                                    if existing_idxs.get(&pref) == Some(&sig) {
+                                        idx_diff.to_merge_or_reuse += 1;
+                                    } else {
+                                        idx_diff.to_rename += 1;
+                                    }
+                                }
+                                ArrConflictPolicy::PrefixWithSource => idx_diff.to_rename += 1,
+                                ArrConflictPolicy::Skip => idx_diff.to_skip += 1,
+                            },
+                        }
+                    }
+                    MappedArrIndexerOutcome::SkippedProwlarr { .. } => {
+                        idx_diff.to_skip += 1;
+                    }
+                    MappedArrIndexerOutcome::Unsupported { reason, .. } => {
+                        warnings.push(reason);
+                        idx_diff.to_skip += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ms_diff = ArrMigrationEntityDiff::default();
+        let mut nt_diff = ArrMigrationEntityDiff::default();
+        if (req.scope.import_media_servers || req.scope.import_notifications)
+            && !snap.phase2.notifications.is_empty()
+        {
+            let existing_ms: HashMap<String, (String, String)> = if req.scope.import_media_servers {
+                media_servers::Entity::find()
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.name.to_ascii_lowercase(),
+                            (
+                                r.server_type,
+                                r.base_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+                            ),
+                        )
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let existing_nt: HashMap<String, (String, String)> = if req.scope.import_notifications {
+                notification_channels::Entity::find()
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        let canon_cfg = decrypt_notification_public_config_for_id(
+                            &self.secret_key,
+                            r.id,
+                            &r.config_json,
+                        )
+                        .ok()
+                        .and_then(|c| serde_json::to_string(&c).ok())
+                        .unwrap_or(r.config_json);
+                        (r.name.to_ascii_lowercase(), (r.channel_type, canon_cfg))
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+            for n in &snap.phase2.notifications {
+                match map_arr_connection(n) {
+                    MappedArrConnectionOutcome::MediaServer(ms) if req.scope.import_media_servers => {
+                        warnings.extend(ms.warnings);
+                        let name = truncate_chars(ms.name.trim(), 128);
+                        let base_url = truncate_chars(ms.base_url.trim(), 512);
+                        if name.is_empty() || base_url.is_empty() {
+                            ms_diff.to_skip += 1;
+                            continue;
+                        }
+                        let sig = (
+                            ms.server_type.as_str().to_string(),
+                            base_url.trim_end_matches('/').to_ascii_lowercase(),
+                        );
+                        match existing_ms.get(&name.to_ascii_lowercase()) {
+                            None => ms_diff.to_create += 1,
+                            Some(ex) => match req.conflict_policy {
+                                ArrConflictPolicy::ReuseIdentical if ex == &sig => {
+                                    ms_diff.to_merge_or_reuse += 1;
+                                }
+                                ArrConflictPolicy::ReuseIdentical => {
+                                    let pref = prefixed_name(&name, snap.source_kind, 128)
+                                        .to_ascii_lowercase();
+                                    if existing_ms.get(&pref) == Some(&sig) {
+                                        ms_diff.to_merge_or_reuse += 1;
+                                    } else {
+                                        ms_diff.to_rename += 1;
+                                    }
+                                }
+                                ArrConflictPolicy::PrefixWithSource => ms_diff.to_rename += 1,
+                                ArrConflictPolicy::Skip => ms_diff.to_skip += 1,
+                            },
+                        }
+                    }
+                    MappedArrConnectionOutcome::Notification(nt) if req.scope.import_notifications => {
+                        warnings.extend(nt.warnings);
+                        let name = truncate_chars(nt.name.trim(), 128);
+                        if name.is_empty() {
+                            nt_diff.to_skip += 1;
+                            continue;
+                        }
+                        let cfg = serde_json::to_string(&nt.public_config)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let sig = (nt.channel_type.as_str().to_string(), cfg);
+                        match existing_nt.get(&name.to_ascii_lowercase()) {
+                            None => nt_diff.to_create += 1,
+                            Some(ex) => match req.conflict_policy {
+                                ArrConflictPolicy::ReuseIdentical if ex == &sig => {
+                                    nt_diff.to_merge_or_reuse += 1;
+                                }
+                                ArrConflictPolicy::ReuseIdentical => {
+                                    let pref = prefixed_name(&name, snap.source_kind, 128)
+                                        .to_ascii_lowercase();
+                                    if existing_nt.get(&pref) == Some(&sig) {
+                                        nt_diff.to_merge_or_reuse += 1;
+                                    } else {
+                                        nt_diff.to_rename += 1;
+                                    }
+                                }
+                                ArrConflictPolicy::PrefixWithSource => nt_diff.to_rename += 1,
+                                ArrConflictPolicy::Skip => nt_diff.to_skip += 1,
+                            },
+                        }
+                    }
+                    MappedArrConnectionOutcome::Unsupported { reason, .. }
+                        if req.scope.import_notifications =>
+                    {
+                        warnings.push(reason);
+                        nt_diff.to_skip += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut il_diff = ArrMigrationEntityDiff::default();
+        if req.scope.import_import_lists && !snap.phase2.import_lists.is_empty() {
+            let existing_lists = match self.import_list_hook.as_ref() {
+                Some(hook) => hook.existing_global_list_signatures().await?,
+                None => HashMap::new(),
+            };
+            for raw in &snap.phase2.import_lists {
+                match map_arr_import_list(raw, snap.source_kind) {
+                    Ok(m) => {
+                        warnings.extend(m.warnings);
+                        let name = truncate_chars(m.name.trim(), 128);
+                        if name.is_empty() {
+                            il_diff.to_skip += 1;
+                            continue;
+                        }
+                        let cfg = serde_json::to_string(&m.config_json)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let sig = (m.provider.as_str().to_string(), cfg);
+                        match existing_lists.get(&name.to_ascii_lowercase()) {
+                            None => il_diff.to_create += 1,
+                            Some(ex) => match req.conflict_policy {
+                                ArrConflictPolicy::ReuseIdentical if ex == &sig => {
+                                    il_diff.to_merge_or_reuse += 1;
+                                }
+                                ArrConflictPolicy::ReuseIdentical => {
+                                    let pref = prefixed_name(&name, snap.source_kind, 128)
+                                        .to_ascii_lowercase();
+                                    if existing_lists.get(&pref) == Some(&sig) {
+                                        il_diff.to_merge_or_reuse += 1;
+                                    } else {
+                                        il_diff.to_rename += 1;
+                                    }
+                                }
+                                ArrConflictPolicy::PrefixWithSource => il_diff.to_rename += 1,
+                                ArrConflictPolicy::Skip => il_diff.to_skip += 1,
+                            },
+                        }
+                    }
+                    Err(reason) => {
+                        warnings.push(reason);
+                        il_diff.to_skip += 1;
+                    }
+                }
+            }
+        }
+
+        if req.scope.history_window != ArrHistoryWindow::None {
+            warnings.push(
+                "Activity history events will be streamed in pages of 250 during migration execution"
+                    .to_string(),
+            );
+        }
+
         Ok(ArrMigrationPreview {
             source_kind: snap.source_kind,
             status: snap.status,
@@ -453,10 +759,17 @@ impl ArrMigrationService {
                 },
                 ..Default::default()
             },
+            download_clients: dc_diff,
+            indexers: idx_diff,
+            media_servers: ms_diff,
+            notifications: nt_diff,
+            import_lists: il_diff,
+            history: ArrMigrationEntityDiff::default(),
             phase2_infra: ArrPhase2InfraCounts {
                 download_clients: snap.download_clients_count,
                 indexers: snap.indexers_count,
                 prowlarr_indexers: snap.prowlarr_indexers_count,
+                media_servers: snap.media_servers_count,
                 notifications: snap.notifications_count,
                 import_lists: snap.import_lists_count,
             },

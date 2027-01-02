@@ -492,6 +492,7 @@ impl AppRuntime {
         );
         let arr_migration = ArrMigrationService::new(
             db.clone(),
+            secret_key.clone(),
             http_factory.clone(),
             http_resilience.clone(),
             quality.clone(),
@@ -499,7 +500,8 @@ impl AppRuntime {
             config_store.clone(),
             jobs.clone(),
             data_dir.clone(),
-        );
+        )
+        .with_import_list_hook(Arc::new(import_lists.clone()));
 
         jobs.register_handler_sync(
             JOB_RECOMPUTE_PROFILE_CUTOFFS,

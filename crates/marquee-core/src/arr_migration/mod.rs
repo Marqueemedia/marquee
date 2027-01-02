@@ -8,6 +8,7 @@
 //! and are never written to `jobs.payload_json`, `jobs.result_json`, or logs.
 
 mod commit_catalog;
+mod commit_phase2;
 mod commit_rules;
 mod execute;
 mod preview;
@@ -30,11 +31,14 @@ use marquee_domain::{JobId, LibraryId, QueueClass, RootFolderId, UserId};
 use marquee_integrations::arr_import::{
     ArrImportClient, ArrRootFolder, ArrSourceKind, ArrSystemStatus, SourceKindMismatchError,
 };
+pub use marquee_integrations::arr_import::ArrHistoryWindow;
 use marquee_integrations::http::{HttpClientFactory, redact_url_secrets};
 use marquee_integrations::resilience::HttpResilience;
 
 use crate::config_store::ConfigStore;
+use crate::crypto::SecretKey;
 use crate::error::CoreError;
+use crate::hooks::ImportListMigrationHook;
 use crate::jobs::{EnqueueJobRequest, JobEngine};
 use crate::libraries::validation::{
     check_root_folder_lexical_overlap_sync, ensure_no_root_folder_overlap_async,
@@ -103,6 +107,12 @@ pub struct ArrMigrationScope {
     pub import_remote_path_mappings: bool,
     pub import_naming_and_management: bool,
     pub enqueue_metadata_refresh: bool,
+    pub import_download_clients: bool,
+    pub import_indexers: bool,
+    pub import_media_servers: bool,
+    pub import_notifications: bool,
+    pub import_import_lists: bool,
+    pub history_window: ArrHistoryWindow,
 }
 
 impl Default for ArrMigrationScope {
@@ -115,6 +125,12 @@ impl Default for ArrMigrationScope {
             import_remote_path_mappings: true,
             import_naming_and_management: true,
             enqueue_metadata_refresh: true,
+            import_download_clients: false,
+            import_indexers: false,
+            import_media_servers: false,
+            import_notifications: false,
+            import_import_lists: false,
+            history_window: ArrHistoryWindow::None,
         }
     }
 }
@@ -152,8 +168,22 @@ pub struct ArrPhase2InfraCounts {
     pub download_clients: u64,
     pub indexers: u64,
     pub prowlarr_indexers: u64,
+    #[serde(default)]
+    pub media_servers: u64,
     pub notifications: u64,
     pub import_lists: u64,
+}
+
+/// Post-migration checklist item for an entity created disabled because `*arr` returned masked
+/// (`********`) or missing required credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrCredentialNeededItem {
+    pub category: String,
+    pub entity_id: String,
+    pub name: String,
+    pub provider: String,
+    pub missing_fields: Vec<String>,
+    pub settings_route: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +256,12 @@ pub struct ArrMigrationPreview {
     pub media_files: ArrMigrationEntityDiff,
     pub exclusions: ArrMigrationEntityDiff,
     pub blocklist: ArrMigrationEntityDiff,
+    pub download_clients: ArrMigrationEntityDiff,
+    pub indexers: ArrMigrationEntityDiff,
+    pub media_servers: ArrMigrationEntityDiff,
+    pub notifications: ArrMigrationEntityDiff,
+    pub import_lists: ArrMigrationEntityDiff,
+    pub history: ArrMigrationEntityDiff,
     pub phase2_infra: ArrPhase2InfraCounts,
     pub root_mapping_issues: Vec<String>,
     pub warnings: Vec<String>,
@@ -254,6 +290,21 @@ pub struct ArrMigrationReport {
     pub media_files: ArrMigrationEntityDiff,
     pub exclusions: ArrMigrationEntityDiff,
     pub blocklist: ArrMigrationEntityDiff,
+    #[serde(default)]
+    pub download_clients: ArrMigrationEntityDiff,
+    #[serde(default)]
+    pub indexers: ArrMigrationEntityDiff,
+    #[serde(default)]
+    pub media_servers: ArrMigrationEntityDiff,
+    #[serde(default)]
+    pub notifications: ArrMigrationEntityDiff,
+    #[serde(default)]
+    pub import_lists: ArrMigrationEntityDiff,
+    #[serde(default)]
+    pub history: ArrMigrationEntityDiff,
+    // Named `credentials_needed` (not `secrets_needed`) so JobEngine's secret key redactor preserves the checklist.
+    #[serde(default)]
+    pub credentials_needed: Vec<ArrCredentialNeededItem>,
     pub metadata_refresh_jobs_enqueued: u64,
     pub read_only_mode_enabled: bool,
     pub warnings: Vec<String>,
@@ -302,6 +353,7 @@ impl Drop for EphemeralCredGuard {
 #[derive(Clone)]
 pub struct ArrMigrationService {
     pub(super) db: DbPools,
+    pub(super) secret_key: Arc<SecretKey>,
     pub(super) http: HttpClientFactory,
     pub(super) resilience: HttpResilience,
     pub(super) quality: QualityService,
@@ -309,6 +361,7 @@ pub struct ArrMigrationService {
     pub(super) config_store: ConfigStore,
     pub(super) jobs: JobEngine,
     pub(super) data_dir: PathBuf,
+    pub(super) import_list_hook: Option<Arc<dyn ImportListMigrationHook>>,
     pub(super) creds: Arc<Mutex<HashMap<String, EphemeralArrCredentials>>>,
 }
 
@@ -316,6 +369,7 @@ impl ArrMigrationService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbPools,
+        secret_key: Arc<SecretKey>,
         http: HttpClientFactory,
         resilience: HttpResilience,
         quality: QualityService,
@@ -326,6 +380,7 @@ impl ArrMigrationService {
     ) -> Self {
         Self {
             db,
+            secret_key,
             http,
             resilience,
             quality,
@@ -333,8 +388,14 @@ impl ArrMigrationService {
             config_store,
             jobs,
             data_dir,
+            import_list_hook: None,
             creds: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_import_list_hook(mut self, hook: Arc<dyn ImportListMigrationHook>) -> Self {
+        self.import_list_hook = Some(hook);
+        self
     }
 
     pub(super) fn build_client(

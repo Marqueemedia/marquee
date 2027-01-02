@@ -12,7 +12,7 @@ mod testing;
 mod types;
 
 pub use refresh::MediaServerOutboxHandler;
-pub(crate) use types::{MEDIA_SERVER_TOKEN_AAD, MediaServerConnectionInfo};
+pub(crate) use types::{MEDIA_SERVER_TOKEN_AAD, MediaServerConnectionInfo, media_server_row_aad};
 pub use types::{MediaServerRefreshOutcome, MediaServerView, SaveMediaServerInput};
 
 use std::str::FromStr;

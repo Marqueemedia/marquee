@@ -45,15 +45,16 @@ pub(super) struct RuleCommitMaps {
     pub(super) tag_map: HashMap<i32, i64>,
     pub(super) profile_map: HashMap<i32, i64>,
     pub(super) profile_languages: HashMap<i32, String>,
+    pub(super) release_profile_indexer_links: Vec<(i64, i64, String)>,
 }
 
-fn prefixed_name(base: &str, kind: ArrSourceKind, max_chars: usize) -> String {
+pub(super) fn prefixed_name(base: &str, kind: ArrSourceKind, max_chars: usize) -> String {
     let prefix = format!("[{}] ", kind.display_name());
     let avail = max_chars.saturating_sub(prefix.chars().count());
     format!("{prefix}{}", truncate_chars(base, avail))
 }
 
-fn unique_prefixed_name(
+pub(super) fn unique_prefixed_name(
     base: &str,
     kind: ArrSourceKind,
     existing: &mut BTreeSet<String>,
@@ -360,6 +361,7 @@ pub(super) async fn commit_rules(
     let imp_q = scope.import_quality_and_cfs;
     let imp_dr = scope.import_delay_and_release_profiles;
     let imp_rpm = scope.import_remote_path_mappings;
+    let will_import_indexers = scope.import_indexers;
 
     let (maps, local_report_patch, warnings) = db
         .write_tx_retry(|tx| {
@@ -390,6 +392,7 @@ pub(super) async fn commit_rules(
                 let tag_map = commit_tags_tx(tx, &snap_tags, &mut r).await?;
                 let mut profile_map = HashMap::new();
                 let mut profile_languages = HashMap::new();
+                let mut release_profile_indexer_links = Vec::new();
 
                 if imp_q {
                     let cf_map = commit_custom_formats_tx(tx, &snap_cfs, kind, policy, &mut r, &mut warnings).await?;
@@ -409,7 +412,17 @@ pub(super) async fn commit_rules(
                 }
                 if imp_dr {
                     commit_delay_profiles_tx(tx, &snap_dps, &tag_map, kind, policy, &mut r).await?;
-                    commit_release_profiles_tx(tx, &snap_rps, &tag_map, kind, policy, &mut r, &mut warnings).await?;
+                    release_profile_indexer_links = commit_release_profiles_tx(
+                        tx,
+                        &snap_rps,
+                        &tag_map,
+                        kind,
+                        policy,
+                        will_import_indexers,
+                        &mut r,
+                        &mut warnings,
+                    )
+                    .await?;
                 }
                 if imp_rpm {
                     commit_remote_path_mappings_tx(tx, &snap_rpms, &mut r).await?;
@@ -420,6 +433,7 @@ pub(super) async fn commit_rules(
                         tag_map,
                         profile_map,
                         profile_languages,
+                        release_profile_indexer_links,
                     },
                     r,
                     warnings,
@@ -862,15 +876,17 @@ async fn commit_delay_profiles_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_release_profiles_tx(
     tx: &DatabaseTransaction,
     arr_rps: &[marquee_integrations::arr_import::ArrReleaseProfile],
     tag_map: &HashMap<i32, i64>,
     kind: ArrSourceKind,
     policy: ArrConflictPolicy,
+    will_import_indexers: bool,
     report: &mut ArrMigrationReport,
     warnings: &mut Vec<String>,
-) -> Result<(), CoreError> {
+) -> Result<Vec<(i64, i64, String)>, CoreError> {
     let rows = release_profiles::Entity::find().all(tx).await?;
     let rp_tag_rows = release_profile_tags::Entity::find().all(tx).await?;
     let tag_names: HashMap<i64, String> = tags::Entity::find()
@@ -885,23 +901,24 @@ async fn commit_release_profiles_tx(
             tags_by_rp.entry(rt.release_profile_id).or_default().insert(tn.clone());
         }
     }
-    let mut by_name: HashMap<String, RpSignature> = HashMap::new();
+    let mut by_name: HashMap<String, (i64, Option<i64>, RpSignature)> = HashMap::new();
     let mut used_names: BTreeSet<String> = BTreeSet::new();
     for r in rows {
         let low = r.name.to_ascii_lowercase();
         let sig = rp_sig_from_db(&r, tags_by_rp.remove(&r.id).unwrap_or_default());
         used_names.insert(low.clone());
-        by_name.insert(low, sig);
+        by_name.insert(low, (r.id, r.indexer_id, sig));
     }
     let now = Utc::now().fixed_offset();
+    let mut indexer_links = Vec::new();
 
     for rp in arr_rps {
         let (mapped, w) = map_arr_release_profile(rp);
         warnings.extend(w);
         let mapped_name = truncate_chars(mapped.name.trim(), 128);
-        if mapped.source_indexer_id.is_some() {
+        if mapped.source_indexer_id.is_some() && !will_import_indexers {
             warnings.push(format!(
-                "Release Profile '{}': cleared indexer scope (indexers migrate in Phase 2)",
+                "Release Profile '{}': cleared indexer scope (enable Indexers import to link)",
                 mapped_name
             ));
         }
@@ -914,15 +931,29 @@ async fn commit_release_profiles_tx(
                 used_names.insert(key);
                 (mapped_name.clone(), false)
             }
-            Some(existing_sig) => match policy {
+            Some((existing_id, existing_idx_id, existing_sig)) => match policy {
                 ArrConflictPolicy::ReuseIdentical if existing_sig == &mapped_sig => {
+                    if will_import_indexers
+                        && existing_idx_id.is_none()
+                        && let Some(src_idx_id) = mapped.source_indexer_id
+                    {
+                        indexer_links.push((*existing_id, i64::from(src_idx_id), mapped_name.clone()));
+                    }
                     report.release_profiles.to_merge_or_reuse += 1;
                     continue;
                 }
                 ArrConflictPolicy::ReuseIdentical => {
                     let pref = prefixed_name(&mapped_name, kind, 128);
                     let pref_key = pref.to_ascii_lowercase();
-                    if by_name.get(&pref_key) == Some(&mapped_sig) {
+                    if let Some((pid, p_idx_id, psig)) = by_name.get(&pref_key)
+                        && psig == &mapped_sig
+                    {
+                        if will_import_indexers
+                            && p_idx_id.is_none()
+                            && let Some(src_idx_id) = mapped.source_indexer_id
+                        {
+                            indexer_links.push((*pid, i64::from(src_idx_id), pref.clone()));
+                        }
                         report.release_profiles.to_merge_or_reuse += 1;
                         continue;
                     }
@@ -952,6 +983,12 @@ async fn commit_release_profiles_tx(
         .insert(tx)
         .await?;
 
+        if will_import_indexers
+            && let Some(src_idx_id) = mapped.source_indexer_id
+        {
+            indexer_links.push((inserted.id, i64::from(src_idx_id), final_name.clone()));
+        }
+
         let mut seen_tag_ids = BTreeSet::new();
         for src_tid in mapped.source_tag_ids {
             if let Some(&local_tid) = tag_map.get(&src_tid)
@@ -965,14 +1002,14 @@ async fn commit_release_profiles_tx(
                 .await?;
             }
         }
-        by_name.insert(final_name.to_ascii_lowercase(), mapped_sig);
+        by_name.insert(final_name.to_ascii_lowercase(), (inserted.id, None, mapped_sig));
         if is_rename {
             report.release_profiles.to_rename += 1;
         } else {
             report.release_profiles.to_create += 1;
         }
     }
-    Ok(())
+    Ok(indexer_links)
 }
 
 async fn commit_remote_path_mappings_tx(

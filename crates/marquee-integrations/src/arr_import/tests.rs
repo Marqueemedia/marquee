@@ -975,6 +975,7 @@ fn phase2_indexers_connections_and_import_lists_map_and_validate() {
     match map_arr_indexer(&torznab) {
         MappedArrIndexerOutcome::Mapped(m) => {
             assert!(!m.enabled);
+            assert_eq!(m.protocol, "torznab");
             assert_eq!(m.missing_secret_fields, vec!["api_key"]);
             assert_eq!(m.categories, vec![5000, 5070]);
             assert_eq!(m.minimum_seeders, 3);

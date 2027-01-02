@@ -50,7 +50,14 @@ fn norm_root_key(raw: &str) -> String {
     raw.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
 }
 
-fn find_mapping<'a>(
+pub(super) struct CatalogChunkResult {
+    pub(super) media_id_map: HashMap<i64, i64>,
+    pub(super) target_id_map: HashMap<i64, i64>,
+    pub(super) ep_id_map: HashMap<i64, i64>,
+    pub(super) need_refresh_ids: Vec<i64>,
+}
+
+pub(super) fn find_mapping<'a>(
     mappings: &'a [ResolvedRootMapping],
     item_root: Option<&str>,
     item_path: &str,
@@ -65,7 +72,7 @@ fn find_mapping<'a>(
     mappings.iter().filter(|m| item_norm.starts_with(&norm_root_key(&m.source_root))).max_by_key(|m| m.source_root.len())
 }
 
-fn parse_rfc3339_opt(raw: Option<&str>) -> Option<DateTime<FixedOffset>> {
+pub(super) fn parse_rfc3339_opt(raw: Option<&str>) -> Option<DateTime<FixedOffset>> {
     raw.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
 }
 
@@ -405,13 +412,13 @@ pub(super) async fn commit_movies_chunk(
     ruleset: Option<&CompiledRuleset>,
     cutover_mode: ArrCutoverMode,
     report: &mut ArrMigrationReport,
-) -> Result<(HashMap<i64, i64>, Vec<i64>), CoreError> {
+) -> Result<CatalogChunkResult, CoreError> {
     let (movies, maps, tag_map, prof_map, prof_langs, cols, profs, rs) = (
         chunk.to_vec(), mappings.to_vec(), rules.tag_map.clone(),
         rules.profile_map.clone(), rules.profile_languages.clone(), col_map.clone(),
         profiles.clone(), ruleset.cloned(),
     );
-    let (movie_id_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns) = db.write_tx_retry(|tx| {
+    let (movie_id_map, target_id_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns) = db.write_tx_retry(|tx| {
         let (movies, maps, tag_map, prof_map, prof_langs, cols, profs, rs) = (
             movies.clone(), maps.clone(), tag_map.clone(), prof_map.clone(), prof_langs.clone(),
             cols.clone(), profs.clone(), rs.clone(),
@@ -432,7 +439,7 @@ pub(super) async fn commit_movies_chunk(
             }
 
             let now = Utc::now().fixed_offset();
-            let (mut mid_map, mut need_refresh, mut warns) = (HashMap::new(), Vec::new(), Vec::new());
+            let (mut mid_map, mut tid_map, mut need_refresh, mut warns) = (HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
             let (mut ic, mut ir, mut tc, mut tr, mut fc, mut fr, mut sk) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
 
             for m in movies {
@@ -496,6 +503,7 @@ pub(super) async fn commit_movies_chunk(
                     }.insert(tx).await?;
                     tc += 1; inserted.id
                 };
+                tid_map.insert(m.id, target_id);
                 attach_target_tags_tx(tx, target_id, &m.tags, &tag_map).await?;
 
                 if let Some(mf) = &m.movie_file {
@@ -519,7 +527,7 @@ pub(super) async fn commit_movies_chunk(
                 // rescore_files=false preserves migrated custom_format_score while computing accurate cutoff_met.
                 let _ = recompute_target_rollups_with_policy(tx, VersionTargetId::new(target_id), eff_qp, rs.as_ref(), false, None).await?;
             }
-            Ok::<_, CoreError>((mid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns))
+            Ok::<_, CoreError>((mid_map, tid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns))
         })
     }).await?;
 
@@ -527,7 +535,12 @@ pub(super) async fn commit_movies_chunk(
     report.version_targets.to_create += tc; report.version_targets.to_merge_or_reuse += tr;
     report.media_files.to_create += fc; report.media_files.to_merge_or_reuse += fr;
     report.warnings.extend(warns);
-    Ok((movie_id_map, need_refresh))
+    Ok(CatalogChunkResult {
+        media_id_map: movie_id_map,
+        target_id_map,
+        ep_id_map: HashMap::new(),
+        need_refresh_ids: need_refresh,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,7 +555,7 @@ pub(super) async fn commit_series_chunk(
     ruleset: Option<&CompiledRuleset>,
     cutover_mode: ArrCutoverMode,
     report: &mut ArrMigrationReport,
-) -> Result<(HashMap<i64, i64>, HashMap<i64, i64>, Vec<i64>), CoreError> {
+) -> Result<CatalogChunkResult, CoreError> {
     let (series_vec, maps, tag_map, prof_map, prof_langs, profs, rs) = (
         chunk.to_vec(), mappings.to_vec(), rules.tag_map.clone(),
         rules.profile_map.clone(), rules.profile_languages.clone(),
@@ -551,7 +564,7 @@ pub(super) async fn commit_series_chunk(
     let local_eps: HashMap<i64, Vec<ArrEpisode>> = chunk.iter().filter_map(|s| eps_by_series.get(&s.id).map(|v| (s.id, v.clone()))).collect();
     let local_files: HashMap<i64, Vec<ArrEpisodeFile>> = chunk.iter().filter_map(|s| files_by_series.get(&s.id).map(|v| (s.id, v.clone()))).collect();
 
-    let (sid_map, eid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns) = db.write_tx_retry(|tx| {
+    let (sid_map, tid_map, eid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns) = db.write_tx_retry(|tx| {
         let (series_vec, maps, tag_map, prof_map, prof_langs, local_eps, local_files, profs, rs) = (
             series_vec.clone(), maps.clone(), tag_map.clone(), prof_map.clone(),
             prof_langs.clone(), local_eps.clone(), local_files.clone(), profs.clone(), rs.clone(),
@@ -573,7 +586,7 @@ pub(super) async fn commit_series_chunk(
             }
 
             let now = Utc::now().fixed_offset();
-            let (mut sid_map, mut eid_map, mut need_refresh, mut warns) = (HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
+            let (mut sid_map, mut tid_map, mut eid_map, mut need_refresh, mut warns) = (HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
             let (mut ic, mut ir, mut tc, mut tr, mut fc, mut fr, mut sk) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
 
             for s in series_vec {
@@ -646,6 +659,7 @@ pub(super) async fn commit_series_chunk(
                     }.insert(tx).await?;
                     tc += 1; inserted.id
                 };
+                tid_map.insert(s.id, target_id);
                 attach_target_tags_tx(tx, target_id, &s.tags, &tag_map).await?;
 
                 let season_monitored: HashMap<i32, bool> = s.seasons.iter().map(|sn| (sn.season_number, sn.monitored)).collect();
@@ -719,7 +733,7 @@ pub(super) async fn commit_series_chunk(
                     .and_then(|pid| profs.get(&pid));
                 let _ = recompute_target_rollups_with_policy(tx, VersionTargetId::new(target_id), eff_qp, rs.as_ref(), false, None).await?;
             }
-            Ok::<_, CoreError>((sid_map, eid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns))
+            Ok::<_, CoreError>((sid_map, tid_map, eid_map, need_refresh, ic, ir, tc, tr, fc, fr, sk, warns))
         })
     }).await?;
 
@@ -727,7 +741,12 @@ pub(super) async fn commit_series_chunk(
     report.version_targets.to_create += tc; report.version_targets.to_merge_or_reuse += tr;
     report.media_files.to_create += fc; report.media_files.to_merge_or_reuse += fr;
     report.warnings.extend(warns);
-    Ok((sid_map, eid_map, need_refresh))
+    Ok(CatalogChunkResult {
+        media_id_map: sid_map,
+        target_id_map: tid_map,
+        ep_id_map: eid_map,
+        need_refresh_ids: need_refresh,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

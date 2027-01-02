@@ -13,13 +13,18 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use marquee_domain::QueueClass;
+use marquee_integrations::arr_import::{ArrFetchOptions, ArrHistoryWindow};
 
 use crate::catalog::JOB_METADATA_REFRESH;
 use crate::jobs::{EnqueueJobRequest, JobContext, JobHandler};
 
 use super::commit_catalog::{
-    commit_collections, commit_exclusions_and_blocklist, commit_movies_chunk, commit_series_chunk,
-    resolve_or_create_root_folders,
+    ResolvedRootMapping, commit_collections, commit_exclusions_and_blocklist, commit_movies_chunk,
+    commit_series_chunk, resolve_or_create_root_folders,
+};
+use super::commit_phase2::{
+    commit_download_clients, commit_history_chunked, commit_import_lists, commit_indexers,
+    commit_media_servers_and_notifications, link_release_profile_indexers,
 };
 use super::commit_rules::{apply_naming_and_management, commit_rules};
 use super::{ArrMigrationJobPayload, ArrMigrationReport};
@@ -51,10 +56,19 @@ impl JobHandler for ArrMigrationJobHandler {
             )
             .await;
 
+        let fetch_opts = ArrFetchOptions {
+            include_download_clients: payload.scope.import_download_clients,
+            include_indexers: payload.scope.import_indexers,
+            include_notifications: payload.scope.import_media_servers
+                || payload.scope.import_notifications,
+            include_import_lists: payload.scope.import_import_lists,
+            history_window: payload.scope.history_window,
+        };
         let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<(i32, String)>(4);
         let snap = {
-            let fetch_fut = client.fetch_core_snapshot(
+            let fetch_fut = client.fetch_core_snapshot_with_options(
                 Some(payload.source_kind),
+                &fetch_opts,
                 &ctx.cancel,
                 move |done, total| {
                     if total > 0 && (done == total || done.is_multiple_of(10)) {
@@ -134,15 +148,19 @@ impl JobHandler for ArrMigrationJobHandler {
         }
 
         let mut media_id_map: HashMap<i64, i64> = HashMap::new();
+        let mut target_id_map: HashMap<i64, i64> = HashMap::new();
         let mut ep_id_map: HashMap<i64, i64> = HashMap::new();
         let mut need_refresh_ids: Vec<i64> = Vec::new();
+        let mut resolved_mappings: Vec<ResolvedRootMapping> = Vec::new();
         let mut exclusion_media_type: &'static str = if snap.source_kind.is_sonarr() {
             "series"
         } else {
             "movie"
         };
 
-        if payload.scope.import_catalog_and_files {
+        if payload.scope.import_catalog_and_files
+            || (payload.scope.import_import_lists && !payload.root_mappings.is_empty())
+        {
             let _ = ctx
                 .report_progress(
                     50,
@@ -150,16 +168,27 @@ impl JobHandler for ArrMigrationJobHandler {
                     Some("Resolving root folders and collections...".to_string()),
                 )
                 .await;
-            let mappings = resolve_or_create_root_folders(&svc.db, &payload.root_mappings).await?;
+            resolved_mappings =
+                resolve_or_create_root_folders(&svc.db, &payload.root_mappings).await?;
+        }
+
+        if payload.scope.import_catalog_and_files {
             if snap.source_kind.is_sonarr()
-                && !mappings.is_empty()
-                && mappings.iter().all(|m| m.library_media_type == "anime")
+                && !resolved_mappings.is_empty()
+                && resolved_mappings
+                    .iter()
+                    .all(|m| m.library_media_type == "anime")
             {
                 exclusion_media_type = "anime";
             }
-            let col_map =
-                commit_collections(&svc.db, &snap.collections, &mappings, &rules, &mut report)
-                    .await?;
+            let col_map = commit_collections(
+                &svc.db,
+                &snap.collections,
+                &resolved_mappings,
+                &rules,
+                &mut report,
+            )
+            .await?;
 
             if snap.source_kind.is_sonarr() {
                 let total = snap.series.len().max(1);
@@ -168,7 +197,7 @@ impl JobHandler for ArrMigrationJobHandler {
                         bail!("Arr migration cancelled during series import");
                     }
                     let done = (idx * SERIES_CHUNK_SIZE).min(total);
-                    let pct = (55 + ((done as f64 / total as f64) * 35.0) as i32).min(90);
+                    let pct = (55 + ((done as f64 / total as f64) * 25.0) as i32).min(80);
                     let _ = ctx
                         .report_progress(
                             pct,
@@ -176,12 +205,12 @@ impl JobHandler for ArrMigrationJobHandler {
                             Some(format!("Importing series chunk ({done}/{total})...")),
                         )
                         .await;
-                    let (sm, em, nr) = commit_series_chunk(
+                    let res = commit_series_chunk(
                         &svc.db,
                         chunk,
                         &snap.series_episodes,
                         &snap.series_episode_files,
-                        &mappings,
+                        &resolved_mappings,
                         &rules,
                         &profiles_map,
                         ruleset.as_ref(),
@@ -189,9 +218,10 @@ impl JobHandler for ArrMigrationJobHandler {
                         &mut report,
                     )
                     .await?;
-                    media_id_map.extend(sm);
-                    ep_id_map.extend(em);
-                    need_refresh_ids.extend(nr);
+                    media_id_map.extend(res.media_id_map);
+                    target_id_map.extend(res.target_id_map);
+                    ep_id_map.extend(res.ep_id_map);
+                    need_refresh_ids.extend(res.need_refresh_ids);
                 }
             } else {
                 let total = snap.movies.len().max(1);
@@ -200,7 +230,7 @@ impl JobHandler for ArrMigrationJobHandler {
                         bail!("Arr migration cancelled during movie import");
                     }
                     let done = (idx * MOVIES_CHUNK_SIZE).min(total);
-                    let pct = (55 + ((done as f64 / total as f64) * 35.0) as i32).min(90);
+                    let pct = (55 + ((done as f64 / total as f64) * 25.0) as i32).min(80);
                     let _ = ctx
                         .report_progress(
                             pct,
@@ -208,10 +238,10 @@ impl JobHandler for ArrMigrationJobHandler {
                             Some(format!("Importing movies chunk ({done}/{total})...")),
                         )
                         .await;
-                    let (mm, nr) = commit_movies_chunk(
+                    let res = commit_movies_chunk(
                         &svc.db,
                         chunk,
-                        &mappings,
+                        &resolved_mappings,
                         &rules,
                         &col_map,
                         &profiles_map,
@@ -220,8 +250,9 @@ impl JobHandler for ArrMigrationJobHandler {
                         &mut report,
                     )
                     .await?;
-                    media_id_map.extend(mm);
-                    need_refresh_ids.extend(nr);
+                    media_id_map.extend(res.media_id_map);
+                    target_id_map.extend(res.target_id_map);
+                    need_refresh_ids.extend(res.need_refresh_ids);
                 }
             }
         }
@@ -232,7 +263,7 @@ impl JobHandler for ArrMigrationJobHandler {
             }
             let _ = ctx
                 .report_progress(
-                    95,
+                    82,
                     100,
                     Some("Importing exclusions and download blocklist...".to_string()),
                 )
@@ -245,6 +276,115 @@ impl JobHandler for ArrMigrationJobHandler {
                 &snap.blocklist,
                 &media_id_map,
                 &ep_id_map,
+                &mut report,
+            )
+            .await?;
+        }
+
+        // Phase 2: Infrastructure & windowed activity history
+        let mut dc_map: HashMap<i64, i64> = HashMap::new();
+        if payload.scope.import_download_clients {
+            if ctx.cancel.is_cancelled() {
+                bail!("Arr migration cancelled before download client import");
+            }
+            let _ = ctx
+                .report_progress(86, 100, Some("Importing download clients...".to_string()))
+                .await;
+            dc_map = commit_download_clients(
+                &svc.db,
+                &svc.secret_key,
+                &snap,
+                &rules.tag_map,
+                payload.conflict_policy,
+                &mut report,
+            )
+            .await?;
+        }
+
+        if payload.scope.import_indexers {
+            if ctx.cancel.is_cancelled() {
+                bail!("Arr migration cancelled before indexer import");
+            }
+            let _ = ctx
+                .report_progress(89, 100, Some("Importing indexers...".to_string()))
+                .await;
+            let idx_map = commit_indexers(
+                &svc.db,
+                &svc.secret_key,
+                &snap,
+                &dc_map,
+                &rules.tag_map,
+                payload.conflict_policy,
+                &mut report,
+            )
+            .await?;
+            if !rules.release_profile_indexer_links.is_empty() {
+                link_release_profile_indexers(
+                    &svc.db,
+                    &rules.release_profile_indexer_links,
+                    &idx_map,
+                    &mut report,
+                )
+                .await?;
+            }
+        }
+
+        if payload.scope.import_media_servers || payload.scope.import_notifications {
+            if ctx.cancel.is_cancelled() {
+                bail!("Arr migration cancelled before connections import");
+            }
+            let _ = ctx
+                .report_progress(
+                    92,
+                    100,
+                    Some("Importing media servers and notifications...".to_string()),
+                )
+                .await;
+            commit_media_servers_and_notifications(
+                &svc.db,
+                &svc.secret_key,
+                &snap,
+                &rules.tag_map,
+                payload.conflict_policy,
+                &payload.scope,
+                &mut report,
+            )
+            .await?;
+        }
+
+        if payload.scope.import_import_lists {
+            if ctx.cancel.is_cancelled() {
+                bail!("Arr migration cancelled before import lists migration");
+            }
+            let _ = ctx
+                .report_progress(94, 100, Some("Importing import lists...".to_string()))
+                .await;
+            commit_import_lists(
+                svc.import_list_hook.as_deref(),
+                &snap,
+                &resolved_mappings,
+                &rules,
+                payload.conflict_policy,
+                &mut report,
+            )
+            .await?;
+        }
+
+        if payload.scope.history_window != ArrHistoryWindow::None {
+            if ctx.cancel.is_cancelled() {
+                bail!("Arr migration cancelled before history import");
+            }
+            let _ = ctx
+                .report_progress(96, 100, Some("Importing activity history...".to_string()))
+                .await;
+            commit_history_chunked(
+                &svc.db,
+                snap.source_kind,
+                &snap.phase2.history,
+                &media_id_map,
+                &target_id_map,
+                &ep_id_map,
+                &ctx.cancel,
                 &mut report,
             )
             .await?;

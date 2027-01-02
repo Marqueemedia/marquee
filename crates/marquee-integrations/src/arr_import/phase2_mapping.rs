@@ -340,8 +340,8 @@ pub fn map_arr_indexer(idx: &ArrIndexer) -> MappedArrIndexerOutcome {
     }
     let impl_low = idx.implementation.trim().to_ascii_lowercase();
     let protocol = match impl_low.as_str() {
-        "newznab" => "usenet",
-        "torznab" => "torrent",
+        "newznab" => "newznab",
+        "torznab" => "torznab",
         _ => {
             return MappedArrIndexerOutcome::Unsupported {
                 name: idx.name.trim().to_string(),

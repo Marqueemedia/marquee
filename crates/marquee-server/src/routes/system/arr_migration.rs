@@ -138,6 +138,7 @@ impl From<ArrMigrationScopeDto> for ArrMigrationScope {
             import_remote_path_mappings: v.import_remote_path_mappings,
             import_naming_and_management: v.import_naming_and_management,
             enqueue_metadata_refresh: v.enqueue_metadata_refresh,
+            ..Default::default()
         }
     }
 }

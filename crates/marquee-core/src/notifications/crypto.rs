@@ -24,13 +24,76 @@ use super::validation::{redact_display_url, url_contains_secrets};
 pub(crate) const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
 const ENC_PREFIX: &str = "enc:";
 
+fn notification_row_aad(id: i64) -> Vec<u8> {
+    format!("notification_channels:{id}:secret_config").into_bytes()
+}
+
+fn notification_config_url_aad(id: i64) -> Vec<u8> {
+    format!("notification_channels:{id}:config_url").into_bytes()
+}
+
+pub(crate) fn serialize_notification_public_config_for_id(
+    secret_key: &crate::crypto::SecretKey,
+    id: i64,
+    cfg: &ChannelPublicConfig,
+) -> Result<String, CoreError> {
+    let mut stored = cfg.clone();
+    if let Some(ref raw_url) = cfg.url {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            stored.url = None;
+        } else if url_contains_secrets(trimmed) {
+            let enc = secret_key.encrypt_with_aad(trimmed, &notification_config_url_aad(id))?;
+            stored.url = Some(format!("{ENC_PREFIX}{enc}"));
+        } else {
+            stored.url = Some(trimmed.to_string());
+        }
+    }
+    serde_json::to_string(&stored).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed serializing notification config: {e}"
+        ))
+    })
+}
+
+pub(crate) fn decrypt_notification_public_config_for_id(
+    secret_key: &crate::crypto::SecretKey,
+    id: i64,
+    config_json: &str,
+) -> Result<ChannelPublicConfig, CoreError> {
+    let mut cfg: ChannelPublicConfig = serde_json::from_str(config_json).unwrap_or_default();
+    if let Some(ref stored_url) = cfg.url
+        && let Some(ct) = stored_url.strip_prefix(ENC_PREFIX)
+    {
+        let dec = secret_key.decrypt_with_aad(ct, &notification_config_url_aad(id))?;
+        cfg.url = Some(dec.expose_secret().to_string());
+    } else if cfg.url.as_deref().is_some_and(|u| u.trim().is_empty()) {
+        cfg.url = None;
+    }
+    Ok(cfg)
+}
+
+pub(crate) fn encrypt_notification_secrets_for_id(
+    secret_key: &crate::crypto::SecretKey,
+    id: i64,
+    secrets: &ChannelSecretConfig,
+) -> Result<Option<String>, CoreError> {
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let raw = Zeroizing::new(serde_json::to_string(secrets).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed serializing notification secrets: {e}"
+        ))
+    })?);
+    let aad = notification_row_aad(id);
+    let enc = secret_key.encrypt_with_aad(&raw, &aad)?;
+    Ok(Some(enc))
+}
+
 impl NotificationService {
     fn row_aad(id: i64) -> Vec<u8> {
-        format!("notification_channels:{id}:secret_config").into_bytes()
-    }
-
-    fn config_url_aad(id: i64) -> Vec<u8> {
-        format!("notification_channels:{id}:config_url").into_bytes()
+        notification_row_aad(id)
     }
 
     pub(super) fn serialize_public_config_for_id(
@@ -38,25 +101,7 @@ impl NotificationService {
         id: i64,
         cfg: &ChannelPublicConfig,
     ) -> Result<String, CoreError> {
-        let mut stored = cfg.clone();
-        if let Some(ref raw_url) = cfg.url {
-            let trimmed = raw_url.trim();
-            if trimmed.is_empty() {
-                stored.url = None;
-            } else if url_contains_secrets(trimmed) {
-                let enc = self
-                    .secret_key
-                    .encrypt_with_aad(trimmed, &Self::config_url_aad(id))?;
-                stored.url = Some(format!("{ENC_PREFIX}{enc}"));
-            } else {
-                stored.url = Some(trimmed.to_string());
-            }
-        }
-        serde_json::to_string(&stored).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Failed serializing notification config: {e}"
-            ))
-        })
+        serialize_notification_public_config_for_id(&self.secret_key, id, cfg)
     }
 
     pub(super) fn decrypt_public_config_for_id(
@@ -64,22 +109,7 @@ impl NotificationService {
         id: i64,
         config_json: &str,
     ) -> Result<ChannelPublicConfig, CoreError> {
-        let mut cfg: ChannelPublicConfig = serde_json::from_str(config_json).unwrap_or_default();
-        if let Some(ref stored_url) = cfg.url
-            && let Some(ct) = stored_url.strip_prefix(ENC_PREFIX)
-        {
-            let dec = self
-                .secret_key
-                .decrypt_with_aad(ct, &Self::config_url_aad(id))?;
-            cfg.url = Some(dec.expose_secret().to_string());
-        } else if cfg
-            .url
-            .as_deref()
-            .is_some_and(|u| u.trim().is_empty())
-        {
-            cfg.url = None;
-        }
-        Ok(cfg)
+        decrypt_notification_public_config_for_id(&self.secret_key, id, config_json)
     }
 
     pub(super) fn encrypt_secrets_for_id(
@@ -87,17 +117,7 @@ impl NotificationService {
         id: i64,
         secrets: &ChannelSecretConfig,
     ) -> Result<Option<String>, CoreError> {
-        if secrets.is_empty() {
-            return Ok(None);
-        }
-        let raw = Zeroizing::new(serde_json::to_string(secrets).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Failed serializing notification secrets: {e}"
-            ))
-        })?);
-        let aad = Self::row_aad(id);
-        let enc = self.secret_key.encrypt_with_aad(&raw, &aad)?;
-        Ok(Some(enc))
+        encrypt_notification_secrets_for_id(&self.secret_key, id, secrets)
     }
 
     pub(super) fn decrypt_secrets_for_id(

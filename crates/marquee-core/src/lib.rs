@@ -71,10 +71,11 @@ pub use acquisition::{
     TargetSearchResult, TrackedDownloadView,
 };
 pub use arr_migration::{
-    ArrConflictPolicy, ArrCutoverMode, ArrInspectRequest, ArrInspectResponse,
-    ArrMigrationEntityDiff, ArrMigrationJobHandler, ArrMigrationPlanRequest, ArrMigrationPreview,
-    ArrMigrationReport, ArrMigrationScope, ArrMigrationService, ArrMigrationStartResponse,
-    ArrPhase2InfraCounts, ArrRootFolderMappingInput, JOB_ARR_MIGRATION,
+    ArrConflictPolicy, ArrCredentialNeededItem, ArrCutoverMode, ArrHistoryWindow,
+    ArrInspectRequest, ArrInspectResponse, ArrMigrationEntityDiff, ArrMigrationJobHandler,
+    ArrMigrationPlanRequest, ArrMigrationPreview, ArrMigrationReport, ArrMigrationScope,
+    ArrMigrationService, ArrMigrationStartResponse, ArrPhase2InfraCounts,
+    ArrRootFolderMappingInput, JOB_ARR_MIGRATION,
 };
 pub use artwork::{
     ArtworkCacheStats, ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC, MediaArtworkRevs,
@@ -118,9 +119,10 @@ pub use external_auth::{
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
 pub use hooks::{
-    FileLifecycleHook, IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard,
-    SubtitleHealthLookup, SubtitleIssueHook, SubtitleIssueTarget, SubtitleProviderHealthIssue,
-    TargetLifecycleHook, UserPrivilegeGuard,
+    FileLifecycleHook, IamLifecycleHook, IdentityLifecycleHook, ImportListMigrationHook,
+    MigratedConflictMode, MigratedImportListInput, MigratedImportListOutcome,
+    MigratedImportListStatus, RoleDeleteGuard, SubtitleHealthLookup, SubtitleIssueHook,
+    SubtitleIssueTarget, SubtitleProviderHealthIssue, TargetLifecycleHook, UserPrivilegeGuard,
 };
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
@@ -244,8 +246,8 @@ pub use routing::{
 };
 pub use runtime::AppRuntime;
 pub use scanner::{
-    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanReport, ScanOptions,
-    ScannerService, TargetScanReport, UnmatchedFile,
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanReport,
+    ResolvedPathRescanTargets, ScanOptions, ScannerService, TargetScanReport, UnmatchedFile,
 };
 pub use settings::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,

@@ -15,7 +15,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
-use marquee_domain::{LibraryId, MediaFileId, MediaItemId, UserId, VersionTargetId};
+use marquee_domain::{
+    ImportListProviderType, LibraryId, MediaFileId, MediaItemId, QualityProfileId, RootFolderId,
+    TagId, UserId, VersionTargetId,
+};
 
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
@@ -397,4 +400,82 @@ pub struct WatchCompletionEvent {
 #[async_trait]
 pub trait WatchCompletionHook: Send + Sync {
     async fn on_watch_completions(&self, events: &[WatchCompletionEvent]);
+}
+
+/// Conflict-handling mode passed from Core `arr_migration` to [`ImportListMigrationHook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigratedConflictMode {
+    ReuseIdentical,
+    PrefixWithSource,
+    Skip,
+}
+
+/// Outcome classification returned by [`ImportListMigrationHook::commit_migrated_import_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigratedImportListStatus {
+    Created,
+    Reused,
+    Renamed,
+    Skipped,
+}
+
+/// Input payload for creating or reusing a migrated global import list via sidecar hook.
+pub struct MigratedImportListInput {
+    pub name: String,
+    pub source_prefix: String,
+    pub conflict_mode: MigratedConflictMode,
+    pub provider: ImportListProviderType,
+    pub enabled: bool,
+    pub media_filter: String,
+    pub config_json: serde_json::Value,
+    pub secret: Option<secrecy::SecretString>,
+    pub target_library_id: Option<LibraryId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub monitored: bool,
+    pub search_on_add: bool,
+    pub tag_ids: Vec<TagId>,
+}
+
+impl std::fmt::Debug for MigratedImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigratedImportListInput")
+            .field("name", &self.name)
+            .field("source_prefix", &self.source_prefix)
+            .field("conflict_mode", &self.conflict_mode)
+            .field("provider", &self.provider)
+            .field("enabled", &self.enabled)
+            .field("media_filter", &self.media_filter)
+            .field("has_secret", &self.secret.is_some())
+            .field("target_library_id", &self.target_library_id)
+            .field("quality_profile_id", &self.quality_profile_id)
+            .field("root_folder_id", &self.root_folder_id)
+            .finish()
+    }
+}
+
+/// Result returned by [`ImportListMigrationHook::commit_migrated_import_list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigratedImportListOutcome {
+    pub status: MigratedImportListStatus,
+    pub local_id: Option<i64>,
+    pub final_name: String,
+}
+
+/// Narrow Core-to-Sidecar hook enabling `arr_migration/` to preview and persist migrated global
+/// import lists without importing `crate::import_lists` or `entities::import_lists`.
+#[async_trait]
+pub trait ImportListMigrationHook: Send + Sync {
+    /// Returns a map of `name.to_ascii_lowercase() -> (provider, config_json)` for global import
+    /// lists (`owner_user_id IS NULL`) using `ReadDb`.
+    async fn existing_global_list_signatures(
+        &self,
+    ) -> Result<HashMap<String, (String, String)>, CoreError>;
+
+    /// Creates, reuses, renames, or skips a migrated global import list inside its own
+    /// `write_tx_retry`, encrypting any optional `secret` with the table's canonical per-row AAD.
+    async fn commit_migrated_import_list(
+        &self,
+        input: MigratedImportListInput,
+    ) -> Result<MigratedImportListOutcome, CoreError>;
 }

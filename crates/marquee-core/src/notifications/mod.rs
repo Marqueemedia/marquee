@@ -18,7 +18,10 @@ mod testing;
 mod types;
 mod validation;
 
-pub(crate) use crypto::NOTIFICATION_SECRET_AAD;
+pub(crate) use crypto::{
+    NOTIFICATION_SECRET_AAD, decrypt_notification_public_config_for_id,
+    encrypt_notification_secrets_for_id, serialize_notification_public_config_for_id,
+};
 pub use email_outbox::EmailOutboxHandler;
 pub use outbox::NotificationOutboxHandler;
 pub use service::NotificationService;
