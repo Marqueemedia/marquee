@@ -36,10 +36,12 @@ impl TargetService {
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
         let ruleset = self.quality.compiled_ruleset().await?;
-        let media_item_id = self
+        let target_hooks = self.target_hooks.clone();
+        let (media_item_id, hook_events) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let ruleset = std::sync::Arc::clone(&ruleset);
+                let target_hooks = target_hooks.clone();
                 Box::pin(async move {
                     let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
                         .one(tx)
@@ -64,7 +66,11 @@ impl TargetService {
                     active.update(tx).await?;
                     recompute_target_rollups(tx, target_id, profile.as_ref(), Some(ruleset.as_ref()))
                         .await?;
-                    Ok::<_, CoreError>(item_id)
+                    let mut hook_events = Vec::new();
+                    for hook in &target_hooks {
+                        hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
+                    }
+                    Ok::<_, CoreError>((item_id, hook_events))
                 })
             })
             .await?;
@@ -73,6 +79,9 @@ impl TargetService {
             media_item_id: MediaItemId::new(media_item_id),
             reason: "target.updated".to_string(),
         });
+        for ev in hook_events {
+            self.events.publish(ev);
+        }
         Ok(())
     }
 

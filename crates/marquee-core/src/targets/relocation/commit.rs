@@ -106,6 +106,7 @@ impl TargetService {
         let dest_edition = plan.dest_edition.clone();
         let clean_tags = plan.clean_tags.clone();
         let updated_rel_paths = transfer.updated_rel_paths.clone();
+        let skipped_sidecar_names = transfer.skipped_sidecar_names.clone();
         let files_moved = transfer.files_moved;
         let routing_mode_override = req.routing_mode;
         let routed_by_override = req.routed_by_rule_id;
@@ -129,6 +130,7 @@ impl TargetService {
                 let dest_edition = dest_edition.clone();
                 let clean_tags = clean_tags.clone();
                 let updated_rel_paths = updated_rel_paths.clone();
+                let skipped_sidecar_names = skipped_sidecar_names.clone();
                 let old_abs_dir_str = old_abs_dir_str.clone();
                 let new_abs_dir_str = new_abs_dir_str.clone();
                 let rep_abs_dir_str = rep_abs_dir_str.clone();
@@ -524,11 +526,12 @@ impl TargetService {
                             {
                                 for hook in &file_hooks {
                                     hook_events.extend(
-                                        hook.on_file_relocated_tx(
+                                        hook.on_file_relocated_with_skipped_tx(
                                             tx,
                                             marquee_domain::MediaFileId::new(*file_id),
                                             old_rel,
                                             new_rel,
+                                            &skipped_sidecar_names,
                                         )
                                         .await?,
                                     );

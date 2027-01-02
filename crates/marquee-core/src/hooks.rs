@@ -246,6 +246,21 @@ pub trait FileLifecycleHook: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Variant of [`Self::on_file_relocated_tx`] allowing relocation callers to pass normalized
+    /// old sidecar relative paths (or filenames) that failed/skipped moving on disk so sidecar
+    /// hooks do not rewrite DB pointers for unmoved files.
+    async fn on_file_relocated_with_skipped_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_file_id: MediaFileId,
+        old_relative_path: &str,
+        new_relative_path: &str,
+        _skipped_sidecar_names: &HashSet<String>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        self.on_file_relocated_tx(tx, media_file_id, old_relative_path, new_relative_path)
+            .await
+    }
+
     async fn before_file_deleted_tx(
         &self,
         _tx: &DatabaseTransaction,

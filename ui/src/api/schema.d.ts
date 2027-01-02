@@ -14868,6 +14868,7 @@ export interface operations {
         parameters: {
             query: {
                 path: string;
+                sig: string;
             };
             header?: never;
             path: {

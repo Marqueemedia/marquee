@@ -353,7 +353,10 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         tx: &DatabaseTransaction,
         version_target_id: VersionTargetId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
-        // Keep `media_requests.target_library_id` in sync after cross-library relocations.
+        // Keep `media_requests.target_library_id` in sync after cross-library relocations,
+        // and archive fulfilled requests when a target becomes unmonitored with zero files
+        // and no populated sibling target (e.g. Retention PruneTarget with keep_unmonitored_target).
+        let mut archived_events = Vec::new();
         if let Some(target) = version_targets::Entity::find_by_id(version_target_id.as_i64())
             .one(tx)
             .await?
@@ -365,7 +368,7 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                 .all(tx)
                 .await?;
             let stale_ids: Vec<i64> = locked_reqs
-                .into_iter()
+                .iter()
                 .filter(|r| r.target_library_id != Some(target.library_id))
                 .map(|r| r.id)
                 .collect();
@@ -379,16 +382,60 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                     .exec(tx)
                     .await?;
             }
+            if !target.monitored && target.file_count == 0 {
+                let has_populated_sibling = version_targets::Entity::find()
+                    .filter(version_targets::Column::MediaItemId.eq(target.media_item_id))
+                    .filter(version_targets::Column::Id.ne(target.id))
+                    .filter(version_targets::Column::FileCount.gt(0))
+                    .one(tx)
+                    .await?
+                    .is_some();
+                if !has_populated_sibling {
+                    let now = Utc::now().fixed_offset();
+                    for row in locked_reqs {
+                        if row.status == RequestStatus::Available.as_str()
+                            || row.status == RequestStatus::PartiallyAvailable.as_str()
+                        {
+                            let req_id = row.id;
+                            let uid = row.user_id.clone();
+                            let mut am: media_requests::ActiveModel = row.into();
+                            am.status = Set(RequestStatus::Archived.as_str().to_string());
+                            am.updated_at = Set(now);
+                            am.update(tx).await?;
+                            media_request_seasons::Entity::update_many()
+                                .col_expr(
+                                    media_request_seasons::Column::Status,
+                                    Expr::value(RequestStatus::Archived.as_str().to_string()),
+                                )
+                                .col_expr(media_request_seasons::Column::UpdatedAt, Expr::value(now))
+                                .filter(media_request_seasons::Column::RequestId.eq(req_id))
+                                .filter(media_request_seasons::Column::Status.is_in([
+                                    RequestStatus::Available.as_str(),
+                                    RequestStatus::PartiallyAvailable.as_str(),
+                                ]))
+                                .exec(tx)
+                                .await?;
+                            archived_events.push((
+                                req_id,
+                                uid,
+                                RequestStatus::Archived.as_str().to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let changed = reconcile_requests_for_target_tx(tx, version_target_id).await?;
-        Ok(changed
+        let mut out: Vec<DomainEvent> = changed
             .into_iter()
             .map(|(request_id, user_id, status)| DomainEvent::RequestUpdated {
                 request_id,
                 user_id,
                 status,
             })
-            .collect())
+            .collect();
+        out.extend(rows_to_request_events(archived_events));
+        Ok(out)
     }
 
     async fn on_target_replaced_tx(
@@ -468,7 +515,7 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                 || row.status == RequestStatus::PartiallyAvailable.as_str()
             {
                 let sibling_opt = if let Some(mid) = row.media_item_id {
-                    version_targets::Entity::find()
+                    let exact = version_targets::Entity::find()
                         .filter(version_targets::Column::MediaItemId.eq(mid))
                         .filter(version_targets::Column::Id.ne(version_target_id.as_i64()))
                         .filter(version_targets::Column::FileCount.gt(0))
@@ -477,7 +524,19 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
                         )
                         .order_by_asc(version_targets::Column::Id)
                         .one(tx)
-                        .await?
+                        .await?;
+                    if exact.is_some() {
+                        exact
+                    } else {
+                        // Fall back to any populated surviving sibling (e.g. after DowngradeToSibling).
+                        version_targets::Entity::find()
+                            .filter(version_targets::Column::MediaItemId.eq(mid))
+                            .filter(version_targets::Column::Id.ne(version_target_id.as_i64()))
+                            .filter(version_targets::Column::FileCount.gt(0))
+                            .order_by_asc(version_targets::Column::Id)
+                            .one(tx)
+                            .await?
+                    }
                 } else {
                     None
                 };

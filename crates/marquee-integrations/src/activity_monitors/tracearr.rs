@@ -908,7 +908,7 @@ impl ActivityMonitorClient for TracearrMonitorClient {
             for h in raw.data {
                 let it = map_item(h);
                 if let Some(ref u) = user_filter
-                    && !it.username.to_ascii_lowercase().contains(u)
+                    && !it.username.trim().eq_ignore_ascii_case(u)
                 {
                     continue;
                 }

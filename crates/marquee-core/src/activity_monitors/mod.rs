@@ -38,6 +38,8 @@ pub use self::types::{
     aad_activity_monitor_token,
 };
 
+const ARTWORK_HMAC_DOMAIN: &[u8] = b"marquee:activity_monitor_artwork:v1";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ActivityFingerprint {
     pub monitor_count: u64,
@@ -65,6 +67,8 @@ pub struct ActivityMonitorService {
     pub(super) http_resilience: HttpResilience,
     pub(super) events: Option<EventBus>,
     pub(super) summary_cache: Cache<(), CachedActivitySummary>,
+    pub(super) violations_cache: Cache<i64, Option<u64>>,
+    pub(super) last_summary: Arc<Mutex<Option<CachedActivitySummary>>>,
     pub(super) last_fingerprint: Arc<Mutex<Option<ActivityFingerprint>>>,
 }
 
@@ -79,6 +83,10 @@ impl ActivityMonitorService {
             .max_capacity(1)
             .time_to_live(Duration::from_secs(10))
             .build();
+        let violations_cache = Cache::builder()
+            .max_capacity(32)
+            .time_to_live(Duration::from_secs(30))
+            .build();
         Self {
             db,
             secret_key,
@@ -86,6 +94,8 @@ impl ActivityMonitorService {
             http_resilience,
             events: None,
             summary_cache,
+            violations_cache,
+            last_summary: Arc::new(Mutex::new(None)),
             last_fingerprint: Arc::new(Mutex::new(None)),
         }
     }
@@ -99,6 +109,27 @@ impl ActivityMonitorService {
 
     pub(super) async fn invalidate_summary_cache(&self) {
         self.summary_cache.invalidate(&()).await;
+    }
+
+    /// Computes a domain-separated HMAC signature binding `(monitor_id, valid_relative_path)`
+    /// so `library.view` / `requests.create` callers can fetch only server-emitted artwork URLs.
+    pub fn sign_artwork_path(&self, monitor_id: ActivityMonitorId, valid_path: &str) -> String {
+        let payload = format!("{}:{valid_path}", monitor_id.as_i64());
+        self.secret_key
+            .derive_domain_hmac_hex(ARTWORK_HMAC_DOMAIN, payload.as_bytes())
+    }
+
+    /// Verifies an HMAC signature produced by [`Self::sign_artwork_path`] (supporting previous-key
+    /// fallback during secret key rotation).
+    pub fn verify_artwork_sig(
+        &self,
+        monitor_id: ActivityMonitorId,
+        valid_path: &str,
+        sig: &str,
+    ) -> bool {
+        let payload = format!("{}:{valid_path}", monitor_id.as_i64());
+        self.secret_key
+            .verify_domain_hmac_hex(ARTWORK_HMAC_DOMAIN, payload.as_bytes(), sig, 64)
     }
 
     pub(super) fn emit_activity_updated_if_changed(
@@ -138,6 +169,29 @@ impl ActivityMonitorService {
         total_bandwidth_kbps: u64,
         monitor_count: u64,
     ) {
+        let (eff_active, eff_transcode, eff_bw) = if monitor_count == 0 {
+            if let Ok(mut guard) = self.last_summary.lock() {
+                *guard = None;
+            }
+            (0, 0, 0)
+        } else if active_streams == 0 && transcode_count == 0 && total_bandwidth_kbps == 0 {
+            // Preserve last known counts instead of flashing synthetic zeros on SSE clients.
+            let last = self
+                .last_summary
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            match last {
+                Some(c) => (
+                    c.active_streams_count as u32,
+                    c.transcode_count as u32,
+                    c.total_bandwidth_kbps,
+                ),
+                None => (0, 0, 0),
+            }
+        } else {
+            (active_streams, transcode_count, total_bandwidth_kbps)
+        };
         {
             let mut guard = self
                 .last_fingerprint
@@ -147,9 +201,9 @@ impl ActivityMonitorService {
         }
         if let Some(ref bus) = self.events {
             bus.publish(DomainEvent::ActivityUpdated {
-                active_streams,
-                transcode_count,
-                total_bandwidth_kbps,
+                active_streams: eff_active,
+                transcode_count: eff_transcode,
+                total_bandwidth_kbps: eff_bw,
                 monitor_count,
             });
         }

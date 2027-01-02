@@ -416,7 +416,7 @@ impl RequestService {
     async fn warmup_movie_sequel(
         &self,
         event: &WatchCompletionEvent,
-        auto_search: bool,
+        _auto_search: bool,
     ) -> Result<bool, CoreError> {
         let conn = self.db.read().conn();
         let Some(item) = media_items::Entity::find_by_id(event.media_item_id.as_i64())
@@ -484,57 +484,21 @@ impl RequestService {
             return Ok(false);
         }
 
-        // If the sequel already exists locally with an unmonitored target, monitor it directly.
+        // Never flip an explicitly unmonitored existing target back to monitored (e.g. after a
+        // Retention prune or manual unmonitor).
         if let Some(ext) = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::Provider.eq(ExternalIdProvider::TmdbMovie.as_str()))
             .filter(media_external_ids::Column::ExternalId.eq(next.tmdb_movie_id.to_string()))
             .one(conn)
             .await?
-            && let Some(vt) = version_targets::Entity::find()
+            && version_targets::Entity::find()
                 .filter(version_targets::Column::MediaItemId.eq(ext.media_item_id))
                 .filter(version_targets::Column::FileCount.eq(0))
                 .one(conn)
                 .await?
+                .is_some()
         {
-            if vt.monitored {
-                return Ok(false);
-            }
-            let vt_id = vt.id;
-            let mid = vt.media_item_id;
-            let now = Utc::now().fixed_offset();
-            self.db
-                .write_tx_retry(|tx| {
-                    Box::pin(async move {
-                        let Some(row) = version_targets::Entity::find_by_id(vt_id).one(tx).await? else {
-                            return Ok::<_, CoreError>(());
-                        };
-                        let mut am: version_targets::ActiveModel = row.into();
-                        am.monitored = Set(true);
-                        am.updated_at = Set(now);
-                        am.update(tx).await?;
-                        let _ = recompute_target_rollups(tx, VersionTargetId::new(vt_id), None, None).await?;
-                        Ok(())
-                    })
-                })
-                .await?;
-            if auto_search {
-                let _ = self
-                    .jobs
-                    .enqueue(EnqueueJobRequest {
-                        kind: JOB_TARGET_SEARCH.to_string(),
-                        queue_class: marquee_domain::QueueClass::ExternalApi,
-                        dedup_key: Some(target_search_dedup_key(vt_id)),
-                        priority: 4,
-                        payload: json!({
-                            "version_target_id": vt_id,
-                            "media_item_id": mid,
-                        }),
-                        max_attempts: 1,
-                        created_by_user_id: event.user_id,
-                    })
-                    .await;
-            }
-            return Ok(true);
+            return Ok(false);
         }
 
         // Otherwise queue a request on behalf of the watching user (if resolved and granted).
@@ -601,13 +565,17 @@ impl RequestService {
         event: &WatchCompletionEvent,
         episode_id: i64,
         auto_search: bool,
-    ) -> Result<bool, CoreError> {
+        max_episodes: usize,
+    ) -> Result<usize, CoreError> {
+        if max_episodes == 0 {
+            return Ok(0);
+        }
         let conn = self.db.read().conn();
         let Some(ep) = episodes::Entity::find_by_id(episode_id).one(conn).await? else {
-            return Ok(false);
+            return Ok(0);
         };
         if ep.season_number <= 0 {
-            return Ok(false);
+            return Ok(0);
         }
         let today_str = Utc::now().date_naive().format("%Y-%m-%d").to_string();
 
@@ -628,14 +596,14 @@ impl RequestService {
             .map(|e| e.episode_number)
             .max();
         if max_aired_ep != Some(ep.episode_number) {
-            return Ok(false);
+            return Ok(0);
         }
 
         let Some(item) = media_items::Entity::find_by_id(ep.media_item_id)
             .one(conn)
             .await?
         else {
-            return Ok(false);
+            return Ok(0);
         };
         let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Series);
         let ext_rows = media_external_ids::Entity::find()
@@ -651,7 +619,7 @@ impl RequestService {
             .find(|r| r.provider == ExternalIdProvider::Tvdb.as_str())
             .and_then(|r| r.external_id.trim().parse::<i32>().ok());
         if self.is_excluded_conn(mt, tmdb_id, tvdb_id).await? {
-            return Ok(false);
+            return Ok(0);
         }
 
         // Look for Season N+1 with at least one already-aired episode.
@@ -663,7 +631,7 @@ impl RequestService {
             .await?
             .is_none()
         {
-            return Ok(false);
+            return Ok(0);
         }
         let next_ep_ids: Vec<i64> = episodes::Entity::find()
             .filter(episodes::Column::MediaItemId.eq(item.id))
@@ -681,7 +649,7 @@ impl RequestService {
             .map(|e| e.id)
             .collect();
         if next_ep_ids.is_empty() {
-            return Ok(false);
+            return Ok(0);
         }
 
         let targets = version_targets::Entity::find()
@@ -690,8 +658,28 @@ impl RequestService {
             .all(conn)
             .await?;
 
-        let mut warmed_target: Option<(i64, i64)> = None;
+        // Prevent RollingSeriesWindow re-download loops and multi-target duplicate monitoring:
+        // if ANY target for this series already has a file in Season N+1, do not auto-warm it.
+        let all_target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+        if !all_target_ids.is_empty() {
+            let already_has_any_next = version_target_episodes::Entity::find()
+                .filter(version_target_episodes::Column::VersionTargetId.is_in(all_target_ids))
+                .filter(version_target_episodes::Column::EpisodeId.is_in(next_ep_ids.clone()))
+                .filter(version_target_episodes::Column::HasFile.eq(true))
+                .one(conn)
+                .await?
+                .is_some();
+            if already_has_any_next {
+                return Ok(0);
+            }
+        }
+
+        let ruleset = self.targets.quality.compiled_ruleset().await?;
+        let mut warmed_target: Option<(i64, i64, usize)> = None;
         for vt in targets {
+            if !vt.monitored {
+                continue;
+            }
             let vtes = version_target_episodes::Entity::find()
                 .filter(version_target_episodes::Column::VersionTargetId.eq(vt.id))
                 .filter(version_target_episodes::Column::EpisodeId.is_in(next_ep_ids.clone()))
@@ -705,11 +693,18 @@ impl RequestService {
             if unmonitored_missing.is_empty() {
                 continue;
             }
+            if unmonitored_missing.len() > max_episodes {
+                // Skip whole-season warm-up if it would exceed the remaining hourly grab budget.
+                return Ok(0);
+            }
+            let count = unmonitored_missing.len();
             let vt_id = vt.id;
             let qp_id = vt.quality_profile_id;
+            let ruleset = std::sync::Arc::clone(&ruleset);
             self.db
                 .write_tx_retry(|tx| {
                     let ep_ids = unmonitored_missing.clone();
+                    let ruleset = std::sync::Arc::clone(&ruleset);
                     Box::pin(async move {
                         for eid in ep_ids {
                             if let Some(row) =
@@ -732,18 +727,18 @@ impl RequestService {
                             tx,
                             VersionTargetId::new(vt_id),
                             domain_prof.as_ref(),
-                            None,
+                            Some(ruleset.as_ref()),
                         )
                         .await?;
                         Ok::<_, CoreError>(())
                     })
                 })
                 .await?;
-            warmed_target = Some((vt_id, vt.media_item_id));
+            warmed_target = Some((vt_id, vt.media_item_id, count));
             break;
         }
 
-        if let Some((vt_id, mid)) = warmed_target {
+        if let Some((vt_id, mid, count)) = warmed_target {
             if auto_search {
                 let _ = self
                     .jobs
@@ -762,10 +757,10 @@ impl RequestService {
                     })
                     .await;
             }
-            return Ok(true);
+            return Ok(count);
         }
 
-        Ok(false)
+        Ok(0)
     }
 }
 
@@ -810,14 +805,14 @@ impl WatchCompletionHook for RequestService {
             let warmed = match ev.episode_id {
                 None => self
                     .warmup_movie_sequel(ev, auto_cfg.auto_search_on_add)
-                    .await,
+                    .await
+                    .map(|ok| usize::from(ok)),
                 Some(eid) => self
-                    .warmup_next_season(ev, eid, auto_cfg.auto_search_on_add)
+                    .warmup_next_season(ev, eid, auto_cfg.auto_search_on_add, remaining_budget)
                     .await,
             };
             match warmed {
-                Ok(true) => remaining_budget = remaining_budget.saturating_sub(1),
-                Ok(false) => {}
+                Ok(n) => remaining_budget = remaining_budget.saturating_sub(n),
                 Err(err) => {
                     tracing::debug!(
                         media_item_id = ev.media_item_id.as_i64(),

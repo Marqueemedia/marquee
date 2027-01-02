@@ -90,8 +90,87 @@ pub struct RetentionExecRunSummary {
     pub errors_count: usize,
 }
 
+/// Resolves a media file path on disk, handling standalone movie targets where `folder_path`
+/// already points directly at the regular video file (avoiding `ENOTDIR` on `Movie.mkv/Movie.mkv`).
+pub(super) fn resolve_retention_file_path(
+    root_dir: &std::path::Path,
+    folder_path: &str,
+    rel_path: &str,
+) -> std::path::PathBuf {
+    let target_dir = root_dir.join(folder_path);
+    if std::fs::symlink_metadata(&target_dir).is_ok_and(|m| m.is_file()) {
+        target_dir
+    } else {
+        target_dir.join(rel_path)
+    }
+}
+
+/// Verifies whether `sibling` fully covers `source` before `DowngradeToSibling` retires `source`.
+/// For Movies, any `sibling.file_count > 0` suffices; for Series/Anime, the sibling must have
+/// `missing_monitored_count == 0` and cover every episode currently linked to files on `source`.
+async fn sibling_covers_source_target_conn<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    source_target_id: i64,
+    media_type: &str,
+    sibling: &version_targets::Model,
+) -> Result<bool, CoreError> {
+    if sibling.file_count <= 0 {
+        return Ok(false);
+    }
+    if !matches!(media_type, "series" | "anime") {
+        return Ok(true);
+    }
+    if sibling.missing_monitored_count > 0 {
+        return Ok(false);
+    }
+    let src_file_ids: Vec<i64> = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(source_target_id))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    if src_file_ids.is_empty() {
+        return Ok(true);
+    }
+    let mut src_ep_ids: HashSet<i64> = HashSet::new();
+    for chunk in src_file_ids.chunks(400) {
+        for j in media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?
+        {
+            src_ep_ids.insert(j.episode_id);
+        }
+    }
+    if src_ep_ids.is_empty() {
+        return Ok(sibling.available_episode_count > 0);
+    }
+    let sib_file_ids: Vec<i64> = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(sibling.id))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    if sib_file_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut sib_ep_ids: HashSet<i64> = HashSet::new();
+    for chunk in sib_file_ids.chunks(400) {
+        for j in media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?
+        {
+            sib_ep_ids.insert(j.episode_id);
+        }
+    }
+    Ok(src_ep_ids.is_subset(&sib_ep_ids))
+}
+
 /// Core-to-retention hook promoting `awaiting_downgrade_import` candidates back to
-/// `leaving_soon` (due immediately) as soon as their sibling target acquires files.
+/// `leaving_soon` (due immediately) once their sibling target fully covers the source target.
 pub struct RetentionTargetLifecycleHook;
 
 #[async_trait]
@@ -121,8 +200,26 @@ impl TargetLifecycleHook for RetentionTargetLifecycleHook {
             )
             .all(tx)
             .await?;
+        if awaiting.is_empty() {
+            return Ok(Vec::new());
+        }
+        let media_type = media_items::Entity::find_by_id(target.media_item_id)
+            .one(tx)
+            .await?
+            .map(|m| m.media_type)
+            .unwrap_or_default();
         let now = Utc::now().fixed_offset();
         for cand in awaiting {
+            if !sibling_covers_source_target_conn(
+                tx,
+                cand.version_target_id,
+                &media_type,
+                &target,
+            )
+            .await?
+            {
+                continue;
+            }
             let mut am: retention_candidates::ActiveModel = cand.into();
             am.state = Set(RetentionCandidateState::LeavingSoon.as_str().to_string());
             am.scheduled_action_at = Set(now);
@@ -896,7 +993,7 @@ impl RetentionService {
                 let rels: Vec<String> = files_check.into_iter().map(|f| f.relative_path).collect();
                 let has_hardlink = tokio::task::spawn_blocking(move || {
                     rels.into_iter().any(|rel| {
-                        let fp = root_dir.join(&folder_path).join(rel);
+                        let fp = resolve_retention_file_path(&root_dir, &folder_path, &rel);
                         std::fs::metadata(&fp)
                             .map(|m| file_nlink_exec(&m) > 1)
                             .unwrap_or(false)
@@ -921,17 +1018,31 @@ impl RetentionService {
             {
                 RetentionActionKind::DowngradeToSibling => {
                     let ensure_profile = rule_view.rule.action_config.ensure_sibling_profile_id;
-                    let sibling = version_targets::Entity::find()
+                    let sibling_cands = version_targets::Entity::find()
                         .filter(version_targets::Column::MediaItemId.eq(target.media_item_id))
                         .filter(version_targets::Column::Id.ne(target.id))
                         .filter(version_targets::Column::FileCount.gt(0))
                         .all(self.db.read().conn())
+                        .await?;
+                    let mut sibling = None;
+                    for s in sibling_cands {
+                        if !ensure_profile
+                            .is_none_or(|pid| s.quality_profile_id == Some(pid.as_i64()))
+                        {
+                            continue;
+                        }
+                        if sibling_covers_source_target_conn(
+                            self.db.read().conn(),
+                            target.id,
+                            &item.media_type,
+                            &s,
+                        )
                         .await?
-                        .into_iter()
-                        .find(|s| {
-                            ensure_profile
-                                .is_none_or(|pid| s.quality_profile_id == Some(pid.as_i64()))
-                        });
+                        {
+                            sibling = Some(s);
+                            break;
+                        }
+                    }
                     if let Some(sib) = sibling {
                         let files_cnt = target.file_count;
                         let freed = cand.reclaimable_bytes.max(0) as u64;
@@ -941,12 +1052,10 @@ impl RetentionService {
                                 .set_target_monitored(VersionTargetId::new(target.id), false)
                                 .await?;
                         } else {
+                            // Never add an import exclusion on DowngradeToSibling — the downgraded
+                            // sibling intentionally remains in the library.
                             targets_svc
-                                .delete_target(
-                                    VersionTargetId::new(target.id),
-                                    true,
-                                    rule_view.rule.add_import_exclusion,
-                                )
+                                .delete_target(VersionTargetId::new(target.id), true, false)
                                 .await?;
                         }
                         summary.downgraded_count += 1;
@@ -1344,5 +1453,34 @@ impl JobHandler for RetentionExecuteJobHandler {
                 summary.errors_count
             ),
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_retention_file_path;
+
+    #[test]
+    fn resolve_retention_file_path_handles_standalone_movie_and_folder_targets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let standalone = tmp.path().join("Standalone.mkv");
+        std::fs::write(&standalone, b"movie").expect("write standalone");
+        assert_eq!(
+            resolve_retention_file_path(tmp.path(), "Standalone.mkv", "Standalone.mkv"),
+            standalone
+        );
+
+        let folder = tmp.path().join("Folder Movie (2024)");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let nested = folder.join("Folder Movie (2024).mkv");
+        std::fs::write(&nested, b"movie").expect("write nested");
+        assert_eq!(
+            resolve_retention_file_path(
+                tmp.path(),
+                "Folder Movie (2024)",
+                "Folder Movie (2024).mkv"
+            ),
+            nested
+        );
     }
 }

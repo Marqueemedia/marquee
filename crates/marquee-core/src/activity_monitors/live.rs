@@ -213,7 +213,7 @@ impl ActivityMonitorService {
                     user_avatar_path: s.stream.user_avatar_path.clone(),
                 })
                 .collect();
-            let links = resolve_media_links(self.db.read().conn(), &mids, &keys).await;
+            let links = resolve_media_links(self, &mids, &keys).await;
             for (entry, link) in streams.iter_mut().zip(links) {
                 entry.media_item_id = link.media_item_id;
                 entry.tmdb_id = link.tmdb_id;
@@ -222,22 +222,22 @@ impl ActivityMonitorService {
             }
         }
 
-        // Update summary cache & emit `activity.updated` only on meaningful state transitions.
-        if monitor_id.is_none() && server_id.is_none() && ok_count > 0 {
-            self.summary_cache
-                .insert(
-                    (),
-                    CachedActivitySummary {
-                        active_streams_count: u64::from(summary.total),
-                        direct_play_count: u64::from(summary.direct_play),
-                        direct_stream_count: u64::from(summary.direct_stream),
-                        transcode_count: u64::from(summary.transcode),
-                        total_bandwidth_kbps: summary.total_bandwidth_kbps,
-                        lan_bandwidth_kbps: summary.lan_bandwidth_kbps,
-                        wan_bandwidth_kbps: summary.wan_bandwidth_kbps,
-                    },
-                )
-                .await;
+        // Update summary cache & emit `activity.updated` only when ALL monitors succeeded so a
+        // single unreachable monitor never zeros out another monitor's active streams or flaps SSE.
+        if monitor_id.is_none() && server_id.is_none() && ok_count > 0 && errors.is_empty() {
+            let cached_val = CachedActivitySummary {
+                active_streams_count: u64::from(summary.total),
+                direct_play_count: u64::from(summary.direct_play),
+                direct_stream_count: u64::from(summary.direct_stream),
+                transcode_count: u64::from(summary.transcode),
+                total_bandwidth_kbps: summary.total_bandwidth_kbps,
+                lan_bandwidth_kbps: summary.lan_bandwidth_kbps,
+                wan_bandwidth_kbps: summary.wan_bandwidth_kbps,
+            };
+            if let Ok(mut guard) = self.last_summary.lock() {
+                *guard = Some(cached_val.clone());
+            }
+            self.summary_cache.insert((), cached_val).await;
             let mut fp_streams: Vec<(i64, String, String, String)> = streams
                 .iter()
                 .map(|s| {
@@ -368,46 +368,59 @@ impl ActivityMonitorService {
         if !status.enabled || status.monitor_count == 0 {
             return Ok(ActivitySummaryView::default());
         }
-        let cached = match self.summary_cache.get(&()).await {
-            Some(c) => Some(c),
-            None => {
-                match tokio::time::timeout(
+        let cached = self
+            .summary_cache
+            .try_get_with((), async {
+                let view = tokio::time::timeout(
                     Duration::from_secs(3),
                     self.get_streams(None, None, false),
                 )
                 .await
-                {
-                    Ok(Ok(view)) if view.errors.len() < status.monitor_count as usize => {
-                        Some(CachedActivitySummary {
-                            active_streams_count: u64::from(view.summary.total),
-                            direct_play_count: u64::from(view.summary.direct_play),
-                            direct_stream_count: u64::from(view.summary.direct_stream),
-                            transcode_count: u64::from(view.summary.transcode),
-                            total_bandwidth_kbps: view.summary.total_bandwidth_kbps,
-                            lan_bandwidth_kbps: view.summary.lan_bandwidth_kbps,
-                            wan_bandwidth_kbps: view.summary.wan_bandwidth_kbps,
-                        })
-                    }
-                    _ => None,
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+                if !view.errors.is_empty() {
+                    return Err(());
                 }
-            }
-        };
+                let val = CachedActivitySummary {
+                    active_streams_count: u64::from(view.summary.total),
+                    direct_play_count: u64::from(view.summary.direct_play),
+                    direct_stream_count: u64::from(view.summary.direct_stream),
+                    transcode_count: u64::from(view.summary.transcode),
+                    total_bandwidth_kbps: view.summary.total_bandwidth_kbps,
+                    lan_bandwidth_kbps: view.summary.lan_bandwidth_kbps,
+                    wan_bandwidth_kbps: view.summary.wan_bandwidth_kbps,
+                };
+                if let Ok(mut guard) = self.last_summary.lock() {
+                    *guard = Some(val.clone());
+                }
+                Ok::<_, ()>(val)
+            })
+            .await
+            .ok();
 
         let violations_monitor_id = status
             .monitors
             .iter()
             .find(|m| m.capabilities.supports_violations)
             .map(|m| m.id);
-        let recent_violations_count = if include_moderation && violations_monitor_id.is_some() {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                self.get_stats(violations_monitor_id, 7, None, true),
-            )
-            .await
-            {
-                Ok(Ok((_, stats))) => stats.recent_violations,
-                _ => None,
-            }
+        let recent_violations_count = if include_moderation
+            && let Some(vid) = violations_monitor_id
+        {
+            self.violations_cache
+                .try_get_with(vid.as_i64(), async {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.get_stats(Some(vid), 7, None, true),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok((_, stats))) => Ok::<_, ()>(stats.recent_violations),
+                        _ => Err(()),
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -440,21 +453,36 @@ impl ActivityMonitorService {
         if !self.has_enabled_monitor().await.ok()? {
             return None;
         }
-        if let Some(c) = self.summary_cache.get(&()).await {
-            return Some((c.active_streams_count, c.transcode_count));
-        }
-        let view = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.get_streams(None, None, false),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let monitor_count = self.status().await.ok()?.monitor_count;
-        if monitor_count > 0 && view.errors.len() >= monitor_count as usize {
-            return None;
-        }
-        Some((u64::from(view.summary.total), u64::from(view.summary.transcode)))
+        let cached = self
+            .summary_cache
+            .try_get_with((), async {
+                let view = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.get_streams(None, None, false),
+                )
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+                if !view.errors.is_empty() {
+                    return Err(());
+                }
+                let val = CachedActivitySummary {
+                    active_streams_count: u64::from(view.summary.total),
+                    direct_play_count: u64::from(view.summary.direct_play),
+                    direct_stream_count: u64::from(view.summary.direct_stream),
+                    transcode_count: u64::from(view.summary.transcode),
+                    total_bandwidth_kbps: view.summary.total_bandwidth_kbps,
+                    lan_bandwidth_kbps: view.summary.lan_bandwidth_kbps,
+                    wan_bandwidth_kbps: view.summary.wan_bandwidth_kbps,
+                };
+                if let Ok(mut guard) = self.last_summary.lock() {
+                    *guard = Some(val.clone());
+                }
+                Ok::<_, ()>(val)
+            })
+            .await
+            .ok()?;
+        Some((cached.active_streams_count, cached.transcode_count))
     }
 
     pub async fn get_history(
@@ -473,9 +501,21 @@ impl ActivityMonitorService {
             )
         })?;
         let allowed_usernames = if let Some(principal) = mine_for {
-            let (query_user, allowed) =
-                resolve_allowed_usernames_for_user(self.db.read().conn(), principal).await?;
-            query.user = Some(query_user);
+            let Some((query_user, allowed)) =
+                resolve_allowed_usernames_for_user(self.db.read().conn(), principal).await?
+            else {
+                // Caller has no verified Plex/Jellyfin/Silo identity linked — fail closed.
+                return Ok(EnrichedHistoryPage {
+                    monitor_id: mid,
+                    monitor_type: mtype,
+                    items: Vec::new(),
+                    total: 0,
+                    page: query.page.max(1),
+                    page_size: query.page_size.max(1),
+                    has_more: false,
+                });
+            };
+            query.user = query_user;
             Some(allowed)
         } else {
             None
@@ -492,15 +532,19 @@ impl ActivityMonitorService {
             .await
             .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
 
-        let mut total = page.total;
+        let raw_len = page.items.len();
+        let total = page.total;
         if let Some(ref allowed) = allowed_usernames {
-            let before = page.items.len();
             page.items
                 .retain(|it| allowed.contains(&it.username.trim().to_ascii_lowercase()));
-            if page.items.len() != before {
-                total = page.items.len() as u64;
-            }
         }
+        let upstream_has_more =
+            (page.page as u64).saturating_mul(page.page_size.max(1) as u64) < total;
+        let filtered_has_more = if allowed_usernames.is_some() {
+            upstream_has_more || (page.page_size > 0 && raw_len >= page.page_size as usize)
+        } else {
+            upstream_has_more
+        };
         if !include_ip {
             for item in &mut page.items {
                 item.ip_address = None;
@@ -520,7 +564,7 @@ impl ActivityMonitorService {
                 user_avatar_path: it.user_avatar_path.clone(),
             })
             .collect();
-        let links = resolve_media_links(self.db.read().conn(), &mids, &keys).await;
+        let links = resolve_media_links(self, &mids, &keys).await;
         let items: Vec<EnrichedHistoryItem> = page
             .items
             .into_iter()
@@ -534,8 +578,6 @@ impl ActivityMonitorService {
                 item,
             })
             .collect();
-        let has_more =
-            (page.page as u64).saturating_mul(page.page_size.max(1) as u64) < total;
 
         Ok(EnrichedHistoryPage {
             monitor_id: mid,
@@ -544,7 +586,7 @@ impl ActivityMonitorService {
             total,
             page: page.page,
             page_size: page.page_size,
-            has_more,
+            has_more: filtered_has_more,
         })
     }
 

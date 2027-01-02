@@ -568,6 +568,25 @@ impl FileLifecycleHook for SubtitleFileLifecycleHook {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<Vec<DomainEvent>, CoreError> {
+        let empty = HashSet::new();
+        self.on_file_relocated_with_skipped_tx(
+            tx,
+            media_file_id,
+            old_relative_path,
+            new_relative_path,
+            &empty,
+        )
+        .await
+    }
+
+    async fn on_file_relocated_with_skipped_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_file_id: MediaFileId,
+        old_relative_path: &str,
+        new_relative_path: &str,
+        skipped_sidecar_names: &HashSet<String>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
         let rows = media_subtitles::Entity::find()
             .filter(media_subtitles::Column::MediaFileId.eq(media_file_id.as_i64()))
             .filter(media_subtitles::Column::Source.ne("embedded"))
@@ -582,6 +601,18 @@ impl FileLifecycleHook for SubtitleFileLifecycleHook {
             let Some(ref old_sub_rel) = row.relative_path else {
                 continue;
             };
+            let old_name_lower = std::path::Path::new(old_sub_rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase());
+            if old_name_lower
+                .as_deref()
+                .is_some_and(|n| skipped_sidecar_names.contains(n))
+            {
+                // Sidecar was skipped or failed to move on disk; leave its row unchanged
+                // (or let the caller avoid pointing DB at a missing destination).
+                continue;
+            }
             if let Some(new_sub_rel) =
                 rewrite_sidecar_rel_path_for_move(old_sub_rel, old_relative_path, new_relative_path)
                 && new_sub_rel != *old_sub_rel

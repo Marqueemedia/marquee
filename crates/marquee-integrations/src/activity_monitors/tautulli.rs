@@ -679,8 +679,8 @@ impl ActivityMonitorClient for TautulliMonitorClient {
                     server_id: None,
                     server_name: None,
                     username: h
-                        .friendly_name
-                        .or(h.user)
+                        .user
+                        .or(h.friendly_name)
                         .unwrap_or_else(|| "Unknown".to_string()),
                     user_avatar_path: None,
                     title,

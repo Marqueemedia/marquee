@@ -507,7 +507,7 @@ pub(super) fn relocate_matching_sidecars_batch(
             continue;
         }
         let own_stem_lower = old_stem.to_ascii_lowercase();
-        let entries = dir_cache
+        let mut entries = dir_cache
             .entry(src_parent.to_path_buf())
             .or_insert_with(|| {
                 std::fs::read_dir(src_parent)
@@ -518,7 +518,27 @@ pub(super) fn relocate_matching_sidecars_batch(
                     .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_file()))
                     .map(|e| e.path())
                     .collect()
+            })
+            .clone();
+        // Also inspect immediate `Subs/` and `Subtitles/` subdirectories (skipping symlinks) so
+        // Organize stays in lockstep with target relocation and `SubtitleFileLifecycleHook`.
+        for subdir_name in ["Subs", "Subtitles"] {
+            let subdir = src_parent.join(subdir_name);
+            let sub_entries = dir_cache.entry(subdir.clone()).or_insert_with(|| {
+                if !std::fs::symlink_metadata(&subdir).is_ok_and(|m| m.is_dir()) {
+                    return Vec::new();
+                }
+                std::fs::read_dir(&subdir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_file()))
+                    .map(|e| e.path())
+                    .collect()
             });
+            entries.extend(sub_entries.iter().cloned());
+        }
 
         // Exclude sidecars owned by a longer sibling video stem in the same directory
         // (ignoring batch `dest_abs` paths since video moves already completed before this runs).
@@ -584,13 +604,32 @@ pub(super) fn relocate_matching_sidecars_batch(
                 continue;
             };
             let dest_name = sanitize_and_cap_sidecar_name(new_stem, stripped_suffix);
-            let sidecar_dest = dest_parent.join(dest_name);
+            let rel_subdir = sidecar_src
+                .parent()
+                .and_then(|p| p.strip_prefix(src_parent).ok())
+                .filter(|p| !p.as_os_str().is_empty());
+            let sidecar_dest_parent = match rel_subdir {
+                Some(sub) => dest_parent.join(sub),
+                None => dest_parent.to_path_buf(),
+            };
+            let sidecar_dest = sidecar_dest_parent.join(dest_name);
             if sidecar_dest == *sidecar_src {
                 continue;
             }
             if ensure_within_root(root_path, sidecar_src).is_err()
                 || ensure_within_root(root_path, &sidecar_dest).is_err()
             {
+                continue;
+            }
+            if rel_subdir.is_some()
+                && !std::fs::symlink_metadata(&sidecar_dest_parent).is_ok_and(|m| m.is_dir())
+                && let Err(e) = std::fs::create_dir_all(&sidecar_dest_parent)
+            {
+                tracing::warn!(
+                    dir = %sidecar_dest_parent.display(),
+                    error = %e,
+                    "Failed creating destination subtitle subdirectory during organize"
+                );
                 continue;
             }
             let src_key = sidecar_src.to_string_lossy().to_ascii_lowercase();
@@ -600,7 +639,7 @@ pub(super) fn relocate_matching_sidecars_batch(
             }
             claimed_src.insert(src_key);
             claimed_dest.insert(dest_key);
-            let tmp_abs = dest_parent.join(format!(".marquee-sc-{}", Uuid::new_v4().simple()));
+            let tmp_abs = sidecar_dest_parent.join(format!(".marquee-sc-{}", Uuid::new_v4().simple()));
             collected.push(SidecarMove {
                 src_abs: sidecar_src.clone(),
                 tmp_abs,
@@ -722,5 +761,47 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"surviving-file-at-B");
         assert_eq!(std::fs::read(&tmp_rb).unwrap(), b"file-at-A");
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn relocate_matching_sidecars_batch_moves_subs_and_subtitles_subdirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let subs_dir = tmp.path().join("Subs");
+        let subtitles_dir = tmp.path().join("Subtitles");
+        std::fs::create_dir_all(&subs_dir).unwrap();
+        std::fs::create_dir_all(&subtitles_dir).unwrap();
+        let old_video = tmp.path().join("OldMovie.mkv");
+        let new_video = tmp.path().join("NewMovie.mkv");
+        std::fs::write(&new_video, b"video").unwrap();
+        std::fs::write(tmp.path().join("OldMovie.en.srt"), b"en").unwrap();
+        std::fs::write(subs_dir.join("OldMovie.es.srt"), b"es").unwrap();
+        std::fs::write(subtitles_dir.join("OldMovie.fr.srt"), b"fr").unwrap();
+        std::fs::write(subs_dir.join("OtherMovie.de.srt"), b"de").unwrap();
+
+        let mv = PlannedOrganizeMove {
+            media_file_id: 1,
+            old_rel: "OldMovie.mkv".to_string(),
+            new_rel: "NewMovie.mkv".to_string(),
+            src_abs: old_video,
+            tmp_abs: tmp.path().join(".marquee-rb-0"),
+            dest_abs: new_video,
+            old_parent_str: tmp.path().to_string_lossy().into_owned(),
+            dest_parent_str: tmp.path().to_string_lossy().into_owned(),
+        };
+
+        relocate_matching_sidecars_batch(
+            tmp.path(),
+            &[mv],
+            &MediaManagementConfig::default(),
+            None,
+            None,
+        );
+
+        assert!(tmp.path().join("NewMovie.en.srt").exists());
+        assert!(subs_dir.join("NewMovie.es.srt").exists());
+        assert!(subtitles_dir.join("NewMovie.fr.srt").exists());
+        assert!(subs_dir.join("OtherMovie.de.srt").exists());
+        assert!(!subs_dir.join("OldMovie.es.srt").exists());
+        assert!(!subtitles_dir.join("OldMovie.fr.srt").exists());
     }
 }

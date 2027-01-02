@@ -323,7 +323,7 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     let roles = runtime.iam.list_roles().await.unwrap();
     let viewer_role = roles.iter().find(|r| r.name == "Viewer").unwrap().id;
     let user_role = roles.iter().find(|r| r.name == "User").unwrap().id;
-    runtime
+    let viewer_created = runtime
         .iam
         .create_user(
             CreateUserInput {
@@ -499,7 +499,9 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     let (bad_art_st, _, _, _) = send_with_raw(
         &app,
         Method::GET,
-        &format!("/api/v1/activity/monitors/{tr_id}/artwork?path=http%3A%2F%2F169.254.169.254%2Fmeta"),
+        &format!(
+            "/api/v1/activity/monitors/{tr_id}/artwork?path=http%3A%2F%2F169.254.169.254%2Fmeta&sig=deadbeef"
+        ),
         &[("authorization", &bearer)],
         None,
     )
@@ -510,7 +512,7 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
         let (st, _, _, _) = send_with_raw(
             &app,
             Method::GET,
-            &format!("/api/v1/activity/monitors/{tr_id}/artwork?path={bad_path}"),
+            &format!("/api/v1/activity/monitors/{tr_id}/artwork?path={bad_path}&sig=deadbeef"),
             &[("authorization", &bearer)],
             None,
         )
@@ -518,10 +520,36 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "bad artwork path: {bad_path}");
     }
 
+    let tr_mid = marquee_domain::ActivityMonitorId::new(tr_id.parse::<i64>().unwrap());
+    let miss_sig = runtime
+        .activity_monitors
+        .sign_artwork_path(tr_mid, "/api/v1/images/missing.jpg");
+    let svg_sig = runtime
+        .activity_monitors
+        .sign_artwork_path(tr_mid, "/api/v1/images/svg.svg");
+    let ok_sig = runtime
+        .activity_monitors
+        .sign_artwork_path(tr_mid, "/api/v1/images/p.jpg");
+
+    // Unsigned or tampered HMAC signature must be rejected with 403 Forbidden.
+    let (tampered_st, _, _, _) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fp.jpg&sig=0000000000000000"
+        ),
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(tampered_st, StatusCode::FORBIDDEN);
+
     let (miss_art_st, _, _, _) = send_with_raw(
         &app,
         Method::GET,
-        &format!("/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fmissing.jpg"),
+        &format!(
+            "/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fmissing.jpg&sig={miss_sig}"
+        ),
         &[("authorization", &bearer)],
         None,
     )
@@ -531,7 +559,9 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     let (svg_art_st, _, _, svg_art_body) = send_with_raw(
         &app,
         Method::GET,
-        &format!("/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fsvg.svg"),
+        &format!(
+            "/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fsvg.svg&sig={svg_sig}"
+        ),
         &[("authorization", &bearer)],
         None,
     )
@@ -573,7 +603,9 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     let (art_st, _, _, _) = send_with_raw(
         &app,
         Method::GET,
-        &format!("/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fp.jpg"),
+        &format!(
+            "/api/v1/activity/monitors/{tr_id}/artwork?path=%2Fapi%2Fv1%2Fimages%2Fp.jpg&sig={ok_sig}"
+        ),
         &[("authorization", &bearer)],
         None,
     )
@@ -607,6 +639,10 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
             .unwrap()
             .starts_with(&format!("/api/v1/activity/monitors/{tr_id}/artwork?path="))
     );
+    assert!(
+        h_dune["poster_url"].as_str().unwrap().contains("&sig="),
+        "emitted monitor artwork URL must include HMAC sig"
+    );
     // Raw LAN URL on unmatched history entry must be dropped (never leaked to mobile).
     let h_viewer = h_body["items"]
         .as_array()
@@ -626,6 +662,47 @@ async fn activity_monitors_crud_aggregation_terminate_ip_gating_and_rbac() {
     )
     .await;
     assert_eq!(vh_all_st, StatusCode::FORBIDDEN);
+    // Local-only user without a linked plex/jellyfin/silo identity MUST fail closed (0 rows)
+    // to prevent horizontal watch-history IDOR via self-chosen local usernames.
+    let (vh_unlinked_st, _, _, vh_unlinked) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/activity/history?monitor_id={tr_id}&mine=true&user=alice"),
+        &[("cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(vh_unlinked_st, StatusCode::OK, "mine=true unlinked body: {vh_unlinked}");
+    assert_eq!(vh_unlinked["items"].as_array().unwrap().len(), 0);
+
+    // Once a verified media-server identity is linked, `?mine=true` returns that user's rows
+    // (still ignoring any forged `?user=alice` query param).
+    {
+        use marquee_db::entities::user_identities;
+        use sea_orm::{ActiveModelTrait, Set};
+        let now_fx = chrono::Utc::now().fixed_offset();
+        let viewer_uid = viewer_created.id.to_string();
+        runtime
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    user_identities::ActiveModel {
+                        user_id: Set(viewer_uid),
+                        provider: Set("plex".to_string()),
+                        provider_subject: Set("plex-sub-viewer".to_string()),
+                        metadata_json: Set(Some(json!({ "username": "viewer" }).to_string())),
+                        created_at: Set(now_fx),
+                        updated_at: Set(now_fx),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, sea_orm::DbErr>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
     let (vh_mine_st, _, _, vh_mine) = send_with_raw(
         &app,
         Method::GET,

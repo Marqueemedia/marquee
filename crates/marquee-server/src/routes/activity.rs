@@ -323,10 +323,11 @@ pub struct ActivityViolationsResponse {
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct MonitorArtworkQuery {
     pub path: String,
+    pub sig: String,
 }
 
-/// Enforces `queue.view || library.view` during `FromRequestParts` before `Path`/`Query` parsing
-/// so zero-permission callers always receive `403 Forbidden` (never `400`).
+/// Enforces `queue.view || library.view || requests.create` during `FromRequestParts` before
+/// `Path`/`Query` parsing so zero-permission callers always receive `403 Forbidden` (never `400`).
 struct RequireActivityArtworkView(AuthUser);
 
 impl FromRequestParts<Arc<ServerState>> for RequireActivityArtworkView {
@@ -337,7 +338,10 @@ impl FromRequestParts<Arc<ServerState>> for RequireActivityArtworkView {
         state: &Arc<ServerState>,
     ) -> Result<Self, Self::Rejection> {
         let auth = AuthUser::from_request_parts(parts, state).await?;
-        if auth.0.has_permission("queue.view") || auth.0.has_permission("library.view") {
+        if auth.0.has_permission("queue.view")
+            || auth.0.has_permission("library.view")
+            || auth.0.has_permission("requests.create")
+        {
             Ok(Self(auth))
         } else {
             Err(ApiError::Forbidden(
@@ -652,14 +656,28 @@ async fn activity_violations(
 )]
 async fn activity_monitor_artwork(
     State(state): State<Arc<ServerState>>,
-    RequireActivityArtworkView(_auth): RequireActivityArtworkView,
+    RequireActivityArtworkView(auth): RequireActivityArtworkView,
     Path(id): Path<ActivityMonitorId>,
     Query(q): Query<MonitorArtworkQuery>,
 ) -> Result<Response, ApiError> {
+    state
+        .check_interactive_rate_limit("activity.artwork", auth.0.user_id)
+        .await?;
+    let valid_path = marquee_integrations::activity_monitors::validate_relative_artwork_path(&q.path)
+        .map_err(|_| ApiError::validation("path", "Invalid artwork path"))?;
+    if !state
+        .runtime
+        .activity_monitors
+        .verify_artwork_sig(id, &valid_path, &q.sig)
+    {
+        return Err(ApiError::Forbidden(
+            "Invalid or missing artwork signature".to_string(),
+        ));
+    }
     let payload = state
         .runtime
         .activity_monitors
-        .fetch_artwork(id, &q.path)
+        .fetch_artwork(id, &valid_path)
         .await?;
     let resp = Response::builder()
         .status(StatusCode::OK)

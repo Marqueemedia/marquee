@@ -426,7 +426,8 @@ impl RetentionService {
             .filter_map(|td| td.version_target_id)
             .collect();
 
-        let mut file_paths_by_target: HashMap<i64, Vec<(PathBuf, u64)>> = HashMap::new();
+        let mut file_paths_by_target: HashMap<i64, Vec<(PathBuf, PathBuf, String, u64)>> =
+            HashMap::new();
         for chunk in target_ids.chunks(400) {
             for mf in media_files::Entity::find()
                 .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
@@ -437,13 +438,16 @@ impl RetentionService {
                     continue;
                 };
                 if let Some(root) = root_paths.get(&tgt.root_folder_id) {
-                    let full = PathBuf::from(root)
-                        .join(&tgt.folder_path)
-                        .join(&mf.relative_path);
+                    let target_dir = PathBuf::from(root).join(&tgt.folder_path);
                     file_paths_by_target
                         .entry(mf.version_target_id)
                         .or_default()
-                        .push((full, mf.size_bytes.max(0) as u64));
+                        .push((
+                            target_dir.clone(),
+                            target_dir.join(&mf.relative_path),
+                            mf.relative_path,
+                            mf.size_bytes.max(0) as u64,
+                        ));
                 }
             }
         }
@@ -454,8 +458,15 @@ impl RetentionService {
                 let mut has_hl: HashSet<i64> = HashSet::new();
                 for (tid, files) in file_paths_by_target {
                     let mut sum = 0u64;
-                    for (path, size) in files {
-                        match std::fs::metadata(&path) {
+                    for (target_dir, joined_path, _rel, size) in files {
+                        let resolved = if std::fs::symlink_metadata(&target_dir)
+                            .is_ok_and(|m| m.is_file())
+                        {
+                            target_dir
+                        } else {
+                            joined_path
+                        };
+                        match std::fs::metadata(&resolved) {
                             Ok(meta) if file_nlink(&meta) > 1 => {
                                 has_hl.insert(tid);
                             }

@@ -34,6 +34,7 @@ pub(super) struct DiskTransferOutcome {
     pub(super) staged_backups: Vec<(PathBuf, PathBuf, PathBuf)>,
     pub(super) updated_rel_paths: Vec<(i64, String)>,
     pub(super) skipped_file_ids: HashSet<i64>,
+    pub(super) skipped_sidecar_names: HashSet<String>,
     pub(super) updated_standalone_folder_path: Option<String>,
     pub(super) files_moved: usize,
     pub(super) is_standalone: bool,
@@ -151,6 +152,7 @@ pub(super) async fn transfer_target_files_on_disk(
             staged_backups: Vec::new(),
             updated_rel_paths: Vec::new(),
             skipped_file_ids: HashSet::new(),
+            skipped_sidecar_names: HashSet::new(),
             updated_standalone_folder_path: None,
             files_moved: 0,
             is_standalone,
@@ -194,6 +196,7 @@ pub(super) async fn transfer_target_files_on_disk(
         let mut staged_backups: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         let mut updated_rel_paths: Vec<(i64, String)> = Vec::new();
         let mut skipped_file_ids: HashSet<i64> = HashSet::new();
+        let mut skipped_sidecar_names: HashSet<String> = HashSet::new();
         let mut updated_standalone_folder_path: Option<String> = None;
         let mut files_moved: usize = 0;
 
@@ -499,6 +502,7 @@ pub(super) async fn transfer_target_files_on_disk(
                 if ensure_within_root(&dest_root, &sc_dst).is_err() {
                     continue;
                 }
+                let sc_name_lower = sc_name.to_ascii_lowercase();
                 let sc_same = is_case_only_same_file(&sc, &sc_dst);
                 let mut sc_staged_bak = false;
                 if !sc_same && std::fs::symlink_metadata(&sc_dst).is_ok() {
@@ -510,7 +514,10 @@ pub(super) async fn transfer_target_files_on_disk(
                         &mut staged_backups,
                     ) {
                         StageBackupResult::Staged => sc_staged_bak = true,
-                        StageBackupResult::NotOwned => continue,
+                        StageBackupResult::NotOwned => {
+                            skipped_sidecar_names.insert(sc_name_lower);
+                            continue;
+                        }
                         StageBackupResult::RenameFailed(e) => {
                             tracing::warn!(
                                 source = %sc.display(),
@@ -518,6 +525,7 @@ pub(super) async fn transfer_target_files_on_disk(
                                 error = %e,
                                 "Failed staging backup for replaced sidecar during relocation"
                             );
+                            skipped_sidecar_names.insert(sc_name_lower);
                             continue;
                         }
                     }
@@ -548,7 +556,10 @@ pub(super) async fn transfer_target_files_on_disk(
                                     Some(&cancel_c),
                                 )
                             }
-                            StageBackupResult::NotOwned => continue,
+                            StageBackupResult::NotOwned => {
+                                skipped_sidecar_names.insert(sc_name_lower);
+                                continue;
+                            }
                             StageBackupResult::RenameFailed(e) => {
                                 tracing::warn!(
                                     source = %sc.display(),
@@ -556,6 +567,7 @@ pub(super) async fn transfer_target_files_on_disk(
                                     error = %e,
                                     "Failed staging backup for replaced sidecar during relocation"
                                 );
+                                skipped_sidecar_names.insert(sc_name_lower);
                                 continue;
                             }
                         }
@@ -591,6 +603,7 @@ pub(super) async fn transfer_target_files_on_disk(
                             error = %e,
                             "Failed moving sidecar during target relocation"
                         );
+                        skipped_sidecar_names.insert(sc_name_lower);
                     }
                 }
             }
@@ -601,6 +614,7 @@ pub(super) async fn transfer_target_files_on_disk(
             staged_backups,
             updated_rel_paths,
             skipped_file_ids,
+            skipped_sidecar_names,
             updated_standalone_folder_path,
             files_moved,
             is_standalone,

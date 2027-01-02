@@ -10,12 +10,13 @@
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::sea_query::{Expr, Func};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, ExprTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, ExprTrait, QueryFilter, QueryOrder};
 
 use marquee_db::entities::{media_artwork, media_external_ids, media_items, user_identities};
 use marquee_domain::{ActivityMonitorId, MediaItemId};
 use marquee_integrations::activity_monitors::validate_relative_artwork_path;
 
+use super::ActivityMonitorService;
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 use crate::external_auth::IdentityMetadata;
@@ -42,16 +43,19 @@ pub(super) struct EnrichedMediaLink {
     pub user_avatar_url: Option<String>,
 }
 
-/// Converts a validated monitor-relative artwork path into a safe Marquee-relative proxy URL.
-/// Returns `None` for raw `http://`/`https://` LAN URLs, protocol-relative URLs, or traversal.
+/// Converts a validated monitor-relative artwork path into a safe, HMAC-signed Marquee-relative
+/// proxy URL. Returns `None` for raw `http://`/`https://` LAN URLs, protocol-relative URLs, or
+/// traversal.
 pub(super) fn build_monitor_artwork_url(
+    svc: &ActivityMonitorService,
     monitor_id: ActivityMonitorId,
     raw_path: Option<&str>,
 ) -> Option<String> {
     let valid = validate_relative_artwork_path(raw_path?.trim()).ok()?;
+    let sig = svc.sign_artwork_path(monitor_id, &valid);
     let encoded: String = url::form_urlencoded::byte_serialize(valid.as_bytes()).collect();
     Some(format!(
-        "/api/v1/activity/monitors/{monitor_id}/artwork?path={encoded}"
+        "/api/v1/activity/monitors/{monitor_id}/artwork?path={encoded}&sig={sig}"
     ))
 }
 
@@ -73,32 +77,33 @@ fn lookup_target(key: &MediaLookupKey) -> Option<(String, &'static [&'static str
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| key.title.trim());
-        let lower = raw.to_ascii_lowercase();
+        let lower = raw.to_lowercase();
         (!lower.is_empty()).then_some((lower, &["series", "anime"]))
     } else if mt == "movie" {
-        let lower = key.title.trim().to_ascii_lowercase();
+        let lower = key.title.trim().to_lowercase();
         (!lower.is_empty()).then_some((lower, &["movie"]))
     } else {
-        let lower = key.title.trim().to_ascii_lowercase();
+        let lower = key.title.trim().to_lowercase();
         (!lower.is_empty()).then_some((lower, &["movie", "series", "anime"]))
     }
 }
 
-/// Batch-resolves local library cross-references (`media_item_id`, `tmdb_id`, and safe relative
-/// `poster_url` / `user_avatar_url`) using at most 3 `ReadDb` queries regardless of page size.
+/// Batch-resolves local library cross-references (`media_item_id`, `tmdb_id`, and safe HMAC-signed
+/// relative `poster_url` / `user_avatar_url`) using at most 3 `ReadDb` queries regardless of page size.
 pub(super) async fn resolve_media_links(
-    conn: &DatabaseConnection,
+    svc: &ActivityMonitorService,
     monitor_ids: &[ActivityMonitorId],
     keys: &[MediaLookupKey],
 ) -> Vec<EnrichedMediaLink> {
+    let conn = svc.db.read().conn();
     let mut out: Vec<EnrichedMediaLink> = keys
         .iter()
         .zip(monitor_ids.iter())
         .map(|(k, &mid)| EnrichedMediaLink {
             media_item_id: None,
             tmdb_id: None,
-            poster_url: build_monitor_artwork_url(mid, k.thumb_path.as_deref()),
-            user_avatar_url: build_monitor_artwork_url(mid, k.user_avatar_path.as_deref()),
+            poster_url: build_monitor_artwork_url(svc, mid, k.thumb_path.as_deref()),
+            user_avatar_url: build_monitor_artwork_url(svc, mid, k.user_avatar_path.as_deref()),
         })
         .collect();
     if keys.is_empty() {
@@ -113,8 +118,13 @@ pub(super) async fn resolve_media_links(
         if unique_titles.len() >= MAX_LOOKUP_TITLES {
             break;
         }
+        // Include both Unicode lowercase (PostgreSQL LOWER) and ASCII lowercase (SQLite LOWER).
         if seen.insert(title.clone()) {
             unique_titles.push(title.clone());
+        }
+        let ascii = title.to_ascii_lowercase();
+        if ascii != *title && seen.insert(ascii.clone()) {
+            unique_titles.push(ascii);
         }
     }
     if unique_titles.is_empty() {
@@ -135,7 +145,7 @@ pub(super) async fn resolve_media_links(
     let mut by_title: HashMap<String, Vec<media_items::Model>> = HashMap::new();
     for item in candidates {
         by_title
-            .entry(item.title.trim().to_ascii_lowercase())
+            .entry(item.title.trim().to_lowercase())
             .or_default()
             .push(item);
     }
@@ -150,9 +160,20 @@ pub(super) async fn resolve_media_links(
             continue;
         };
         let req_year = keys[idx].year;
+        let is_movie_lookup = *allowed_types == ["movie"];
         let best = cands
             .iter()
             .filter(|m| allowed_types.contains(&m.media_type.as_str()))
+            .filter(|m| {
+                // Prevent remake false positives on movies (e.g. Dune 1984 vs Dune 2021).
+                if is_movie_lookup
+                    && let (Some(ry), Some(my)) = (req_year, m.year)
+                    && my.abs_diff(ry) > 1
+                {
+                    return false;
+                }
+                true
+            })
             .max_by_key(|m| {
                 let exact_year = i32::from(req_year.is_some() && m.year == req_year);
                 (exact_year, m.id)
@@ -209,35 +230,42 @@ pub(super) async fn resolve_media_links(
     out
 }
 
-/// Resolves the caller's allowed watch-history usernames (local username + linked federated
-/// Plex/Jellyfin/OIDC identity usernames) for strict `?mine=true` filtering.
+/// Resolves the caller's allowed watch-history usernames strictly from verified media-server
+/// identities (`plex`, `jellyfin`, `silo`) in `user_identities`. Never trusts self-chosen local
+/// usernames or non-media-server OIDC claims, preventing horizontal watch-history IDOR on `?mine=true`.
 pub(super) async fn resolve_allowed_usernames_for_user(
     conn: &DatabaseConnection,
     principal: &AuthPrincipal,
-) -> Result<(String, HashSet<String>), CoreError> {
+) -> Result<Option<(Option<String>, HashSet<String>)>, CoreError> {
     let mut allowed = HashSet::new();
-    let local_trimmed = principal.username.trim();
-    if !local_trimmed.is_empty() {
-        allowed.insert(local_trimmed.to_ascii_lowercase());
-    }
     let mut preferred_upstream: Option<String> = None;
 
     let idents = user_identities::Entity::find()
         .filter(user_identities::Column::UserId.eq(principal.user_id.to_string()))
+        .filter(user_identities::Column::Provider.is_in(["plex", "jellyfin", "silo"]))
+        .order_by_asc(user_identities::Column::Id)
         .all(conn)
         .await?;
     for ident in idents {
         let meta = IdentityMetadata::from_json(ident.metadata_json.as_deref());
         if let Some(uname) = meta.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             allowed.insert(uname.to_ascii_lowercase());
-            if preferred_upstream.is_none()
-                && matches!(ident.provider.as_str(), "plex" | "jellyfin")
-            {
+            if preferred_upstream.is_none() {
                 preferred_upstream = Some(uname.to_string());
             }
         }
     }
 
-    let query_username = preferred_upstream.unwrap_or_else(|| local_trimmed.to_string());
-    Ok((query_username, allowed))
+    if allowed.is_empty() {
+        return Ok(None);
+    }
+    // Only send a single upstream username filter when the caller has exactly one distinct
+    // verified media-server username; otherwise fetch unfiltered and strictly filter locally so
+    // users linked to both Plex and Jellyfin never lose history rows from the second identity.
+    let query_username = if allowed.len() == 1 {
+        preferred_upstream
+    } else {
+        None
+    };
+    Ok(Some((query_username, allowed)))
 }

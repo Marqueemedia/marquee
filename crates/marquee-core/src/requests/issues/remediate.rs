@@ -15,7 +15,7 @@ use marquee_db::entities::{
     media_file_episodes, media_files, media_issue_comments, media_issue_watchers, media_issues,
     media_items, version_target_episodes, version_targets,
 };
-use marquee_domain::{MediaFileId, MediaItemId, QueueClass, VersionTargetId};
+use marquee_domain::{MediaFileId, MediaIssueCategory, MediaItemId, QueueClass, VersionTargetId};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -132,6 +132,7 @@ impl FileLifecycleHook for RequestFileLifecycleHook {
         let candidates = media_issues::Entity::find()
             .filter(media_issues::Column::VersionTargetId.eq(version_target_id.as_i64()))
             .filter(media_issues::Column::Status.eq(MediaIssueStatus::Remediating.as_str()))
+            .filter(media_issues::Column::Category.ne(MediaIssueCategory::Subtitle.as_str()))
             .all(tx)
             .await?;
         if candidates.is_empty() {

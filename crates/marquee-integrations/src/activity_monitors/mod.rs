@@ -455,7 +455,12 @@ pub fn validate_relative_artwork_path(raw: &str) -> Result<String> {
         .split_once('#')
         .map_or(without_query, |(p, _)| p);
     let lower_path = path_only.to_ascii_lowercase();
-    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+    if lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+        || lower_path.contains("%00")
+        || lower_path.contains("%25")
+    {
         bail!("Artwork path must not contain encoded traversal or separator characters");
     }
     if path_only.split('/').any(|seg| seg == "." || seg == "..") {
