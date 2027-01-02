@@ -255,6 +255,7 @@ fn is_session_only_mutation_path(method: &Method, raw_path: &str) -> bool {
         || path.starts_with("/settings/email/")
         || path == "/settings/mobile"
         || path.starts_with("/mobile/")
+        || path.starts_with("/discover/matchmaker/rooms")
         || path.starts_with("/system/outbox/dead")
         || (path.starts_with("/import-lists/providers/")
             && (path.ends_with("/oauth/start") || path.ends_with("/oauth/poll")))

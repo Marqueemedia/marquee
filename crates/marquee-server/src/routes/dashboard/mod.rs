@@ -7,6 +7,8 @@
 mod browse;
 mod calendar_wanted;
 mod discover;
+mod matchmaker;
+mod rewind;
 mod virtual_libraries;
 
 pub use browse::{
@@ -22,6 +24,17 @@ pub use discover::{
     DiscoverCreditResponse, DiscoverDetailResponse, DiscoverEntryResponse, DiscoverQueryParams,
     DiscoverSeasonSummaryResponse, DiscoverShelfCatalogEntryResponse, PersonalTasteResponse,
     PersonalTasteShelfResponse, TasteShelfKindResponse,
+};
+pub use matchmaker::{
+    CastMatchmakerVoteBody, CreateMatchmakerRoomBody, MatchmakerHouseholdUserResponse,
+    MatchmakerMatchResponse, MatchmakerOverlapItemResponse, MatchmakerOverlapQueryParams,
+    MatchmakerOverlapResponse, MatchmakerParticipantResponse, MatchmakerRoomResponse,
+    MatchmakerVoteChoiceDto,
+};
+pub use rewind::{
+    PersonalRewindResponse, RewindBingeHighlightResponse, RewindCrowdPleaserResponse,
+    RewindFormatBucketResponse, RewindGenreBucketResponse, RewindPersonHighlightResponse,
+    RewindQueryParams, RewindTastemakerResponse, RewindTitleHighlightResponse,
 };
 pub use virtual_libraries::{
     SaveVirtualLibraryBody, VirtualLibraryResponse, VirtualLibraryRulesDto,
@@ -59,7 +72,7 @@ pub(super) use crate::error::{ApiError, ErrorEnvelope};
 pub(super) use crate::extractors::JsonObject;
 pub(super) use crate::middleware::{
     AuthUser, RequireCalendarView, RequireDiscoverView, RequireLibraryManage, RequireLibraryView,
-    ServerState, SessionCalendarView, check_failed_credential_rate_limit,
+    ServerState, SessionCalendarView, SessionDiscoverView, check_failed_credential_rate_limit,
 };
 pub(super) use crate::proxy::RequestContext;
 
@@ -198,4 +211,12 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(discover::get_discover_shelf))
         .routes(routes!(discover::get_discover_taste))
         .routes(routes!(discover::get_discover_detail))
+        .routes(routes!(matchmaker::list_matchmaker_users))
+        .routes(routes!(matchmaker::get_matchmaker_overlap))
+        .routes(routes!(matchmaker::create_matchmaker_room))
+        .routes(routes!(matchmaker::get_matchmaker_room))
+        .routes(routes!(matchmaker::join_matchmaker_room))
+        .routes(routes!(matchmaker::vote_matchmaker_room))
+        .routes(routes!(matchmaker::leave_matchmaker_room))
+        .routes(routes!(rewind::get_account_rewind))
 }

@@ -6,6 +6,7 @@ mod api_v1_and_openapi;
 mod arr_v3_ecosystem;
 mod audit_logging;
 mod auth_and_session_security;
+mod matchmaker_and_rewind_http;
 mod mobile_wave_m1;
 mod mobile_wave_m2;
 mod postgres_parity;

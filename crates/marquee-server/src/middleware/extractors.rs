@@ -525,6 +525,26 @@ impl FromRequestParts<Arc<ServerState>> for RequireDiscoverView {
     }
 }
 
+/// Interactive session principal with `library.view` OR `requests.create`, enforced before Path/Query/JSON extraction.
+pub struct SessionDiscoverView(pub AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for SessionDiscoverView {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let SessionUser(principal) = SessionUser::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.view")
+            && !principal.has_permission("requests.create")
+        {
+            principal.require_permission("library.view")?;
+        }
+        Ok(Self(principal))
+    }
+}
+
 /// Authenticated principal with `library.view` OR `requests.manage`, enforced before Query extraction.
 pub struct RequireLibraryViewOrRequestsManage(pub AuthPrincipal);
 

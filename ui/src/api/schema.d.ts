@@ -260,6 +260,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/account/rewind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_account_rewind"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/account/trakt": {
         parameters: {
             query?: never;
@@ -1228,6 +1244,118 @@ export interface paths {
             cookie?: never;
         };
         get: operations["get_dashboard"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/overlap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_matchmaker_overlap"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/rooms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_matchmaker_room"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/rooms/{code}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_matchmaker_room"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/rooms/{code}/join": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["join_matchmaker_room"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/rooms/{code}/leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["leave_matchmaker_room"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/rooms/{code}/vote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["vote_matchmaker_room"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/matchmaker/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_matchmaker_users"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6640,6 +6768,12 @@ export interface components {
         CalendarFeedTokenStatusResponse: {
             token?: string | null;
         };
+        CastMatchmakerVoteBody: {
+            choice: components["schemas"]["MatchmakerVoteChoiceDto"];
+            media_type: string;
+            /** Format: int32 */
+            tmdb_id: number;
+        };
         CatalogImportBody: {
             branch: string;
             /** @description `"profilarr"` or `"trash"` */
@@ -6898,6 +7032,16 @@ export interface components {
             scan_label_mode?: components["schemas"]["ScanLabelMode"] | null;
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
+        };
+        CreateMatchmakerRoomBody: {
+            available_only?: boolean;
+            /** Format: int32 */
+            deck_size?: number | null;
+            genre?: string | null;
+            /** Format: int32 */
+            max_runtime_mins?: number | null;
+            media_type?: string | null;
+            seed_user_ids?: components["schemas"]["UserId"][];
         };
         CreateMediaIssueBody: {
             category: components["schemas"]["MediaIssueCategory"];
@@ -8358,6 +8502,78 @@ export interface components {
             /** Format: int32 */
             score: number;
         };
+        MatchmakerHouseholdUserResponse: {
+            is_self: boolean;
+            share_watch_profile_in_household: boolean;
+            user_id: components["schemas"]["UserId"];
+            username: string;
+            /** Format: int64 */
+            watchlist_count: number;
+        };
+        MatchmakerMatchResponse: {
+            is_available_now: boolean;
+            /** Format: date-time */
+            matched_at: string;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: string;
+            poster_url?: string | null;
+            title: string;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        MatchmakerOverlapItemResponse: {
+            backdrop_url?: string | null;
+            genres: string[];
+            /** Format: double */
+            imdb_rating?: number | null;
+            is_available_now: boolean;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: string;
+            overview?: string | null;
+            poster_url?: string | null;
+            /** Format: int32 */
+            runtime_mins?: number | null;
+            /** Format: int32 */
+            shared_user_count: number;
+            shared_user_ids: components["schemas"]["UserId"][];
+            shared_usernames: string[];
+            source: string;
+            title: string;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: double */
+            tmdb_rating?: number | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        MatchmakerOverlapResponse: {
+            items: components["schemas"]["MatchmakerOverlapItemResponse"][];
+            participants: components["schemas"]["MatchmakerHouseholdUserResponse"][];
+        };
+        MatchmakerParticipantResponse: {
+            is_host: boolean;
+            user_id: components["schemas"]["UserId"];
+            username: string;
+            /** Format: int32 */
+            votes_cast: number;
+        };
+        MatchmakerRoomResponse: {
+            closed: boolean;
+            code: string;
+            /** Format: date-time */
+            created_at: string;
+            deck: components["schemas"]["MatchmakerOverlapItemResponse"][];
+            host_user_id: components["schemas"]["UserId"];
+            matches: components["schemas"]["MatchmakerMatchResponse"][];
+            my_votes: {
+                [key: string]: components["schemas"]["MatchmakerVoteChoiceDto"];
+            };
+            participants: components["schemas"]["MatchmakerParticipantResponse"][];
+        };
+        /** @enum {string} */
+        MatchmakerVoteChoiceDto: "yes" | "maybe" | "pass";
         MdbListAccountLinkStatusResponse: {
             auto_request_enabled: boolean;
             /** Format: date-time */
@@ -9927,6 +10143,30 @@ export interface components {
             /** Format: int32 */
             tmdb_id: number;
         };
+        PersonalRewindResponse: {
+            available_years: number[];
+            /** Format: int64 */
+            episodes_completed: number;
+            fastest_binge?: components["schemas"]["RewindBingeHighlightResponse"] | null;
+            format_mix: components["schemas"]["RewindFormatBucketResponse"][];
+            has_watch_history: boolean;
+            /** Format: int64 */
+            movies_completed: number;
+            newest_release?: components["schemas"]["RewindTitleHighlightResponse"] | null;
+            oldest_release?: components["schemas"]["RewindTitleHighlightResponse"] | null;
+            period: string;
+            period_label: string;
+            tastemaker: components["schemas"]["RewindTastemakerResponse"];
+            /** Format: int64 */
+            titles_completed: number;
+            top_actor?: components["schemas"]["RewindPersonHighlightResponse"] | null;
+            top_director?: components["schemas"]["RewindPersonHighlightResponse"] | null;
+            top_genres: components["schemas"]["RewindGenreBucketResponse"][];
+            /** Format: double */
+            total_hours: number;
+            /** Format: int64 */
+            total_plays: number;
+        };
         PersonalTasteResponse: {
             has_watch_history: boolean;
             shelves: components["schemas"]["PersonalTasteShelfResponse"][];
@@ -10695,6 +10935,66 @@ export interface components {
         RevokeSessionsResponse: {
             /** Format: int64 */
             revoked: number;
+        };
+        RewindBingeHighlightResponse: {
+            /** Format: double */
+            episodes_per_day: number;
+            /** Format: int64 */
+            episodes_watched: number;
+            media_item_id: components["schemas"]["MediaItemId"];
+            poster_url?: string | null;
+            /** Format: double */
+            span_days: number;
+            title: string;
+        };
+        RewindCrowdPleaserResponse: {
+            /** Format: int64 */
+            distinct_viewers: number;
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: string;
+            poster_url?: string | null;
+            title: string;
+            /** Format: int64 */
+            total_plays: number;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        RewindFormatBucketResponse: {
+            /** Format: int64 */
+            count: number;
+            label: string;
+            /** Format: double */
+            pct: number;
+        };
+        RewindGenreBucketResponse: {
+            /** Format: int64 */
+            count: number;
+            name: string;
+        };
+        RewindPersonHighlightResponse: {
+            name: string;
+            profile_url?: string | null;
+            /** Format: int64 */
+            title_count: number;
+            /** Format: int32 */
+            tmdb_person_id: number;
+        };
+        RewindTastemakerResponse: {
+            /** Format: int64 */
+            distinct_household_viewers: number;
+            /** Format: int64 */
+            requests_fulfilled: number;
+            top_crowd_pleaser?: components["schemas"]["RewindCrowdPleaserResponse"] | null;
+            /** Format: int64 */
+            total_household_plays: number;
+        };
+        RewindTitleHighlightResponse: {
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: string;
+            poster_url?: string | null;
+            title: string;
+            /** Format: int32 */
+            year?: number | null;
         };
         /** @example 1 */
         RoleId: string;
@@ -13787,6 +14087,56 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_account_rewind: {
+        parameters: {
+            query?: {
+                /** @description Period to summarize: 4-digit year (e.g. `2026`), `year`, `month`, or `all`. */
+                period?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Personal watch recap and privacy-safe household Tastemaker score */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalRewindResponse"];
+                };
+            };
+            /** @description Invalid period parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17148,6 +17498,447 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DashboardResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_matchmaker_overlap: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated UUIDs of household users (caller is auto-included). */
+                user_ids?: string | null;
+                /** @description Optional media type filter: `movie`, `tv`, or `all`. */
+                media_type?: string | null;
+                /** @description When `true`, return only titles currently available on the server. */
+                available_only?: boolean;
+                /** @description Optional maximum runtime in minutes (`1..=1000`). */
+                max_runtime_mins?: number | null;
+                /** @description Optional exact genre name filter (case-insensitive). */
+                genre?: string | null;
+                /** @description Maximum number of overlap cards to return (`1..=50`, default `30`). */
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unwatched watchlist and personal-list overlap across selected household users */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchmakerOverlapResponse"];
+                };
+            };
+            /** @description Invalid user selection or filters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden or selected user opted out */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Selected user not found or disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_matchmaker_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMatchmakerRoomBody"];
+            };
+        };
+        responses: {
+            /** @description Ephemeral Matchmaker swipe room created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchmakerRoomResponse"];
+                };
+            };
+            /** @description Invalid filters or empty deck */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required or invited user opted out */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invited user not found or disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit or max active rooms reached */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_matchmaker_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 6-character Matchmaker room code */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current Matchmaker room snapshot for joined participant */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchmakerRoomResponse"];
+                };
+            };
+            /** @description Invalid room code format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required or caller has not joined room */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Room not found or expired */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    join_matchmaker_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 6-character Matchmaker room code */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Joined Matchmaker room */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchmakerRoomResponse"];
+                };
+            };
+            /** @description Invalid room code format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Room not found or expired */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Room is full */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limit exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    leave_matchmaker_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 6-character Matchmaker room code */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Left or closed Matchmaker room */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid room code format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required or caller is not in room */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Room not found or expired */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    vote_matchmaker_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 6-character Matchmaker room code */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CastMatchmakerVoteBody"];
+            };
+        };
+        responses: {
+            /** @description Vote recorded and updated room state returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchmakerRoomResponse"];
+                };
+            };
+            /** @description Invalid room code, media_type, or tmdb_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Interactive session required or caller has not joined room */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Room or card not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_matchmaker_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active opted-in household users eligible for Matchmaker */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchmakerHouseholdUserResponse"][];
                 };
             };
             /** @description Unauthorized */

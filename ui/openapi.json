@@ -1382,6 +1382,81 @@
         ]
       }
     },
+    "/api/v1/account/rewind": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "get_account_rewind",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Period to summarize: 4-digit year (e.g. `2026`), `year`, `month`, or `all`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Personal watch recap and privacy-safe household Tastemaker score",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalRewindResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid period parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/account/trakt": {
       "get": {
         "tags": [
@@ -6022,6 +6097,627 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DashboardResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/overlap": {
+      "get": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "get_matchmaker_overlap",
+        "parameters": [
+          {
+            "name": "user_ids",
+            "in": "query",
+            "description": "Comma-separated UUIDs of household users (caller is auto-included).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "media_type",
+            "in": "query",
+            "description": "Optional media type filter: `movie`, `tv`, or `all`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "available_only",
+            "in": "query",
+            "description": "When `true`, return only titles currently available on the server.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "max_runtime_mins",
+            "in": "query",
+            "description": "Optional maximum runtime in minutes (`1..=1000`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            }
+          },
+          {
+            "name": "genre",
+            "in": "query",
+            "description": "Optional exact genre name filter (case-insensitive).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of overlap cards to return (`1..=50`, default `30`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unwatched watchlist and personal-list overlap across selected household users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchmakerOverlapResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid user selection or filters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden or selected user opted out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Selected user not found or disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/rooms": {
+      "post": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "create_matchmaker_room",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMatchmakerRoomBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Ephemeral Matchmaker swipe room created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchmakerRoomResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid filters or empty deck",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required or invited user opted out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invited user not found or disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or max active rooms reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/rooms/{code}": {
+      "get": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "get_matchmaker_room",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "6-character Matchmaker room code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current Matchmaker room snapshot for joined participant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchmakerRoomResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid room code format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required or caller has not joined room",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Room not found or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/rooms/{code}/join": {
+      "post": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "join_matchmaker_room",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "6-character Matchmaker room code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Joined Matchmaker room",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchmakerRoomResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid room code format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Room not found or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Room is full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/rooms/{code}/leave": {
+      "post": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "leave_matchmaker_room",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "6-character Matchmaker room code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Left or closed Matchmaker room"
+          },
+          "400": {
+            "description": "Invalid room code format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required or caller is not in room",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Room not found or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/rooms/{code}/vote": {
+      "post": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "vote_matchmaker_room",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "6-character Matchmaker room code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CastMatchmakerVoteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Vote recorded and updated room state returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchmakerRoomResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid room code, media_type, or tmdb_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required or caller has not joined room",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Room or card not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/matchmaker/users": {
+      "get": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "list_matchmaker_users",
+        "responses": {
+          "200": {
+            "description": "Active opted-in household users eligible for Matchmaker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MatchmakerHouseholdUserResponse"
+                  }
                 }
               }
             }
@@ -35879,6 +36575,26 @@
           }
         }
       },
+      "CastMatchmakerVoteBody": {
+        "type": "object",
+        "required": [
+          "media_type",
+          "tmdb_id",
+          "choice"
+        ],
+        "properties": {
+          "choice": {
+            "$ref": "#/components/schemas/MatchmakerVoteChoiceDto"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "CatalogImportBody": {
         "type": "object",
         "required": [
@@ -36959,6 +37675,47 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "CreateMatchmakerRoomBody": {
+        "type": "object",
+        "properties": {
+          "available_only": {
+            "type": "boolean"
+          },
+          "deck_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "genre": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_runtime_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seed_user_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserId"
+            }
           }
         }
       },
@@ -42674,6 +43431,307 @@
             "format": "int32"
           }
         }
+      },
+      "MatchmakerHouseholdUserResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "username",
+          "is_self",
+          "share_watch_profile_in_household",
+          "watchlist_count"
+        ],
+        "properties": {
+          "is_self": {
+            "type": "boolean"
+          },
+          "share_watch_profile_in_household": {
+            "type": "boolean"
+          },
+          "user_id": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "username": {
+            "type": "string"
+          },
+          "watchlist_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MatchmakerMatchResponse": {
+        "type": "object",
+        "required": [
+          "media_type",
+          "tmdb_id",
+          "title",
+          "is_available_now",
+          "matched_at"
+        ],
+        "properties": {
+          "is_available_now": {
+            "type": "boolean"
+          },
+          "matched_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "MatchmakerOverlapItemResponse": {
+        "type": "object",
+        "required": [
+          "media_type",
+          "tmdb_id",
+          "title",
+          "genres",
+          "is_available_now",
+          "shared_user_ids",
+          "shared_usernames",
+          "shared_user_count",
+          "source"
+        ],
+        "properties": {
+          "backdrop_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "imdb_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "is_available_now": {
+            "type": "boolean"
+          },
+          "media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "shared_user_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "shared_user_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserId"
+            }
+          },
+          "shared_usernames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tmdb_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "MatchmakerOverlapResponse": {
+        "type": "object",
+        "required": [
+          "participants",
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchmakerOverlapItemResponse"
+            }
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchmakerHouseholdUserResponse"
+            }
+          }
+        }
+      },
+      "MatchmakerParticipantResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "username",
+          "is_host",
+          "votes_cast"
+        ],
+        "properties": {
+          "is_host": {
+            "type": "boolean"
+          },
+          "user_id": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "username": {
+            "type": "string"
+          },
+          "votes_cast": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "MatchmakerRoomResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "host_user_id",
+          "created_at",
+          "closed",
+          "participants",
+          "deck",
+          "my_votes",
+          "matches"
+        ],
+        "properties": {
+          "closed": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deck": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchmakerOverlapItemResponse"
+            }
+          },
+          "host_user_id": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchmakerMatchResponse"
+            }
+          },
+          "my_votes": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MatchmakerVoteChoiceDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchmakerParticipantResponse"
+            }
+          }
+        }
+      },
+      "MatchmakerVoteChoiceDto": {
+        "type": "string",
+        "enum": [
+          "yes",
+          "maybe",
+          "pass"
+        ]
       },
       "MdbListAccountLinkStatusResponse": {
         "type": "object",
@@ -48992,6 +50050,130 @@
           }
         }
       },
+      "PersonalRewindResponse": {
+        "type": "object",
+        "required": [
+          "period",
+          "period_label",
+          "available_years",
+          "has_watch_history",
+          "total_hours",
+          "titles_completed",
+          "movies_completed",
+          "episodes_completed",
+          "total_plays",
+          "format_mix",
+          "top_genres",
+          "tastemaker"
+        ],
+        "properties": {
+          "available_years": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "episodes_completed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "fastest_binge": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindBingeHighlightResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "format_mix": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RewindFormatBucketResponse"
+            }
+          },
+          "has_watch_history": {
+            "type": "boolean"
+          },
+          "movies_completed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "newest_release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindTitleHighlightResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "oldest_release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindTitleHighlightResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "period": {
+            "type": "string"
+          },
+          "period_label": {
+            "type": "string"
+          },
+          "tastemaker": {
+            "$ref": "#/components/schemas/RewindTastemakerResponse"
+          },
+          "titles_completed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "top_actor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindPersonHighlightResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "top_director": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindPersonHighlightResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "top_genres": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RewindGenreBucketResponse"
+            }
+          },
+          "total_hours": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_plays": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "PersonalTasteResponse": {
         "type": "object",
         "required": [
@@ -51960,6 +53142,221 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "RewindBingeHighlightResponse": {
+        "type": "object",
+        "required": [
+          "media_item_id",
+          "title",
+          "episodes_watched",
+          "span_days",
+          "episodes_per_day"
+        ],
+        "properties": {
+          "episodes_per_day": {
+            "type": "number",
+            "format": "double"
+          },
+          "episodes_watched": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "span_days": {
+            "type": "number",
+            "format": "double"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "RewindCrowdPleaserResponse": {
+        "type": "object",
+        "required": [
+          "media_item_id",
+          "media_type",
+          "title",
+          "distinct_viewers",
+          "total_plays"
+        ],
+        "properties": {
+          "distinct_viewers": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_plays": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "RewindFormatBucketResponse": {
+        "type": "object",
+        "required": [
+          "label",
+          "count",
+          "pct"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string"
+          },
+          "pct": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "RewindGenreBucketResponse": {
+        "type": "object",
+        "required": [
+          "name",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "RewindPersonHighlightResponse": {
+        "type": "object",
+        "required": [
+          "tmdb_person_id",
+          "name",
+          "title_count"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "profile_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tmdb_person_id": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "RewindTastemakerResponse": {
+        "type": "object",
+        "required": [
+          "requests_fulfilled",
+          "total_household_plays",
+          "distinct_household_viewers"
+        ],
+        "properties": {
+          "distinct_household_viewers": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "requests_fulfilled": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "top_crowd_pleaser": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindCrowdPleaserResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total_household_plays": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RewindTitleHighlightResponse": {
+        "type": "object",
+        "required": [
+          "media_item_id",
+          "media_type",
+          "title"
+        ],
+        "properties": {
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
