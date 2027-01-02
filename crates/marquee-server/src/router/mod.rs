@@ -120,6 +120,8 @@ impl Modify for SecurityAddon {
         (name = "Downloads", description = "Download clients, queue, grabs, delayed releases, history, and blocklist"),
         (name = "MediaManagement", description = "Naming, hygiene, organize, manual import, and exclusions"),
         (name = "MediaServers", description = "Plex, Jellyfin, Emby, and Silo integration"),
+        (name = "ActivityMonitors", description = "Tracearr and Tautulli streaming activity monitor providers"),
+        (name = "Activity", description = "Normalized live streams, stream termination, watch history, stats, users, and violations"),
         (name = "Notifications", description = "Notification channels"),
         (name = "Settings", description = "Typed general, auth, automation, and metadata settings"),
         (name = "Jobs", description = "Persistent background jobs and schedules"),
@@ -201,6 +203,8 @@ fn v1_openapi_router(
         .merge(routes::import_lists::router())
         .merge(routes::account_lists::router())
         .merge(routes::integrations::router())
+        .merge(routes::activity_monitors::router())
+        .merge(routes::activity::router())
         .merge(routes::settings::router())
         .merge(routes::jobs::router())
         .merge(routes::system::router())

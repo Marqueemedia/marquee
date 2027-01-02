@@ -324,6 +324,198 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/activity-monitors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_activity_monitors"];
+        put?: never;
+        post: operations["create_activity_monitor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity-monitors/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_unsaved_activity_monitor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity-monitors/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_activity_monitor"];
+        put: operations["update_activity_monitor"];
+        post?: never;
+        delete: operations["delete_activity_monitor"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity-monitors/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_activity_monitor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/monitors/{id}/artwork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_monitor_artwork"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_stats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/streams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_streams"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/streams/terminate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["terminate_activity_stream"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_users"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/violations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity_violations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/analytics/library": {
         parameters: {
             query?: never;
@@ -5764,6 +5956,52 @@ export interface components {
             personal_lists_enabled: boolean;
             shared_lists: components["schemas"]["SharedImportListPreferenceResponse"][];
         };
+        ActiveStreamItem: {
+            /** Format: int32 */
+            audio_channels?: number | null;
+            audio_codec?: string | null;
+            audio_decision?: string | null;
+            /** Format: int64 */
+            bitrate_kbps?: number | null;
+            device?: string | null;
+            /** Format: int64 */
+            duration_ms?: number | null;
+            /** Format: int32 */
+            episode_number?: number | null;
+            full_title: string;
+            ip_address?: string | null;
+            is_local?: boolean | null;
+            is_transcode: boolean;
+            location?: string | null;
+            media_type: string;
+            platform?: string | null;
+            player?: string | null;
+            product?: string | null;
+            /** Format: int64 */
+            progress_ms?: number | null;
+            /** Format: int32 */
+            progress_percent: number;
+            resolution?: string | null;
+            /** Format: int32 */
+            season_number?: number | null;
+            server_id?: string | null;
+            server_name?: string | null;
+            show_title?: string | null;
+            started_at?: string | null;
+            state: string;
+            stream_audio_codec?: string | null;
+            stream_id: string;
+            stream_video_codec?: string | null;
+            thumb_path?: string | null;
+            title: string;
+            transcode_decision: string;
+            user_avatar_path?: string | null;
+            username: string;
+            video_codec?: string | null;
+            video_decision?: string | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
         /** @enum {string} */
         ActivityEventType: "grabbed" | "imported" | "upgraded" | "failed" | "blocklisted" | "import_failed" | "relocated" | "deleted";
         /** @example 1 */
@@ -5786,6 +6024,105 @@ export interface components {
             source_title: string;
             tracked_download_id?: components["schemas"]["TrackedDownloadId"] | null;
             version_target_id?: components["schemas"]["VersionTargetId"] | null;
+        };
+        /**
+         * @description Declarative per-provider capabilities so core services and UI branch on flags instead of
+         *     concrete provider variants.
+         */
+        ActivityMonitorCapabilities: {
+            /** Format: int32 */
+            default_port: number;
+            supports_activity_trends: boolean;
+            supports_artwork_proxy: boolean;
+            supports_multi_server: boolean;
+            supports_terminate_stream: boolean;
+            supports_top_media: boolean;
+            supports_trust_scores: boolean;
+            supports_violations: boolean;
+        };
+        /** @example 1 */
+        ActivityMonitorId: string;
+        ActivityMonitorResponse: {
+            allow_insecure_tls: boolean;
+            base_url: string;
+            capabilities: components["schemas"]["ActivityMonitorCapabilities"];
+            /** Format: date-time */
+            created_at: string;
+            enabled: boolean;
+            has_api_token: boolean;
+            id: components["schemas"]["ActivityMonitorId"];
+            /** Format: date-time */
+            last_checked_at?: string | null;
+            last_error?: string | null;
+            last_status?: string | null;
+            monitor_type: components["schemas"]["ActivityMonitorType"];
+            name: string;
+            server_name?: string | null;
+            server_version?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        ActivityMonitorStatusItemDto: {
+            capabilities: components["schemas"]["ActivityMonitorCapabilities"];
+            id: components["schemas"]["ActivityMonitorId"];
+            last_status?: string | null;
+            monitor_type: components["schemas"]["ActivityMonitorType"];
+            name: string;
+            server_name?: string | null;
+        };
+        /** @enum {string} */
+        ActivityMonitorType: "tracearr" | "tautulli";
+        ActivityStatsResponse: components["schemas"]["ActivityStatsSnapshot"] & {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
+        };
+        ActivityStatsSnapshot: {
+            /** Format: int32 */
+            active_streams: number;
+            /** Format: int32 */
+            days: number;
+            /** Format: int64 */
+            direct_play_count: number;
+            /** Format: int64 */
+            direct_stream_count: number;
+            /** Format: int64 */
+            recent_violations?: number | null;
+            /** Format: int64 */
+            today_plays?: number | null;
+            top_movies: components["schemas"]["TopMediaItem"][];
+            top_shows: components["schemas"]["TopMediaItem"][];
+            top_users: components["schemas"]["TopUserItem"][];
+            /** Format: int64 */
+            total_sessions: number;
+            /** Format: int64 */
+            total_users: number;
+            /** Format: int64 */
+            transcode_count: number;
+            trends: components["schemas"]["ActivityTrendPoint"][];
+            /** Format: double */
+            watch_time_hours?: number | null;
+        };
+        ActivityStatusDto: {
+            enabled: boolean;
+            /** Format: int64 */
+            monitor_count: number;
+            monitors: components["schemas"]["ActivityMonitorStatusItemDto"][];
+        };
+        ActivityTrendPoint: {
+            date: string;
+            /** Format: int64 */
+            direct_play: number;
+            /** Format: int64 */
+            direct_stream: number;
+            /** Format: int64 */
+            plays: number;
+            /** Format: int64 */
+            transcode: number;
+        };
+        ActivityUsersResponse: components["schemas"]["MonitorUserPage"] & {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
+        };
+        ActivityViolationsResponse: components["schemas"]["MonitorViolationPage"] & {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
         };
         AddBlocklistBody: {
             download_id?: string | null;
@@ -5825,6 +6162,12 @@ export interface components {
             tvdb_id?: number | null;
             /** Format: int32 */
             year?: number | null;
+        };
+        AggregatedStreamsDto: {
+            errors: components["schemas"]["MonitorLiveErrorDto"][];
+            servers: components["schemas"]["MonitorServerEntryDto"][];
+            streams: components["schemas"]["MonitorStreamEntryDto"][];
+            summary: components["schemas"]["StreamsSummary"];
         };
         AnalyticsBucketResponse: {
             /** Format: int64 */
@@ -7360,6 +7703,52 @@ export interface components {
         HearingImpairedPolicy: "exclude" | "prefer" | "only" | "any";
         /** @enum {string} */
         HiTagStyle: "sdh" | "hi" | "cc";
+        HistoryItem: {
+            audio_decision?: string | null;
+            /** Format: int64 */
+            bitrate_kbps?: number | null;
+            device?: string | null;
+            /** Format: int64 */
+            duration_secs: number;
+            /** Format: int32 */
+            episode_number?: number | null;
+            full_title: string;
+            id: string;
+            ip_address?: string | null;
+            is_transcode: boolean;
+            location?: string | null;
+            media_type: string;
+            platform?: string | null;
+            player?: string | null;
+            /** Format: int32 */
+            progress_percent?: number | null;
+            resolution?: string | null;
+            /** Format: int32 */
+            season_number?: number | null;
+            server_id?: string | null;
+            server_name?: string | null;
+            show_title?: string | null;
+            started_at?: string | null;
+            stopped_at?: string | null;
+            thumb_path?: string | null;
+            title: string;
+            transcode_decision: string;
+            user_avatar_path?: string | null;
+            username: string;
+            video_decision?: string | null;
+            watched: boolean;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        HistoryPage: {
+            items: components["schemas"]["HistoryItem"][];
+            /** Format: int32 */
+            page: number;
+            /** Format: int32 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
         HygienePolicy: {
             /**
              * @description Case-insensitive glob patterns exempting benign release extras (e.g. `*.iso`, `*.sh`)
@@ -8488,6 +8877,7 @@ export interface components {
             queue_failed_count?: number | null;
         };
         MobileHandshakeResponse: {
+            activity_monitor_enabled: boolean;
             /** Format: int32 */
             api_version: number;
             auth_providers: components["schemas"]["AuthProvidersResponse"];
@@ -8586,10 +8976,86 @@ export interface components {
             relay_url_configured: boolean;
             unified_push_allowed_origins: string[];
         };
+        MonitorConnectionTestResult: {
+            server_name: string;
+            server_version: string;
+            servers: components["schemas"]["MonitorServerSummary"][];
+        };
+        MonitorLiveErrorDto: {
+            error: string;
+            monitor_id: components["schemas"]["ActivityMonitorId"];
+            monitor_name: string;
+        };
         /** @enum {string} */
         MonitorNewItems: "all" | "none";
         /** @enum {string} */
         MonitorPreset: "all" | "future" | "missing" | "existing" | "first_season" | "latest_season" | "pilot" | "none";
+        MonitorServerEntryDto: components["schemas"]["MonitorServerSummary"] & {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
+            monitor_name: string;
+        };
+        MonitorServerSummary: {
+            /** Format: int32 */
+            active_streams: number;
+            id: string;
+            name: string;
+            online: boolean;
+            server_type: string;
+        };
+        MonitorStreamEntryDto: components["schemas"]["ActiveStreamItem"] & {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
+            monitor_name: string;
+            monitor_type: components["schemas"]["ActivityMonitorType"];
+        };
+        MonitorUserItem: {
+            avatar_path?: string | null;
+            display_name?: string | null;
+            id: string;
+            last_seen_at?: string | null;
+            role?: string | null;
+            server_name?: string | null;
+            /** Format: int64 */
+            total_duration_secs?: number | null;
+            /** Format: int64 */
+            total_plays: number;
+            /** Format: int64 */
+            total_violations?: number | null;
+            /** Format: int32 */
+            trust_score?: number | null;
+            username: string;
+        };
+        MonitorUserPage: {
+            items: components["schemas"]["MonitorUserItem"][];
+            /** Format: int32 */
+            page: number;
+            /** Format: int32 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
+        MonitorViolationItem: {
+            acknowledged: boolean;
+            created_at: string;
+            id: string;
+            rule_name: string;
+            rule_type?: string | null;
+            server_id?: string | null;
+            server_name?: string | null;
+            severity: string;
+            summary?: string | null;
+            user_avatar_path?: string | null;
+            username?: string | null;
+        };
+        MonitorViolationPage: {
+            items: components["schemas"]["MonitorViolationItem"][];
+            /** Format: int32 */
+            page: number;
+            /** Format: int32 */
+            page_size: number;
+            supported: boolean;
+            /** Format: int64 */
+            total: number;
+        };
         MoveCollisionActionBody: {
             /** @enum {string} */
             action: "fail";
@@ -9423,6 +9889,9 @@ export interface components {
             seed_person_id?: components["schemas"]["PersonId"] | null;
             subtitle?: string | null;
             title: string;
+        };
+        PlaybackHistoryResponse: components["schemas"]["HistoryPage"] & {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
         };
         PlexAccountLinkPollResponseDto: {
             authorized: boolean;
@@ -10291,6 +10760,15 @@ export interface components {
             gate: string;
             passed: boolean;
         };
+        SaveActivityMonitorBody: {
+            allow_insecure_tls?: boolean;
+            api_token?: string | null;
+            base_url: string;
+            enabled?: boolean;
+            id?: components["schemas"]["ActivityMonitorId"] | null;
+            monitor_type: components["schemas"]["ActivityMonitorType"];
+            name: string;
+        };
         SaveCustomFormatBody: {
             conditions?: components["schemas"]["FormatCondition"][];
             description?: string | null;
@@ -10808,6 +11286,22 @@ export interface components {
             /** Format: date-time */
             staged_at: string;
         };
+        StreamsSummary: {
+            /** Format: int32 */
+            direct_play: number;
+            /** Format: int32 */
+            direct_stream: number;
+            /** Format: int64 */
+            lan_bandwidth_kbps: number;
+            /** Format: int32 */
+            total: number;
+            /** Format: int64 */
+            total_bandwidth_kbps: number;
+            /** Format: int32 */
+            transcode: number;
+            /** Format: int64 */
+            wan_bandwidth_kbps: number;
+        };
         SubtitleAssignmentResponse: {
             disabled: boolean;
             /** Format: int64 */
@@ -11085,6 +11579,16 @@ export interface components {
         };
         /** @enum {string} */
         TasteShelfKindResponse: "because_you_watched" | "more_from_person" | "unwatched_server_gems";
+        TerminateStreamBody: {
+            monitor_id: components["schemas"]["ActivityMonitorId"];
+            reason?: string | null;
+            stream_id: string;
+        };
+        TerminateStreamResult: {
+            message?: string | null;
+            success: boolean;
+            termination_log_id?: string | null;
+        };
         TestDownloadClientConfigBody: {
             base_url: string;
             client_type: components["schemas"]["DownloadClientType"];
@@ -11210,6 +11714,33 @@ export interface components {
             description: string;
             example: string;
             token: string;
+        };
+        TopMediaItem: {
+            /** Format: int64 */
+            duration_secs: number;
+            imdb_id?: string | null;
+            media_type: string;
+            /** Format: int64 */
+            plays: number;
+            thumb_path?: string | null;
+            title: string;
+            /** Format: int32 */
+            tmdb_id?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: int64 */
+            unique_users?: number | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        TopUserItem: {
+            avatar_path?: string | null;
+            display_name?: string | null;
+            /** Format: int64 */
+            duration_secs: number;
+            /** Format: int64 */
+            plays: number;
+            username: string;
         };
         /** @example 1 */
         TrackedDownloadId: string;
@@ -13449,6 +13980,879 @@ export interface operations {
             };
             /** @description Rate limited */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_activity_monitors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configured streaming activity monitors */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityMonitorResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_activity_monitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveActivityMonitorBody"];
+            };
+        };
+        responses: {
+            /** @description Activity monitor created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityMonitorResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Duplicate monitor name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_unsaved_activity_monitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveActivityMonitorBody"];
+            };
+        };
+        responses: {
+            /** @description Connection succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitorConnectionTestResult"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Referenced existing monitor not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream connection failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_activity_monitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Activity monitor ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Activity monitor details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityMonitorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_activity_monitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Activity monitor ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveActivityMonitorBody"];
+            };
+        };
+        responses: {
+            /** @description Activity monitor updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityMonitorResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Duplicate monitor name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_activity_monitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Activity monitor ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Activity monitor deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_activity_monitor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Activity monitor ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Connection succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitorConnectionTestResult"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream connection failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_history: {
+        parameters: {
+            query?: {
+                monitor_id?: components["schemas"]["ActivityMonitorId"] | null;
+                page?: number | null;
+                page_size?: number | null;
+                media_type?: string | null;
+                user?: string | null;
+                search?: string | null;
+                server_id?: string | null;
+                transcode_decision?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated playback history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybackHistoryResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No enabled monitor configured */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_monitor_artwork: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                /** @description Activity monitor ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Proxied raster artwork bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": unknown;
+                };
+            };
+            /** @description Invalid artwork path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Monitor not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_stats: {
+        parameters: {
+            query?: {
+                monitor_id?: components["schemas"]["ActivityMonitorId"] | null;
+                days?: number | null;
+                server_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streaming trends and top media/users statistics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityStatsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No enabled monitor configured */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Enabled activity monitor status for navigation gating */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityStatusDto"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_streams: {
+        parameters: {
+            query?: {
+                monitor_id?: components["schemas"]["ActivityMonitorId"] | null;
+                server_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Aggregated live streams across enabled activity monitors */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AggregatedStreamsDto"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Monitor not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    terminate_activity_stream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TerminateStreamBody"];
+            };
+        };
+        responses: {
+            /** @description Stream termination requested */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TerminateStreamResult"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.manage permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Monitor not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_users: {
+        parameters: {
+            query?: {
+                monitor_id?: components["schemas"]["ActivityMonitorId"] | null;
+                page?: number | null;
+                page_size?: number | null;
+                search?: string | null;
+                server_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tracked users with play counts and optional Tracearr trust scores */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityUsersResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.view permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No enabled monitor configured */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    activity_violations: {
+        parameters: {
+            query?: {
+                monitor_id?: components["schemas"]["ActivityMonitorId"] | null;
+                page?: number | null;
+                page_size?: number | null;
+                server_id?: string | null;
+                severity?: string | null;
+                acknowledged?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Account sharing and rule violations (Tracearr) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityViolationsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Missing queue.manage permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No enabled monitor configured */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

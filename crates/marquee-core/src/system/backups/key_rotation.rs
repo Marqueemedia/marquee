@@ -11,9 +11,10 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
 use marquee_db::entities::{
-    download_clients, import_lists, indexers, media_servers, notification_channels,
-    pending_delayed_grabs, settings, subtitle_providers, user_calendar_tokens, user_identities,
-    user_invites, user_live_activities, user_push_devices, user_watchlist_links,
+    activity_monitors, download_clients, import_lists, indexers, media_servers,
+    notification_channels, pending_delayed_grabs, settings, subtitle_providers,
+    user_calendar_tokens, user_identities, user_invites, user_live_activities, user_push_devices,
+    user_watchlist_links,
 };
 use marquee_db::{DbPools, PgLockExt, acquire_tx_advisory_lock_key};
 
@@ -25,6 +26,7 @@ use crate::error::CoreError;
 use crate::external_auth::discovery::{
     LEGACY_PLEX_DISCOVERY_TOKEN_AAD, PLEX_DISCOVERY_TOKEN_SETTING_KEY,
 };
+use crate::activity_monitors::aad_activity_monitor_token;
 use crate::media_servers::MEDIA_SERVER_TOKEN_AAD;
 use crate::notifications::NOTIFICATION_SECRET_AAD;
 
@@ -40,6 +42,7 @@ pub struct KeyRotationSummary {
     pub download_clients: usize,
     pub pending_delayed_grabs: usize,
     pub media_servers: usize,
+    pub activity_monitors: usize,
     pub notification_channels: usize,
     pub user_identities: usize,
     pub user_watchlist_links: usize,
@@ -58,6 +61,7 @@ impl KeyRotationSummary {
             + self.download_clients
             + self.pending_delayed_grabs
             + self.media_servers
+            + self.activity_monitors
             + self.notification_channels
             + self.user_identities
             + self.user_watchlist_links
@@ -230,6 +234,24 @@ pub async fn rotate_database_secret_key(
                     am.api_token_enc = Set(Some(reenc));
                     am.update(tx).await?;
                     summary.media_servers += 1;
+                }
+            }
+
+            // 5b. activity_monitors (api_token_enc)
+            let am_rows = activity_monitors::Entity::find()
+                .order_by_asc(activity_monitors::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in am_rows {
+                if !row.api_token_enc.trim().is_empty() {
+                    let aad = aad_activity_monitor_token(row.id);
+                    let plain = decrypt_any_aad(&reader_key, &row.api_token_enc, &aad, &[])?;
+                    let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
+                    let mut am: activity_monitors::ActiveModel = row.into();
+                    am.api_token_enc = Set(reenc);
+                    am.update(tx).await?;
+                    summary.activity_monitors += 1;
                 }
             }
 
@@ -517,10 +539,67 @@ mod tests {
             .await
             .unwrap();
 
+        let am_id = pools
+            .write_tx(|tx| {
+                let ct = old_key
+                    .encrypt_with_aad("tracearr-secret", &aad_activity_monitor_token(1))
+                    .unwrap();
+                Box::pin(async move {
+                    let m = activity_monitors::ActiveModel {
+                        name: Set("Legacy Tracearr".to_string()),
+                        monitor_type: Set("tracearr".to_string()),
+                        base_url: Set("http://127.0.0.1:3000".to_string()),
+                        api_token_enc: Set(ct),
+                        allow_insecure_tls: Set(false),
+                        enabled: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<i64, CoreError>(m.id)
+                })
+            })
+            .await
+            .unwrap();
+        // Re-encrypt using the actual inserted row id AAD in case id != 1.
+        pools
+            .write_tx(|tx| {
+                let ct = old_key
+                    .encrypt_with_aad("tracearr-secret", &aad_activity_monitor_token(am_id))
+                    .unwrap();
+                Box::pin(async move {
+                    let row = activity_monitors::Entity::find_by_id(am_id)
+                        .one(tx)
+                        .await?
+                        .unwrap();
+                    let mut am: activity_monitors::ActiveModel = row.into();
+                    am.api_token_enc = Set(ct);
+                    am.update(tx).await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+
         let summary = rotate_database_secret_key(&pools, &old_key, &new_key)
             .await
             .unwrap();
         assert_eq!(summary.media_servers, 1);
+        assert_eq!(summary.activity_monitors, 1);
+        let am_row = activity_monitors::Entity::find_by_id(am_id)
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new_key
+                .decrypt_with_aad(&am_row.api_token_enc, &aad_activity_monitor_token(am_id))
+                .unwrap()
+                .expose_secret(),
+            "tracearr-secret"
+        );
         let row = media_servers::Entity::find_by_id(ms_id)
             .one(pools.read().conn())
             .await

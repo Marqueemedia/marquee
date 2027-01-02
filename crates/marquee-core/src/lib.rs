@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity_monitors;
 pub mod acquisition;
 pub mod artwork;
 pub mod auth;
@@ -153,6 +154,11 @@ pub use libraries::{
 pub use media_fs::{
     CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, RecycleBinCleanupSummary, TransferMode,
     TransferOutcome, is_read_only_env_locked,
+};
+pub use activity_monitors::{
+    ActivityMonitorService, ActivityMonitorStatusItem, ActivityMonitorView, ActivityStatusView,
+    AggregatedStreamsView, MonitorLiveError, MonitorServerEntry, MonitorStreamEntry,
+    SaveActivityMonitorInput, TerminateMonitorStreamInput, aad_activity_monitor_token,
 };
 pub use media_servers::{
     MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,

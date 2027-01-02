@@ -1,5 +1,6 @@
 mod common;
 
+mod activity_monitors;
 mod api_parity;
 mod api_v1_and_openapi;
 mod arr_v3_ecosystem;

@@ -58,6 +58,7 @@ use crate::jobs::{
     HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JOB_MOBILE_CLEANUP, JobEngine,
 };
 use crate::libraries::LibraryService;
+use crate::activity_monitors::ActivityMonitorService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
 use crate::mobile_push::{MobileCleanupJobHandler, MobilePushOutboxHandler, MobilePushService};
 use crate::notifications::{EmailOutboxHandler, NotificationOutboxHandler, NotificationService};
@@ -123,6 +124,7 @@ pub struct AppRuntime {
     pub importer: ImportService,
     pub acquisition: AcquisitionService,
     pub media_servers: MediaServerService,
+    pub activity_monitors: ActivityMonitorService,
     pub mobile_push: MobilePushService,
     pub notifications: NotificationService,
     pub settings: SettingsService,
@@ -367,6 +369,12 @@ impl AppRuntime {
         let media_servers =
             MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_config_store(config_store.clone());
+        let activity_monitors = ActivityMonitorService::new(
+            db.clone(),
+            secret_key.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+        );
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_data_dir(data_dir.clone())
@@ -590,6 +598,7 @@ impl AppRuntime {
             importer,
             acquisition,
             media_servers,
+            activity_monitors,
             mobile_push,
             notifications,
             settings,

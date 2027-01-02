@@ -51,6 +51,7 @@ pub struct MobileHandshakeResponse {
     pub initialized: bool,
     pub auth_providers: AuthProvidersResponse,
     pub push: MobilePushCapabilitiesDto,
+    pub activity_monitor_enabled: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -215,6 +216,11 @@ async fn mobile_handshake(
     let initialized = state.runtime.auth.is_initialized().await?;
     let auth_providers = state.runtime.external_auth.list_providers().await?.into();
     let mobile_view = state.runtime.settings.get_mobile_view().await?;
+    let activity_monitor_enabled = state
+        .runtime
+        .activity_monitors
+        .has_enabled_monitor()
+        .await?;
     let proxy = state.proxy.snapshot();
     let public_url = proxy.public_origin.as_deref().map(|origin| {
         let base = proxy.mounted_base_path.trim_end_matches('/');
@@ -238,6 +244,7 @@ async fn mobile_handshake(
             relay_enabled: mobile_view.relay_effective_enabled,
             relay_configured: mobile_view.relay_url_configured,
         },
+        activity_monitor_enabled,
     }))
 }
 
