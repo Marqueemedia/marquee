@@ -109,7 +109,12 @@ impl TracearrMonitorClient {
 
         read_limited_json::<T>(res, MAX_MONITOR_JSON_BYTES)
             .await
-            .map_err(|e| anyhow::anyhow!("Invalid Tracearr response for {path}: {}", self.scrub(&e.to_string())))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid Tracearr response for {path}: {}",
+                    self.scrub(&format!("{e:#}"))
+                )
+            })
     }
 }
 
@@ -154,28 +159,233 @@ fn parse_bitrate_kbps_str(raw: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn de_null_default<'de, D, T>(de: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
+}
+
+fn value_to_opt_u64(val: Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Some(u)
+            } else if let Some(i) = n.as_i64() {
+                Some(i.max(0) as u64)
+            } else {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.max(0.0).round() as u64)
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(u) = trimmed.parse::<u64>() {
+                Some(u)
+            } else if let Ok(i) = trimmed.parse::<i64>() {
+                Some(i.max(0) as u64)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.max(0.0).round() as u64)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn de_opt_u64_lenient<'de, D>(de: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?.and_then(value_to_opt_u64))
+}
+
+fn de_u64_lenient<'de, D>(de: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?
+        .and_then(value_to_opt_u64)
+        .unwrap_or(0))
+}
+
+fn de_u32_lenient<'de, D>(de: D) -> std::result::Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?
+        .and_then(value_to_opt_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0))
+}
+
+fn de_opt_u32_lenient<'de, D>(de: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?
+        .and_then(value_to_opt_u64)
+        .and_then(|v| u32::try_from(v).ok()))
+}
+
+fn de_opt_i32_lenient<'de, D>(de: D) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    Ok(match val {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i32::try_from(i).ok()
+            } else {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i64)
+                    .and_then(|i| i32::try_from(i).ok())
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i32>().ok().or_else(|| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i64)
+                    .and_then(|i| i32::try_from(i).ok())
+            })
+        }
+        _ => None,
+    })
+}
+
+fn value_to_opt_f64(val: Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn de_f64_lenient<'de, D>(de: D) -> std::result::Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?
+        .and_then(value_to_opt_f64)
+        .unwrap_or(0.0))
+}
+
+fn de_opt_f64_lenient<'de, D>(de: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?.and_then(value_to_opt_f64))
+}
+
+fn de_opt_bool_lenient<'de, D>(de: D) -> std::result::Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    Ok(match val {
+        Value::Bool(b) => Some(b),
+        Value::Number(n) => n.as_i64().map(|i| i != 0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn value_to_opt_string(val: Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn de_string_or_num_default<'de, D>(de: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?
+        .and_then(value_to_opt_string)
+        .unwrap_or_default())
+}
+
+fn de_opt_string_or_num<'de, D>(de: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(de)?.and_then(value_to_opt_string))
+}
+
+fn de_opt_bitrate_kbps<'de, D>(de: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    Ok(match val {
+        Value::Null => None,
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                normalize_bitrate_kbps(Some(u))
+            } else if let Some(i) = n.as_i64() {
+                normalize_bitrate_kbps(Some(i.max(0) as u64))
+            } else {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .and_then(|f| normalize_bitrate_kbps(Some(f.round() as u64)))
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| parse_bitrate_kbps_str(trimmed))
+        }
+        _ => None,
+    })
+}
+
 fn de_tracearr_bitrate_kbps<'de, D>(de: D) -> std::result::Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let val = Option::<Value>::deserialize(de)?;
+    Ok(de_opt_bitrate_kbps(de)?.unwrap_or(0))
+}
+
+fn de_opt_history_user<'de, D>(de: D) -> std::result::Result<Option<RawHistoryUser>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
     Ok(match val {
-        None | Some(Value::Null) => 0,
-        Some(Value::Number(n)) => {
-            if let Some(u) = n.as_u64() {
-                normalize_bitrate_kbps(Some(u)).unwrap_or(0)
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 {
-                    normalize_bitrate_kbps(Some(f.round() as u64)).unwrap_or(0)
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        }
-        Some(Value::String(s)) => parse_bitrate_kbps_str(&s),
-        _ => 0,
+        Value::Object(_) => serde_json::from_value::<RawHistoryUser>(val).ok(),
+        Value::String(s) => Some(RawHistoryUser {
+            username: Some(s),
+            display_name: None,
+            avatar_url: None,
+            thumb_url: None,
+        }),
+        _ => None,
     })
 }
 
@@ -214,7 +424,7 @@ struct RawHealthServer {
 
 #[derive(Debug, Deserialize)]
 struct RawStreamsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     data: Vec<RawStream>,
     #[serde(default)]
     summary: Option<RawStreamsSummary>,
@@ -223,13 +433,13 @@ struct RawStreamsResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStreamsSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     total: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     transcodes: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     direct_streams: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     direct_plays: u32,
     #[serde(default, deserialize_with = "de_tracearr_bitrate_kbps")]
     total_bitrate: u64,
@@ -238,8 +448,9 @@ struct RawStreamsSummary {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStream {
+    #[serde(default, deserialize_with = "de_string_or_num_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     server_id: Option<String>,
     #[serde(default)]
     server_name: Option<String>,
@@ -255,33 +466,33 @@ struct RawStream {
     media_type: Option<String>,
     #[serde(default)]
     show_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     season_number: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     episode_number: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     year: Option<i32>,
     #[serde(default)]
     poster_url: Option<String>,
     #[serde(default)]
     thumb_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     duration_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     progress_ms: Option<u64>,
     #[serde(default)]
     state: Option<String>,
     #[serde(default)]
     started_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_bool_lenient")]
     is_transcode: Option<bool>,
     #[serde(default)]
     video_decision: Option<String>,
     #[serde(default)]
     audio_decision: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_bitrate_kbps")]
     bitrate: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     resolution: Option<String>,
     #[serde(default)]
     source_video_codec_display: Option<String>,
@@ -324,70 +535,151 @@ struct RawTerminateResponse {
 
 #[derive(Debug, Deserialize)]
 struct RawMeta {
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "totalCount",
+        alias = "total_count",
+        alias = "count",
+        deserialize_with = "de_u64_lenient"
+    )]
     total: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     page: u32,
-    #[serde(default, rename = "pageSize")]
+    #[serde(
+        default,
+        rename = "pageSize",
+        alias = "page_size",
+        alias = "limit",
+        deserialize_with = "de_u32_lenient"
+    )]
     page_size: u32,
-    #[serde(default, rename = "totalPages")]
+    #[serde(
+        default,
+        rename = "totalPages",
+        alias = "total_pages",
+        deserialize_with = "de_opt_u32_lenient"
+    )]
     total_pages: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawHistoryPayload {
+    Wrapped(RawHistoryResponse),
+    Bare(Vec<RawHistoryItem>),
+}
+
+impl RawHistoryPayload {
+    fn into_parts(self) -> (Vec<RawHistoryItem>, Option<RawMeta>) {
+        match self {
+            Self::Wrapped(w) => (w.data, w.meta),
+            Self::Bare(items) => (items, None),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct RawHistoryResponse {
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "sessions",
+        alias = "history",
+        alias = "items",
+        deserialize_with = "de_null_default"
+    )]
     data: Vec<RawHistoryItem>,
-    #[serde(default)]
+    #[serde(default, alias = "pagination")]
     meta: Option<RawMeta>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawHistoryUser {
-    #[serde(default)]
+    #[serde(default, alias = "name")]
     username: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "display_name")]
+    display_name: Option<String>,
+    #[serde(default, alias = "avatar_url")]
     avatar_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "thumb_url")]
     thumb_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawHistoryServerRef {
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawHistoryStreamDetails {
+    #[serde(default, alias = "video_decision")]
+    video_decision: Option<String>,
+    #[serde(default, alias = "audio_decision")]
+    audio_decision: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bitrate_kbps")]
+    bitrate: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    resolution: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawHistoryItem {
+    #[serde(default, deserialize_with = "de_string_or_num_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, alias = "server_id", deserialize_with = "de_opt_string_or_num")]
     server_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "server_name")]
     server_name: Option<String>,
     #[serde(default)]
+    server: Option<RawHistoryServerRef>,
+    #[serde(default, alias = "user_name", alias = "userName")]
+    username: Option<String>,
+    #[serde(default, alias = "media_title", alias = "title")]
     media_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "media_type")]
     media_type: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "show_title",
+        alias = "grandparent_title",
+        alias = "grandparentTitle"
+    )]
     show_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "season_number", deserialize_with = "de_opt_i32_lenient")]
     season_number: Option<i32>,
-    #[serde(default)]
+    #[serde(default, alias = "episode_number", deserialize_with = "de_opt_i32_lenient")]
     episode_number: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     year: Option<i32>,
-    #[serde(default)]
+    #[serde(default, alias = "poster_url")]
     poster_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "thumb_path")]
     thumb_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "duration_ms", deserialize_with = "de_opt_u64_lenient")]
     duration_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, rename = "duration", deserialize_with = "de_opt_u64_lenient")]
+    duration_secs: Option<u64>,
+    #[serde(default, alias = "progress_ms", deserialize_with = "de_opt_u64_lenient")]
     progress_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "total_duration_ms",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
     total_duration_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "percent_complete", deserialize_with = "de_opt_f64_lenient")]
+    percent_complete: Option<f64>,
+    #[serde(default, alias = "started_at")]
     started_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "stopped_at")]
     stopped_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_bool_lenient")]
     watched: Option<bool>,
     #[serde(default)]
     device: Option<String>,
@@ -395,47 +687,49 @@ struct RawHistoryItem {
     player: Option<String>,
     #[serde(default)]
     platform: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "is_transcode", deserialize_with = "de_opt_bool_lenient")]
     is_transcode: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "video_decision")]
     video_decision: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "audio_decision")]
     audio_decision: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_bitrate_kbps")]
     bitrate: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     resolution: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "stream_details")]
+    stream_details: Option<RawHistoryStreamDetails>,
+    #[serde(default, deserialize_with = "de_opt_history_user")]
     user: Option<RawHistoryUser>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStats {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_lenient")]
     active_streams: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     total_users: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     total_sessions: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     recent_violations: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStatsToday {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     today_plays: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_f64_lenient")]
     watch_time_hours: f64,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawActivity {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     plays: Vec<RawPlayPoint>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     concurrent: Vec<RawConcurrentPoint>,
     #[serde(default)]
     quality: Option<RawQualityBreakdown>,
@@ -443,37 +737,39 @@ struct RawActivity {
 
 #[derive(Debug, Deserialize)]
 struct RawPlayPoint {
-    date: String,
     #[serde(default)]
+    date: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     count: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawConcurrentPoint {
+    #[serde(default)]
     date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     direct: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     direct_stream: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     transcode: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawQualityBreakdown {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     direct_play: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     direct_stream: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     transcode: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTopMediaResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     data: Vec<RawTopMediaItem>,
 }
 
@@ -483,25 +779,25 @@ struct RawTopMediaItem {
     title: String,
     #[serde(default)]
     media_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     year: Option<i32>,
     #[serde(default)]
     imdb_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     tmdb_id: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     tvdb_id: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     plays: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     watch_time_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     unique_users: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawUsersResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     data: Vec<RawUser>,
     #[serde(default)]
     meta: Option<RawMeta>,
@@ -510,6 +806,7 @@ struct RawUsersResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawUser {
+    #[serde(default, deserialize_with = "de_string_or_num_default")]
     id: String,
     #[serde(default)]
     username: String,
@@ -521,21 +818,21 @@ struct RawUser {
     thumb_url: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i32_lenient")]
     trust_score: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     total_violations: Option<u64>,
     #[serde(default)]
     server_name: Option<String>,
     #[serde(default)]
     last_activity_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_lenient")]
     session_count: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawViolationsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     data: Vec<RawViolation>,
     #[serde(default)]
     meta: Option<RawMeta>,
@@ -564,6 +861,7 @@ struct RawViolationUser {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawViolation {
+    #[serde(default, deserialize_with = "de_string_or_num_default")]
     id: String,
     #[serde(default)]
     server_id: Option<String>,
@@ -778,7 +1076,7 @@ impl ActivityMonitorClient for TracearrMonitorClient {
 
         let parsed: RawTerminateResponse = read_limited_json(res, MAX_MONITOR_JSON_BYTES)
             .await
-            .map_err(|e| anyhow::anyhow!("{}", self.scrub(&e.to_string())))?;
+            .map_err(|e| anyhow::anyhow!("{}", self.scrub(&format!("{e:#}"))))?;
         Ok(TerminateStreamResult {
             success: parsed.success,
             message: parsed.message,
@@ -825,22 +1123,56 @@ impl ActivityMonitorClient for TracearrMonitorClient {
                 h.episode_number,
                 &title,
             );
+            let details = h.stream_details;
+            let video_decision = h
+                .video_decision
+                .or_else(|| details.as_ref().and_then(|d| d.video_decision.clone()));
+            let audio_decision = h
+                .audio_decision
+                .or_else(|| details.as_ref().and_then(|d| d.audio_decision.clone()));
             let decision = normalize_transcode_decision(
                 h.is_transcode.unwrap_or(false),
-                h.video_decision.as_deref(),
-                h.audio_decision.as_deref(),
+                video_decision.as_deref(),
+                audio_decision.as_deref(),
             );
             let user_obj = h.user;
             let username = user_obj
                 .as_ref()
-                .and_then(|u| u.username.clone())
+                .and_then(|u| u.username.clone().or_else(|| u.display_name.clone()))
+                .or(h.username)
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Unknown".to_string());
             let avatar = user_obj.and_then(|u| u.avatar_url.or(u.thumb_url));
-            let dur_ms = h.duration_ms.unwrap_or(0);
+            let server_id = h
+                .server_id
+                .or_else(|| h.server.as_ref().and_then(|s| s.id.clone()));
+            let server_name = h
+                .server_name
+                .or_else(|| h.server.as_ref().and_then(|s| s.name.clone()));
+            let duration_secs = h
+                .duration_ms
+                .map(|ms| ms / 1000)
+                .or(h.duration_secs)
+                .unwrap_or(0);
+            let progress_percent = h
+                .total_duration_ms
+                .filter(|&t| t > 0)
+                .map(|t| compute_progress_percent(h.progress_ms, Some(t)))
+                .or_else(|| {
+                    h.percent_complete
+                        .filter(|p| p.is_finite())
+                        .map(|p| p.clamp(0.0, 100.0).round() as u8)
+                });
+            let bitrate_kbps = h
+                .bitrate
+                .or_else(|| details.as_ref().and_then(|d| d.bitrate));
+            let resolution = h
+                .resolution
+                .or_else(|| details.as_ref().and_then(|d| d.resolution.clone()));
             HistoryItem {
                 id: h.id,
-                server_id: h.server_id,
-                server_name: h.server_name,
+                server_id,
+                server_name,
                 username,
                 user_avatar_path: avatar,
                 title,
@@ -853,18 +1185,15 @@ impl ActivityMonitorClient for TracearrMonitorClient {
                 thumb_path: h.poster_url.or(h.thumb_path),
                 started_at: h.started_at,
                 stopped_at: h.stopped_at,
-                duration_secs: dur_ms / 1000,
+                duration_secs,
                 watched: h.watched.unwrap_or(false),
-                progress_percent: h
-                    .total_duration_ms
-                    .filter(|&t| t > 0)
-                    .map(|t| compute_progress_percent(h.progress_ms, Some(t))),
+                progress_percent,
                 is_transcode: decision == "transcode",
                 transcode_decision: decision,
-                video_decision: h.video_decision,
-                audio_decision: h.audio_decision,
-                bitrate_kbps: normalize_bitrate_kbps(h.bitrate),
-                resolution: h.resolution,
+                video_decision,
+                audio_decision,
+                bitrate_kbps,
+                resolution,
                 player: h.player,
                 platform: h.platform,
                 device: h.device,
@@ -877,9 +1206,9 @@ impl ActivityMonitorClient for TracearrMonitorClient {
             let mut params = base_params;
             params.push(("page", page.to_string()));
             params.push(("pageSize", page_size.to_string()));
-            let raw: RawHistoryResponse = self.get_json("/api/v1/public/history", &params).await?;
-            let items: Vec<HistoryItem> = raw.data.into_iter().map(map_item).collect();
-            let meta = raw.meta;
+            let payload: RawHistoryPayload = self.get_json("/api/v1/public/history", &params).await?;
+            let (raw_items, meta) = payload.into_parts();
+            let items: Vec<HistoryItem> = raw_items.into_iter().map(map_item).collect();
             return Ok(HistoryPage {
                 total: meta.as_ref().map_or(items.len() as u64, |m| m.total),
                 page: meta.as_ref().map_or(page, |m| m.page.max(1)),
@@ -894,18 +1223,18 @@ impl ActivityMonitorClient for TracearrMonitorClient {
             let mut params = base_params.clone();
             params.push(("page", scan_page.to_string()));
             params.push(("pageSize", "100".to_string()));
-            let raw: RawHistoryResponse = self.get_json("/api/v1/public/history", &params).await?;
-            let fetched_len = raw.data.len();
-            let total_pages = raw
-                .meta
+            let payload: RawHistoryPayload = self.get_json("/api/v1/public/history", &params).await?;
+            let (raw_items, meta) = payload.into_parts();
+            let fetched_len = raw_items.len();
+            let total_pages = meta
                 .as_ref()
                 .and_then(|m| m.total_pages)
                 .or_else(|| {
-                    raw.meta
+                    meta
                         .as_ref()
                         .map(|m| m.total.div_ceil(m.page_size.max(1) as u64) as u32)
                 });
-            for h in raw.data {
+            for h in raw_items {
                 let it = map_item(h);
                 if let Some(ref u) = user_filter
                     && !it.username.trim().eq_ignore_ascii_case(u)
@@ -1631,5 +1960,164 @@ mod tests {
             .unwrap();
         assert_eq!(hist.total, 1);
         assert_eq!(hist.items[0].id, "h-match");
+    }
+
+    #[tokio::test]
+    async fn tracearr_history_accepts_real_world_schema_quirks_and_surfaces_json_error_cause() {
+        let server = MockServer::start().await;
+
+        // 1. Mixed real-world quirks: formatted bitrate string, string/float/negative durations,
+        // numeric id/resolution, string user, string total/limit/null page, and snake_case +
+        // nested stream_details.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/history"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": 9001,
+                        "mediaTitle": "Interstellar",
+                        "mediaType": "movie",
+                        "durationMs": "5400000.4",
+                        "progressMs": -120,
+                        "totalDurationMs": "6000000",
+                        "bitrate": "14.5 Mbps",
+                        "resolution": 1080,
+                        "watched": 1,
+                        "isTranscode": "true",
+                        "user": "alice"
+                    },
+                    {
+                        "id": "h-snake",
+                        "user_name": "charlie",
+                        "media_title": "Pilot",
+                        "grandparent_title": "Severance",
+                        "media_type": "episode",
+                        "season_number": "1",
+                        "episode_number": 1.0,
+                        "duration": 3300,
+                        "percent_complete": 92.4,
+                        "server": { "id": 7, "name": "Plex Main" },
+                        "stream_details": {
+                            "video_decision": "copy",
+                            "audio_decision": "transcode",
+                            "bitrate": "8500 kbps",
+                            "resolution": "4K"
+                        }
+                    }
+                ],
+                "meta": { "total": "42", "page": null, "limit": "25", "totalPages": "2" }
+            })))
+            .mount(&server)
+            .await;
+
+        // 2. Null data array
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/history"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": null,
+                "meta": { "total": 0, "page": 2, "pageSize": 25 }
+            })))
+            .mount(&server)
+            .await;
+
+        // 3. Bare JSON array
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/history"))
+            .and(query_param("page", "3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "id": "bare-1",
+                    "title": "Andor",
+                    "mediaType": "episode",
+                    "user": { "displayName": "Mon Mothma" },
+                    "durationMs": 2700000
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        // 4. Malformed non-JSON body preserves serde cause while redacting token
+        Mock::given(method("GET"))
+            .and(path("/api/v1/public/history"))
+            .and(query_param("page", "4"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<html>not json trr_pub_secret_token</html>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = make_client(&server.uri());
+        let p1 = client
+            .get_history(&HistoryQuery {
+                page: 1,
+                page_size: 25,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(p1.total, 42);
+        assert_eq!(p1.page, 1);
+        assert_eq!(p1.page_size, 25);
+        assert_eq!(p1.items.len(), 2);
+
+        let a = &p1.items[0];
+        assert_eq!(a.id, "9001");
+        assert_eq!(a.username, "alice");
+        assert_eq!(a.duration_secs, 5400);
+        assert_eq!(a.progress_percent, Some(0));
+        assert_eq!(a.bitrate_kbps, Some(14_500));
+        assert_eq!(a.resolution.as_deref(), Some("1080"));
+        assert!(a.watched);
+        assert!(a.is_transcode);
+
+        let b = &p1.items[1];
+        assert_eq!(b.username, "charlie");
+        assert_eq!(b.server_id.as_deref(), Some("7"));
+        assert_eq!(b.server_name.as_deref(), Some("Plex Main"));
+        assert_eq!(b.season_number, Some(1));
+        assert_eq!(b.episode_number, Some(1));
+        assert_eq!(b.duration_secs, 3300);
+        assert_eq!(b.progress_percent, Some(92));
+        assert_eq!(b.bitrate_kbps, Some(8500));
+        assert_eq!(b.resolution.as_deref(), Some("4K"));
+        assert_eq!(b.transcode_decision, "transcode");
+
+        let p2 = client
+            .get_history(&HistoryQuery {
+                page: 2,
+                page_size: 25,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(p2.items.is_empty());
+
+        let p3 = client
+            .get_history(&HistoryQuery {
+                page: 3,
+                page_size: 25,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items[0].username, "Mon Mothma");
+        assert_eq!(p3.items[0].duration_secs, 2700);
+
+        let err = client
+            .get_history(&HistoryQuery {
+                page: 4,
+                page_size: 25,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid Tracearr response for /api/v1/public/history"), "err={err}");
+        assert!(err.contains("expected value"), "missing serde cause in err={err}");
+        assert!(!err.contains("trr_pub_secret_token"), "secret leaked in err={err}");
     }
 }
