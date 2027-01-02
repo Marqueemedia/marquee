@@ -315,6 +315,15 @@ async function handleSignOut(): Promise<void> {
                   type="button"
                   role="menuitem"
                   class="flex min-h-[40px] sm:min-h-0 w-full items-center gap-2 px-3 py-2 text-left text-xs text-fg hover:bg-obi cursor-pointer"
+                  @click="navigateAccount('/account/rewind')"
+                >
+                  <Sparkles class="h-3.5 w-3.5 text-muted" />
+                  <span>{{ t('nav.items.rewind') }}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex min-h-[40px] sm:min-h-0 w-full items-center gap-2 px-3 py-2 text-left text-xs text-fg hover:bg-obi cursor-pointer"
                   @click="navigateAccount('/account/appearance')"
                 >
                   <Palette class="h-3.5 w-3.5 text-muted" />

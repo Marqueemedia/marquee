@@ -154,6 +154,19 @@ export const routes: RouteRecordRaw[] = [
     meta: { permissions: ['library.view', 'requests.create'] },
   },
   {
+    path: '/discover/matchmaker',
+    name: 'discover-matchmaker',
+    component: () => import('@/views/discover/MatchmakerView.vue'),
+    meta: { permissions: ['library.view', 'requests.create'] },
+  },
+  {
+    path: '/matchmaker/:code',
+    redirect: (to) => ({
+      path: '/discover/matchmaker',
+      query: { code: String(to.params.code) },
+    }),
+  },
+  {
     path: '/discover/:mediaType/:tmdbId',
     name: 'discover-detail',
     component: () => import('@/views/discover/DiscoverDetailView.vue'),
@@ -173,6 +186,11 @@ export const routes: RouteRecordRaw[] = [
     path: '/account/profile',
     name: 'account-profile',
     component: () => import('@/views/account/ProfileView.vue'),
+  },
+  {
+    path: '/account/rewind',
+    name: 'account-rewind',
+    component: () => import('@/views/account/RewindView.vue'),
   },
 
   {

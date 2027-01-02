@@ -59,6 +59,7 @@
       "settings": "Settings",
       "backToMarquee": "Back to Marquee",
       "profile": "Profile",
+      "rewind": "Marquee Rewind",
       "appearance": "Appearance & Theme",
       "signOut": "Sign out",
       "searchPage": "Global Search"
@@ -130,7 +131,7 @@
         "label": "Users & Access",
         "desc": "User accounts, RBAC roles, request quotas, shareable invites, and Plex imports."
       },
-      "auth": {
+          "auth": {
         "label": "Authentication",
         "desc": "Local login, OIDC SSO, Plex, Jellyfin, and Forward-Auth settings."
       },
@@ -303,6 +304,83 @@
       "title": "Reset Appearance to Defaults",
       "message": "Reset your theme preset, color mode, corner geometry, and display language back to Marquee defaults?",
       "confirm": "Reset Defaults"
+    }
+  },
+  "discover": {
+    "matchmaker": {
+      "title": "Movie Night Matchmaker",
+      "subtitle": "Compare unwatched household watchlists or start a live swipe room.",
+      "openButton": "Matchmaker",
+      "tabs": {
+        "overlap": "Watchlist Overlap",
+        "room": "Live Swipe Room"
+      },
+      "pickUsers": "Household Members (2–6)",
+      "optOutHint": "You have opted out of Household Matchmaker in your Profile privacy settings. Other members cannot see your watchlist or history.",
+      "filters": {
+        "mediaType": "Type",
+        "availableOnly": "Available now only",
+        "maxRuntime": "Max runtime (min)",
+        "genre": "Genre"
+      },
+      "findOverlap": "Find Matches",
+      "startRoom": "Start Swipe Room",
+      "joinRoom": "Join Room",
+      "joinPlaceholder": "6-char code",
+      "leaveRoom": "Leave Room",
+      "endRoom": "End Room",
+      "copyCode": "Copy Link",
+      "copied": "Room link copied.",
+      "emptyOverlap": "No shared unwatched titles found. Pick at least 2 members or broaden your filters.",
+      "selectMoreUsers": "Select at least 1 other household member to find watchlist overlap.",
+      "swipePass": "Pass",
+      "swipeMaybe": "Maybe",
+      "swipeYes": "Yes",
+      "deckDone": "You have voted on every card in this deck.",
+      "waitingMatches": "Waiting for everyone to vote Yes on a title.",
+      "matchesTitle": "Unanimous Matches"
+    }
+  },
+  "account": {
+    "rewind": {
+      "title": "Marquee Rewind",
+      "subtitle": "Your personal watch recap and privacy-safe household Tastemaker score.",
+      "thisYear": "This Year",
+      "last30Days": "Last 30 Days",
+      "allTime": "All Time",
+      "emptyTitle": "No watch history for this period yet",
+      "emptyDesc": "Connect a media server (Plex, Jellyfin, Emby, or Silo) and run watch-activity sync to populate your personal recap.",
+      "hoursWatched": "Hours Watched",
+      "titlesCompleted": "Titles Completed",
+      "movies": "Movies",
+      "episodes": "Episodes",
+      "totalPlays": "Total Plays",
+      "formatMix": "Format Mix",
+      "topGenres": "Top Genres",
+      "topActor": "Top Actor",
+      "topDirector": "Top Director",
+      "fastestBinge": "Fastest Binge",
+      "releaseRange": "Time Machine",
+      "oldest": "Oldest Release",
+      "newest": "Newest Release",
+      "tastemaker": "Tastemaker Score",
+      "tastemakerEmpty": "Request titles for your household to unlock aggregate viewer stats.",
+      "requestsFulfilled": "Requests Fulfilled",
+      "householdPlays": "Household Plays",
+      "distinctViewers": "Household Viewers",
+      "crowdPleaser": "Top Crowd-Pleaser"
+    },
+    "profile": {
+      "matchmakerPrivacy": {
+        "heading": "HOUSEHOLD MATCHMAKER PRIVACY",
+        "label": "Share watch profile in Movie Night Matchmaker",
+        "desc": "Allow other signed-in household members to include your unwatched watchlist and hide titles you have already watched when picking something together.",
+        "enabled": "Shared",
+        "disabled": "Private",
+        "savedOn": "Household Matchmaker sharing enabled.",
+        "savedOff": "Household Matchmaker sharing disabled. Other members cannot include your profile.",
+        "saveFailed": "Unable to save Matchmaker privacy preference."
+      }
     }
   },
   "auth": {

@@ -9,7 +9,7 @@
  */
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
-import { CheckCircle2, Mail, Palette } from 'lucide-vue-next';
+import { CheckCircle2, Mail, Palette, Sparkles, Users } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import MobilePushAccountCard from '@/components/account/MobilePushAccountCard.vue';
@@ -172,6 +172,34 @@ async function toggleEmailNotifications(ev: Event): Promise<void> {
   }
 }
 
+const shareMatchmakerEnabled = computed(
+  () => prefs.getSection<boolean>('share_watch_profile_in_household') !== false,
+);
+const savingMatchmakerPref = ref(false);
+
+async function toggleMatchmakerSharing(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const checked = input.checked;
+  const previous = prefs.getSection<boolean>('share_watch_profile_in_household');
+  savingMatchmakerPref.value = true;
+  errorMsg.value = '';
+  feedbackMsg.value = '';
+  try {
+    const ok = await prefs.setSection('share_watch_profile_in_household', checked, true);
+    if (ok) {
+      feedbackMsg.value = checked
+        ? 'Household Matchmaker sharing enabled.'
+        : 'Household Matchmaker sharing disabled. Other members cannot include your profile.';
+    } else {
+      prefs.restoreSection('share_watch_profile_in_household', previous);
+      input.checked = previous !== false;
+      errorMsg.value = 'Unable to save Matchmaker privacy preference.';
+    }
+  } finally {
+    savingMatchmakerPref.value = false;
+  }
+}
+
 onMounted(() => {
   void auth.loadProviders();
   void prefs.load();
@@ -216,13 +244,22 @@ onMounted(() => {
           </div>
         </div>
 
-        <RouterLink
-          to="/account/appearance"
-          class="inline-flex h-9 items-center gap-1.5 border border-border bg-card px-3 text-xs font-medium text-fg hover:border-border-strong rounded-ui"
-        >
-          <Palette class="h-3.5 w-3.5 text-muted" />
-          Appearance &amp; Theme
-        </RouterLink>
+        <div class="flex flex-wrap items-center gap-2">
+          <RouterLink
+            to="/account/rewind"
+            class="inline-flex h-9 items-center gap-1.5 border border-border bg-card px-3 text-xs font-medium text-fg hover:border-border-strong rounded-ui"
+          >
+            <Sparkles class="h-3.5 w-3.5 text-muted" />
+            Marquee Rewind
+          </RouterLink>
+          <RouterLink
+            to="/account/appearance"
+            class="inline-flex h-9 items-center gap-1.5 border border-border bg-card px-3 text-xs font-medium text-fg hover:border-border-strong rounded-ui"
+          >
+            <Palette class="h-3.5 w-3.5 text-muted" />
+            Appearance &amp; Theme
+          </RouterLink>
+        </div>
       </div>
 
       <div class="grid gap-4 p-4 sm:grid-cols-2">
@@ -293,6 +330,34 @@ onMounted(() => {
     </section>
 
     <MobilePushAccountCard :key="mobilePushRefreshKey" />
+
+    <!-- Household Matchmaker Privacy -->
+    <section class="border border-border bg-card rounded-ui overflow-hidden">
+      <div class="flex items-center gap-2 border-b border-border bg-obi px-4 py-2.5">
+        <Users class="h-3.5 w-3.5 text-muted shrink-0" />
+        <h3 class="micro-label">HOUSEHOLD MATCHMAKER PRIVACY</h3>
+      </div>
+      <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div class="space-y-0.5 min-w-0">
+          <div class="text-xs font-medium text-fg">Share watch profile in Movie Night Matchmaker</div>
+          <p class="text-xs text-muted break-words">
+            Allow other signed-in household members to include your unwatched watchlist and hide
+            titles you have already watched when picking something together.
+          </p>
+        </div>
+        <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer select-none shrink-0">
+          <input
+            type="checkbox"
+            :checked="shareMatchmakerEnabled"
+            :disabled="savingMatchmakerPref"
+            class="rounded border-border accent-accent"
+            aria-label="Share watch profile in Movie Night Matchmaker"
+            @change="toggleMatchmakerSharing"
+          />
+          <span>{{ shareMatchmakerEnabled ? 'Shared' : 'Private' }}</span>
+        </label>
+      </div>
+    </section>
 
     <MyListsSection
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"

@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-vue-next';
 import DiscoverShelfSection from '@/components/discover/DiscoverShelfSection.vue';
 import PersonalTasteShelves from '@/components/discover/PersonalTasteShelves.vue';
@@ -176,6 +177,11 @@ watch(
       </template>
 
       <template #actions>
+        <RouterLink to="/discover/matchmaker" class="btn">
+          <Sparkles class="h-3.5 w-3.5" />
+          <span>Matchmaker</span>
+        </RouterLink>
+
         <button
           type="button"
           class="btn"
