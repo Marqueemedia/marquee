@@ -179,13 +179,19 @@ fn normalize_media_type(raw: &str) -> Result<&'static str, CoreError> {
     }
 }
 
-#[derive(Clone)]
-pub struct MatchmakerService {
+struct MatchmakerServiceInner {
     db: DbPools,
     read_models: ReadModelService,
     events: EventBus,
     rooms: Cache<String, Arc<RwLock<MatchmakerRoom>>>,
-    create_gate: Arc<tokio::sync::Mutex<()>>,
+    create_gate: tokio::sync::Mutex<()>,
+}
+
+/// Ephemeral instance-owned swipe-room coordinator (single `Arc` pointer inside `AppRuntime`
+/// to keep debug stack frames small).
+#[derive(Clone)]
+pub struct MatchmakerService {
+    inner: Arc<MatchmakerServiceInner>,
 }
 
 impl MatchmakerService {
@@ -194,11 +200,13 @@ impl MatchmakerService {
             .time_to_idle(Duration::from_secs(ROOM_IDLE_TTL_SECS))
             .build();
         Self {
-            db,
-            read_models,
-            events,
-            rooms,
-            create_gate: Arc::new(tokio::sync::Mutex::new(())),
+            inner: Arc::new(MatchmakerServiceInner {
+                db,
+                read_models,
+                events,
+                rooms,
+                create_gate: tokio::sync::Mutex::new(()),
+            }),
         }
     }
 
@@ -209,8 +217,8 @@ impl MatchmakerService {
         actor: &AuthPrincipal,
         input: CreateMatchmakerRoomInput,
     ) -> Result<MatchmakerRoomView, CoreError> {
-        self.rooms.run_pending_tasks().await;
-        if self.rooms.entry_count() >= MAX_CONCURRENT_ROOMS as u64 {
+        self.inner.rooms.run_pending_tasks().await;
+        if self.inner.rooms.entry_count() >= MAX_CONCURRENT_ROOMS as u64 {
             return Err(CoreError::TooManyRequests(
                 "Maximum number of active Matchmaker rooms reached; please try again later"
                     .to_string(),
@@ -223,7 +231,7 @@ impl MatchmakerService {
             input.deck_size
         };
         let (seed_participants, deck) = self
-            .read_models
+            .inner.read_models
             .build_matchmaker_deck(
                 actor,
                 &input.seed_user_ids,
@@ -254,9 +262,9 @@ impl MatchmakerService {
         // Serialize capacity check, unique code allocation, and insert to prevent TOCTOU eviction
         // or key overwrite under concurrent room creation (never held across DB queries).
         let (code, room) = {
-            let _gate = self.create_gate.lock().await;
-            self.rooms.run_pending_tasks().await;
-            if self.rooms.entry_count() >= MAX_CONCURRENT_ROOMS as u64 {
+            let _gate = self.inner.create_gate.lock().await;
+            self.inner.rooms.run_pending_tasks().await;
+            if self.inner.rooms.entry_count() >= MAX_CONCURRENT_ROOMS as u64 {
                 return Err(CoreError::TooManyRequests(
                     "Maximum number of active Matchmaker rooms reached; please try again later"
                         .to_string(),
@@ -265,7 +273,7 @@ impl MatchmakerService {
             let mut chosen = None;
             for _ in 0..16 {
                 let candidate = generate_room_code();
-                if !self.rooms.contains_key(&candidate) {
+                if !self.inner.rooms.contains_key(&candidate) {
                     chosen = Some(candidate);
                     break;
                 }
@@ -287,7 +295,7 @@ impl MatchmakerService {
                 matches: Vec::new(),
                 matched_keys: HashSet::new(),
             }));
-            self.rooms.insert(code.clone(), room.clone()).await;
+            self.inner.rooms.insert(code.clone(), room.clone()).await;
             (code, room)
         };
 
@@ -301,7 +309,7 @@ impl MatchmakerService {
         if !invited_ids.is_empty() {
             let host_name = actor.username.clone();
             let invite_code = code.clone();
-            let db = self.db.clone();
+            let db = self.inner.db.clone();
             let notif = MobileNotificationInput {
                 category: "matchmaker_invite".to_string(),
                 title: "Movie Night Matchmaker".to_string(),
@@ -338,7 +346,7 @@ impl MatchmakerService {
         let p_ids = guard.participant_ids();
         drop(guard);
 
-        self.events.publish(DomainEvent::MatchmakerRoomUpdated {
+        self.inner.events.publish(DomainEvent::MatchmakerRoomUpdated {
             room_code: code,
             participant_user_ids: p_ids,
             participant_count: view.participants.len() as u32,
@@ -355,7 +363,7 @@ impl MatchmakerService {
         raw_code: &str,
     ) -> Result<MatchmakerRoomView, CoreError> {
         let code = normalize_room_code(raw_code)?;
-        let Some(room) = self.rooms.get(&code).await else {
+        let Some(room) = self.inner.rooms.get(&code).await else {
             return Err(CoreError::NotFound("Matchmaker room not found or expired".to_string()));
         };
         let guard = room.read().await;
@@ -374,7 +382,7 @@ impl MatchmakerService {
         raw_code: &str,
     ) -> Result<MatchmakerRoomView, CoreError> {
         let code = normalize_room_code(raw_code)?;
-        let Some(room) = self.rooms.get(&code).await else {
+        let Some(room) = self.inner.rooms.get(&code).await else {
             return Err(CoreError::NotFound("Matchmaker room not found or expired".to_string()));
         };
         let mut guard = room.write().await;
@@ -397,7 +405,7 @@ impl MatchmakerService {
         drop(guard);
 
         if added {
-            self.events.publish(DomainEvent::MatchmakerRoomUpdated {
+            self.inner.events.publish(DomainEvent::MatchmakerRoomUpdated {
                 room_code: code,
                 participant_user_ids: p_ids,
                 participant_count: view.participants.len() as u32,
@@ -424,7 +432,7 @@ impl MatchmakerService {
             return Err(CoreError::validation("tmdb_id must be a positive integer", Some("tmdb_id")));
         }
 
-        let Some(room) = self.rooms.get(&code).await else {
+        let Some(room) = self.inner.rooms.get(&code).await else {
             return Err(CoreError::NotFound("Matchmaker room not found or expired".to_string()));
         };
 
@@ -479,7 +487,7 @@ impl MatchmakerService {
         drop(guard);
 
         if let Some(m) = new_match {
-            self.events.publish(DomainEvent::MatchmakerMatched {
+            self.inner.events.publish(DomainEvent::MatchmakerMatched {
                 room_code: code.clone(),
                 participant_user_ids: p_ids.clone(),
                 media_type: m.media_type,
@@ -488,7 +496,7 @@ impl MatchmakerService {
                 media_item_id: m.media_item_id,
             });
         }
-        self.events.publish(DomainEvent::MatchmakerRoomUpdated {
+        self.inner.events.publish(DomainEvent::MatchmakerRoomUpdated {
             room_code: code,
             participant_user_ids: p_ids,
             participant_count: view.participants.len() as u32,
@@ -506,7 +514,7 @@ impl MatchmakerService {
         raw_code: &str,
     ) -> Result<(), CoreError> {
         let code = normalize_room_code(raw_code)?;
-        let Some(room) = self.rooms.get(&code).await else {
+        let Some(room) = self.inner.rooms.get(&code).await else {
             return Err(CoreError::NotFound("Matchmaker room not found or expired".to_string()));
         };
 
@@ -572,11 +580,11 @@ impl MatchmakerService {
         drop(guard);
 
         if should_close {
-            self.rooms.invalidate(&code).await;
+            self.inner.rooms.invalidate(&code).await;
         }
 
         for m in new_matches {
-            self.events.publish(DomainEvent::MatchmakerMatched {
+            self.inner.events.publish(DomainEvent::MatchmakerMatched {
                 room_code: code.clone(),
                 participant_user_ids: remaining_notify_ids.clone(),
                 media_type: m.media_type,
@@ -586,7 +594,7 @@ impl MatchmakerService {
             });
         }
 
-        self.events.publish(DomainEvent::MatchmakerRoomUpdated {
+        self.inner.events.publish(DomainEvent::MatchmakerRoomUpdated {
             room_code: code,
             participant_user_ids: notify_ids,
             participant_count,
