@@ -15,7 +15,8 @@ use marquee_db::entities::{
     media_ratings, media_watch_state, user_watchlist_items, users, version_targets,
 };
 use marquee_domain::{ExternalIdProvider, MediaItemId, UserId};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::sea_query::Expr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -323,7 +324,7 @@ impl ReadModelService {
         if !(MIN_DECK_USERS..=MAX_DECK_USERS).contains(&selected_ids.len()) {
             return Err(CoreError::validation(
                 format!("Select between {MIN_DECK_USERS} and {MAX_DECK_USERS} household users"),
-                Some("user_ids"),
+                Some("seed_user_ids"),
             ));
         }
 
@@ -335,16 +336,33 @@ impl ReadModelService {
             .map(|p| (p.user_id, p.username.clone()))
             .collect();
 
-        let watched_keys = self.load_watched_tmdb_keys_for_users(&selected_ids).await?;
-        let candidates = self.load_candidate_items_for_users(&selected_ids).await?;
-
-        let min_shared = if selected_ids.len() >= 2 { 2 } else { 1 };
-        let seed_entries: Vec<((String, i32), CandidateMeta)> = candidates
-            .into_iter()
-            .filter(|(key, _)| !watched_keys.contains(key))
-            .filter(|((mt, _), _)| mt_filter.is_none_or(|f| mt == f))
-            .filter(|(_, meta)| meta.user_ids.len() >= min_shared)
+        // Never seed or disclose an opted-out host's watchlist or watch history to room joiners.
+        let profile_seed_ids: Vec<UserId> = participants
+            .iter()
+            .filter(|p| p.share_watch_profile_in_household)
+            .map(|p| p.user_id)
             .collect();
+
+        let (watched_keys, candidates) = if profile_seed_ids.is_empty() {
+            (HashSet::new(), HashMap::new())
+        } else {
+            (
+                self.load_watched_tmdb_keys_for_users(&profile_seed_ids).await?,
+                self.load_candidate_items_for_users(&profile_seed_ids).await?,
+            )
+        };
+
+        let min_shared = profile_seed_ids.len().min(2);
+        let seed_entries: Vec<((String, i32), CandidateMeta)> = if profile_seed_ids.is_empty() {
+            Vec::new()
+        } else {
+            candidates
+                .into_iter()
+                .filter(|(key, _)| !watched_keys.contains(key))
+                .filter(|((mt, _), _)| mt_filter.is_none_or(|f| mt == f))
+                .filter(|(_, meta)| meta.user_ids.len() >= min_shared)
+                .collect()
+        };
 
         let local_map = self
             .load_local_catalog_by_tmdb_keys(
@@ -399,8 +417,8 @@ impl ReadModelService {
         let by_id: HashMap<String, users::Model> =
             rows.into_iter().map(|u| (u.id.clone(), u)).collect();
 
-        let counts = self.count_user_matchmaker_items(selected_ids).await?;
-        let mut participants = Vec::with_capacity(selected_ids.len());
+        // Validate existence, active status, and opt-out privacy BEFORE querying watchlist counts.
+        let mut validated = Vec::with_capacity(selected_ids.len());
         for &uid in selected_ids {
             let uid_str = uid.to_string();
             let Some(user) = by_id.get(&uid_str) else {
@@ -412,19 +430,23 @@ impl ReadModelService {
             let is_self = uid == actor_id;
             let shares = user_shares_watch_profile(&user.preferences_json);
             if !is_self && !shares {
-                return Err(CoreError::Forbidden(format!(
-                    "User '{}' has opted out of Household Matchmaker",
-                    user.username
-                )));
+                return Err(CoreError::Forbidden(
+                    "One or more selected users have opted out of Household Matchmaker".to_string(),
+                ));
             }
-            participants.push(MatchmakerHouseholdUser {
+            validated.push((uid, user.username.clone(), is_self, shares));
+        }
+        let counts = self.count_user_matchmaker_items(selected_ids).await?;
+        let participants = validated
+            .into_iter()
+            .map(|(uid, username, is_self, shares)| MatchmakerHouseholdUser {
                 user_id: uid,
-                username: user.username.clone(),
+                username,
                 is_self,
                 share_watch_profile_in_household: shares,
                 watchlist_count: counts.get(&uid).copied().unwrap_or(0),
-            });
-        }
+            })
+            .collect();
         Ok(participants)
     }
 
@@ -794,16 +816,34 @@ impl ReadModelService {
             return Ok(Vec::new());
         }
         let conn = self.db.read().conn();
-        let avail_targets = version_targets::Entity::find()
-            .filter(version_targets::Column::FileCount.gt(0))
+        let mut select = marquee_db::entities::media_items::Entity::find().filter(Expr::cust(
+            "EXISTS (SELECT 1 FROM version_targets vt WHERE vt.media_item_id = \"media_items\".\"id\" AND vt.file_count > 0)",
+        ));
+        if let Some(mt) = mt_filter {
+            if mt == "tv" {
+                select = select.filter(
+                    marquee_db::entities::media_items::Column::MediaType
+                        .is_in(["series", "anime"]),
+                );
+            } else {
+                select = select.filter(marquee_db::entities::media_items::Column::MediaType.eq("movie"));
+            }
+        }
+        if let Some(max_rt) = max_runtime_mins {
+            select = select.filter(
+                Condition::any()
+                    .add(marquee_db::entities::media_items::Column::RuntimeMins.lte(max_rt))
+                    .add(marquee_db::entities::media_items::Column::RuntimeMins.is_null()),
+            );
+        }
+        let candidate_rows = select
+            .order_by_desc(marquee_db::entities::media_items::Column::ImdbRating)
+            .order_by_desc(marquee_db::entities::media_items::Column::TmdbRating)
+            .order_by_desc(marquee_db::entities::media_items::Column::Id)
+            .limit(250)
             .all(conn)
             .await?;
-        let avail_media_ids: Vec<i64> = avail_targets
-            .into_iter()
-            .map(|t| t.media_item_id)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let avail_media_ids: Vec<i64> = candidate_rows.into_iter().map(|m| m.id).collect();
         if avail_media_ids.is_empty() {
             return Ok(Vec::new());
         }

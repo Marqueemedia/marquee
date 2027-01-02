@@ -26,6 +26,7 @@ use crate::error::CoreError;
 use crate::events::{DomainEvent, EventBus};
 use crate::mobile_push::{
     MobileNotificationInput, MobileNotificationMetadata, enqueue_mobile_notification_for_users_tx,
+    resolve_live_user_permissions_conn,
 };
 use crate::read_models::{MatchmakerOverlapItem, ReadModelService};
 
@@ -184,12 +185,12 @@ pub struct MatchmakerService {
     read_models: ReadModelService,
     events: EventBus,
     rooms: Cache<String, Arc<RwLock<MatchmakerRoom>>>,
+    create_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MatchmakerService {
     pub fn new(db: DbPools, read_models: ReadModelService, events: EventBus) -> Self {
         let rooms = Cache::builder()
-            .max_capacity(MAX_CONCURRENT_ROOMS as u64)
             .time_to_idle(Duration::from_secs(ROOM_IDLE_TTL_SECS))
             .build();
         Self {
@@ -197,6 +198,7 @@ impl MatchmakerService {
             read_models,
             events,
             rooms,
+            create_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -240,14 +242,6 @@ impl MatchmakerService {
             ));
         }
 
-        let mut code = generate_room_code();
-        for _ in 0..8 {
-            if !self.rooms.contains_key(&code) {
-                break;
-            }
-            code = generate_room_code();
-        }
-
         let mut participants = BTreeMap::new();
         participants.insert(actor.user_id, actor.username.clone());
 
@@ -257,26 +251,53 @@ impl MatchmakerService {
             .map(|(idx, item)| ((item.media_type.clone(), item.tmdb_id), idx))
             .collect();
 
-        let room = Arc::new(RwLock::new(MatchmakerRoom {
-            code: code.clone(),
-            host_user_id: actor.user_id,
-            created_at: Utc::now(),
-            closed: false,
-            participants,
-            deck,
-            deck_index,
-            votes: HashMap::new(),
-            matches: Vec::new(),
-            matched_keys: HashSet::new(),
-        }));
+        // Serialize capacity check, unique code allocation, and insert to prevent TOCTOU eviction
+        // or key overwrite under concurrent room creation (never held across DB queries).
+        let (code, room) = {
+            let _gate = self.create_gate.lock().await;
+            self.rooms.run_pending_tasks().await;
+            if self.rooms.entry_count() >= MAX_CONCURRENT_ROOMS as u64 {
+                return Err(CoreError::TooManyRequests(
+                    "Maximum number of active Matchmaker rooms reached; please try again later"
+                        .to_string(),
+                ));
+            }
+            let mut chosen = None;
+            for _ in 0..16 {
+                let candidate = generate_room_code();
+                if !self.rooms.contains_key(&candidate) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let Some(code) = chosen else {
+                return Err(CoreError::TooManyRequests(
+                    "Unable to allocate a unique Matchmaker room code; please try again".to_string(),
+                ));
+            };
+            let room = Arc::new(RwLock::new(MatchmakerRoom {
+                code: code.clone(),
+                host_user_id: actor.user_id,
+                created_at: Utc::now(),
+                closed: false,
+                participants,
+                deck,
+                deck_index,
+                votes: HashMap::new(),
+                matches: Vec::new(),
+                matched_keys: HashSet::new(),
+            }));
+            self.rooms.insert(code.clone(), room.clone()).await;
+            (code, room)
+        };
 
-        self.rooms.insert(code.clone(), room.clone()).await;
-
-        let invited_ids: Vec<UserId> = seed_participants
+        let mut invited_ids: Vec<UserId> = seed_participants
             .into_iter()
+            .filter(|p| p.user_id != actor.user_id && p.share_watch_profile_in_household)
             .map(|p| p.user_id)
-            .filter(|&uid| uid != actor.user_id)
             .collect();
+        invited_ids.sort_unstable();
+        invited_ids.dedup();
         if !invited_ids.is_empty() {
             let host_name = actor.username.clone();
             let invite_code = code.clone();
@@ -293,8 +314,19 @@ impl MatchmakerService {
                     let invited_ids = invited_ids.clone();
                     let notif = notif.clone();
                     Box::pin(async move {
-                        enqueue_mobile_notification_for_users_tx(tx, &invited_ids, None, &notif)
-                            .await?;
+                        let mut permitted = Vec::with_capacity(invited_ids.len());
+                        for uid in invited_ids {
+                            if let Some(perms) = resolve_live_user_permissions_conn(tx, uid).await?
+                                && (perms.contains("library.view")
+                                    || perms.contains("requests.create"))
+                            {
+                                permitted.push(uid);
+                            }
+                        }
+                        if !permitted.is_empty() {
+                            enqueue_mobile_notification_for_users_tx(tx, &permitted, None, &notif)
+                                .await?;
+                        }
                         Ok::<(), CoreError>(())
                     })
                 })
@@ -327,12 +359,9 @@ impl MatchmakerService {
             return Err(CoreError::NotFound("Matchmaker room not found or expired".to_string()));
         };
         let guard = room.read().await;
-        if guard.closed {
-            return Err(CoreError::NotFound("Matchmaker room has ended".to_string()));
-        }
-        if !guard.participants.contains_key(&actor.user_id) {
-            return Err(CoreError::Forbidden(
-                "Join this Matchmaker room before viewing its state".to_string(),
+        if guard.closed || !guard.participants.contains_key(&actor.user_id) {
+            return Err(CoreError::NotFound(
+                "Matchmaker room not found or expired".to_string(),
             ));
         }
         Ok(guard.to_view(actor.user_id))
@@ -400,12 +429,9 @@ impl MatchmakerService {
         };
 
         let mut guard = room.write().await;
-        if guard.closed {
-            return Err(CoreError::NotFound("Matchmaker room has ended".to_string()));
-        }
-        if !guard.participants.contains_key(&actor.user_id) {
-            return Err(CoreError::Forbidden(
-                "Join this Matchmaker room before voting".to_string(),
+        if guard.closed || !guard.participants.contains_key(&actor.user_id) {
+            return Err(CoreError::NotFound(
+                "Matchmaker room not found or expired".to_string(),
             ));
         }
         let key = (mt.clone(), tmdb_id);
@@ -485,25 +511,79 @@ impl MatchmakerService {
         };
 
         let mut guard = room.write().await;
-        if !guard.participants.contains_key(&actor.user_id) {
-            return Err(CoreError::Forbidden(
-                "You are not a participant in this Matchmaker room".to_string(),
+        if guard.closed || !guard.participants.contains_key(&actor.user_id) {
+            return Err(CoreError::NotFound(
+                "Matchmaker room not found or expired".to_string(),
             ));
         }
 
         let notify_ids = guard.participant_ids();
         let host_leaving = guard.host_user_id == actor.user_id;
         guard.participants.remove(&actor.user_id);
+        for card_votes in guard.votes.values_mut() {
+            card_votes.remove(&actor.user_id);
+        }
         let should_close = host_leaving || guard.participants.is_empty();
         if should_close {
             guard.closed = true;
         }
+
+        // Re-check pending cards for unanimous Yes among remaining participants (min 2).
+        let mut new_matches: Vec<MatchmakerMatchView> = Vec::new();
+        if !should_close && guard.participants.len() >= 2 {
+            let remaining_ids: Vec<UserId> = guard.participants.keys().copied().collect();
+            let pending: Vec<MatchmakerMatchView> = guard
+                .deck
+                .iter()
+                .filter_map(|card| {
+                    let key = (card.media_type.clone(), card.tmdb_id);
+                    if guard.matched_keys.contains(&key) {
+                        return None;
+                    }
+                    let all_yes = guard.votes.get(&key).is_some_and(|card_votes| {
+                        remaining_ids
+                            .iter()
+                            .all(|uid| card_votes.get(uid) == Some(&MatchmakerVoteChoice::Yes))
+                    });
+                    all_yes.then(|| MatchmakerMatchView {
+                        media_type: card.media_type.clone(),
+                        tmdb_id: card.tmdb_id,
+                        title: card.title.clone(),
+                        year: card.year,
+                        poster_url: card.poster_url.clone(),
+                        media_item_id: card.media_item_id,
+                        is_available_now: card.is_available_now,
+                        matched_at: Utc::now(),
+                    })
+                })
+                .collect();
+            for m in pending {
+                guard
+                    .matched_keys
+                    .insert((m.media_type.clone(), m.tmdb_id));
+                guard.matches.push(m.clone());
+                new_matches.push(m);
+            }
+        }
+
+        let remaining_notify_ids = guard.participant_ids();
         let participant_count = guard.participants.len() as u32;
         let match_count = guard.matches.len() as u32;
         drop(guard);
 
         if should_close {
             self.rooms.invalidate(&code).await;
+        }
+
+        for m in new_matches {
+            self.events.publish(DomainEvent::MatchmakerMatched {
+                room_code: code.clone(),
+                participant_user_ids: remaining_notify_ids.clone(),
+                media_type: m.media_type,
+                tmdb_id: m.tmdb_id,
+                title: m.title,
+                media_item_id: m.media_item_id,
+            });
         }
 
         self.events.publish(DomainEvent::MatchmakerRoomUpdated {

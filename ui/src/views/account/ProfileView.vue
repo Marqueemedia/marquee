@@ -9,6 +9,7 @@
  */
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import { CheckCircle2, Mail, Palette, Sparkles, Users } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
@@ -30,6 +31,7 @@ import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { usePreferencesStore } from '@/stores/preferences';
 
+const { t } = useI18n();
 const auth = useAuthStore();
 const prefs = usePreferencesStore();
 const router = useRouter();
@@ -188,12 +190,12 @@ async function toggleMatchmakerSharing(ev: Event): Promise<void> {
     const ok = await prefs.setSection('share_watch_profile_in_household', checked, true);
     if (ok) {
       feedbackMsg.value = checked
-        ? 'Household Matchmaker sharing enabled.'
-        : 'Household Matchmaker sharing disabled. Other members cannot include your profile.';
+        ? t('account.profile.matchmakerPrivacy.savedOn')
+        : t('account.profile.matchmakerPrivacy.savedOff');
     } else {
       prefs.restoreSection('share_watch_profile_in_household', previous);
       input.checked = previous !== false;
-      errorMsg.value = 'Unable to save Matchmaker privacy preference.';
+      errorMsg.value = t('account.profile.matchmakerPrivacy.saveFailed');
     }
   } finally {
     savingMatchmakerPref.value = false;
@@ -335,14 +337,13 @@ onMounted(() => {
     <section class="border border-border bg-card rounded-ui overflow-hidden">
       <div class="flex items-center gap-2 border-b border-border bg-obi px-4 py-2.5">
         <Users class="h-3.5 w-3.5 text-muted shrink-0" />
-        <h3 class="micro-label">HOUSEHOLD MATCHMAKER PRIVACY</h3>
+        <h3 class="micro-label">{{ t('account.profile.matchmakerPrivacy.heading') }}</h3>
       </div>
       <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div class="space-y-0.5 min-w-0">
-          <div class="text-xs font-medium text-fg">Share watch profile in Movie Night Matchmaker</div>
+          <div class="text-xs font-medium text-fg">{{ t('account.profile.matchmakerPrivacy.label') }}</div>
           <p class="text-xs text-muted break-words">
-            Allow other signed-in household members to include your unwatched watchlist and hide
-            titles you have already watched when picking something together.
+            {{ t('account.profile.matchmakerPrivacy.desc') }}
           </p>
         </div>
         <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer select-none shrink-0">
@@ -351,10 +352,16 @@ onMounted(() => {
             :checked="shareMatchmakerEnabled"
             :disabled="savingMatchmakerPref"
             class="rounded border-border accent-accent"
-            aria-label="Share watch profile in Movie Night Matchmaker"
+            :aria-label="t('account.profile.matchmakerPrivacy.label')"
             @change="toggleMatchmakerSharing"
           />
-          <span>{{ shareMatchmakerEnabled ? 'Shared' : 'Private' }}</span>
+          <span>
+            {{
+              shareMatchmakerEnabled
+                ? t('account.profile.matchmakerPrivacy.enabled')
+                : t('account.profile.matchmakerPrivacy.disabled')
+            }}
+          </span>
         </label>
       </div>
     </section>

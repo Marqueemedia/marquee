@@ -349,6 +349,12 @@ pub(super) async fn create_matchmaker_room(
     state
         .check_interactive_rate_limit("matchmaker.room_create", principal.user_id)
         .await?;
+    if body.seed_user_ids.len() > 16 {
+        return Err(ApiError::validation(
+            "seed_user_ids",
+            "Too many seed_user_ids supplied (maximum 16)",
+        ));
+    }
     validate_opt_filter_text("media_type", body.media_type.as_deref())?;
     validate_opt_filter_text("genre", body.genre.as_deref())?;
     let room = state
@@ -385,11 +391,33 @@ pub(super) async fn create_matchmaker_room(
 )]
 pub(super) async fn get_matchmaker_room(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionDiscoverView(principal): SessionDiscoverView,
     Path(code): Path<String>,
 ) -> Result<Json<MatchmakerRoomResponse>, ApiError> {
-    let room = state.runtime.matchmaker.get_room(&principal, &code).await?;
-    Ok(Json(room.into()))
+    state
+        .check_interactive_rate_limit("matchmaker.room_get", principal.user_id)
+        .await?;
+    match state.runtime.matchmaker.get_room(&principal, &code).await {
+        Ok(room) => Ok(Json(room.into())),
+        Err(err @ (marquee_core::CoreError::NotFound(_) | marquee_core::CoreError::Validation { .. })) => {
+            state
+                .check_ops_rate_limit("matchmaker.room_join", principal.user_id)
+                .await?;
+            if let Some(ip) = ctx.client_ip_string()
+                && !state
+                    .ops_rate_limiter
+                    .allow("matchmaker.room_join_ip", &ip)
+                    .await
+            {
+                return Err(ApiError::TooManyRequests(
+                    "Too many room lookup attempts; please wait and try again".to_string(),
+                ));
+            }
+            Err(err.into())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[utoipa::path(
@@ -485,13 +513,31 @@ pub(super) async fn vote_matchmaker_room(
 )]
 pub(super) async fn leave_matchmaker_room(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionDiscoverView(principal): SessionDiscoverView,
     Path(code): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     state
-        .runtime
-        .matchmaker
-        .leave_room(&principal, &code)
+        .check_interactive_rate_limit("matchmaker.room_leave", principal.user_id)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    match state.runtime.matchmaker.leave_room(&principal, &code).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(err @ (marquee_core::CoreError::NotFound(_) | marquee_core::CoreError::Validation { .. })) => {
+            state
+                .check_ops_rate_limit("matchmaker.room_join", principal.user_id)
+                .await?;
+            if let Some(ip) = ctx.client_ip_string()
+                && !state
+                    .ops_rate_limiter
+                    .allow("matchmaker.room_join_ip", &ip)
+                    .await
+            {
+                return Err(ApiError::TooManyRequests(
+                    "Too many room lookup attempts; please wait and try again".to_string(),
+                ));
+            }
+            Err(err.into())
+        }
+        Err(err) => Err(err.into()),
+    }
 }

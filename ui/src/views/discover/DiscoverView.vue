@@ -8,6 +8,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import {
   AlertTriangle,
   EyeOff,
@@ -32,6 +33,7 @@ import type { MediaLookupResult } from '@/api/media';
 import { useDiscoverShelves } from '@/composables/useDiscoverShelves';
 import { useAuthStore } from '@/stores/auth';
 
+const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -179,7 +181,7 @@ watch(
       <template #actions>
         <RouterLink to="/discover/matchmaker" class="btn">
           <Sparkles class="h-3.5 w-3.5" />
-          <span>Matchmaker</span>
+          <span>{{ t('discover.matchmaker.openButton') }}</span>
         </RouterLink>
 
         <button

@@ -197,6 +197,10 @@ describe('Movie Night Matchmaker, Marquee Rewind & Profile Privacy', () => {
     await flushPromises();
     expect(wrapper.text()).toContain('ABCD23');
 
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true }));
+    await flushPromises();
+    expect(mockVoteMatchmakerRoom).not.toHaveBeenCalled();
+
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
     await flushPromises();
     expect(mockVoteMatchmakerRoom).toHaveBeenCalledWith('ABCD23', {
@@ -206,12 +210,19 @@ describe('Movie Night Matchmaker, Marquee Rewind & Profile Privacy', () => {
     });
     expect(wrapper.text()).toContain("It's a match: Arrival!");
 
-    // Simulated SSE match event refreshes room state.
+    // Simulated SSE match event refreshes room state; transient error does NOT kick user out.
     const onMatched = sseHandlers.get('matchmaker.matched');
     expect(onMatched).toBeDefined();
     onMatched!({ room_code: 'ABCD23', title: 'Arrival' });
     await flushPromises();
     expect(mockGetMatchmakerRoom).toHaveBeenCalledWith('ABCD23');
+
+    mockGetMatchmakerRoom.mockRejectedValueOnce(new Error('network blip'));
+    const onUpdated = sseHandlers.get('matchmaker.room_updated');
+    expect(onUpdated).toBeDefined();
+    onUpdated!({ room_code: 'ABCD23', participant_count: 2, match_count: 1, closed: false });
+    await flushPromises();
+    expect(wrapper.text()).toContain('ABCD23');
     wrapper.unmount();
   });
 
@@ -316,6 +327,61 @@ describe('Movie Night Matchmaker, Marquee Rewind & Profile Privacy', () => {
     await flushPromises();
     expect(mockGetPersonalRewind).toHaveBeenCalledWith('2026');
     expect(wrapper.text()).toContain('No watch history for this period yet');
+
+    // Out-of-order period switch: slower older response must not overwrite newer selection.
+    let resolveSlow!: (v: unknown) => void;
+    let resolveFast!: (v: unknown) => void;
+    mockGetPersonalRewind
+      .mockImplementationOnce(() => new Promise((r) => { resolveSlow = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveFast = r; }));
+
+    const allBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'All Time');
+    const monthBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Last 30 Days');
+    await allBtn!.trigger('click');
+    await monthBtn!.trigger('click');
+    resolveFast({
+      period: 'month',
+      period_label: 'Last 30 Days',
+      available_years: [2027, 2026],
+      has_watch_history: true,
+      total_hours: 3.0,
+      titles_completed: 1,
+      movies_completed: 1,
+      episodes_completed: 0,
+      total_plays: 1,
+      format_mix: [],
+      top_genres: [],
+      top_actor: null,
+      top_director: null,
+      fastest_binge: null,
+      oldest_release: null,
+      newest_release: null,
+      tastemaker: { requests_fulfilled: 0, total_household_plays: 0, distinct_household_viewers: 0, top_crowd_pleaser: null },
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain('3.0');
+    resolveSlow({
+      period: 'all',
+      period_label: 'All Time',
+      available_years: [2027, 2026],
+      has_watch_history: true,
+      total_hours: 999.0,
+      titles_completed: 50,
+      movies_completed: 50,
+      episodes_completed: 0,
+      total_plays: 50,
+      format_mix: [],
+      top_genres: [],
+      top_actor: null,
+      top_director: null,
+      fastest_binge: null,
+      oldest_release: null,
+      newest_release: null,
+      tastemaker: { requests_fulfilled: 0, total_household_plays: 0, distinct_household_viewers: 0, top_crowd_pleaser: null },
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain('3.0');
+    expect(wrapper.text()).not.toContain('999.0');
   });
 
   it('ProfileView toggles share_watch_profile_in_household and rolls back on failure', async () => {

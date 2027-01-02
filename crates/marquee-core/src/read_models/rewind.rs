@@ -12,7 +12,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use marquee_db::entities::{
     episodes, genres, media_external_ids, media_files, media_item_credits, media_item_genres,
-    media_items, media_requests, media_watch_state, people, version_targets,
+    media_items, media_requests, media_servers, media_watch_state, people, user_identities,
+    version_targets,
 };
 use marquee_domain::{ExternalIdProvider, MediaItemId};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -184,15 +185,45 @@ impl ReadModelService {
         let conn = self.db.read().conn();
         let uid_str = actor.user_id.to_string();
 
-        let all_watch_rows = media_watch_state::Entity::find()
+        // Load ALL watch rows for the actor (including `in_progress` / `play_count = 0`) plus
+        // linked `user_identities` paired with matching `media_servers` so Tastemaker never
+        // counts the actor's own pre-link plays as external household viewers.
+        let actor_all_rows = media_watch_state::Entity::find()
             .filter(media_watch_state::Column::UserId.eq(&uid_str))
-            .filter(media_watch_state::Column::PlayCount.gt(0))
             .all(conn)
             .await?;
 
-        let actor_account_keys: HashSet<String> = all_watch_rows
+        let mut actor_account_keys: HashSet<(i64, String)> = actor_all_rows
             .iter()
-            .map(|r| r.external_account_key.clone())
+            .map(|r| (r.server_id, r.external_account_key.clone()))
+            .collect();
+        let identities = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(&uid_str))
+            .all(conn)
+            .await?;
+        if !identities.is_empty() {
+            let servers = media_servers::Entity::find().all(conn).await?;
+            for ident in identities {
+                for srv in &servers {
+                    let matches_type = match ident.provider.as_str() {
+                        "plex" => srv.server_type.eq_ignore_ascii_case("plex"),
+                        "jellyfin" => matches!(
+                            srv.server_type.to_ascii_lowercase().as_str(),
+                            "jellyfin" | "emby"
+                        ),
+                        "silo" => srv.server_type.eq_ignore_ascii_case("silo"),
+                        _ => false,
+                    };
+                    if matches_type {
+                        actor_account_keys.insert((srv.id, ident.provider_subject.clone()));
+                    }
+                }
+            }
+        }
+
+        let all_watch_rows: Vec<media_watch_state::Model> = actor_all_rows
+            .into_iter()
+            .filter(|r| r.play_count > 0)
             .collect();
 
         let mut years_set: BTreeSet<i32> = BTreeSet::new();
@@ -281,19 +312,56 @@ impl ReadModelService {
 
         let mut total_runtime_mins: u64 = 0;
         let mut total_plays: u64 = 0;
-        let mut movies_completed: u64 = 0;
-        let mut episodes_completed: u64 = 0;
+        let mut movie_ids_seen: HashSet<i64> = HashSet::new();
+        let mut episode_ids_seen: HashSet<i64> = HashSet::new();
         let mut titles_set: HashSet<i64> = HashSet::new();
-        let mut binge_timestamps: HashMap<i64, Vec<DateTime<Utc>>> = HashMap::new();
+        let mut episode_earliest_ts: HashMap<(i64, i64), DateTime<Utc>> = HashMap::new();
+        let mut item_best_plays: HashMap<(i64, Option<i64>), u64> = HashMap::new();
 
         for row in &filtered_rows {
             titles_set.insert(row.media_item_id);
             let plays = row.play_count.max(0) as u64;
-            total_plays += plays;
+            let dedup_key = (row.media_item_id, row.episode_id);
+            item_best_plays
+                .entry(dedup_key)
+                .and_modify(|cur| *cur = (*cur).max(plays))
+                .or_insert(plays);
 
             let item = items_by_id.get(&row.media_item_id);
             if let Some(ep_id) = row.episode_id {
-                episodes_completed += 1;
+                episode_ids_seen.insert(ep_id);
+                if let Some(ts) = row.last_watched_at {
+                    let utc_ts = ts.with_timezone(&Utc);
+                    episode_earliest_ts
+                        .entry((row.media_item_id, ep_id))
+                        .and_modify(|cur| {
+                            if utc_ts < *cur {
+                                *cur = utc_ts;
+                            }
+                        })
+                        .or_insert(utc_ts);
+                }
+            } else {
+                let is_movie = item
+                    .map(|m| m.media_type.eq_ignore_ascii_case("movie"))
+                    .unwrap_or(true);
+                if is_movie {
+                    movie_ids_seen.insert(row.media_item_id);
+                }
+            }
+        }
+
+        let movies_completed = movie_ids_seen.len() as u64;
+        let episodes_completed = episode_ids_seen.len() as u64;
+        let mut binge_timestamps: HashMap<i64, Vec<DateTime<Utc>>> = HashMap::new();
+        for ((mid, _ep_id), ts) in episode_earliest_ts {
+            binge_timestamps.entry(mid).or_default().push(ts);
+        }
+
+        for ((mid, ep_opt), plays) in item_best_plays {
+            total_plays += plays;
+            let item = items_by_id.get(&mid);
+            if let Some(ep_id) = ep_opt {
                 let rt = ep_runtime_by_id
                     .get(&ep_id)
                     .copied()
@@ -301,21 +369,9 @@ impl ReadModelService {
                     .unwrap_or(45)
                     .max(0) as u64;
                 total_runtime_mins += rt * plays;
-                if let Some(ts) = row.last_watched_at {
-                    binge_timestamps
-                        .entry(row.media_item_id)
-                        .or_default()
-                        .push(ts.with_timezone(&Utc));
-                }
-            } else {
-                let is_movie = item
-                    .map(|m| m.media_type.eq_ignore_ascii_case("movie"))
-                    .unwrap_or(true);
-                if is_movie {
-                    movies_completed += 1;
-                    let rt = item.and_then(|m| m.runtime_mins).unwrap_or(110).max(0) as u64;
-                    total_runtime_mins += rt * plays;
-                }
+            } else if movie_ids_seen.contains(&mid) {
+                let rt = item.and_then(|m| m.runtime_mins).unwrap_or(110).max(0) as u64;
+                total_runtime_mins += rt * plays;
             }
         }
 
@@ -563,7 +619,7 @@ impl ReadModelService {
     async fn compute_tastemaker_score(
         &self,
         actor_uid_str: &str,
-        actor_account_keys: &HashSet<String>,
+        actor_account_keys: &HashSet<(i64, String)>,
     ) -> Result<RewindTastemakerView, CoreError> {
         let conn = self.db.read().conn();
         let reqs = media_requests::Entity::find()
@@ -636,21 +692,26 @@ impl ReadModelService {
                 .await?;
             for w in rows {
                 // Privacy invariant: strictly exclude the requester's own user_id AND any
-                // external_account_key linked to the requester's own watch rows.
+                // `(server_id, external_account_key)` linked to the requester.
                 if w.user_id.as_deref() == Some(actor_uid_str) {
                     continue;
                 }
-                if actor_account_keys.contains(&w.external_account_key) {
+                if actor_account_keys.contains(&(w.server_id, w.external_account_key.clone())) {
                     continue;
                 }
+                let viewer_key = w
+                    .user_id
+                    .as_deref()
+                    .map(|u| format!("u:{u}"))
+                    .unwrap_or_else(|| format!("s:{}:{}", w.server_id, w.external_account_key));
                 let plays = w.play_count.max(0) as u64;
                 total_household_plays += plays;
-                all_distinct_viewers.insert(w.external_account_key.clone());
+                all_distinct_viewers.insert(viewer_key.clone());
                 *plays_by_media.entry(w.media_item_id).or_insert(0) += plays;
                 viewers_by_media
                     .entry(w.media_item_id)
                     .or_default()
-                    .insert(w.external_account_key);
+                    .insert(viewer_key);
             }
         }
 

@@ -5,7 +5,7 @@
  * Displays hours watched, completion counts, format mix, top genres, #1 Actor & Director,
  * fastest series binge, oldest/newest releases, and privacy-safe household Tastemaker stats.
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import {
@@ -58,18 +58,39 @@ const FORMAT_COLORS: Record<string, string> = {
   Other: 'bg-muted',
 };
 
+let requestSeq = 0;
+let activeController: AbortController | null = null;
+
 async function loadRewind(period = selectedPeriod.value): Promise<void> {
   selectedPeriod.value = period;
+  const seq = ++requestSeq;
+  if (activeController) {
+    activeController.abort();
+  }
+  const controller = new AbortController();
+  activeController = controller;
   loading.value = true;
   errorMsg.value = '';
   try {
-    rewind.value = await getPersonalRewind(period);
+    const res = await getPersonalRewind(period, controller.signal);
+    if (seq !== requestSeq || controller.signal.aborted) return;
+    rewind.value = res;
   } catch (err) {
+    if (seq !== requestSeq || controller.signal.aborted) return;
     errorMsg.value = errorMessage(err, 'Unable to load Marquee Rewind.');
   } finally {
-    loading.value = false;
+    if (seq === requestSeq) {
+      loading.value = false;
+      activeController = null;
+    }
   }
 }
+
+onBeforeUnmount(() => {
+  requestSeq += 1;
+  activeController?.abort();
+  activeController = null;
+});
 
 onMounted(() => {
   void loadRewind();

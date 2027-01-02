@@ -58,10 +58,14 @@ function submitVote(choice: MatchmakerVoteChoiceDto): void {
 }
 
 function handleKeydown(ev: KeyboardEvent): void {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
   const target = ev.target as HTMLElement | null;
   if (
     target &&
-    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
   ) {
     return;
   }

@@ -357,8 +357,8 @@ async fn matchmaker_overlap_privacy_and_swipe_room_lifecycle() {
     assert_eq!(items[0]["is_available_now"], true);
     assert_eq!(items[0]["media_item_id"], shared_movie_id.to_string());
 
-    // 4-case validation: opted-out -> 403, unknown UUID -> 404, empty -> 400.
-    let (st, _, _) = send(
+    // 4-case validation: opted-out -> 403 without leaking username, unknown UUID -> 404, empty -> 400.
+    let (st, _, opt_out_raw, _) = send_with_raw(
         &app,
         Method::GET,
         &format!("/api/v1/discover/matchmaker/overlap?user_ids={carol_id}"),
@@ -367,6 +367,10 @@ async fn matchmaker_overlap_privacy_and_swipe_room_lifecycle() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        !opt_out_raw.contains("carol_private"),
+        "opted-out 403 must not leak username: {opt_out_raw}"
+    );
 
     let fake_id = Uuid::new_v4();
     let (st, _, _) = send(
@@ -425,7 +429,7 @@ async fn matchmaker_overlap_privacy_and_swipe_room_lifecycle() {
     assert_eq!(code.len(), 6);
     assert_eq!(room["deck"][0]["title"], "Arrival");
 
-    // Non-participant Dave cannot inspect or vote.
+    // Non-participant Dave gets uniform 404 (no room-code existence oracle).
     let (st, _, _) = send(
         &app,
         Method::GET,
@@ -434,7 +438,7 @@ async fn matchmaker_overlap_privacy_and_swipe_room_lifecycle() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
     let _ = dave_id;
 
     // Bob joins (idempotent on second call).
@@ -515,6 +519,134 @@ async fn matchmaker_overlap_privacy_and_swipe_room_lifecycle() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 5. Opted-out host creating a solo room must NOT expose their private watchlist in the deck.
+    let now_priv = Utc::now().fixed_offset();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                user_watchlist_items::ActiveModel {
+                    user_id: Set(carol_id.to_string()),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(999111),
+                    title: Set("Carol Secret Film".to_string()),
+                    source: Set("local".to_string()),
+                    added_at: Set(now_priv),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let (st, _, carol_room) = send(
+        &app,
+        Method::POST,
+        "/api/v1/discover/matchmaker/rooms",
+        &[
+            ("Cookie", _carol_cookie.as_str()),
+            ("X-Requested-With", "Marquee"),
+        ],
+        Some(json!({ "seed_user_ids": [], "deck_size": 10 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "carol room create failed: {carol_room}");
+    let carol_deck_raw = carol_room["deck"].to_string();
+    assert!(
+        !carol_deck_raw.contains("Carol Secret Film") && !carol_deck_raw.contains("carol_private"),
+        "opted-out host watchlist/username leaked into deck: {carol_deck_raw}"
+    );
+    let carol_code = carol_room["code"].as_str().unwrap().to_string();
+
+    // 6. In a 3-person room, when 2 participants vote Yes and the 3rd leaves, the remaining 2
+    //    immediately get a unanimous match and the departed user's votes are cleared.
+    for ck in [alice_cookie.as_str(), bob_cookie.as_str()] {
+        let (st, _, _) = send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/discover/matchmaker/rooms/{carol_code}/join"),
+            &[("Cookie", ck), ("X-Requested-With", "Marquee")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let card_mt = carol_room["deck"][0]["media_type"].as_str().unwrap();
+    let card_tid = carol_room["deck"][0]["tmdb_id"].as_i64().unwrap();
+    for ck in [alice_cookie.as_str(), bob_cookie.as_str()] {
+        let (st, _, vr) = send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/discover/matchmaker/rooms/{carol_code}/vote"),
+            &[("Cookie", ck), ("X-Requested-With", "Marquee")],
+            Some(json!({ "media_type": card_mt, "tmdb_id": card_tid, "choice": "pass" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "vote failed: {vr}");
+    }
+    // Host leaves -> room closes; test non-host leave re-evaluation on a fresh 3-person room.
+    let (st, _, room3) = send(
+        &app,
+        Method::POST,
+        "/api/v1/discover/matchmaker/rooms",
+        &[
+            ("Cookie", alice_cookie.as_str()),
+            ("X-Requested-With", "Marquee"),
+        ],
+        Some(json!({ "seed_user_ids": [bob_id], "deck_size": 10 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let r3_code = room3["code"].as_str().unwrap().to_string();
+    for ck in [bob_cookie.as_str(), dave_cookie.as_str()] {
+        let (st, _, _) = send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/discover/matchmaker/rooms/{r3_code}/join"),
+            &[("Cookie", ck), ("X-Requested-With", "Marquee")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for ck in [alice_cookie.as_str(), bob_cookie.as_str()] {
+        let (st, _, vr) = send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/discover/matchmaker/rooms/{r3_code}/vote"),
+            &[("Cookie", ck), ("X-Requested-With", "Marquee")],
+            Some(json!({ "media_type": "movie", "tmdb_id": 329865, "choice": "yes" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(vr["matches"].as_array().unwrap().len(), 0);
+    }
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discover/matchmaker/rooms/{r3_code}/leave"),
+        &[
+            ("Cookie", dave_cookie.as_str()),
+            ("X-Requested-With", "Marquee"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, after_leave) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discover/matchmaker/rooms/{r3_code}"),
+        &[("Cookie", alice_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_leave["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(after_leave["matches"][0]["title"], "Arrival");
 }
 
 #[tokio::test]
@@ -772,6 +904,50 @@ async fn account_rewind_computes_stats_and_privacy_safe_tastemaker() {
                 .insert(tx)
                 .await?;
 
+                // Duplicate server sync rows for the same movie + episode must NOT double-count
+                // movies_completed/episodes_completed or inflate distinct household viewers.
+                let srv2 = media_servers::ActiveModel {
+                    name: Set("Plex2".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32401".to_string()),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(in_year),
+                    updated_at: Set(in_year),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_watch_state::ActiveModel {
+                    server_id: Set(srv2.id),
+                    media_item_id: Set(movie.id),
+                    episode_id: Set(None),
+                    episode_scope_key: Set(0),
+                    user_id: Set(Some(alice_id.to_string())),
+                    external_account_key: Set("plex:alice".to_string()),
+                    play_count: Set(1),
+                    in_progress: Set(false),
+                    last_watched_at: Set(Some(in_year)),
+                    updated_at: Set(in_year),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_watch_state::ActiveModel {
+                    server_id: Set(srv2.id),
+                    media_item_id: Set(movie.id),
+                    episode_id: Set(None),
+                    episode_scope_key: Set(0),
+                    user_id: Set(Some(bob_id.to_string())),
+                    external_account_key: Set("plex:bob".to_string()),
+                    play_count: Set(1),
+                    in_progress: Set(false),
+                    last_watched_at: Set(Some(in_year)),
+                    updated_at: Set(in_year),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
                 // Verify alice's external account key won't leak into Tastemaker even if unlinked row exists.
                 let _ = media_watch_state::Entity::find()
                     .filter(media_watch_state::Column::MediaItemId.eq(movie.id))
@@ -804,9 +980,9 @@ async fn account_rewind_computes_stats_and_privacy_safe_tastemaker() {
     assert_eq!(body["fastest_binge"]["title"], "The Pitt");
     assert_eq!(body["oldest_release"]["title"], "Oppenheimer");
     assert_eq!(body["newest_release"]["title"], "The Pitt");
-    // Privacy-safe Tastemaker Score: only Bob's 2 plays counted; zero usernames leaked.
+    // Privacy-safe Tastemaker Score: only Bob counted as 1 distinct household viewer across both servers.
     assert_eq!(body["tastemaker"]["requests_fulfilled"], 1);
-    assert_eq!(body["tastemaker"]["total_household_plays"], 2);
+    assert_eq!(body["tastemaker"]["total_household_plays"], 3);
     assert_eq!(body["tastemaker"]["distinct_household_viewers"], 1);
     assert_eq!(body["tastemaker"]["top_crowd_pleaser"]["title"], "Oppenheimer");
     assert!(!raw.contains("secret_bob"));

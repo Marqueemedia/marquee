@@ -6,7 +6,7 @@
  * swipe rooms (`matchmaker.room_updated`, `matchmaker.matched`) with zero DB churn.
  * Requires `library.view` or `requests.create`; swipe room mutations require an interactive session.
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import {
@@ -36,7 +36,7 @@ import {
   type MatchmakerVoteChoiceDto,
 } from '@/api/matchmaker';
 import { useSseEvent } from '@/composables/useSseEvent';
-import { apiUrl, errorMessage } from '@/lib/api';
+import { apiUrl, errorMessage, isApiClientError } from '@/lib/api';
 
 const { t } = useI18n();
 const route = useRoute();
@@ -62,6 +62,7 @@ const voting = ref(false);
 const matchToast = ref<string | null>(null);
 const feedbackMsg = ref('');
 const errorMsg = ref('');
+let roomFetchSeq = 0;
 
 const selfUser = computed(() => users.value.find((u) => u.is_self) ?? null);
 const peers = computed(() => users.value.filter((u) => !u.is_self));
@@ -135,6 +136,7 @@ async function startRoom(): Promise<void> {
   errorMsg.value = '';
   feedbackMsg.value = '';
   matchToast.value = null;
+  roomFetchSeq += 1;
   try {
     room.value = await createMatchmakerRoom({
       seed_user_ids: selectedPeerIds.value,
@@ -159,6 +161,7 @@ async function joinRoomByCode(rawCode?: string): Promise<void> {
   errorMsg.value = '';
   feedbackMsg.value = '';
   matchToast.value = null;
+  roomFetchSeq += 1;
   try {
     room.value = await joinMatchmakerRoom(code);
     joinCodeInput.value = '';
@@ -171,11 +174,19 @@ async function joinRoomByCode(rawCode?: string): Promise<void> {
 }
 
 async function refreshActiveRoom(): Promise<void> {
-  if (!room.value) return;
+  const targetCode = room.value?.code;
+  if (!targetCode) return;
+  const seq = ++roomFetchSeq;
   try {
-    room.value = await getMatchmakerRoom(room.value.code);
-  } catch {
-    room.value = null;
+    const fresh = await getMatchmakerRoom(targetCode);
+    if (seq !== roomFetchSeq || room.value?.code !== targetCode) return;
+    room.value = fresh;
+  } catch (err) {
+    if (seq !== roomFetchSeq || room.value?.code !== targetCode) return;
+    if (isApiClientError(err, 404) || isApiClientError(err, 403)) {
+      room.value = null;
+      feedbackMsg.value = 'Matchmaker room has ended.';
+    }
   }
 }
 
@@ -206,6 +217,7 @@ async function exitRoom(): Promise<void> {
   if (!room.value) return;
   roomBusy.value = true;
   errorMsg.value = '';
+  roomFetchSeq += 1;
   try {
     await leaveMatchmakerRoom(room.value.code);
     room.value = null;
@@ -246,6 +258,21 @@ useSseEvent('matchmaker.matched', (ev) => {
   matchToast.value = `It's a match: ${ev.title}!`;
   void refreshActiveRoom();
 });
+
+useSseEvent('system.resync', () => {
+  void refreshActiveRoom();
+});
+
+watch(
+  () => route.query.code,
+  (raw) => {
+    const next = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+    if (next && room.value?.code !== next) {
+      activeTab.value = 'room';
+      void joinRoomByCode(next);
+    }
+  },
+);
 
 onMounted(async () => {
   await loadUsers();
@@ -456,7 +483,7 @@ onMounted(async () => {
             <input
               v-model="joinCodeInput"
               type="text"
-              maxlength="6"
+              maxlength="9"
               :placeholder="t('discover.matchmaker.joinPlaceholder')"
               class="field w-40 font-mono uppercase text-base sm:text-sm"
             />
