@@ -71,6 +71,30 @@ pub(super) async fn create_target(
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let library_id = body.library_id;
     let root_folder_id = body.root_folder_id;
+    let explicit_label = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let label = if let Some(lbl) = explicit_label {
+        lbl
+    } else {
+        state
+            .runtime
+            .targets
+            .resolve_default_label_for_new_target(
+                MediaItemId::new(id),
+                library_id,
+                body.quality_profile_id,
+                body.inherit_library_defaults,
+                body.source_kind,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Default".to_string())
+    };
     let target = state
         .runtime
         .targets
@@ -79,7 +103,7 @@ pub(super) async fn create_target(
                 media_item_id: MediaItemId::new(id),
                 library_id,
                 root_folder_id,
-                label: body.label,
+                label,
                 folder_path: body.folder_path,
                 quality_profile_id: body.quality_profile_id,
                 monitored: body.monitored,

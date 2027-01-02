@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { i18n } from '@/i18n';
+import { applyAutoLabels, type DraftVersionTarget } from '@/components/media/add-media/addMediaRoutingHelpers';
 import QualityProfileEditor from '@/components/quality/QualityProfileEditor.vue';
 import CreateProfileModal from '@/components/quality/editor/CreateProfileModal.vue';
 import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue';
@@ -551,6 +552,9 @@ describe('QualityProfileEditor component', () => {
     expect(webBtn!.text()).toContain('ONLY');
 
     // Save profile -> simple mode forces cutoff_format_score: 0 and preserves WEBRip-1080p=false
+    const defaultLabelInput = wrapper.find('input[aria-label="Default version label"]');
+    expect(defaultLabelInput.exists()).toBe(true);
+    await defaultLabelInput.setValue('1080p Living');
     const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('Save Profile'));
     expect(saveBtn).toBeDefined();
     await saveBtn!.trigger('click');
@@ -559,6 +563,7 @@ describe('QualityProfileEditor component', () => {
     expect(mockUpdateProfile).toHaveBeenCalledTimes(1);
     const [id, payload] = mockUpdateProfile.mock.calls[0];
     expect(id).toBe('prof-simple-1');
+    expect(payload.default_label).toBe('1080p Living');
     expect(payload.cutoff_format_score).toBe(0);
     expect(payload.cutoff_quality).toBe('WEBDL-1080p');
     expect(payload.simple_config).toBeTruthy();
@@ -803,5 +808,76 @@ describe('QualityProfileEditor component', () => {
         runtime_mins: null,
       }),
     );
+  });
+
+  it('prefers profile default_label in applyAutoLabels while letting explicit rule and targeting win', () => {
+    const baseDraft = (overrides: Partial<DraftVersionTarget> = {}): DraftVersionTarget => ({
+      key: 'd1',
+      libraryId: '1',
+      rootFolderId: '10',
+      profileId: 'p-4k',
+      profileTouched: false,
+      dailyDefaultApplied: false,
+      label: 'Default',
+      labelTouched: false,
+      edition: '',
+      preferredLanguage: '',
+      monitored: true,
+      monitorPreset: 'all',
+      monitorNewItems: 'all',
+      minimumAvailability: 'released',
+      useSeasonFolders: false,
+      tagIds: [],
+      tagsTouched: false,
+      folderPath: 'Dune (2021)',
+      folderPathTouched: false,
+      routingMode: 'auto',
+      routingOverridden: false,
+      routingEval: null,
+      evaluatingRouting: false,
+      created: false,
+      showAdvanced: false,
+      ...overrides,
+    });
+
+    const ctx = {
+      existingTargets: [],
+      existingLibraryIds: [],
+      defaultLabelFromLibrary: true,
+      libraryById: () => ({ id: '1', name: 'Main Movies Library' } as never),
+      profileNameFor: () => 'Movies — 4K HDR (Long)',
+      profileDefaultLabelFor: (id: string) => (id === 'p-4k' ? '4K HDR' : ''),
+    };
+
+    // 1. Profile default_label beats library fallback & Default
+    const d1 = baseDraft({
+      routingEval: {
+        evaluation: { matched_rule_id: 'r1', target_library_id: '1', default_label: null },
+        resolved_label: 'Main Movies Library',
+      } as never,
+    });
+    applyAutoLabels([d1], ctx);
+    expect(d1.label).toBe('4K HDR');
+
+    // 2. Explicit routing rule default_label overrides profile default_label
+    const d2 = baseDraft({
+      routingEval: {
+        evaluation: { matched_rule_id: 'r1', target_library_id: '1', default_label: 'Kids 4K' },
+        resolved_label: 'Kids 4K',
+      } as never,
+    });
+    applyAutoLabels([d2], ctx);
+    expect(d2.label).toBe('Kids 4K');
+
+    // 3. Edition targeting wins over both
+    const d3 = baseDraft({
+      edition: "Director's Cut",
+      routingEval: {
+        evaluation: { matched_rule_id: 'r1', target_library_id: '1', default_label: 'Kids 4K' },
+        resolved_label: 'Kids 4K',
+      } as never,
+    });
+    applyAutoLabels([d3], ctx);
+    expect(d3.label).toBe("Director's Cut");
   });
 });

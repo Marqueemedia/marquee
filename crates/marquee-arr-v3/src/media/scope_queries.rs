@@ -69,16 +69,38 @@ pub(crate) async fn resolve_routed_target_placement(
     ),
     ArrError,
 > {
+    let resolve_profile_label = |lib_id: LibraryId| {
+        let runtime = runtime.clone();
+        let item_id = item.id;
+        async move {
+            runtime
+                .targets
+                .resolve_default_label_for_new_target(
+                    item_id,
+                    lib_id,
+                    quality_profile_id,
+                    true,
+                    marquee_domain::SourceKind::Manual,
+                )
+                .await
+                .ok()
+                .flatten()
+        }
+    };
+
     // Library-scoped endpoints (`/arr/library/{id}/api/v3/*`) always honor the explicit library
     // and pin the target so routing rules never override explicit library-scoped callers.
     if matches!(scope, ArrScope::Library(_)) {
         let (lib_id, rf_id, root_path) =
             resolve_scoped_root_folder(runtime, scope, media_type, req_root).await?;
+        let label = resolve_profile_label(lib_id)
+            .await
+            .unwrap_or_else(|| "Default".to_string());
         return Ok((
             lib_id,
             rf_id,
             root_path,
-            "Default".to_string(),
+            label,
             RoutingMode::Pinned,
             None,
         ));
@@ -115,9 +137,15 @@ pub(crate) async fn resolve_routed_target_placement(
         )
         && scope.allows_library(dest_lib_id, media_type)
     {
-        let label = eval_out
-            .resolved_label
-            .unwrap_or_else(|| "Default".to_string());
+        let label = if let Some(rule_lbl) = eval_out.evaluation.default_label {
+            rule_lbl
+        } else if let Some(prof_lbl) = resolve_profile_label(dest_lib_id).await {
+            prof_lbl
+        } else {
+            eval_out
+                .resolved_label
+                .unwrap_or_else(|| "Default".to_string())
+        };
         return Ok((
             dest_lib_id,
             dest_rf_id,
@@ -130,11 +158,14 @@ pub(crate) async fn resolve_routed_target_placement(
 
     let (lib_id, rf_id, root_path) =
         resolve_scoped_root_folder(runtime, scope, media_type, req_root).await?;
+    let label = resolve_profile_label(lib_id)
+        .await
+        .unwrap_or_else(|| "Default".to_string());
     Ok((
         lib_id,
         rf_id,
         root_path,
-        "Default".to_string(),
+        label,
         RoutingMode::Auto,
         None,
     ))

@@ -31,7 +31,7 @@ use marquee_db::pools::DbPools;
 
 use self::backfills::{
     backfill_personal_lists_permission_tx, backfill_series_target_rollups_tx,
-    backfill_simple_profile_groups_tx,
+    backfill_simple_profile_default_labels_tx, backfill_simple_profile_groups_tx,
 };
 use self::quality::{
     repair_simple_profile_stage_groups_tx, seed_builtin_quality_tx, seed_quality_definitions_tx,
@@ -136,10 +136,11 @@ pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
                 seed_system_instance_id_tx(tx).await?;
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
-                seed_builtin_quality_tx(tx).await?;
-                backfill_simple_profile_groups_tx(tx).await?;
-                repair_simple_profile_stage_groups_tx(tx).await?;
-                backfill_series_target_rollups_tx(tx).await?;
+                Box::pin(seed_builtin_quality_tx(tx)).await?;
+                Box::pin(backfill_simple_profile_default_labels_tx(tx)).await?;
+                Box::pin(backfill_simple_profile_groups_tx(tx)).await?;
+                Box::pin(repair_simple_profile_stage_groups_tx(tx)).await?;
+                Box::pin(backfill_series_target_rollups_tx(tx)).await?;
                 seed_job_schedules_tx(tx).await?;
                 Ok::<(), anyhow::Error>(())
             })

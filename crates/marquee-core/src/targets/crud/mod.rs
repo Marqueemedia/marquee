@@ -628,6 +628,73 @@ impl TargetService {
         )))
     }
 
+    /// Resolves the effective quality profile's `default_label` for a newly created target using
+    /// the same `series_type` (daily vs. standard) and `scan_quality_profile_mode` rules as
+    /// `create_target_with_routing`.
+    pub async fn resolve_default_label_for_new_target(
+        &self,
+        media_item_id: marquee_domain::MediaItemId,
+        library_id: marquee_domain::LibraryId,
+        explicit_profile_id: Option<QualityProfileId>,
+        inherit_library_defaults: bool,
+        source_kind: SourceKind,
+    ) -> Result<Option<String>, CoreError> {
+        let conn = self.db.read().conn();
+        let effective_pid = if let Some(pid) = explicit_profile_id {
+            Some(pid)
+        } else if inherit_library_defaults {
+            let Some(lib) = libraries::Entity::find_by_id(library_id.as_i64())
+                .one(conn)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let item_mt = media_items::Entity::find_by_id(media_item_id.as_i64())
+                .select_only()
+                .column(media_items::Column::MediaType)
+                .into_tuple::<String>()
+                .one(conn)
+                .await?;
+            let series_type = if item_mt.as_deref() == Some("series") {
+                marquee_db::entities::series_details::Entity::find_by_id(media_item_id.as_i64())
+                    .one(conn)
+                    .await?
+                    .map(|sd| sd.series_type)
+            } else {
+                None
+            };
+            if source_kind == SourceKind::Scan {
+                match lib.scan_quality_profile_mode.as_str() {
+                    "library_default" => crate::libraries::resolve_library_default_profile_id(
+                        &lib,
+                        series_type.as_deref(),
+                    ),
+                    "explicit" => lib
+                        .scan_quality_profile_id
+                        .or(lib.default_quality_profile_id)
+                        .map(QualityProfileId::new),
+                    _ => None,
+                }
+            } else {
+                crate::libraries::resolve_library_default_profile_id(&lib, series_type.as_deref())
+            }
+        } else {
+            None
+        };
+        let Some(pid) = effective_pid else {
+            return Ok(None);
+        };
+        Ok(marquee_db::entities::quality_profiles::Entity::find_by_id(pid.as_i64())
+            .select_only()
+            .column(marquee_db::entities::quality_profiles::Column::DefaultLabel)
+            .into_tuple::<Option<String>>()
+            .one(conn)
+            .await?
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
 }
 
 pub(super) async fn seed_target_episodes_in_tx(

@@ -15,7 +15,8 @@ use marquee_db::entities::{
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 use marquee_domain::permissions::{ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER};
 use marquee_domain::quality::{
-    CompiledRuleset, SimpleProfileConfig, is_remux_tier, simple_stage_group_for_profile,
+    CompiledRuleset, SimpleProfileConfig, derive_default_label_from_profile_name, is_remux_tier,
+    simple::simple_catalog, simple_stage_group_for_profile,
 };
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
@@ -24,6 +25,7 @@ use sea_orm::{
 };
 
 const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
+const KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED: &str = "quality.simple_default_labels_v1_backfilled";
 const KEY_SERIES_ROLLUPS_V2_BACKFILLED: &str = "catalog.series_rollups_v2_backfilled";
 pub const KEY_PERSONAL_LISTS_PERM_BACKFILLED: &str = "iam.personal_lists_perm_v1_backfilled";
 
@@ -234,6 +236,90 @@ pub(super) async fn backfill_series_target_rollups_tx(tx: &DatabaseTransaction) 
         value_text: Set("true".to_string()),
         encrypted: Set(false),
         updated_at: Set(Utc::now().fixed_offset()),
+    })
+    .on_conflict_do_nothing()
+    .exec(tx)
+    .await?;
+
+    Ok(())
+}
+
+/// One-time idempotent backfill assigning `default_label` to existing Simple Lifecycle Mode
+/// profiles where `default_label IS NULL`. Never overwrites non-null labels or Advanced profiles.
+pub(super) async fn backfill_simple_profile_default_labels_tx(
+    tx: &DatabaseTransaction,
+) -> Result<()> {
+    if settings::Entity::find_by_id(KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED)
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let simple_profiles = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Mode.eq("simple"))
+        .filter(quality_profiles::Column::DefaultLabel.is_null())
+        .all(tx)
+        .await?;
+
+    let cat = simple_catalog();
+    let now = Utc::now().fixed_offset();
+    for prof in simple_profiles {
+        let prof_name = prof.name.trim();
+        let from_ext = prof.external_id.as_deref().and_then(|ext| {
+            if let Some(anime_id) = ext.strip_prefix("simple:anime-") {
+                cat.anime_presets
+                    .iter()
+                    .find(|p| {
+                        p.id.eq_ignore_ascii_case(anime_id)
+                            && p.name.eq_ignore_ascii_case(prof_name)
+                    })
+                    .and_then(|p| p.default_label.clone())
+            } else if let Some(preset_id) = ext.strip_prefix("simple:") {
+                let matches_preset = cat
+                    .movie_presets
+                    .iter()
+                    .chain(cat.tv_presets.iter())
+                    .find(|p| p.id.eq_ignore_ascii_case(preset_id));
+                let name_matches = matches_preset
+                    .is_some_and(|p| p.label.eq_ignore_ascii_case(prof_name))
+                    || cat.quick_fill_templates.iter().any(|t| {
+                        t.preset.eq_ignore_ascii_case(preset_id)
+                            && t.name.eq_ignore_ascii_case(prof_name)
+                    });
+                if name_matches {
+                    matches_preset.and_then(|p| p.default_label.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        let from_template = cat
+            .quick_fill_templates
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(prof_name))
+            .and_then(|t| t.default_label.clone());
+        let resolved = from_ext
+            .or(from_template)
+            .or_else(|| derive_default_label_from_profile_name(&prof.name));
+
+        if let Some(label) = resolved {
+            let mut active: quality_profiles::ActiveModel = prof.into();
+            active.default_label = Set(Some(label));
+            active.updated_at = Set(now);
+            active.update(tx).await?;
+        }
+    }
+
+    settings::Entity::insert(settings::ActiveModel {
+        key: Set(KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED.to_string()),
+        schema_version: Set(1),
+        value_text: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(now),
     })
     .on_conflict_do_nothing()
     .exec(tx)

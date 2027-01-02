@@ -87,6 +87,7 @@ async fn wave4c_media_add_safety_editor_moves_bulk_ids_and_audits() {
     let series_qp = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "SeriesOnly4C".into(),
             media_type: VirtualMediaType::Series,
             language: "any".into(),

@@ -105,6 +105,7 @@ pub(super) async fn create_profiles(
     let movie_all = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Movie 4K+1080p".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -129,6 +130,7 @@ pub(super) async fn create_profiles(
     let movie_1080 = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Movie 1080p Only".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -148,6 +150,7 @@ pub(super) async fn create_profiles(
     let tv_1080 = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV 1080p".to_string(),
             media_type: VirtualMediaType::Series,
@@ -167,6 +170,7 @@ pub(super) async fn create_profiles(
     let tv_4k = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV 4K".to_string(),
             media_type: VirtualMediaType::Series,

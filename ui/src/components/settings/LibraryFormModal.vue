@@ -619,7 +619,7 @@ async function submit(): Promise<void> {
             >
               <span class="micro-label">Version Label on Scan</span>
               <select v-model="form.scan_label_mode" class="field text-base sm:text-sm">
-                <option value="auto">Auto-match (Edition / Resolution — e.g. 4K, 1080p, Director's Cut)</option>
+                <option value="auto">Auto-match (Profile Label / Edition / Resolution)</option>
                 <option value="library_name">Library name (use this library's name)</option>
                 <option value="custom">Custom label</option>
                 <option v-if="form.scan_label_mode === 'default'" value="default">Default (legacy)</option>
@@ -639,7 +639,7 @@ async function submit(): Promise<void> {
           </div>
           <p class="text-[11px] text-muted">
             <template v-if="form.scan_label_mode === 'auto'">
-              Labels newly discovered files from edition tags or ffprobe video resolution. Existing labels are never overwritten on rescan.
+              Labels newly discovered files using the assigned quality profile's default label, edition tags, or ffprobe video resolution. Existing labels are never overwritten on rescan.
             </template>
             <template v-else-if="form.scan_label_mode === 'library_name'">
               Labels newly discovered files with this library's name (ideal for dedicated 4K / HD / Kids libraries). Existing labels are never overwritten on rescan.

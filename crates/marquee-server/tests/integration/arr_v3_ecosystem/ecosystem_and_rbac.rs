@@ -1189,6 +1189,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
     let simple_qp = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "Simple H265 Profile".to_string(),
             media_type: VirtualMediaType::Movie,
             language: "any".to_string(),

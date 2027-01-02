@@ -405,6 +405,7 @@ pub(super) async fn upsert_synced_profiles_in_tx(
             prof_names_in_use.insert(effective_name.clone());
             let saved = quality_profiles::ActiveModel {
                 name: Set(effective_name),
+                default_label: Set(None),
                 media_type: Set(norm_media.as_str().to_string()),
                 language: Set(language),
                 mode: Set(ProfileMode::Advanced.as_str().to_string()),

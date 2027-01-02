@@ -795,6 +795,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let prof_1080_web = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Simple 1080p WEB".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -817,6 +818,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let prof_4k_remux = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Simple 4K Remux".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -845,6 +847,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let _prof_advanced = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Advanced 4K Remux".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -2107,4 +2110,170 @@ async fn wave9c_tvdb_only_exclusion_does_not_disable_exclusions_and_relative_pat
         .await
         .unwrap();
     assert_eq!(mreport.files_added, 0);
+}
+
+#[tokio::test]
+async fn scan_library_auto_mode_uses_profile_default_label_and_refines_best_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, rt) = test_runtime().await;
+
+    let mut tiers_1080 = marquee_domain::quality::default_all_tiers(false);
+    for t in &mut tiers_1080 {
+        if matches!(t.name.as_str(), "WEBDL-1080p" | "WEBRip-1080p") {
+            t.allowed = true;
+        }
+    }
+    let prof_1080 = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            default_label: Some("1080p Stream".to_string()),
+            name: "Auto Scan 1080p".to_string(),
+            media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: tiers_1080,
+            format_scores: std::collections::BTreeMap::new(),
+            simple_config: Some(marquee_domain::quality::SimpleProfileConfig::default()),
+        })
+        .await
+        .unwrap();
+
+    let mut tiers_4k = marquee_domain::quality::default_all_tiers(false);
+    for t in &mut tiers_4k {
+        if matches!(t.name.as_str(), "Remux-2160p" | "Bluray-2160p") {
+            t.allowed = true;
+        }
+    }
+    let prof_4k = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            default_label: Some("4K Remux".to_string()),
+            name: "Auto Scan 4K".to_string(),
+            media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "Remux-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: tiers_4k,
+            format_scores: std::collections::BTreeMap::new(),
+            simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
+                include_remux: true,
+                ..marquee_domain::quality::SimpleProfileConfig::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // 1. LibraryDefault + Auto mode: uses profile.default_label, edition still leads
+    let lib_def_root = tmp.path().join("lib-default");
+    std::fs::create_dir_all(lib_def_root.join("Heat (1995)")).unwrap();
+    std::fs::write(
+        lib_def_root.join("Heat (1995)/Heat.1995.1080p.WEB-DL.mkv"),
+        b"fake-heat",
+    )
+    .unwrap();
+    std::fs::create_dir_all(lib_def_root.join("Aliens (1986) {edition-Special Edition}")).unwrap();
+    std::fs::write(
+        lib_def_root.join("Aliens (1986) {edition-Special Edition}/Aliens.1986.1080p.WEB-DL.mkv"),
+        b"fake-aliens",
+    )
+    .unwrap();
+    let lib_def = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Default Label Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(prof_1080.id),
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![lib_def_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_library(lib_def.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    let def_targets = rt
+        .targets
+        .list_targets(
+            marquee_core::TargetListFilter {
+                library_id: Some(lib_def.id),
+                ..Default::default()
+            },
+            marquee_core::PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    let heat_t = def_targets.items.iter().find(|t| t.folder_path.contains("Heat")).unwrap();
+    let aliens_t = def_targets.items.iter().find(|t| t.folder_path.contains("Aliens")).unwrap();
+    assert_eq!(heat_t.label, "1080p Stream");
+    assert_eq!(aliens_t.label, "Special Edition");
+
+    // 2. BestMatch + Auto mode: refines label to match the newly assigned BestMatch profile
+    let bm_root = tmp.path().join("best-match");
+    std::fs::create_dir_all(bm_root.join("Dune (2021)")).unwrap();
+    std::fs::write(
+        bm_root.join("Dune (2021)/Dune.2021.2160p.UHD.BluRay.REMUX.TrueHD.Atmos-FraMeSToR.mkv"),
+        vec![0u8; 4096],
+    )
+    .unwrap();
+    let lib_bm = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Best Match Label Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::BestMatch,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![bm_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_library(lib_bm.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    let bm_targets = rt
+        .targets
+        .list_targets(
+            marquee_core::TargetListFilter {
+                library_id: Some(lib_bm.id),
+                ..Default::default()
+            },
+            marquee_core::PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bm_targets.items.len(), 1);
+    assert_eq!(bm_targets.items[0].quality_profile_id, Some(prof_4k.id));
+    assert_eq!(bm_targets.items[0].label, "4K Remux");
 }

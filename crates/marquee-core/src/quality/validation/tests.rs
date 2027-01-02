@@ -25,6 +25,7 @@ fn tier(name: &str, allowed: bool, group: Option<&str>) -> QualityTierConfig {
 #[test]
 fn simple_profile_preserves_per_tier_toggles_and_normalizes_group_chips() {
     let input = SaveQualityProfileInput {
+        default_label: None,
         name: "WEBDL Only".to_string(),
         media_type: VirtualMediaType::Movie,
         language: "any".to_string(),
@@ -69,6 +70,7 @@ fn simple_profile_repairs_stale_hdtv_720p_group_and_out_of_order_tiers_while_pre
     // Legacy pre-Wave-3 Movie Simple profile: HDTV-720p carried stale group "720p HD"
     // (separated by HDTV-1080p) and WEBRip-720p was appended at the end.
     let input = SaveQualityProfileInput {
+        default_label: None,
         name: "Legacy Movie Simple".to_string(),
         media_type: VirtualMediaType::Movie,
         language: "any".to_string(),
@@ -117,6 +119,7 @@ fn simple_profile_repairs_stale_hdtv_720p_group_and_out_of_order_tiers_while_pre
 #[test]
 fn rejects_non_contiguous_quality_groups() {
     let input = SaveQualityProfileInput {
+        default_label: None,
         name: "Split Group".to_string(),
         media_type: VirtualMediaType::Movie,
         language: "any".to_string(),
@@ -140,6 +143,7 @@ fn rejects_non_contiguous_quality_groups() {
 #[test]
 fn simple_profile_snaps_disallowed_cutoff_and_advanced_rejects_it() {
     let simple_input = SaveQualityProfileInput {
+        default_label: None,
         name: "1080p WEB Only".to_string(),
         media_type: VirtualMediaType::Movie,
         language: "any".to_string(),
@@ -161,6 +165,7 @@ fn simple_profile_snaps_disallowed_cutoff_and_advanced_rejects_it() {
     assert_eq!(clean.cutoff_quality, "WEBDL-1080p");
 
     let adv_input = SaveQualityProfileInput {
+        default_label: None,
         name: "Advanced Bad Cutoff".to_string(),
         media_type: VirtualMediaType::Movie,
         language: "any".to_string(),
@@ -178,6 +183,32 @@ fn simple_profile_snaps_disallowed_cutoff_and_advanced_rejects_it() {
         simple_config: None,
     };
     assert!(validate_profile_input(adv_input).is_err());
+}
+
+#[test]
+fn validate_profile_normalizes_and_bounds_default_label() {
+    let base = |label: Option<&str>| SaveQualityProfileInput {
+        default_label: label.map(str::to_string),
+        name: "Label Check".to_string(),
+        media_type: VirtualMediaType::Movie,
+        language: "any".to_string(),
+        mode: ProfileMode::Advanced,
+        upgrade_allowed: true,
+        cutoff_quality: "WEBDL-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities: vec![tier("WEBDL-1080p", true, None)],
+        format_scores: BTreeMap::new(),
+        simple_config: None,
+    };
+
+    assert_eq!(validate_profile_input(base(Some("  4K HDR  "))).unwrap().default_label.as_deref(), Some("4K HDR"));
+    assert_eq!(validate_profile_input(base(Some("   "))).unwrap().default_label, None);
+    assert_eq!(validate_profile_input(base(None)).unwrap().default_label, None);
+    assert!(validate_profile_input(base(Some("bad\nlabel"))).is_err());
+    let too_long = "x".repeat(65);
+    assert!(validate_profile_input(base(Some(&too_long))).is_err());
 }
 
 #[test]

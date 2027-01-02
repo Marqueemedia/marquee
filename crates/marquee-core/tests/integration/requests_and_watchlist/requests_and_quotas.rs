@@ -2891,3 +2891,122 @@ async fn wave6c_invite_inviter_authority_and_local_auth_recheck() {
         .expect_err("accept_local_invite must fail when local_auth_enabled is false");
     assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
 }
+
+#[tokio::test]
+async fn request_fulfillment_uses_profile_default_label_and_respects_rule_override() {
+    let (dir, rt) = test_runtime_without_ffprobe("fulfill_default_label.sqlite", false).await;
+    let (admin, _requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+    let prof = rt
+        .quality
+        .create_profile(marquee_core::SaveQualityProfileInput {
+            default_label: Some("4K".to_string()),
+            name: "TRaSH UHD Bluray + WEB (2160p)".to_string(),
+            media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
+            mode: marquee_domain::ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![marquee_domain::quality::QualityTierConfig {
+                name: "Bluray-2160p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                preferred_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: std::collections::BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let root = dir.path().join("movies_req_lbl");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib_id = create_test_library(
+        &rt,
+        "Movies UHD",
+        MediaType::Movie,
+        Some(prof.id),
+        vec![root.to_string_lossy().to_string()],
+    )
+    .await;
+    let lib = rt.libraries.get(lib_id).await.unwrap();
+
+    // 1. No routing rule: uses profile.default_label ("4K") instead of verbose profile.name.
+    let req1 = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 991_001,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Dune One".to_string()),
+                year: Some(2021),
+                poster_url: None,
+                quality_profile_id: prof.id,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let vt1 = rt.targets.get_target(req1.version_target_id.unwrap()).await.unwrap();
+    assert_eq!(vt1.summary.label, "4K");
+
+    // 2. Routing rule with explicit default_label overrides profile.default_label.
+    rt.routing
+        .create_rule(marquee_core::CreateRoutingRuleInput {
+            name: "Override Label".to_string(),
+            enabled: true,
+            priority: Some(1),
+            media_type: MediaType::Movie,
+            conditions: marquee_domain::RoutingConditions {
+                quality_profile_ids: vec![prof.id],
+                ..Default::default()
+            },
+            target_library_id: lib_id,
+            target_root_folder_id: lib.root_folders[0].id,
+            default_label: Some("UHD Rule".to_string()),
+            auto_move_on_retag: false,
+            relocate_on_import: false,
+            import_conflict_policy: marquee_domain::ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+    let req2 = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 991_002,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Dune Two".to_string()),
+                year: Some(2024),
+                poster_url: None,
+                quality_profile_id: prof.id,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+                also_request_prequel_tmdb_ids: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let vt2 = rt.targets.get_target(req2.version_target_id.unwrap()).await.unwrap();
+    assert_eq!(vt2.summary.label, "UHD Rule");
+}

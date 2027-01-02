@@ -78,6 +78,7 @@ async fn wave4d_collections_recyclarr_quality_indexer_and_audit_parity() {
     let series_qp = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "SeriesQP4D".into(),
             media_type: VirtualMediaType::Series,
             language: "any".into(),

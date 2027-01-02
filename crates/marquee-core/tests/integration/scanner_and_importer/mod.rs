@@ -40,6 +40,7 @@ pub(super) async fn create_movie_and_tv_profiles(
     let movie_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Movie 4K Cutoff".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -76,6 +77,7 @@ pub(super) async fn create_movie_and_tv_profiles(
     let tv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV 1080p".to_string(),
             media_type: VirtualMediaType::Series,

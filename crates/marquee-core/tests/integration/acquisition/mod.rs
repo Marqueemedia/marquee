@@ -74,6 +74,7 @@ pub(super) async fn setup_movie_target(
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Movie 4K".to_string(),
             media_type: VirtualMediaType::Movie,

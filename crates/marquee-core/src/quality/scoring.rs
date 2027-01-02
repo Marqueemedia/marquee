@@ -323,6 +323,7 @@ mod tests {
 
         let prof = quality
             .create_profile(SaveQualityProfileInput {
+                default_label: None,
                 name: "Simple Eval Parity".to_string(),
                 media_type: VirtualMediaType::Movie,
                 language: "any".to_string(),
@@ -385,6 +386,7 @@ mod tests {
 
         let prof = quality
             .create_profile(SaveQualityProfileInput {
+                default_label: None,
                 name: "Bulk Scoring".to_string(),
                 media_type: VirtualMediaType::Movie,
                 language: "any".to_string(),

@@ -99,6 +99,7 @@ pub(super) async fn create_simple_profile(
     let p = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: name.to_string(),
             media_type,

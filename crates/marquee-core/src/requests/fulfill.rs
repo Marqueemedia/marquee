@@ -101,7 +101,8 @@ struct DestinationResolution {
     root_folder_id: RootFolderId,
     default_minimum_availability: MinimumAvailability,
     default_use_season_folders: bool,
-    resolved_label: Option<String>,
+    explicit_rule_label: Option<String>,
+    library_fallback_label: Option<String>,
     routing_mode: RoutingMode,
     routed_by_rule_id: Option<RoutingRuleId>,
 }
@@ -332,12 +333,16 @@ impl RequestService {
                 .await?;
 
             // Compute non-colliding label & clean folder_path.
-            let (profile_name, existing_labels) = {
+            let (profile_name, profile_default_label, existing_labels) = {
                 let conn = self.db.read().conn();
-                let pname = quality_profiles::Entity::find_by_id(quality_profile_id.as_i64())
+                let prof = quality_profiles::Entity::find_by_id(quality_profile_id.as_i64())
                     .one(conn)
-                    .await?
-                    .map(|p| p.name);
+                    .await?;
+                let pname = prof.as_ref().map(|p| p.name.clone());
+                let pdef = prof
+                    .and_then(|p| p.default_label)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let labels: BTreeSet<String> = version_targets::Entity::find()
                     .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
                     .filter(version_targets::Column::LibraryId.eq(dest.library_id.as_i64()))
@@ -346,12 +351,14 @@ impl RequestService {
                     .into_iter()
                     .map(|t| t.label)
                     .collect();
-                (pname, labels)
+                (pname, pdef, labels)
             };
 
             let preferred_label = dest
-                .resolved_label
+                .explicit_rule_label
                 .as_deref()
+                .or(profile_default_label.as_deref())
+                .or(dest.library_fallback_label.as_deref())
                 .or(profile_name.as_deref())
                 .unwrap_or(&dest.library_name);
             let label = pick_non_colliding_label(preferred_label, &existing_labels);
@@ -622,7 +629,8 @@ impl RequestService {
                 )
                 .unwrap_or(MinimumAvailability::Released),
                 default_use_season_folders: lib.default_use_season_folders,
-                resolved_label: None,
+                explicit_rule_label: None,
+                library_fallback_label: None,
                 routing_mode: RoutingMode::Pinned,
                 routed_by_rule_id: None,
             });
@@ -666,7 +674,8 @@ impl RequestService {
                 )
                 .unwrap_or(MinimumAvailability::Released),
                 default_use_season_folders: lib.default_use_season_folders,
-                resolved_label: routing_out.resolved_label,
+                explicit_rule_label: routing_out.evaluation.default_label,
+                library_fallback_label: routing_out.resolved_label,
                 routing_mode: RoutingMode::Auto,
                 routed_by_rule_id: routing_out.evaluation.matched_rule_id,
             });
@@ -700,7 +709,8 @@ impl RequestService {
                 )
                 .unwrap_or(MinimumAvailability::Released),
                 default_use_season_folders: lib.default_use_season_folders,
-                resolved_label: None,
+                explicit_rule_label: None,
+                library_fallback_label: None,
                 routing_mode: RoutingMode::Auto,
                 routed_by_rule_id: None,
             };

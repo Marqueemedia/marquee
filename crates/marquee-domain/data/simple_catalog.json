@@ -183,6 +183,7 @@
     {
       "id": "movie_asap",
       "label": "Watch ASAP",
+      "default_label": "Watch ASAP",
       "desc": "CAM → 1080p WEB",
       "start_stage": "cam",
       "target_stage": "1080p_web"
@@ -190,6 +191,7 @@
     {
       "id": "movie_1080p",
       "label": "Movies — 1080p",
+      "default_label": "1080p",
       "desc": "1080p WEB → 1080p Disc",
       "start_stage": "1080p_web",
       "target_stage": "1080p_bluray"
@@ -197,6 +199,7 @@
     {
       "id": "movie_4k_only",
       "label": "4K Only",
+      "default_label": "4K Only",
       "desc": "4K WEB → 4K Disc",
       "start_stage": "4k_web",
       "target_stage": "4k_bluray"
@@ -204,6 +207,7 @@
     {
       "id": "movie_4k_living",
       "label": "Movies — 4K HDR",
+      "default_label": "4K HDR",
       "desc": "1080p WEB → 4K Disc",
       "start_stage": "1080p_web",
       "target_stage": "4k_bluray"
@@ -211,6 +215,7 @@
     {
       "id": "movie_collector",
       "label": "4K Collector (Remux)",
+      "default_label": "4K Remux",
       "desc": "1080p WEB → 4K Remux",
       "start_stage": "1080p_web",
       "target_stage": "4k_remux"
@@ -218,6 +223,7 @@
     {
       "id": "anime_movie",
       "label": "Anime Movies",
+      "default_label": "Anime",
       "desc": "1080p WEB → 1080p Disc (SeaDex + 10-bit HEVC)",
       "start_stage": "1080p_web",
       "target_stage": "1080p_bluray"
@@ -225,6 +231,7 @@
     {
       "id": "kids_movie",
       "label": "Kids & Family — Movies",
+      "default_label": "Kids & Family",
       "desc": "Compact 720p/1080p H.264 direct-play safe",
       "start_stage": "720p",
       "target_stage": "1080p_web"
@@ -234,6 +241,7 @@
     {
       "id": "tv_1080p_stream",
       "label": "TV — Weekly 1080p",
+      "default_label": "Weekly 1080p",
       "desc": "720p/1080p → 1080p WEB",
       "start_stage": "720p_web",
       "target_stage": "1080p_web"
@@ -241,6 +249,7 @@
     {
       "id": "tv_airnight",
       "label": "TV — Air-Night Fast",
+      "default_label": "Air-Night Fast",
       "desc": "720p WEB → 1080p WEB",
       "start_stage": "720p_web",
       "target_stage": "1080p_web"
@@ -248,6 +257,7 @@
     {
       "id": "tv_daily",
       "label": "TV — Daily & Broadcast",
+      "default_label": "Daily & Broadcast",
       "desc": "Grab first clean 720p/1080p HD & stop",
       "start_stage": "fast_hd",
       "target_stage": "fast_hd"
@@ -255,6 +265,7 @@
     {
       "id": "tv_1080p_archive",
       "label": "TV — 1080p Disc Archive",
+      "default_label": "1080p Archive",
       "desc": "1080p WEB → 1080p Disc",
       "start_stage": "1080p_web",
       "target_stage": "1080p_bluray"
@@ -262,6 +273,7 @@
     {
       "id": "tv_4k_prestige",
       "label": "TV — 4K Prestige",
+      "default_label": "4K Prestige",
       "desc": "1080p WEB → 4K WEB",
       "start_stage": "1080p_web",
       "target_stage": "4k_web"
@@ -269,31 +281,33 @@
     {
       "id": "kids_tv",
       "label": "Kids & Family — TV",
+      "default_label": "Kids & Family",
       "desc": "Compact 720p/1080p H.264 direct-play safe",
       "start_stage": "720p_web",
       "target_stage": "1080p_web"
     }
   ],
   "quick_fill_templates": [
-    { "name": "Movies — 1080p", "media": "movie", "preset": "movie_1080p" },
-    { "name": "Movies — 4K HDR", "media": "movie", "preset": "movie_4k_living" },
-    { "name": "4K Collector (Remux)", "media": "movie", "preset": "movie_collector" },
-    { "name": "Watch ASAP (Movies)", "media": "movie", "preset": "movie_asap" },
-    { "name": "Anime Movies", "media": "movie", "preset": "anime_movie" },
-    { "name": "Kids & Family — Movies", "media": "movie", "preset": "kids_movie" },
-    { "name": "TV — Weekly 1080p", "media": "series", "preset": "tv_1080p_stream" },
-    { "name": "TV — Daily & Broadcast", "media": "series", "preset": "tv_daily" },
-    { "name": "TV — 4K Prestige", "media": "series", "preset": "tv_4k_prestige" },
-    { "name": "Kids & Family — TV", "media": "series", "preset": "kids_tv" },
-    { "name": "Anime — Weekly Subbed", "media": "anime", "preset": "subbed_fast" },
-    { "name": "Anime — Subbed → Dual Audio", "media": "anime", "preset": "dual_audio" },
-    { "name": "Anime — Dub / Dual-Audio Only", "media": "anime", "preset": "dub_only" },
-    { "name": "Anime — Archival / SeaDex Best", "media": "anime", "preset": "archival_bd" }
+    { "name": "Movies — 1080p", "media": "movie", "preset": "movie_1080p", "default_label": "1080p" },
+    { "name": "Movies — 4K HDR", "media": "movie", "preset": "movie_4k_living", "default_label": "4K HDR" },
+    { "name": "4K Collector (Remux)", "media": "movie", "preset": "movie_collector", "default_label": "4K Remux" },
+    { "name": "Watch ASAP (Movies)", "media": "movie", "preset": "movie_asap", "default_label": "Watch ASAP" },
+    { "name": "Anime Movies", "media": "movie", "preset": "anime_movie", "default_label": "Anime" },
+    { "name": "Kids & Family — Movies", "media": "movie", "preset": "kids_movie", "default_label": "Kids & Family" },
+    { "name": "TV — Weekly 1080p", "media": "series", "preset": "tv_1080p_stream", "default_label": "Weekly 1080p" },
+    { "name": "TV — Daily & Broadcast", "media": "series", "preset": "tv_daily", "default_label": "Daily & Broadcast" },
+    { "name": "TV — 4K Prestige", "media": "series", "preset": "tv_4k_prestige", "default_label": "4K Prestige" },
+    { "name": "Kids & Family — TV", "media": "series", "preset": "kids_tv", "default_label": "Kids & Family" },
+    { "name": "Anime — Weekly Subbed", "media": "anime", "preset": "subbed_fast", "default_label": "Weekly Subbed" },
+    { "name": "Anime — Subbed → Dual Audio", "media": "anime", "preset": "dual_audio", "default_label": "Dual Audio" },
+    { "name": "Anime — Dub / Dual-Audio Only", "media": "anime", "preset": "dub_only", "default_label": "Dub / Dual-Audio" },
+    { "name": "Anime — Archival / SeaDex Best", "media": "anime", "preset": "archival_bd", "default_label": "Archival" }
   ],
   "anime_presets": [
     {
       "id": "subbed_fast",
       "name": "Anime — Weekly Subbed",
+      "default_label": "Weekly Subbed",
       "description": "Grabs trusted weekly simulcasts immediately on air day; blocks [RAW] and single-language Dub-only uploads.",
       "recommended_cutoff": "WEBDL-1080p",
       "start_stage": "1080p_web",
@@ -331,6 +345,7 @@
     {
       "id": "dual_audio",
       "name": "Anime — Subbed → Dual Audio",
+      "default_label": "Dual Audio",
       "description": "Grabs weekly subbed releases on air day, then automatically upgrades when a Dual Audio or SeaDex Blu-ray drops.",
       "recommended_cutoff": "Bluray-1080p",
       "start_stage": "1080p_web",
@@ -368,6 +383,7 @@
     {
       "id": "dub_only",
       "name": "Anime — Dub / Dual-Audio Only",
+      "default_label": "Dub / Dual-Audio",
       "description": "Skips Japanese-only simulcasts and waits until an English/household-language dub or Dual-Audio release drops.",
       "recommended_cutoff": "Bluray-1080p",
       "start_stage": "1080p_web",
@@ -402,6 +418,7 @@
     {
       "id": "archival_bd",
       "name": "Anime — Archival / SeaDex Best",
+      "default_label": "Archival",
       "description": "Prioritizes SeaDex-verified Best Blu-ray encodes & remuxes (+3000), 10-bit video, FLAC audio, and Uncensored cuts.",
       "recommended_cutoff": "Bluray-1080p",
       "start_stage": "1080p_web",

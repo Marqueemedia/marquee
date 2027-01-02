@@ -30,6 +30,7 @@ pub(super) struct DestinationCache {
     all_libs: Vec<libraries::Model>,
     by_id: HashMap<i64, libraries::Model>,
     default_root_by_lib: HashMap<i64, RootFolderId>,
+    profile_default_labels: HashMap<i64, String>,
     default_episode_ordering: EpisodeOrdering,
 }
 
@@ -57,12 +58,14 @@ impl DestinationCache {
                 .or_insert_with(|| RootFolderId::new(rf.id));
         }
 
+        let profile_default_labels = service.targets.quality.list_profile_default_labels().await?;
         let default_episode_ordering = service.settings.default_episode_ordering().await;
 
         Ok(Self {
             all_libs,
             by_id,
             default_root_by_lib,
+            profile_default_labels,
             default_episode_ordering,
         })
     }
@@ -102,7 +105,7 @@ impl ImportListService {
         item: &ResolvedListItem,
         dest_cache: &DestinationCache,
     ) -> Result<(), CoreError> {
-        let (library_id, root_folder_id, min_avail, use_season_folders, quality_profile_id) =
+        let (library_id, root_folder_id, min_avail, use_season_folders, quality_profile_id, label) =
             self.resolve_destination(list, item, dest_cache).await?;
 
         let mut ext_ids = vec![(
@@ -178,7 +181,7 @@ impl ImportListService {
                 media_item_id: media.id,
                 library_id,
                 root_folder_id,
-                label: "Default".to_string(),
+                label,
                 folder_path,
                 quality_profile_id,
                 monitored: list.monitored,
@@ -232,9 +235,12 @@ impl ImportListService {
             MinimumAvailability,
             bool,
             Option<QualityProfileId>,
+            String,
         ),
         CoreError,
     > {
+        let mut routed_rule_label: Option<String> = None;
+        let mut routed_fallback_label: Option<String> = None;
         let lib = if let Some(explicit_lib) = list.target_library_id {
             dest_cache
                 .by_id
@@ -249,7 +255,7 @@ impl ImportListService {
                     )
                 })?
         } else {
-            let routed = self
+            let routed_out = self
                 .routing
                 .evaluate_for_context(EvaluateRoutingInput {
                     stage: RoutingStage::Add,
@@ -269,9 +275,14 @@ impl ImportListService {
                     proposed_label: None,
                 })
                 .await
-                .ok()
-                .and_then(|res| res.evaluation.target_library_id)
-                .and_then(|lid| dest_cache.by_id.get(&lid.as_i64()));
+                .ok();
+            let routed = routed_out.and_then(|res| {
+                let lid = res.evaluation.target_library_id?;
+                let matched_lib = dest_cache.by_id.get(&lid.as_i64())?;
+                routed_rule_label = res.evaluation.default_label;
+                routed_fallback_label = res.resolved_label;
+                Some(matched_lib)
+            });
 
             match routed {
                 Some(l) => l,
@@ -302,6 +313,16 @@ impl ImportListService {
         let min_avail = MinimumAvailability::from_str(&lib.default_minimum_availability)
             .unwrap_or(MinimumAvailability::Released);
         let quality_profile_id = list.quality_profile_id;
+        let effective_profile_id = quality_profile_id
+            .map(QualityProfileId::as_i64)
+            .or(lib.default_quality_profile_id);
+        let profile_default_label = effective_profile_id
+            .and_then(|pid| dest_cache.profile_default_labels.get(&pid))
+            .cloned();
+        let label = routed_rule_label
+            .or(profile_default_label)
+            .or(routed_fallback_label)
+            .unwrap_or_else(|| "Default".to_string());
 
         Ok((
             LibraryId::new(lib.id),
@@ -309,6 +330,7 @@ impl ImportListService {
             min_avail,
             lib.default_use_season_folders,
             quality_profile_id,
+            label,
         ))
     }
 }

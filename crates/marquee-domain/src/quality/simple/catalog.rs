@@ -35,6 +35,8 @@ pub struct SimpleStageDef {
 pub struct SimpleStarterPreset {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_label: Option<String>,
     pub desc: String,
     pub start_stage: String,
     pub target_stage: String,
@@ -45,12 +47,16 @@ pub struct SimpleQuickFillTemplate {
     pub name: String,
     pub media: String,
     pub preset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct SimpleAnimePresetDef {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_label: Option<String>,
     pub description: String,
     pub recommended_cutoff: String,
     pub start_stage: String,
@@ -133,9 +139,136 @@ pub fn anime_simple_presets() -> Vec<AnimeSimplePreset> {
         .map(|preset| AnimeSimplePreset {
             id: preset.id.as_str(),
             name: preset.name.as_str(),
+            default_label: preset.default_label.as_deref(),
             description: preset.description.as_str(),
             recommended_cutoff: preset.recommended_cutoff.as_str(),
             config: preset.config.clone(),
         })
         .collect()
+}
+
+/// Derives a concise default version label from a quality profile name by stripping common
+/// media-type prefixes/suffixes, removing control characters, and clamping to 64 characters.
+pub fn derive_default_label_from_profile_name(name: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "movies — ",
+        "movies - ",
+        "tv — ",
+        "tv - ",
+        "anime — ",
+        "anime - ",
+    ];
+    const SUFFIXES: &[&str] = &[
+        " — movies",
+        " - movies",
+        " (movies)",
+        " — tv",
+        " - tv",
+        " (tv)",
+        " — anime",
+        " - anime",
+        " (anime)",
+    ];
+
+    let mut cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let lower = cleaned.to_ascii_lowercase();
+    for prefix in PREFIXES {
+        if lower.starts_with(prefix) {
+            let cut = prefix.len();
+            if cleaned.is_char_boundary(cut) {
+                cleaned = cleaned[cut..].trim().to_string();
+            }
+            break;
+        }
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    for suffix in SUFFIXES {
+        if lower.ends_with(suffix) {
+            let keep = lower.len() - suffix.len();
+            if cleaned.is_char_boundary(keep) {
+                cleaned = cleaned[..keep].trim().to_string();
+            }
+            break;
+        }
+    }
+    let clamped: String = cleaned.chars().take(64).collect::<String>().trim().to_string();
+    (!clamped.is_empty()).then_some(clamped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starter_catalog_presets_all_carry_curated_default_labels() {
+        let cat = simple_catalog();
+        for preset in cat.movie_presets.iter().chain(cat.tv_presets.iter()) {
+            let lbl = preset
+                .default_label
+                .as_deref()
+                .expect("starter preset must have default_label");
+            assert!(!lbl.trim().is_empty(), "preset {} has empty default_label", preset.id);
+            assert!(lbl.chars().count() <= 64);
+        }
+        for tpl in &cat.quick_fill_templates {
+            assert!(
+                tpl.default_label
+                    .as_deref()
+                    .is_some_and(|l| !l.trim().is_empty()),
+                "template {} missing default_label",
+                tpl.name
+            );
+        }
+        for ap in &cat.anime_presets {
+            assert!(
+                ap.default_label
+                    .as_deref()
+                    .is_some_and(|l| !l.trim().is_empty()),
+                "anime preset {} missing default_label",
+                ap.id
+            );
+        }
+    }
+
+    #[test]
+    fn derive_default_label_strips_media_prefixes_and_suffixes() {
+        assert_eq!(
+            derive_default_label_from_profile_name("Movies — 4K HDR").as_deref(),
+            Some("4K HDR")
+        );
+        assert_eq!(
+            derive_default_label_from_profile_name("TV - Weekly 1080p").as_deref(),
+            Some("Weekly 1080p")
+        );
+        assert_eq!(
+            derive_default_label_from_profile_name("Kids & Family — Movies").as_deref(),
+            Some("Kids & Family")
+        );
+        assert_eq!(
+            derive_default_label_from_profile_name("Watch ASAP (Movies)").as_deref(),
+            Some("Watch ASAP")
+        );
+        assert_eq!(derive_default_label_from_profile_name("   \n\t  "), None);
+        let long = format!("Movies — {}", "A".repeat(80));
+        let derived = derive_default_label_from_profile_name(&long).unwrap();
+        assert_eq!(derived.chars().count(), 64);
+
+        // Non-ASCII characters whose Unicode lowercase changes UTF-8 byte length must not truncate.
+        assert_eq!(
+            derive_default_label_from_profile_name("GROẞE KLASSIKER — Movies").as_deref(),
+            Some("GROẞE KLASSIKER")
+        );
+        assert_eq!(
+            derive_default_label_from_profile_name("İİİİ — Movies").as_deref(),
+            Some("İİİİ")
+        );
+        assert_eq!(
+            derive_default_label_from_profile_name("İİ — Movies").as_deref(),
+            Some("İİ")
+        );
+    }
 }

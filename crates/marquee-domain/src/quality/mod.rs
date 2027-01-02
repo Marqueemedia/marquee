@@ -34,9 +34,10 @@ pub use scorer::{
 pub use simple::{
     AnimeSimplePreset, BadGroupsFeed, COMPACT_SAFE_ENCODER_GROUPS, FALLBACK_BAD_GROUPS,
     SimpleProfileConfig, anime_simple_presets, apply_simple_stage_groups,
-    apply_simple_stage_groups_for_profile, effective_profile_for_target_language,
-    evaluate_simple_rules, evaluate_simple_rules_with_context, is_compact_safe_group_exempt,
-    is_remux_tier, simple_stage_group_for_profile, simple_stage_group_for_tier,
+    apply_simple_stage_groups_for_profile, derive_default_label_from_profile_name,
+    effective_profile_for_target_language, evaluate_simple_rules,
+    evaluate_simple_rules_with_context, is_compact_safe_group_exempt, is_remux_tier,
+    simple_stage_group_for_profile, simple_stage_group_for_tier,
 };
 pub use simulator::{
     SimulatedJourneyStep, SimulatedReleaseVerdict, SimulationResponse, simulate_profile,

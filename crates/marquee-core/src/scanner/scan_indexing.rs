@@ -9,7 +9,9 @@
 
 use marquee_db::entities::{libraries, media_files, media_items, version_targets};
 use marquee_domain::parser::parse_release_name;
-use marquee_domain::{LibraryId, MediaItemId, MediaType, SourceKind, VersionTargetId};
+use marquee_domain::{
+    LibraryId, MediaItemId, MediaType, QualityProfileId, SourceKind, VersionTargetId,
+};
 use marquee_integrations::metadata::{TmdbClient, TvdbClient};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use tokio_util::sync::CancellationToken;
@@ -127,22 +129,6 @@ impl ScannerService {
             return Ok(());
         }
 
-        let target_label = self
-            .pick_target_label(
-                media_item_id,
-                LibraryId::new(ctx.library.id),
-                &ctx.library.name,
-                ctx.scan_label_mode,
-                ctx.library.scan_custom_label.as_deref(),
-                hints.effective_edition.as_deref(),
-                hints.effective_resolution.as_deref(),
-                candidate.is_multi_version_sibling,
-                &hints.leaf_name,
-                None,
-            )
-            .await
-            .unwrap_or_else(|_| "Default".to_string());
-
         let target_scan_profile_id = if ctx.scan_profile_mode
             == marquee_domain::ScanProfileMode::LibraryDefault
             && ctx.media_type == MediaType::Series
@@ -163,6 +149,26 @@ impl ScannerService {
         } else {
             ctx.resolved_scan_profile_id
         };
+        let initial_profile_label = target_scan_profile_id
+            .and_then(|pid| ctx.profile_default_labels.get(&pid.as_i64()))
+            .map(String::as_str);
+
+        let target_label = self
+            .pick_target_label(
+                media_item_id,
+                LibraryId::new(ctx.library.id),
+                &ctx.library.name,
+                ctx.scan_label_mode,
+                ctx.library.scan_custom_label.as_deref(),
+                hints.effective_edition.as_deref(),
+                hints.effective_resolution.as_deref(),
+                initial_profile_label,
+                candidate.is_multi_version_sibling,
+                &hints.leaf_name,
+                None,
+            )
+            .await
+            .unwrap_or_else(|_| "Default".to_string());
 
         let create_res = self
             .targets
@@ -221,18 +227,7 @@ impl ScannerService {
             Ok((target_report, target_warnings, _)) => {
                 merge_target_scan_report(report, target_report);
                 report.warnings.extend(target_warnings);
-                self.refine_newly_scanned_target_label(
-                    ctx,
-                    created_target.summary.id,
-                    media_item_id,
-                    &created_target.summary.label,
-                    hints.effective_edition.as_deref(),
-                    candidate.is_multi_version_sibling,
-                    &hints.leaf_name,
-                    report,
-                )
-                .await;
-                if let Some(ref best_match_ctx) = ctx.best_match_ctx {
+                let best_match_profile_id = if let Some(ref best_match_ctx) = ctx.best_match_ctx {
                     self.assign_best_match_simple_profile(
                         &ctx.library,
                         ctx.media_type,
@@ -241,8 +236,28 @@ impl ScannerService {
                         best_match_ctx,
                         report,
                     )
-                    .await;
-                }
+                    .await
+                } else {
+                    None
+                };
+                let final_profile_label = best_match_profile_id
+                    .or(target_scan_profile_id)
+                    .and_then(|pid| ctx.profile_default_labels.get(&pid.as_i64()))
+                    .map(String::as_str);
+                self.refine_newly_scanned_target_label(
+                    ctx,
+                    created_target.summary.id,
+                    media_item_id,
+                    &created_target.summary.label,
+                    hints.effective_edition.as_deref(),
+                    initial_profile_label,
+                    final_profile_label,
+                    best_match_profile_id.is_some(),
+                    candidate.is_multi_version_sibling,
+                    &hints.leaf_name,
+                    report,
+                )
+                .await;
             }
             Err(err) => {
                 if cancel.is_cancelled() {
@@ -272,7 +287,7 @@ impl ScannerService {
         media_item_id: MediaItemId,
         best_match_ctx: &BestMatchContext,
         report: &mut LibraryScanReport,
-    ) {
+    ) -> Option<QualityProfileId> {
         let (scanned_files, item_meta) = {
             let conn = self.db.read().conn();
             let files = media_files::Entity::find()
@@ -328,29 +343,35 @@ impl ScannerService {
             &best_match_ctx.ruleset,
             &best_match_ctx.bad_groups,
             fallback_profile_id,
-        ) && let Err(err) = self
-            .targets
-            .update_target(
-                target_id,
-                UpdateVersionTargetInput {
-                    quality_profile_id: Some(Some(matched_pid)),
-                    suppress_auto_move: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            tracing::warn!(
-                library_id = library.id,
-                target_id = %target_id,
-                profile_id = %matched_pid,
-                error = %err,
-                "failed assigning best-match simple quality profile"
-            );
-            report.warnings.push(format!(
-                "Failed assigning best-match profile to target {target_id}: {err}"
-            ));
+        ) {
+            match self
+                .targets
+                .update_target(
+                    target_id,
+                    UpdateVersionTargetInput {
+                        quality_profile_id: Some(Some(matched_pid)),
+                        suppress_auto_move: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => return Some(matched_pid),
+                Err(err) => {
+                    tracing::warn!(
+                        library_id = library.id,
+                        target_id = %target_id,
+                        profile_id = %matched_pid,
+                        error = %err,
+                        "failed assigning best-match simple quality profile"
+                    );
+                    report.warnings.push(format!(
+                        "Failed assigning best-match profile to target {target_id}: {err}"
+                    ));
+                }
+            }
         }
+        None
     }
 }
 

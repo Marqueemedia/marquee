@@ -591,6 +591,170 @@ async fn repair_simple_profile_stage_groups_skips_corrupted_json_without_clobber
 }
 
 #[tokio::test]
+async fn starter_profiles_seed_and_backfill_default_labels_without_overwriting() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("default_labels_backfill.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = connect_migrate_and_bootstrap(&url).await.unwrap();
+    seed_anime_profiles_if_needed(&pools).await.unwrap();
+
+    let profiles = quality_profiles::Entity::find()
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    let by_name: std::collections::HashMap<&str, Option<&str>> = profiles
+        .iter()
+        .map(|p| (p.name.as_str(), p.default_label.as_deref()))
+        .collect();
+    assert_eq!(by_name.get("Movies — 1080p").copied().flatten(), Some("1080p"));
+    assert_eq!(by_name.get("Movies — 4K HDR").copied().flatten(), Some("4K HDR"));
+    assert_eq!(
+        by_name.get("Watch ASAP (Movies)").copied().flatten(),
+        Some("Watch ASAP")
+    );
+    assert_eq!(
+        by_name.get("TV — Weekly 1080p").copied().flatten(),
+        Some("Weekly 1080p")
+    );
+    assert_eq!(
+        by_name.get("TV — Daily & Broadcast").copied().flatten(),
+        Some("Daily & Broadcast")
+    );
+    assert_eq!(
+        by_name.get("Anime — Weekly Subbed").copied().flatten(),
+        Some("Weekly Subbed")
+    );
+    assert_eq!(
+        by_name.get("Anime — Archival / SeaDex Best").copied().flatten(),
+        Some("Archival")
+    );
+
+    // Simulate legacy upgrade: remove backfill sentinel, clear one starter label, set a custom
+    // label on another, and insert a custom Simple + Advanced profile with NULL default_label.
+    let now = chrono::Utc::now().fixed_offset();
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                use marquee_db::entities::settings;
+                settings::Entity::delete_by_id("quality.simple_default_labels_v1_backfilled")
+                    .exec(tx)
+                    .await?;
+                let p_1080 = quality_profiles::Entity::find()
+                    .filter(quality_profiles::Column::Name.eq("Movies — 1080p"))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: quality_profiles::ActiveModel = p_1080.into();
+                am.default_label = Set(None);
+                am.update(tx).await?;
+
+                let p_4k = quality_profiles::Entity::find()
+                    .filter(quality_profiles::Column::Name.eq("Movies — 4K HDR"))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am4k: quality_profiles::ActiveModel = p_4k.into();
+                am4k.default_label = Set(Some("Theater 4K".to_string()));
+                am4k.update(tx).await?;
+
+                quality_profiles::ActiveModel {
+                    name: Set("Anime — Custom Lab".to_string()),
+                    default_label: Set(None),
+                    media_type: Set("anime".to_string()),
+                    language: Set("any".to_string()),
+                    mode: Set("simple".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEBDL-1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("custom".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                quality_profiles::ActiveModel {
+                    name: Set("TRaSH UHD Bluray + WEB".to_string()),
+                    default_label: Set(None),
+                    media_type: Set("movie".to_string()),
+                    language: Set("any".to_string()),
+                    mode: Set("advanced".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("Bluray-2160p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("trash".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                // Renamed seeded Simple profile retaining original external_id must derive from
+                // the admin's new name rather than stamping the original preset's default_label.
+                quality_profiles::ActiveModel {
+                    name: Set("Movies — 4K Remux".to_string()),
+                    default_label: Set(None),
+                    media_type: Set("movie".to_string()),
+                    language: Set("any".to_string()),
+                    mode: Set("simple".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("Remux-2160p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("builtin".to_string()),
+                    external_id: Set(Some("simple:movie_1080p".to_string())),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    bootstrap_defaults(&pools).await.unwrap();
+
+    let after = quality_profiles::Entity::find()
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    let after_map: std::collections::HashMap<&str, Option<&str>> = after
+        .iter()
+        .map(|p| (p.name.as_str(), p.default_label.as_deref()))
+        .collect();
+    assert_eq!(after_map.get("Movies — 1080p").copied().flatten(), Some("1080p"));
+    assert_eq!(
+        after_map.get("Movies — 4K HDR").copied().flatten(),
+        Some("Theater 4K"),
+        "existing non-null default_label must not be overwritten"
+    );
+    assert_eq!(
+        after_map.get("Anime — Custom Lab").copied().flatten(),
+        Some("Custom Lab")
+    );
+    assert_eq!(
+        after_map.get("TRaSH UHD Bluray + WEB").copied().flatten(),
+        None,
+        "advanced profiles must not be backfilled"
+    );
+    assert_eq!(
+        after_map.get("Movies — 4K Remux").copied().flatten(),
+        Some("4K Remux"),
+        "renamed seeded Simple profile must not inherit the original preset's default_label"
+    );
+}
+
+#[tokio::test]
 async fn seed_recommended_anime_profiles_reseeds_deleted_presets_when_marker_exists() {
     let pools = connect_migrate_and_bootstrap("sqlite::memory:")
         .await

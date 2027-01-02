@@ -142,13 +142,15 @@ async function runLiveRoutingEval(): Promise<void> {
         if (res.evaluation.target_root_folder_id) {
           form.root_folder_id = String(res.evaluation.target_root_folder_id);
         }
-        if ((res.resolved_label ?? res.evaluation.default_label) && !labelTouched.value) {
-          form.label = (res.resolved_label ?? res.evaluation.default_label)!;
+        if (!labelTouched.value) {
+          form.label = defaultLabelForCreate();
         }
         form.routing_mode = 'auto';
       } finally {
         applyingRoutingEval = false;
       }
+    } else if (!labelTouched.value) {
+      form.label = defaultLabelForCreate();
     }
   } catch {
     if (seq === evalSeq) evalResult.value = null;
@@ -161,6 +163,47 @@ function onManualDestinationChange(): void {
   if (props.mode !== 'create') return;
   destinationOverridden.value = true;
   form.routing_mode = 'pinned';
+}
+
+function profileDefaultLabelFor(profileId: string): string {
+  if (!profileId) return '';
+  return (props.profiles.find((p) => String(p.id) === profileId)?.default_label ?? '').trim();
+}
+
+function disambiguateLabel(candidate: string): string {
+  const base = candidate.trim().slice(0, 64) || 'Standard';
+  if (!form.library_id) return base;
+  const taken = new Set(
+    props.targets
+      .filter((t) => String(t.summary.library_id) === form.library_id)
+      .map((t) => t.summary.label.trim().toLowerCase()),
+  );
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let i = 2; i <= 999; i += 1) {
+    const suffix = ` #${i}`;
+    const trimmedBase = base.slice(0, Math.max(0, 64 - suffix.length)).trimEnd();
+    const next = `${trimmedBase}${suffix}`;
+    if (!taken.has(next.toLowerCase())) return next;
+  }
+  return base;
+}
+
+function defaultLabelForCreate(): string {
+  const fromTargeting = suggestLabelFromTargetingFields(form.edition, form.preferred_language);
+  if (fromTargeting) return disambiguateLabel(fromTargeting);
+  const fromRule = evalResult.value?.evaluation.default_label?.trim();
+  if (fromRule && !destinationOverridden.value) return disambiguateLabel(fromRule);
+  const fromProfile = profileDefaultLabelFor(form.quality_profile_id);
+  if (fromProfile) return disambiguateLabel(fromProfile);
+  const existingLibIds = new Set(props.targets.map((t) => String(t.summary.library_id)));
+  const isDifferentLibrary =
+    selectedLibrary.value !== null &&
+    props.targets.length > 0 &&
+    !existingLibIds.has(String(selectedLibrary.value.id));
+  if (isDifferentLibrary && selectedLibrary.value) {
+    return disambiguateLabel(selectedLibrary.value.name);
+  }
+  return disambiguateLabel(props.targets.length === 0 ? 'Standard' : '4K');
 }
 
 function hydrateCreateForm(): void {
@@ -179,13 +222,6 @@ function hydrateCreateForm(): void {
   form.id = '';
   form.library_id = defaultLib ? String(defaultLib.id) : '';
   form.root_folder_id = defaultLib?.root_folders[0] ? String(defaultLib.root_folders[0].id) : '';
-  const isDifferentLibrary =
-    defaultLib !== null && props.targets.length > 0 && !existingLibIds.has(String(defaultLib.id));
-  form.label = isDifferentLibrary
-    ? defaultLib.name
-    : props.targets.length === 0
-      ? 'Standard'
-      : '4K';
   form.edition = '';
   form.preferred_language = '';
   form.folder_path = sanitizeFolderName(props.mediaTitle);
@@ -202,6 +238,7 @@ function hydrateCreateForm(): void {
       : compatibleProfiles.value[0]
         ? String(compatibleProfiles.value[0].id)
         : '');
+  form.label = defaultLabelForCreate();
   form.minimum_availability = (defaultLib?.default_minimum_availability ?? 'released') as MinimumAvailability;
   form.monitor_preset = (defaultLib?.default_monitor_preset ?? 'all') as MonitorPreset;
   form.monitor_new_items = 'all';
@@ -255,6 +292,15 @@ watch(
 );
 
 watch(
+  () => form.quality_profile_id,
+  () => {
+    if (props.open && props.mode === 'create' && !labelTouched.value) {
+      form.label = defaultLabelForCreate();
+    }
+  },
+);
+
+watch(
   () => [form.quality_profile_id, form.tag_ids.join(',')],
   () => {
     if (props.open && props.mode === 'create') {
@@ -265,10 +311,7 @@ watch(
 
 function suggestLabelFromTargeting(): void {
   if (props.mode !== 'create' || labelTouched.value) return;
-  const suggested = suggestLabelFromTargetingFields(form.edition, form.preferred_language);
-  if (suggested) {
-    form.label = suggested;
-  }
+  form.label = defaultLabelForCreate();
 }
 
 function selectEditionPreset(preset: string): void {
@@ -320,12 +363,7 @@ watch(
       }
     }
     if (!applyingRoutingEval && props.mode === 'create' && !labelTouched.value && selectedLibrary.value) {
-      const hasOtherLibraries = props.targets.some(
-        (t) => String(t.summary.library_id) !== form.library_id,
-      );
-      if (props.targets.length > 0 && hasOtherLibraries) {
-        form.label = selectedLibrary.value.name;
-      }
+      form.label = defaultLabelForCreate();
     }
   },
 );
@@ -356,7 +394,7 @@ async function submitTarget(): Promise<void> {
         library_id: form.library_id,
         root_folder_id: form.root_folder_id,
         folder_path: form.folder_path.trim(),
-        label: form.label.trim() || 'Standard',
+        label: form.label.trim() || null,
         edition: form.edition.trim() || null,
         preferred_language: form.preferred_language.trim() || null,
         quality_profile_id: form.quality_profile_id || null,

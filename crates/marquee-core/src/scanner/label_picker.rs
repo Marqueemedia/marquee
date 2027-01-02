@@ -22,10 +22,17 @@ use super::discovery::format_resolution_label;
 use super::library_scan::LibraryScanContext;
 use super::types::LibraryScanReport;
 
+const MAX_LABEL_CHARS: usize = 64;
+
+fn clamp_label_chars(raw: impl AsRef<str>, max_chars: usize) -> String {
+    raw.as_ref().trim().chars().take(max_chars).collect()
+}
+
 impl ScannerService {
     /// After `scan_target` populates real `ffprobe` / media-file metadata (resolution & edition),
-    /// refine a newly discovered target's placeholder `"Default"` label when the library's
-    /// `scan_label_mode` prefers a more descriptive label (e.g. `"4K"`, `"1080p"`, `"Director's Cut"`).
+    /// refine a newly discovered target's placeholder `"Default"` (or initial profile-default)
+    /// label when the library's `scan_label_mode` prefers a more descriptive label (e.g. `"4K"`,
+    /// `"1080p"`, `"Director's Cut"`).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn refine_newly_scanned_target_label(
         &self,
@@ -34,11 +41,25 @@ impl ScannerService {
         media_item_id: MediaItemId,
         initial_label: &str,
         initial_edition: Option<&str>,
+        initial_profile_label: Option<&str>,
+        profile_default_label: Option<&str>,
+        best_match_assigned: bool,
         is_multi_version_sibling: bool,
         leaf_hint: &str,
         report: &mut LibraryScanReport,
     ) {
-        if initial_label != "Default" {
+        let can_refine_for_best_match = best_match_assigned
+            && profile_default_label.is_some()
+            && ctx.scan_label_mode == ScanLabelMode::Auto;
+        let initial_was_profile_default = ctx.scan_label_mode == ScanLabelMode::Auto
+            && initial_profile_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|p| clamp_label_chars(p, MAX_LABEL_CHARS).eq_ignore_ascii_case(initial_label));
+        if initial_label != "Default"
+            && !can_refine_for_best_match
+            && !initial_was_profile_default
+        {
             return;
         }
         if ctx.scan_label_mode == ScanLabelMode::Default && !is_multi_version_sibling {
@@ -72,7 +93,10 @@ impl ScannerService {
             (res, ed)
         };
 
-        if probed_resolution.is_none() && probed_edition.is_none() {
+        if probed_resolution.is_none()
+            && probed_edition.is_none()
+            && !can_refine_for_best_match
+        {
             return;
         }
 
@@ -85,6 +109,7 @@ impl ScannerService {
                 ctx.library.scan_custom_label.as_deref(),
                 probed_edition.as_deref(),
                 probed_resolution.as_deref(),
+                profile_default_label,
                 is_multi_version_sibling,
                 leaf_hint,
                 Some(target_id),
@@ -138,6 +163,7 @@ impl ScannerService {
         custom_label: Option<&str>,
         edition: Option<&str>,
         resolution: Option<&str>,
+        profile_default_label: Option<&str>,
         is_multi_version_sibling: bool,
         leaf_hint: &str,
         exclude_target_id: Option<VersionTargetId>,
@@ -163,25 +189,43 @@ impl ScannerService {
         let clean_edition = edition.map(str::trim).filter(|s| !s.is_empty());
         let clean_library = library_name.trim();
         let clean_custom = custom_label.map(str::trim).filter(|s| !s.is_empty());
+        let clean_profile = profile_default_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let res_label = format_resolution_label(resolution);
 
         let mut preferred_candidates: Vec<String> = Vec::new();
         match mode {
             ScanLabelMode::Auto => {
-                // Lead with Edition (permanent identity); disambiguate with resolution when needed.
+                // Lead with Edition (permanent identity); disambiguate with profile default label
+                // or resolution when needed.
                 if let Some(ed) = clean_edition {
-                    if (has_existing || is_multi_version_sibling)
-                        && let Some(rl) = res_label
-                    {
-                        preferred_candidates.push(format!("{ed} {rl}"));
+                    if has_existing || is_multi_version_sibling {
+                        if let Some(pl) = clean_profile {
+                            preferred_candidates.push(format!("{ed} {pl}"));
+                        }
+                        if let Some(rl) = res_label {
+                            preferred_candidates.push(format!("{ed} {rl}"));
+                        }
                     }
                     preferred_candidates.push(ed.to_string());
+                    if let Some(pl) = clean_profile {
+                        preferred_candidates.push(format!("{ed} {pl}"));
+                    }
                     if let Some(rl) = res_label {
                         preferred_candidates.push(format!("{ed} {rl}"));
                     }
                 }
+                if let Some(pl) = clean_profile {
+                    preferred_candidates.push(pl.to_string());
+                }
                 if let Some(rl) = res_label {
                     preferred_candidates.push(rl.to_string());
+                }
+                if let (Some(pl), Some(rl)) = (clean_profile, res_label)
+                    && !pl.eq_ignore_ascii_case(rl)
+                {
+                    preferred_candidates.push(format!("{pl} {rl}"));
                 }
                 preferred_candidates.push("Default".to_string());
             }
@@ -256,8 +300,9 @@ impl ScannerService {
         }
 
         for candidate in &preferred_candidates {
-            if !used.contains(&candidate.to_ascii_lowercase()) {
-                return Ok(candidate.clone());
+            let clamped = clamp_label_chars(candidate, MAX_LABEL_CHARS);
+            if !clamped.is_empty() && !used.contains(&clamped.to_ascii_lowercase()) {
+                return Ok(clamped);
             }
         }
 
@@ -270,6 +315,9 @@ impl ScannerService {
             .or((mode == ScanLabelMode::Custom)
                 .then_some(clean_custom)
                 .flatten())
+            .or((mode == ScanLabelMode::Auto)
+                .then_some(clean_profile)
+                .flatten())
             .or(res_label)
             .or(
                 (mode == ScanLabelMode::LibraryName && !clean_library.is_empty())
@@ -277,11 +325,35 @@ impl ScannerService {
             )
             .unwrap_or("Default");
         for idx in 2..=999 {
-            let candidate = format!("{base} #{idx}");
+            let suffix = format!(" #{idx}");
+            let base_clamped =
+                clamp_label_chars(base, MAX_LABEL_CHARS.saturating_sub(suffix.chars().count()));
+            let candidate = format!("{base_clamped}{suffix}");
             if !used.contains(&candidate.to_ascii_lowercase()) {
                 return Ok(candidate);
             }
         }
-        Ok(format!("{base} ({})", Utc::now().timestamp()))
+        let suffix = format!(" ({})", Utc::now().timestamp());
+        let base_clamped =
+            clamp_label_chars(base, MAX_LABEL_CHARS.saturating_sub(suffix.chars().count()));
+        Ok(format!("{base_clamped}{suffix}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_label_chars_bounds_multibyte_and_suffix() {
+        let long = format!("{} — Extended", "É".repeat(60));
+        let clamped = clamp_label_chars(long, MAX_LABEL_CHARS);
+        assert_eq!(clamped.chars().count(), MAX_LABEL_CHARS);
+        let suffix = " #2";
+        let with_suffix = format!(
+            "{}{suffix}",
+            clamp_label_chars("A".repeat(64), MAX_LABEL_CHARS - suffix.chars().count())
+        );
+        assert_eq!(with_suffix.chars().count(), MAX_LABEL_CHARS);
     }
 }

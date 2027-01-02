@@ -104,6 +104,11 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     return profiles.value.find((p) => String(p.id) === profileId)?.name ?? '';
   }
 
+  function profileDefaultLabelFor(profileId: string): string {
+    if (!profileId) return '';
+    return (profiles.value.find((p) => String(p.id) === profileId)?.default_label ?? '').trim();
+  }
+
   function recomputeAutoLabels(): void {
     applyAutoLabels(drafts.value, {
       existingTargets: existingTargets.value,
@@ -111,6 +116,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       defaultLabelFromLibrary: defaultLabelFromLibrary.value,
       libraryById,
       profileNameFor,
+      profileDefaultLabelFor,
     });
   }
 

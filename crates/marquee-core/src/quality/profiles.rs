@@ -95,6 +95,47 @@ impl QualityService {
         Ok(views.iter().map(profile_view_to_domain).collect())
     }
 
+    /// Look up the trimmed, non-empty `default_label` for a single quality profile (`ReadDb`).
+    pub async fn default_label_for_profile(
+        &self,
+        id: QualityProfileId,
+    ) -> Result<Option<String>, CoreError> {
+        let conn = self.db.read().conn();
+        let row = quality_profiles::Entity::find_by_id(id.as_i64())
+            .select_only()
+            .column(quality_profiles::Column::DefaultLabel)
+            .into_tuple::<Option<String>>()
+            .one(conn)
+            .await?;
+        Ok(row
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Preload all non-empty profile `default_label`s keyed by profile ID (`ReadDb`).
+    pub async fn list_profile_default_labels(&self) -> Result<HashMap<i64, String>, CoreError> {
+        let conn = self.db.read().conn();
+        let rows = quality_profiles::Entity::find()
+            .select_only()
+            .column(quality_profiles::Column::Id)
+            .column(quality_profiles::Column::DefaultLabel)
+            .filter(quality_profiles::Column::DefaultLabel.is_not_null())
+            .into_tuple::<(i64, Option<String>)>()
+            .all(conn)
+            .await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for (id, label_opt) in rows {
+            if let Some(lbl) = label_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(id, lbl);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn create_profile(
         &self,
         input: SaveQualityProfileInput,
@@ -111,6 +152,7 @@ impl QualityService {
                     let simple_json = serialize_simple_config(clean.simple_config.as_ref())?;
                     let inserted = quality_profiles::ActiveModel {
                         name: Set(clean.name.clone()),
+                        default_label: Set(clean.default_label.clone()),
                         media_type: Set(clean.media_type.as_str().to_string()),
                         language: Set(clean.language.clone()),
                         mode: Set(clean.mode.as_str().to_string()),
@@ -154,7 +196,23 @@ impl QualityService {
         id: QualityProfileId,
         input: SaveQualityProfileInput,
     ) -> Result<QualityProfileView, CoreError> {
+        let label_patch = Some(input.default_label.clone());
+        self.update_profile_with_label_patch(id, input, label_patch)
+            .await
+    }
+
+    /// Updates a quality profile while distinguishing an omitted `default_label` (`None`,
+    /// preserves existing value) from an explicit clear (`Some(None)` / `Some(Some(""))`) or new
+    /// value (`Some(Some(v))`).
+    pub async fn update_profile_with_label_patch(
+        &self,
+        id: QualityProfileId,
+        mut input: SaveQualityProfileInput,
+        default_label_patch: Option<Option<String>>,
+    ) -> Result<QualityProfileView, CoreError> {
+        input.default_label = default_label_patch.clone().flatten();
         let clean = validate_profile_input(input)?;
+        let keep_existing_label = default_label_patch.is_none();
         let now = Utc::now().fixed_offset();
 
         self.db
@@ -197,8 +255,14 @@ impl QualityService {
                     verify_custom_formats_exist(tx, &clean.format_scores).await?;
                     let simple_json = serialize_simple_config(clean.simple_config.as_ref())?;
 
+                    let preserved_label = existing.default_label.clone();
                     let mut active: quality_profiles::ActiveModel = existing.into();
                     active.name = Set(clean.name.clone());
+                    active.default_label = Set(if keep_existing_label {
+                        preserved_label
+                    } else {
+                        clean.default_label.clone()
+                    });
                     active.media_type = Set(clean.media_type.as_str().to_string());
                     active.language = Set(clean.language.clone());
                     active.mode = Set(clean.mode.as_str().to_string());
@@ -519,6 +583,7 @@ pub(super) async fn hydrate_profiles(
         out.push(QualityProfileView {
             id: QualityProfileId::new(row.id),
             name: row.name,
+            default_label: row.default_label,
             media_type,
             language: row.language,
             mode,
@@ -646,6 +711,7 @@ mod tests {
         }
         let simple = quality
             .create_profile(SaveQualityProfileInput {
+                default_label: None,
                 name: "Living Room".to_string(),
                 media_type: VirtualMediaType::Movie,
                 language: "any".to_string(),

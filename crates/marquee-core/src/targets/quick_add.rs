@@ -183,7 +183,8 @@ impl AppRuntime {
         // Resolve target library: explicit -> routing rules -> default enabled library for media_type -> first enabled/matching library.
         let libs = self.libraries.list().await?;
         let mut routed_root_folder_id = None;
-        let mut routed_label = None;
+        let mut routed_rule_default_label = None;
+        let mut routed_library_label = None;
         let mut routed_by_rule_id = None;
         let chosen_lib_id = if let Some(explicit) = input.library_id {
             explicit
@@ -213,7 +214,8 @@ impl AppRuntime {
                 && let Some(lib_id) = out.evaluation.target_library_id
             {
                 routed_root_folder_id = out.evaluation.target_root_folder_id;
-                routed_label = out.resolved_label;
+                routed_rule_default_label = out.evaluation.default_label;
+                routed_library_label = out.resolved_label;
                 routed_by_rule_id = out.evaluation.matched_rule_id;
                 Some(lib_id)
             } else {
@@ -278,6 +280,39 @@ impl AppRuntime {
                 )
             });
 
+        let effective_quality_profile_id = input.quality_profile_id.or_else(|| {
+            let is_daily = input.series_type == Some(SeriesType::Daily)
+                || media_item
+                    .series_details
+                    .as_ref()
+                    .is_some_and(|sd| sd.series_type == SeriesType::Daily);
+            if is_daily {
+                lib.default_daily_quality_profile_id
+                    .or(lib.default_quality_profile_id)
+            } else {
+                lib.default_quality_profile_id
+            }
+        });
+        let explicit_label = input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let profile_default_label = if explicit_label.is_none()
+            && routed_rule_default_label.is_none()
+            && let Some(pid) = effective_quality_profile_id
+        {
+            self.quality.default_label_for_profile(pid).await?
+        } else {
+            None
+        };
+        let label = explicit_label
+            .or(routed_rule_default_label)
+            .or(profile_default_label)
+            .or(routed_library_label)
+            .unwrap_or_else(|| "Default".to_string());
+
         let target = self
             .targets
             .create_target_with_routing(
@@ -285,24 +320,9 @@ impl AppRuntime {
                     media_item_id: media_item.id,
                     library_id: chosen_lib_id,
                     root_folder_id,
-                    label: input
-                        .label
-                        .or(routed_label)
-                        .unwrap_or_else(|| "Default".to_string()),
+                    label,
                     folder_path,
-                    quality_profile_id: input.quality_profile_id.or_else(|| {
-                        let is_daily = input.series_type == Some(SeriesType::Daily)
-                            || media_item
-                                .series_details
-                                .as_ref()
-                                .is_some_and(|sd| sd.series_type == SeriesType::Daily);
-                        if is_daily {
-                            lib.default_daily_quality_profile_id
-                                .or(lib.default_quality_profile_id)
-                        } else {
-                            lib.default_quality_profile_id
-                        }
-                    }),
+                    quality_profile_id: effective_quality_profile_id,
                     monitored: input.monitored,
                     monitor_preset: input.monitor_preset.unwrap_or(lib.default_monitor_preset),
                     monitor_new_items: input.monitor_new_items.unwrap_or(MonitorNewItems::All),

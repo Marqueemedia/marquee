@@ -54,6 +54,7 @@ pub(super) struct LibraryScanContext {
     pub(super) scan_profile_mode: ScanProfileMode,
     pub(super) resolved_scan_profile_id: Option<QualityProfileId>,
     pub(super) default_tag_ids: Vec<TagId>,
+    pub(super) profile_default_labels: HashMap<i64, String>,
     pub(super) best_match_ctx: Option<BestMatchContext>,
 }
 
@@ -514,6 +515,8 @@ impl ScannerService {
             None
         };
 
+        let profile_default_labels = self.quality.list_profile_default_labels().await?;
+
         Ok(LibraryScanContext {
             library,
             root_folders,
@@ -528,6 +531,7 @@ impl ScannerService {
             scan_profile_mode,
             resolved_scan_profile_id,
             default_tag_ids,
+            profile_default_labels,
             best_match_ctx,
         })
     }

@@ -50,6 +50,7 @@ const filteredSavedProfiles = computed(() => {
     if (!q) return true;
     return (
       p.name.toLowerCase().includes(q) ||
+      (p.default_label ?? '').toLowerCase().includes(q) ||
       p.media_type.toLowerCase().includes(q) ||
       p.source.toLowerCase().includes(q)
     );
@@ -141,6 +142,9 @@ function targetSummary(p: QualityProfileResponse): string {
             </span>
             <span v-if="p.media_type === 'any'" class="chip text-warn">SHARED</span>
             <span v-if="p.simple_config?.archetype === 'tv_daily'" class="chip text-info">DAILY</span>
+            <span v-if="p.default_label" class="chip" title="Default version label">
+              LABEL: {{ p.default_label }}
+            </span>
             <span class="chip uppercase">{{ p.source }}</span>
           </div>
           <div class="font-mono text-[11px] text-muted">

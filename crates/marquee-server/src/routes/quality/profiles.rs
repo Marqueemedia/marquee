@@ -50,6 +50,7 @@ fn default_profile_language() -> String {
 pub struct QualityProfileResponse {
     pub id: QualityProfileId,
     pub name: String,
+    pub default_label: Option<String>,
     pub media_type: VirtualMediaType,
     pub language: String,
     pub mode: ProfileMode,
@@ -73,6 +74,7 @@ impl From<QualityProfileView> for QualityProfileResponse {
         Self {
             id: v.id,
             name: v.name,
+            default_label: v.default_label,
             media_type: v.media_type,
             language: v.language,
             mode: v.mode,
@@ -97,9 +99,20 @@ impl From<QualityProfileView> for QualityProfileResponse {
     }
 }
 
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(de)?))
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SaveQualityProfileBody {
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub default_label: Option<Option<String>>,
     #[serde(default = "default_vmt")]
     pub media_type: VirtualMediaType,
     #[serde(default = "default_profile_language")]
@@ -192,6 +205,7 @@ async fn create_profile(
         .quality
         .create_profile(SaveQualityProfileInput {
             name: body.name,
+            default_label: body.default_label.flatten(),
             media_type: body.media_type,
             language: body.language,
             mode: body.mode,
@@ -276,13 +290,15 @@ async fn update_profile(
         .await?;
     validate_vec_bound("qualities", body.qualities.len(), MAX_QUALITIES)?;
     let format_scores = parse_format_scores(body.format_scores)?;
+    let label_patch = body.default_label;
     let updated = state
         .runtime
         .quality
-        .update_profile(
+        .update_profile_with_label_patch(
             QualityProfileId::new(id),
             SaveQualityProfileInput {
                 name: body.name,
+                default_label: label_patch.clone().flatten(),
                 media_type: body.media_type,
                 language: body.language,
                 mode: body.mode,
@@ -295,6 +311,7 @@ async fn update_profile(
                 format_scores,
                 simple_config: body.simple_config,
             },
+            label_patch,
         )
         .await?;
     state

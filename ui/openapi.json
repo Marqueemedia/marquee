@@ -35308,6 +35308,12 @@
           "config": {
             "$ref": "#/components/schemas/SimpleProfileConfig"
           },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "description": {
             "type": "string"
           },
@@ -38698,7 +38704,10 @@
             "type": "boolean"
           },
           "label": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "library_id": {
             "$ref": "#/components/schemas/LibraryId"
@@ -51920,6 +51929,12 @@
           "cutoff_quality": {
             "type": "string"
           },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "external_id": {
             "type": [
               "string",
@@ -55185,6 +55200,12 @@
           "cutoff_quality": {
             "type": "string"
           },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "format_scores": {
             "type": "object",
             "additionalProperties": {
@@ -56063,6 +56084,12 @@
           "config": {
             "$ref": "#/components/schemas/SimpleProfileConfig"
           },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "description": {
             "type": "string"
           },
@@ -56257,6 +56284,12 @@
           "preset"
         ],
         "properties": {
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "media": {
             "type": "string"
           },
@@ -56362,6 +56395,12 @@
           "target_stage"
         ],
         "properties": {
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "desc": {
             "type": "string"
           },

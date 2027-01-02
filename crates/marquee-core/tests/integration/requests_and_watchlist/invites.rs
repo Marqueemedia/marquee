@@ -1038,7 +1038,8 @@ async fn step2_backup_roundtrip_with_plex_targeted_invite_and_legacy_requests_se
     use marquee_db::entities::{job_schedules, settings};
     use serde_json::json;
 
-    let (rt, _dir) = crate::common::boot_runtime_with_data_dir("step2_backup_roundtrip.sqlite").await;
+    let (rt, _dir) =
+        Box::pin(crate::common::boot_runtime_with_data_dir("step2_backup_roundtrip.sqlite")).await;
     let rt = Arc::new(rt);
     let (admin, _requester, req_role_id) = setup_admin_and_requester(&rt).await;
 

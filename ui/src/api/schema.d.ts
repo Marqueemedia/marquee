@@ -6438,6 +6438,7 @@ export interface components {
         };
         AnimeSimplePreset: {
             config: components["schemas"]["SimpleProfileConfig"];
+            default_label?: string | null;
             description: string;
             id: string;
             name: string;
@@ -7285,7 +7286,7 @@ export interface components {
             /** @description Optional override for inheriting library default tags independently from the quality profile. */
             inherit_library_default_tags?: boolean | null;
             inherit_library_defaults?: boolean;
-            label?: string;
+            label?: string | null;
             library_id: components["schemas"]["LibraryId"];
             minimum_availability?: components["schemas"]["MinimumAvailability"];
             monitor_new_items?: components["schemas"]["MonitorNewItems"];
@@ -10602,6 +10603,7 @@ export interface components {
             /** Format: int32 */
             cutoff_format_score: number;
             cutoff_quality: string;
+            default_label?: string | null;
             external_id?: string | null;
             external_slug?: string | null;
             format_scores: {
@@ -11459,6 +11461,7 @@ export interface components {
             /** Format: int32 */
             cutoff_format_score?: number;
             cutoff_quality: string;
+            default_label?: string | null;
             format_scores?: {
                 [key: string]: number;
             };
@@ -11683,6 +11686,7 @@ export interface components {
         };
         SimpleAnimePresetDef: {
             config: components["schemas"]["SimpleProfileConfig"];
+            default_label?: string | null;
             description: string;
             id: string;
             name: string;
@@ -11746,6 +11750,7 @@ export interface components {
             size_strategy?: string;
         };
         SimpleQuickFillTemplate: {
+            default_label?: string | null;
             media: string;
             name: string;
             preset: string;
@@ -11773,6 +11778,7 @@ export interface components {
             tiers: string[];
         };
         SimpleStarterPreset: {
+            default_label?: string | null;
             desc: string;
             id: string;
             label: string;

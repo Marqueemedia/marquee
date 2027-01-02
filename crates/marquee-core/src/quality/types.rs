@@ -41,6 +41,7 @@ pub struct UpdateQualityDefinitionInput {
 pub struct QualityProfileView {
     pub id: QualityProfileId,
     pub name: String,
+    pub default_label: Option<String>,
     pub media_type: VirtualMediaType,
     pub language: String,
     pub mode: ProfileMode,
@@ -62,6 +63,7 @@ pub struct QualityProfileView {
 #[derive(Debug, Clone)]
 pub struct SaveQualityProfileInput {
     pub name: String,
+    pub default_label: Option<String>,
     pub media_type: VirtualMediaType,
     pub language: String,
     pub mode: ProfileMode,

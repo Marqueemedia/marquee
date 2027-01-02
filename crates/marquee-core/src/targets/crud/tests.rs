@@ -830,6 +830,7 @@ async fn default_daily_quality_profile_validates_and_auto_routes_daily_series() 
         .update_profile(
             daily_pid,
             crate::quality::SaveQualityProfileInput {
+                default_label: None,
                 name: daily_view.name,
                 media_type: marquee_domain::VirtualMediaType::Movie,
                 language: daily_view.language,
@@ -900,6 +901,7 @@ async fn pg_concurrent_daily_profile_update_and_delete_lock_ordering() {
     let daily_temp = rt
         .quality
         .create_profile(crate::quality::SaveQualityProfileInput {
+            default_label: None,
             name: format!("PG Daily {tag}"),
             media_type: marquee_domain::VirtualMediaType::Series,
             language: "any".to_string(),

@@ -101,6 +101,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
     let adv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "HD Bluray + WEB".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -137,6 +138,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
     let simple_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Simple 4K HDR".to_string(),
             media_type: VirtualMediaType::Any,
@@ -343,12 +345,51 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
     assert_eq!(apply1.custom_formats_upserted, 1);
     assert_eq!(apply1.profiles_upserted, 1);
 
+    let synced_prof = rt
+        .quality
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.external_id.as_deref() == Some("trash:prof-uhd"))
+        .expect("synced TRaSH profile");
+    assert_eq!(synced_prof.default_label, None);
+    let updated_prof = rt
+        .quality
+        .update_profile(
+            synced_prof.id,
+            SaveQualityProfileInput {
+                name: synced_prof.name.clone(),
+                default_label: Some("4K TRaSH".to_string()),
+                media_type: synced_prof.media_type,
+                language: synced_prof.language.clone(),
+                mode: synced_prof.mode,
+                upgrade_allowed: synced_prof.upgrade_allowed,
+                cutoff_quality: synced_prof.cutoff_quality.clone(),
+                min_format_score: synced_prof.min_format_score,
+                cutoff_format_score: synced_prof.cutoff_format_score,
+                min_upgrade_increment: synced_prof.min_upgrade_increment,
+                qualities: synced_prof.qualities.clone(),
+                format_scores: synced_prof.format_scores.clone(),
+                simple_config: synced_prof.simple_config.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_prof.default_label.as_deref(), Some("4K TRaSH"));
+
     let apply2 = rt
         .quality
         .apply_sync_bundle(Some(src.id), &bundle)
         .await
         .unwrap();
     assert_eq!(apply2.custom_formats_upserted, 1);
+    let after_resync = rt.quality.get_profile(synced_prof.id).await.unwrap();
+    assert_eq!(
+        after_resync.default_label.as_deref(),
+        Some("4K TRaSH"),
+        "re-syncing a quality profile must preserve admin-configured default_label"
+    );
     let synced_src = rt
         .quality
         .list_sync_sources()
@@ -383,6 +424,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
     let qp = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "1080p Target Profile".to_string(),
             media_type: VirtualMediaType::Any,
@@ -626,6 +668,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
         .update_profile(
             qp.id,
             SaveQualityProfileInput {
+                default_label: None,
                 language: "any".to_string(),
                 name: "1080p Target Profile".to_string(),
                 media_type: VirtualMediaType::Any,
@@ -729,6 +772,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
     let qp = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "1080p Target Profile".to_string(),
             media_type: VirtualMediaType::Any,
@@ -1087,6 +1131,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
     let bad_cutoff = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Bad Cutoff".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -1113,6 +1158,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
     let simple_p = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Switchable Profile".to_string(),
             media_type: VirtualMediaType::Any,
@@ -1142,6 +1188,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
         .update_profile(
             simple_p.id,
             SaveQualityProfileInput {
+                default_label: None,
                 language: "any".to_string(),
                 name: "Switchable Profile".to_string(),
                 media_type: VirtualMediaType::Any,
@@ -1296,6 +1343,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
     let prof_for_show = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Show Sync Cutoff".to_string(),
             media_type: VirtualMediaType::Series,
@@ -2439,4 +2487,188 @@ async fn diff_review_targets_exclusions_folder_collision_and_none_preset_sync() 
     );
     let unmon_after = rt.targets.get_target(vt_unmon.summary.id).await.unwrap();
     assert!(unmon_after.episodes.iter().all(|e| !e.monitored));
+}
+
+#[tokio::test]
+async fn quick_add_media_default_label_precedence_with_routing_rules() {
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("quick_add_movies");
+    std::fs::create_dir_all(&lib_root).unwrap();
+
+    let prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            default_label: Some("4K HDR".to_string()),
+            name: "Ultra HD Living Room".to_string(),
+            media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
+                name: "Bluray-2160p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Main Movies Library".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(prof.id),
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![lib_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. Omitted label (Android payload) stamps profile.default_label.
+    let res1 = rt
+        .quick_add_media(marquee_core::QuickAddMediaInput {
+            media_type: MediaType::Movie,
+            title: "Blade Runner".to_string(),
+            year: Some(1982),
+            tmdb_id: Some(78),
+            tvdb_id: None,
+            imdb_id: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            library_id: None,
+            root_folder_id: None,
+            folder_path: None,
+            label: None,
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: None,
+            monitor_new_items: None,
+            series_type: None,
+            episode_ordering: None,
+            minimum_availability: None,
+            use_season_folders: false,
+            tag_ids: vec![],
+            search_on_add: false,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res1.target.summary.label, "4K HDR");
+
+    // 2. Matched routing rule WITHOUT default_label: profile.default_label beats default_label_from_library.
+    let rule = rt
+        .routing
+        .create_rule(marquee_core::CreateRoutingRuleInput {
+            name: "Route 4K".to_string(),
+            enabled: true,
+            priority: Some(1),
+            media_type: MediaType::Movie,
+            conditions: marquee_domain::RoutingConditions {
+                quality_profile_ids: vec![prof.id],
+                ..Default::default()
+            },
+            target_library_id: lib.id,
+            target_root_folder_id: lib.root_folders[0].id,
+            default_label: None,
+            auto_move_on_retag: false,
+            relocate_on_import: false,
+            import_conflict_policy: marquee_domain::ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+    let res2 = rt
+        .quick_add_media(marquee_core::QuickAddMediaInput {
+            media_type: MediaType::Movie,
+            title: "Arrival".to_string(),
+            year: Some(2016),
+            tmdb_id: Some(329865),
+            tvdb_id: None,
+            imdb_id: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            library_id: None,
+            root_folder_id: None,
+            folder_path: None,
+            label: None,
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: None,
+            monitor_new_items: None,
+            series_type: None,
+            episode_ordering: None,
+            minimum_availability: None,
+            use_season_folders: false,
+            tag_ids: vec![],
+            search_on_add: false,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.target.summary.label, "4K HDR");
+
+    // 3. Explicit routing rule default_label overrides profile.default_label.
+    rt.routing
+        .update_rule(
+            rule.id,
+            marquee_core::UpdateRoutingRuleInput {
+                default_label: Some(Some("Theater Rule".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let res3 = rt
+        .quick_add_media(marquee_core::QuickAddMediaInput {
+            media_type: MediaType::Movie,
+            title: "Interstellar".to_string(),
+            year: Some(2014),
+            tmdb_id: Some(157336),
+            tvdb_id: None,
+            imdb_id: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            library_id: None,
+            root_folder_id: None,
+            folder_path: None,
+            label: None,
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: None,
+            monitor_new_items: None,
+            series_type: None,
+            episode_ordering: None,
+            minimum_availability: None,
+            use_season_folders: false,
+            tag_ids: vec![],
+            search_on_add: false,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res3.target.summary.label, "Theater Rule");
 }

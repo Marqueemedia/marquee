@@ -43,6 +43,7 @@ export interface LifecycleStage {
 export interface SimplePreset {
   id: string;
   label: string;
+  defaultLabel: string | null;
   desc: string;
   startStage: string;
   targetStage: string;
@@ -52,11 +53,13 @@ export interface QuickFillTemplate {
   name: string;
   media: VirtualMediaType;
   preset: string;
+  defaultLabel: string | null;
 }
 
 export interface DraftState {
   id: string;
   name: string;
+  default_label: string;
   media_type: VirtualMediaType;
   language: string;
   mode: 'simple' | 'advanced';
@@ -191,6 +194,7 @@ export function catalogPresets(
   return (raw ?? []).map((p) => ({
     id: p.id,
     label: p.label,
+    defaultLabel: p.default_label ?? null,
     desc: p.desc,
     startStage: p.start_stage,
     targetStage: p.target_stage,
@@ -202,6 +206,7 @@ export function catalogQuickFillTemplates(catalog: SimpleCatalog | null): QuickF
     name: t.name,
     media: t.media as VirtualMediaType,
     preset: t.preset,
+    defaultLabel: t.default_label ?? null,
   }));
 }
 
@@ -447,6 +452,7 @@ export function toDraft(
   return {
     id: String(p.id),
     name: p.name,
+    default_label: p.default_label ?? '',
     media_type: p.media_type,
     language: p.language || 'any',
     mode: p.mode,

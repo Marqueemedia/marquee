@@ -116,15 +116,17 @@ export interface AutoLabelContext {
   defaultLabelFromLibrary: boolean;
   libraryById: (libId: string) => LibraryResponse | null;
   profileNameFor: (profileId: string) => string;
+  profileDefaultLabelFor?: (profileId: string) => string;
 }
 
 /**
  * Computes non-colliding labels for all untouched drafts while respecting:
  * 1. Explicit targeting fields (Edition / Target Audio Language)
- * 2. Active routing rule label suggestion
- * 3. Owning Library name (when multiple distinct libraries are involved and unique per library)
- * 4. Quality Profile name (when multiple versions share the same library)
- * 5. 'Default' for a single untouched version with no siblings
+ * 2. Active routing rule explicit `default_label`
+ * 3. Quality Profile `default_label`
+ * 4. Owning Library name (when multiple distinct libraries are involved and unique per library)
+ * 5. Quality Profile name (when multiple versions share the same library)
+ * 6. 'Default' for a single untouched version with no siblings
  */
 export function applyAutoLabels(drafts: DraftVersionTarget[], ctx: AutoLabelContext): void {
   if (drafts.length === 0) return;
@@ -165,8 +167,15 @@ export function applyAutoLabels(drafts: DraftVersionTarget[], ctx: AutoLabelCont
       !d.routingOverridden &&
       d.routingEval?.evaluation.matched_rule_id &&
       String(d.routingEval.evaluation.target_library_id) === d.libraryId
-        ? (d.routingEval.resolved_label ?? d.routingEval.evaluation.default_label ?? null)
+        ? (d.routingEval.evaluation.default_label ?? null)
         : null;
+    const matchedRuleFallbackLabel =
+      !d.routingOverridden &&
+      d.routingEval?.evaluation.matched_rule_id &&
+      String(d.routingEval.evaluation.target_library_id) === d.libraryId
+        ? (d.routingEval.resolved_label ?? null)
+        : null;
+    const profDefaultLabel = ctx.profileDefaultLabelFor?.(d.profileId) || '';
     const profName = ctx.profileNameFor(d.profileId);
 
     let candidate: string;
@@ -174,6 +183,10 @@ export function applyAutoLabels(drafts: DraftVersionTarget[], ctx: AutoLabelCont
       candidate = targetingLabel;
     } else if (matchedRuleLabel) {
       candidate = matchedRuleLabel;
+    } else if (profDefaultLabel) {
+      candidate = profDefaultLabel;
+    } else if (matchedRuleFallbackLabel) {
+      candidate = matchedRuleFallbackLabel;
     } else if (totalInThisLib === 1 && isMultiLibContext && ctx.defaultLabelFromLibrary && lib) {
       candidate = lib.name;
     } else if (totalInThisLib > 1 && profName) {

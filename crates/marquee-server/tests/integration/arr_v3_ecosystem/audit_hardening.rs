@@ -317,6 +317,7 @@ async fn arr_v3_audit_h5_h6_h11_quality_scoping_and_preservation() {
     let qp = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "Japanese Group".into(),
             media_type: VirtualMediaType::Movie,
             language: "Japanese".into(),
@@ -1700,6 +1701,7 @@ async fn arr_v3_slice2c_release_strict_ids_indexer_cache_bulk_queue_and_audit() 
     let prof = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "Slice2C Push".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,

@@ -349,6 +349,7 @@ pub(super) async fn prefilter_sync_bundle_on_read(
             let updated_sim = quality_profiles::Model {
                 id: 0,
                 name: effective_name,
+                default_label: existing.default_label.clone(),
                 media_type: norm_media.as_str().to_string(),
                 language: existing.language.clone(),
                 mode: ProfileMode::Advanced.as_str().to_string(),
@@ -389,6 +390,7 @@ pub(super) async fn prefilter_sync_bundle_on_read(
             let inserted_sim = quality_profiles::Model {
                 id: 0,
                 name: effective_name,
+                default_label: None,
                 media_type: norm_media.as_str().to_string(),
                 language: "any".to_string(),
                 mode: ProfileMode::Advanced.as_str().to_string(),

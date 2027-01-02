@@ -548,6 +548,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
     let prof = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "Wave4 1080p".to_string(),
             media_type: VirtualMediaType::Movie,
             language: "any".to_string(),

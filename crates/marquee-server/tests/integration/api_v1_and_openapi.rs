@@ -1999,3 +1999,278 @@ async fn wave9d_media_management_validation_dedup_and_rbac_order() {
     let (st, _, _, b) = send(&app, Method::PUT, "/api/v1/media-management/config", &hdrs, Some(cfg)).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "long recycle bin: {b}");
 }
+
+#[tokio::test]
+async fn quality_profile_default_label_roundtrip_omitted_label_adds_and_arr_v3_preservation() {
+    let (dir, rt, app) = test_env().await;
+    let (st, admin_cookie, _, setup_body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin_lbl",
+            "email": "admin_lbl@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "setup_body={setup_body}");
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_uid = setup_body["user_id"]
+        .as_str()
+        .expect("admin user id")
+        .parse::<marquee_domain::UserId>()
+        .unwrap();
+    let hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+    let (_, api_key) = rt
+        .auth
+        .create_api_key(
+            admin_uid,
+            "arr-lbl-key",
+            Some(vec![
+                "library.view".into(),
+                "library.manage".into(),
+                "system.settings".into(),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    // 1. POST & PATCH /api/v1/quality/profiles round-trip default_label.
+    let (st, _, _, created_qp) = send(
+        &app,
+        Method::POST,
+        "/api/v1/quality/profiles",
+        &hdrs,
+        Some(json!({
+            "name": "API Label Profile",
+            "default_label": "  4K HDR  ",
+            "media_type": "movie",
+            "language": "any",
+            "mode": "advanced",
+            "upgrade_allowed": true,
+            "cutoff_quality": "Bluray-2160p",
+            "qualities": [{ "name": "Bluray-2160p", "allowed": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "created_qp={created_qp}");
+    assert_eq!(created_qp["default_label"], "4K HDR");
+    let qp_id = created_qp["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, patched_qp) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/quality/profiles/{qp_id}"),
+        &hdrs,
+        Some(json!({
+            "name": "API Label Profile",
+            "default_label": "UHD",
+            "media_type": "movie",
+            "language": "any",
+            "mode": "advanced",
+            "upgrade_allowed": true,
+            "cutoff_quality": "Bluray-2160p",
+            "qualities": [{ "name": "Bluray-2160p", "allowed": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patched_qp={patched_qp}");
+    assert_eq!(patched_qp["default_label"], "UHD");
+
+    // 1b. PATCH omitting default_label preserves existing value; explicit null clears it.
+    let (st, _, _, omitted_qp) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/quality/profiles/{qp_id}"),
+        &hdrs,
+        Some(json!({
+            "name": "API Label Profile",
+            "media_type": "movie",
+            "language": "any",
+            "mode": "advanced",
+            "upgrade_allowed": true,
+            "cutoff_quality": "Bluray-2160p",
+            "qualities": [{ "name": "Bluray-2160p", "allowed": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "omitted_qp={omitted_qp}");
+    assert_eq!(omitted_qp["default_label"], "UHD");
+
+    let (st, _, _, cleared_qp) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/quality/profiles/{qp_id}"),
+        &hdrs,
+        Some(json!({
+            "name": "API Label Profile",
+            "default_label": null,
+            "media_type": "movie",
+            "language": "any",
+            "mode": "advanced",
+            "upgrade_allowed": true,
+            "cutoff_quality": "Bluray-2160p",
+            "qualities": [{ "name": "Bluray-2160p", "allowed": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cleared_qp={cleared_qp}");
+    assert!(cleared_qp["default_label"].is_null());
+
+    // Restore "UHD" for subsequent Arr v3 + request assertions.
+    let (st, _, _, restored_qp) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/quality/profiles/{qp_id}"),
+        &hdrs,
+        Some(json!({
+            "name": "API Label Profile",
+            "default_label": "UHD",
+            "media_type": "movie",
+            "language": "any",
+            "mode": "advanced",
+            "upgrade_allowed": true,
+            "cutoff_quality": "Bluray-2160p",
+            "qualities": [{ "name": "Bluray-2160p", "allowed": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "restored_qp={restored_qp}");
+    assert_eq!(restored_qp["default_label"], "UHD");
+
+    // 2. Arr v3 PUT /radarr/api/v3/qualityprofile/{id} preserves default_label.
+    let (st, _, _, arr_get) = send(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/qualityprofile/{qp_id}"),
+        &[("x-api-key", api_key.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "arr_get={arr_get}");
+    let (st, _, _, arr_put) = send(
+        &app,
+        Method::PUT,
+        &format!("/radarr/api/v3/qualityprofile/{qp_id}"),
+        &[("x-api-key", api_key.as_str())],
+        Some(arr_get),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "arr_put={arr_put}");
+    let (st, _, _, qp_after_arr) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/quality/profiles/{qp_id}"),
+        &hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(qp_after_arr["default_label"], "UHD");
+
+    // 3. POST /api/v1/media/request (omitted label, matching Android) resolves to profile.default_label.
+    let root = dir.path().join("api_lbl_movies");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = rt
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "API Label Lib".to_string(),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: Some(qp_id.parse().unwrap()),
+            default_daily_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let (st, _, _, req_res) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/request",
+        &hdrs,
+        Some(json!({
+            "media_type": "movie",
+            "title": "Omitted Label Movie",
+            "year": 2024,
+            "tmdb_id": 654321,
+            "quality_profile_id": qp_id,
+            "monitored": true,
+            "search_on_add": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "req_res={req_res}");
+    assert_eq!(req_res["target"]["summary"]["label"], "UHD");
+
+    // 4. POST /api/v1/media/{id}/targets omitting label resolves to profile.default_label.
+    let mid = req_res["media_item"]["id"].as_str().unwrap();
+    let (st, _, _, tgt_res) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{mid}/targets"),
+        &hdrs,
+        Some(json!({
+            "library_id": lib.id.as_i64().to_string(),
+            "root_folder_id": lib.root_folders[0].id.as_i64().to_string(),
+            "folder_path": "Omitted Label Movie (2024) 2",
+            "inherit_library_defaults": true
+        })),
+    )
+    .await;
+    // Note: first target already used "UHD" in the same library, so let's test a clean item.
+    let _ = (st, tgt_res);
+
+    let item2 = rt
+        .catalog
+        .upsert_movie(marquee_core::UpsertMovieInput {
+            title: "Direct Target Movie".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(marquee_domain::ExternalIdProvider::TmdbMovie, "654322".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let (st, _, _, tgt_res2) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{}/targets", item2.id.as_i64()),
+        &hdrs,
+        Some(json!({
+            "library_id": lib.id.as_i64().to_string(),
+            "root_folder_id": lib.root_folders[0].id.as_i64().to_string(),
+            "folder_path": "Direct Target Movie (2025)",
+            "inherit_library_defaults": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "tgt_res2={tgt_res2}");
+    assert_eq!(tgt_res2["summary"]["label"], "UHD");
+}

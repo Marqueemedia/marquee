@@ -29,6 +29,7 @@ pub(super) const KEY_PLEX_DISCOVERY_CLIENT_ID: &str = "auth.plex.discovery_clien
 pub(super) const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 pub(super) const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
 pub(super) const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
+pub(super) const KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED: &str = "quality.simple_default_labels_v1_backfilled";
 pub(super) const KEY_SERIES_ROLLUPS_V2_BACKFILLED: &str = "catalog.series_rollups_v2_backfilled";
 
 /// Declares whether a registered setting key is exported during configuration backups.
@@ -222,6 +223,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
     },
     SettingDescriptor {
         key: KEY_SIMPLE_STAGE_GROUPS_BACKFILLED,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
         triggers_schedule_resync: false,

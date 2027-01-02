@@ -361,6 +361,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
     let switched = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Cutoff Profile".to_string(),
             media_type: VirtualMediaType::Any,

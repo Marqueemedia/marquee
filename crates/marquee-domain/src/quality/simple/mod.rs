@@ -20,7 +20,8 @@ use super::{QualityProfile, QualityTierConfig};
 pub use self::catalog::{
     COMPACT_SAFE_ENCODER_GROUPS, FALLBACK_BAD_GROUPS, ScopedSizeTiers, SimpleAnimePresetDef,
     SimpleCatalog, SimpleQuickFillTemplate, SimpleSizeStrategyDef, SimpleStageDef,
-    SimpleStarterPreset, anime_simple_presets, simple_catalog,
+    SimpleStarterPreset, anime_simple_presets, derive_default_label_from_profile_name,
+    simple_catalog,
 };
 pub use self::rules::{
     evaluate_simple_rules, evaluate_simple_rules_with_bonuses, evaluate_simple_rules_with_context,
@@ -438,6 +439,7 @@ impl Default for SimpleProfileConfig {
 pub struct AnimeSimplePreset {
     pub id: &'static str,
     pub name: &'static str,
+    pub default_label: Option<&'static str>,
     pub description: &'static str,
     pub recommended_cutoff: &'static str,
     pub config: SimpleProfileConfig,

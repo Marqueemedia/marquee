@@ -679,6 +679,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV Profile".to_string(),
             media_type: VirtualMediaType::Series,

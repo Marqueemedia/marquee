@@ -340,6 +340,7 @@ async function toggleProfileMode(p: QualityProfileResponse): Promise<boolean> {
     const baseSimple = defaultSimpleConfigForMedia(p.media_type, true);
     await updateQualityProfile(String(p.id), {
       name: p.name,
+      default_label: p.default_label ?? null,
       media_type: p.media_type,
       mode: nextMode,
       language: p.language || 'any',

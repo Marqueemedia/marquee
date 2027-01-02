@@ -153,7 +153,7 @@ async fn seed_runtime_and_user(
 
 #[tokio::test]
 async fn missing_prequels_and_atomic_batch_request_validation() {
-    let (_dir, rt, principal, _lib_id, qp_id) = seed_runtime_and_user(false).await;
+    let (_dir, rt, principal, _lib_id, qp_id) = Box::pin(seed_runtime_and_user(false)).await;
     let now = Utc::now().fixed_offset();
 
     // Seed 3-movie franchise (2002 missing, 2007 missing, 2025 target).
@@ -270,7 +270,7 @@ async fn missing_prequels_and_atomic_batch_request_validation() {
 
 #[tokio::test]
 async fn sequel_warmup_respects_flag_exclusions_and_monitors_next_season() {
-    let (_dir, rt, principal, lib_id, qp_id) = seed_runtime_and_user(false).await;
+    let (_dir, rt, principal, lib_id, qp_id) = Box::pin(seed_runtime_and_user(false)).await;
     let now = Utc::now().fixed_offset();
 
     // Seed movie part 1 (watched) + part 2 (released sequel) + TV series S1 finale -> S2.

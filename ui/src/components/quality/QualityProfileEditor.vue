@@ -271,6 +271,7 @@ async function saveProfile(): Promise<void> {
     const d = draft.value;
     await updateQualityProfile(d.id, {
       name: d.name.trim() || 'Quality Profile',
+      default_label: d.default_label.trim() || null,
       media_type: d.media_type,
       language: d.language || 'any',
       mode: d.mode,

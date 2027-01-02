@@ -18,7 +18,8 @@ use marquee_db::pools::DbPools;
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, CompiledRuleset, FormatCondition, SimpleProfileConfig,
-    anime_simple_presets, is_remux_tier, simple_stage_group_for_profile,
+    anime_simple_presets, derive_default_label_from_profile_name, is_remux_tier,
+    simple::simple_catalog, simple_stage_group_for_profile,
 };
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
@@ -196,12 +197,21 @@ pub(super) async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<
         ),
     ];
 
+    let cat = simple_catalog();
     for &(name, media_type, preset_id, cutoff, allowed) in simple_specs {
         let cfg = SimpleProfileConfig::for_starter_preset(preset_id).unwrap_or_default();
         let cfg_json = serde_json::to_string(&cfg)?;
+        let default_label = cat
+            .movie_presets
+            .iter()
+            .chain(cat.tv_presets.iter())
+            .find(|p| p.id.eq_ignore_ascii_case(preset_id))
+            .and_then(|p| p.default_label.clone())
+            .or_else(|| derive_default_label_from_profile_name(name));
         insert_seeded_profile_tx(
             tx,
             name,
+            default_label.as_deref(),
             media_type,
             "simple",
             cutoff,
@@ -268,9 +278,14 @@ async fn seed_anime_profiles_inner(pools: &DbPools, force_reseed_missing: bool) 
                         _ => &["Remux-1080p", "Bluray-1080p", "WEBDL-1080p"],
                     };
                     let cfg_json = serde_json::to_string(&preset.config)?;
+                    let default_label = preset
+                        .default_label
+                        .map(str::to_string)
+                        .or_else(|| derive_default_label_from_profile_name(preset.name));
                     insert_seeded_profile_tx(
                         tx,
                         preset.name,
+                        default_label.as_deref(),
                         "anime",
                         "simple",
                         preset.recommended_cutoff,
@@ -306,6 +321,7 @@ async fn seed_anime_profiles_inner(pools: &DbPools, force_reseed_missing: bool) 
 async fn insert_seeded_profile_tx(
     tx: &DatabaseTransaction,
     name: &str,
+    default_label: Option<&str>,
     media_type: &str,
     mode: &str,
     cutoff_quality: &str,
@@ -340,6 +356,7 @@ async fn insert_seeded_profile_tx(
     };
     let inserted = quality_profiles::Entity::insert(quality_profiles::ActiveModel {
         name: Set(name.to_string()),
+        default_label: Set(default_label.map(str::to_string)),
         media_type: Set(media_type.to_string()),
         language: Set("any".to_string()),
         mode: Set(mode.to_string()),

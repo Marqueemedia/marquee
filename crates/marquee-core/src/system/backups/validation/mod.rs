@@ -38,8 +38,8 @@ use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, WatchlistSettings};
 use super::settings_registry::{
     KEY_ANIME_QUALITY_SEEDED, KEY_BAD_GROUPS_FEED, KEY_BUILTIN_QUALITY_SEEDED,
     KEY_PLEX_CLIENT_ID, KEY_PROWLARR_API_KEY, KEY_PROWLARR_CONFIG,
-    KEY_SERIES_ROLLUPS_V2_BACKFILLED, KEY_SIMPLE_STAGE_GROUPS_BACKFILLED,
-    is_allowed_setting_key,
+    KEY_SERIES_ROLLUPS_V2_BACKFILLED, KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED,
+    KEY_SIMPLE_STAGE_GROUPS_BACKFILLED, is_allowed_setting_key,
 };
 
 use self::domains::{
@@ -360,6 +360,7 @@ pub(super) fn validate_known_setting_json(
         KEY_BUILTIN_QUALITY_SEEDED
         | KEY_ANIME_QUALITY_SEEDED
         | KEY_SIMPLE_STAGE_GROUPS_BACKFILLED
+        | KEY_SIMPLE_DEFAULT_LABELS_BACKFILLED
         | KEY_SERIES_ROLLUPS_V2_BACKFILLED
         | KEY_PERSONAL_LISTS_PERM_BACKFILLED => {
             if !matches!(json_text.trim(), "true" | "false" | "1" | "0") {

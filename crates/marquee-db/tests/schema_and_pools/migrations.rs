@@ -4423,8 +4423,8 @@ async fn m0043_subtitle_provider_sub_id_text_and_down_dedup() {
 
     pools.close_gracefully().await;
 
-    // Down deduplicates the two colliding truncated blocklist entries and narrows cleanly; up widens back.
-    crate::common::assert_sqlite_migration_down_up_preserves_tables(&url, 1, &[]).await;
+    // Down rolls back m0044 + m0043, deduplicating the two colliding truncated blocklist entries and narrowing cleanly; up widens back.
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(&url, 2, &[]).await;
 
     let reopened = DbPools::connect_and_migrate(&url).await.expect("reconnect");
     let sub_after = media_subtitles::Entity::find_by_id(sub_id)
@@ -4445,6 +4445,120 @@ async fn m0043_subtitle_provider_sub_id_text_and_down_dedup() {
         .expect("read blocklist");
     assert_eq!(bl_after.len(), 1, "colliding blocklist rows deduplicated on down()");
     assert_eq!(bl_after[0].provider_sub_id, &long_id_1[..128]);
+    reopened.close_gracefully().await;
+}
+
+#[tokio::test]
+async fn migration_000044_quality_profile_default_label_preserves_fk_children_roundtrip() {
+    use marquee_db::entities::{libraries, media_items, quality_profiles, root_folders, version_targets};
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_000044_default_label.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    let (qp_id, lib_id, target_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("Movies — 4K HDR".to_string()),
+                    default_label: Set(Some("4K HDR".to_string())),
+                    media_type: Set("movie".to_string()),
+                    language: Set("any".to_string()),
+                    mode: Set("simple".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("Bluray-2160p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("simple".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let lib = libraries::ActiveModel {
+                    name: Set("4K Lib".to_string()),
+                    media_type: Set("movie".to_string()),
+                    default_quality_profile_id: Set(Some(qp.id)),
+                    scan_quality_profile_mode: Set("library_default".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/4k".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Dune".to_string()),
+                    sort_title: Set("dune".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("4K HDR".to_string()),
+                    folder_path: Set("Dune (2021)".to_string()),
+                    quality_profile_id: Set(Some(qp.id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((qp.id, lib.id, target.id))
+            })
+        })
+        .await
+        .expect("insert populated profile and FK children");
+
+    pools.close_gracefully().await;
+
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(&url, 1, &[]).await;
+
+    let reopened = DbPools::connect_and_migrate(&url).await.expect("reconnect");
+    let qp_after = quality_profiles::Entity::find_by_id(qp_id)
+        .one(reopened.read().conn())
+        .await
+        .unwrap()
+        .expect("profile preserved");
+    assert_eq!(qp_after.default_label, None, "re-added column defaults to NULL");
+    let lib_after = libraries::Entity::find_by_id(lib_id)
+        .one(reopened.read().conn())
+        .await
+        .unwrap()
+        .expect("library preserved");
+    assert_eq!(lib_after.default_quality_profile_id, Some(qp_id));
+    let target_after = version_targets::Entity::find_by_id(target_id)
+        .one(reopened.read().conn())
+        .await
+        .unwrap()
+        .expect("version target preserved");
+    assert_eq!(target_after.quality_profile_id, Some(qp_id));
     reopened.close_gracefully().await;
 }
 

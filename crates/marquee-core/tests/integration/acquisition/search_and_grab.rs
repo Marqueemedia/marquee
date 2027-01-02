@@ -394,6 +394,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
     let tv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV 1080p".to_string(),
             media_type: VirtualMediaType::Series,
@@ -1385,6 +1386,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
     let tv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV 1080p Overlap".to_string(),
             media_type: VirtualMediaType::Series,
@@ -1936,6 +1938,7 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
     let profile = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "1080p English Only".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -2542,6 +2545,7 @@ async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_s
     let tv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV Any".to_string(),
             media_type: VirtualMediaType::Series,
@@ -2983,6 +2987,7 @@ async fn whole_series_auto_search_queries_each_monitored_season_separately() {
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "TV MultiSeason Profile".into(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -3910,6 +3915,7 @@ async fn wave5c_ongoing_series_rss_and_sweep_include_newly_aired_and_protect_wat
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "TV 1080p 5C".to_string(),
             media_type: VirtualMediaType::Series,
@@ -4390,6 +4396,7 @@ async fn audit_force_replace_bypasses_delay_profile_and_searches_all_monitored_s
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             name: "TV ForceReplace Profile".into(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,

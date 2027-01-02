@@ -8,6 +8,7 @@ pub struct Model {
     pub id: i64,
     #[sea_orm(unique)]
     pub name: String,
+    pub default_label: Option<String>,
     pub media_type: String,
     pub language: String,
     pub mode: String,

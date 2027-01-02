@@ -30,6 +30,18 @@ pub(in crate::quality) fn validate_profile_input(
             Some("name"),
         ));
     }
+    input.default_label = match input.default_label.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(lbl) => {
+            if lbl.chars().count() > 64 || lbl.chars().any(char::is_control) {
+                return Err(CoreError::validation(
+                    "Default version label must be at most 64 non-control characters",
+                    Some("default_label"),
+                ));
+            }
+            Some(lbl.to_string())
+        }
+    };
     input.language = {
         let trimmed = input.language.trim();
         if trimmed.is_empty() {

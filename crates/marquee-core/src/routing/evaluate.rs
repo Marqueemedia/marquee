@@ -43,13 +43,22 @@ impl RoutingService {
         let rules = self.list_rules().await?;
         let specs: Vec<RoutingRuleSpec> = rules.iter().map(RoutingRuleView::to_spec).collect();
 
-        let profile_strict_res = match input.quality_profile_id {
-            Some(pid) => match self.quality.get_domain_profile(pid).await {
-                Ok(prof) => profile_strict_resolutions(&prof),
-                Err(CoreError::NotFound(_)) => Vec::new(),
+        let (profile_strict_res, profile_default_label) = match input.quality_profile_id {
+            Some(pid) => match self.quality.get_profile(pid).await {
+                Ok(view) => {
+                    let prof = crate::quality::profile_view_to_domain(&view);
+                    let default_label = view
+                        .default_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    (profile_strict_resolutions(&prof), default_label)
+                }
+                Err(CoreError::NotFound(_)) => (Vec::new(), None),
                 Err(err) => return Err(err),
             },
-            None => Vec::new(),
+            None => (Vec::new(), None),
         };
 
         let conn = self.db.read().conn();
@@ -121,6 +130,7 @@ impl RoutingService {
         let resolved_label = evaluation
             .default_label
             .clone()
+            .or_else(|| profile_default_label.clone())
             .or_else(|| {
                 if settings.default_label_from_library {
                     target_library_name.clone()
@@ -175,7 +185,10 @@ impl RoutingService {
                     raw_folder_path.to_string()
                 };
                 let label = resolve_proposed_label(
-                    evaluation.default_label.as_deref(),
+                    evaluation
+                        .default_label
+                        .as_deref()
+                        .or(profile_default_label.as_deref()),
                     target_library_name.as_deref().filter(|_| settings.default_label_from_library),
                     input.proposed_label.as_deref(),
                     true,

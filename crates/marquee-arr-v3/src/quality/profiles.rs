@@ -405,6 +405,7 @@ fn parse_quality_profile_input(
 
     Ok(SaveQualityProfileInput {
         name,
+        default_label: existing.and_then(|e| e.default_label.clone()),
         media_type,
         language,
         mode: ProfileMode::Advanced,
@@ -727,6 +728,7 @@ mod tests {
         let p = QualityProfileView {
             id: QualityProfileId::new(10),
             name: "Movies — 1080p".to_string(),
+            default_label: None,
             media_type: VirtualMediaType::Movie,
             language: "any".to_string(),
             mode: ProfileMode::Simple,

@@ -708,6 +708,7 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
     let prof_any = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Any Movie".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -2992,6 +2993,7 @@ fn make_simple_movie_profile_input(
     media_type: marquee_domain::VirtualMediaType,
 ) -> marquee_core::SaveQualityProfileInput {
     marquee_core::SaveQualityProfileInput {
+        default_label: None,
         language: "any".to_string(),
         name: name.to_string(),
         media_type,

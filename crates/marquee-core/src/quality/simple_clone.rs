@@ -147,6 +147,7 @@ impl QualityService {
 
                     let inserted = quality_profiles::ActiveModel {
                         name: Set(final_name),
+                        default_label: Set(existing.default_label.clone()),
                         media_type: Set(existing.media_type.as_str().to_string()),
                         language: Set(existing.language.clone()),
                         mode: Set(ProfileMode::Advanced.as_str().to_string()),
@@ -1109,6 +1110,7 @@ mod tests {
         let profile = QualityProfileView {
             id: QualityProfileId::new(42),
             name: "Simple Test".to_string(),
+            default_label: None,
             media_type: VirtualMediaType::Movie,
             language: "any".to_string(),
             mode: ProfileMode::Simple,
@@ -1178,6 +1180,7 @@ mod tests {
         }
         let kids_view = svc
             .create_profile(SaveQualityProfileInput {
+                default_label: None,
                 name: "Kids & Family".to_string(),
                 media_type: VirtualMediaType::Movie,
                 language: "any".to_string(),
@@ -1211,6 +1214,10 @@ mod tests {
                 .clone_simple_to_advanced(simple_view.id, Some(format!("{name} (Advanced)")))
                 .await
                 .unwrap();
+            assert_eq!(
+                cloned_view.default_label, simple_view.default_label,
+                "clone_simple_to_advanced must preserve default_label on '{name}'"
+            );
 
             let simple_dom = svc
                 .get_effective_domain_profile(simple_view.id)

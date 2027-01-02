@@ -50,10 +50,19 @@ const quickFillTemplates = computed(() => {
 
 const form = reactive({
   name: '',
+  default_label: '',
   media_type: 'movie' as VirtualMediaType,
   preset: 'movie_1080p',
 });
+const defaultLabelTouched = ref(false);
 let applyingTemplate = false;
+
+function presetDefaultLabel(mt: VirtualMediaType, presetId: string): string {
+  if (mt === 'anime') {
+    return animePresets.value.find((ap) => ap.id === presetId)?.default_label ?? '';
+  }
+  return catalogPresets(catalog.value, mt).find((p) => p.id === presetId)?.defaultLabel ?? '';
+}
 
 const presetOptions = computed(() => {
   if (form.media_type === 'anime') {
@@ -81,6 +90,9 @@ function applyQuickFill(tpl: QuickFillTemplate): void {
   form.name = tpl.name;
   form.media_type = props.lockedMediaType ?? tpl.media;
   form.preset = tpl.preset;
+  if (!defaultLabelTouched.value) {
+    form.default_label = tpl.defaultLabel ?? presetDefaultLabel(form.media_type, tpl.preset);
+  }
   applyingTemplate = false;
 }
 
@@ -91,9 +103,11 @@ watch(
     modalError.value = '';
     applyingTemplate = true;
     form.name = '';
+    defaultLabelTouched.value = false;
     const nextMedia = locked ?? 'movie';
     form.media_type = nextMedia;
     form.preset = defaultPresetForMedia(nextMedia);
+    form.default_label = presetDefaultLabel(nextMedia, form.preset);
     applyingTemplate = false;
   },
 );
@@ -103,8 +117,19 @@ watch(
   (mt) => {
     if (applyingTemplate) return;
     form.preset = defaultPresetForMedia(mt);
+    if (!defaultLabelTouched.value) {
+      form.default_label = presetDefaultLabel(mt, form.preset);
+    }
   },
   { flush: 'sync' },
+);
+
+watch(
+  () => form.preset,
+  (presetId) => {
+    if (applyingTemplate || defaultLabelTouched.value) return;
+    form.default_label = presetDefaultLabel(form.media_type, presetId);
+  },
 );
 
 async function submit(): Promise<void> {
@@ -162,6 +187,7 @@ async function submit(): Promise<void> {
 
     const created = await createQualityProfile({
       name: form.name.trim(),
+      default_label: form.default_label.trim() || null,
       media_type: form.media_type,
       language: 'any',
       mode: props.mode,
@@ -175,6 +201,8 @@ async function submit(): Promise<void> {
       simple_config: simpleCfg,
     });
     form.name = '';
+    form.default_label = '';
+    defaultLabelTouched.value = false;
     emit('created', String(created.id), created.name);
   } catch (err) {
     modalError.value = err instanceof ApiClientError ? err.message : 'Failed to create profile.';
@@ -226,6 +254,17 @@ async function submit(): Promise<void> {
           <option value="anime">Anime</option>
           <option value="any">Any (Movies &amp; TV)</option>
         </select>
+      </label>
+      <label class="block space-y-1">
+        <span class="micro-label">Default Version Label (optional)</span>
+        <input
+          v-model="form.default_label"
+          type="text"
+          maxlength="64"
+          placeholder="e.g. 4K HDR, 1080p, Anime"
+          class="field text-base sm:text-sm"
+          @input="defaultLabelTouched = true"
+        />
       </label>
       <label class="block space-y-1">
         <span class="micro-label">Starting Preset</span>

@@ -84,6 +84,24 @@ const emit = defineEmits<{
     </div>
 
     <div class="plate-body space-y-3">
+      <div class="flex flex-col sm:flex-row sm:items-center gap-2 pb-2 border-b border-border">
+        <label class="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 min-w-0">
+          <span class="micro-label shrink-0">Default Version Label</span>
+          <input
+            v-model="draft.default_label"
+            type="text"
+            maxlength="64"
+            aria-label="Default version label"
+            placeholder="e.g. 4K HDR, 1080p, Anime"
+            class="field w-full sm:w-52 text-base sm:text-sm"
+            @input="emit('dirty')"
+          />
+        </label>
+        <p class="text-[11px] text-muted">
+          Optional short label used automatically for requests, mobile adds, and scans when no routing rule override is set.
+        </p>
+      </div>
+
       <p class="text-xs text-fg leading-relaxed">
         {{ simulation?.summary.narrative ?? 'Evaluating profile behavior…' }}
       </p>

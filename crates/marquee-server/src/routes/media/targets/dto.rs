@@ -19,10 +19,6 @@ use marquee_domain::{
 use super::super::{default_true, deserialize_double_option};
 use crate::routes::routing::{MoveCollisionActionBody, RoutingSuggestionResponse};
 
-fn default_target_label() -> String {
-    "Default".to_string()
-}
-
 fn default_monitor_preset() -> MonitorPreset {
     MonitorPreset::All
 }
@@ -206,8 +202,8 @@ impl From<VersionTargetDetail> for VersionTargetDetailResponse {
 pub struct CreateTargetBody {
     pub library_id: LibraryId,
     pub root_folder_id: RootFolderId,
-    #[serde(default = "default_target_label")]
-    pub label: String,
+    #[serde(default)]
+    pub label: Option<String>,
     pub folder_path: String,
     pub quality_profile_id: Option<QualityProfileId>,
     #[serde(default = "default_true")]

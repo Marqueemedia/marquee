@@ -14,6 +14,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     let profile = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Test HD-1080p".to_string(),
             media_type: VirtualMediaType::Any,
@@ -1460,6 +1461,7 @@ async fn audit_regression_root_folders_hooks_routing_wanted_and_discover() {
     let series_profile = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Series Only".to_string(),
             media_type: VirtualMediaType::Series,
@@ -1598,6 +1600,7 @@ async fn audit_regression_root_folders_hooks_routing_wanted_and_discover() {
     let movie_profile = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            default_label: None,
             language: "any".to_string(),
             name: "Movie 4K".to_string(),
             media_type: VirtualMediaType::Movie,

@@ -1130,6 +1130,7 @@ mod tests {
         let qp = rt
             .quality
             .create_profile(crate::quality::SaveQualityProfileInput {
+                default_label: None,
                 name: "1080p Fallback".to_string(),
                 media_type: marquee_domain::VirtualMediaType::Series,
                 language: "any".to_string(),
