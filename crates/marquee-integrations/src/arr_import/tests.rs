@@ -30,6 +30,10 @@ use super::{
     map_arr_media_file_fields, map_arr_naming_and_management, map_arr_quality_profile,
     map_arr_release_profile, normalize_arr_minimum_availability, remap_arr_folder_path,
     validate_arr_relative_path,
+    ArrDownloadClient, ArrFetchOptions, ArrHistoryRecord, ArrHistoryWindow, ArrImportList,
+    ArrIndexer, ArrNotification, MappedArrConnectionOutcome, MappedArrIndexerOutcome,
+    is_arr_masked_secret, map_arr_connection, map_arr_download_client, map_arr_history_record,
+    map_arr_import_list, map_arr_indexer,
 };
 
 #[test]
@@ -861,5 +865,313 @@ fn validate_arr_relative_path_rejects_traversal_and_empty() {
     assert_eq!(
         validate_arr_relative_path("/Season 01\\ep01.mkv").unwrap(),
         "Season 01/ep01.mkv"
+    );
+}
+
+#[test]
+fn phase2_masked_secret_detection_and_download_clients() {
+    assert!(is_arr_masked_secret("********"));
+    assert!(is_arr_masked_secret("••••••••"));
+    assert!(!is_arr_masked_secret("abc"));
+    assert!(!is_arr_masked_secret("real-secret-token"));
+    assert!(!is_arr_masked_secret(""));
+
+    let qbit: ArrDownloadClient = serde_json::from_value(json!({
+        "id": 1,
+        "name": "qBittorrent",
+        "enable": true,
+        "protocol": "torrent",
+        "priority": 10,
+        "removeCompletedDownloads": true,
+        "removeFailedDownloads": false,
+        "implementation": "QBittorrent",
+        "tags": [1, 1],
+        "fields": [
+            { "name": "host", "value": "qbit.local" },
+            { "name": "port", "value": 8080 },
+            { "name": "useSsl", "value": false },
+            { "name": "username", "value": "admin" },
+            { "name": "password", "value": "********" },
+            { "name": "movieCategory", "value": "movies" },
+            { "name": "initialState", "value": 2 },
+            { "name": "sequentialOrder", "value": true }
+        ]
+    }))
+    .unwrap();
+    let mapped = map_arr_download_client(&qbit, ArrSourceKind::Radarr).unwrap();
+    assert!(!mapped.enabled);
+    assert_eq!(mapped.missing_secret_fields, vec!["password"]);
+    assert_eq!(mapped.base_url, "http://qbit.local:8080");
+    assert_eq!(mapped.category_movies, "movies");
+    assert!(mapped.add_paused);
+    assert_eq!(mapped.source_tags, vec![1]);
+    assert!(!format!("{mapped:?}").contains("real-secret"));
+
+    let sab: ArrDownloadClient = serde_json::from_value(json!({
+        "id": 2,
+        "name": "SAB",
+        "enable": true,
+        "implementation": "Sabnzbd",
+        "fields": [
+            { "name": "host", "value": "sab" },
+            { "name": "port", "value": 8085 },
+            { "name": "apiKey", "value": "********" },
+            { "name": "tvCategory", "value": "tv" },
+            { "name": "animeCategory", "value": "anime" }
+        ]
+    }))
+    .unwrap();
+    let msab = map_arr_download_client(&sab, ArrSourceKind::Sonarr).unwrap();
+    assert!(!msab.enabled);
+    assert_eq!(msab.missing_secret_fields, vec!["api_key"]);
+    assert_eq!(msab.category_tv, "tv");
+    assert_eq!(msab.category_anime, "anime");
+
+    let bh: ArrDownloadClient = serde_json::from_value(json!({
+        "id": 3,
+        "name": "Blackhole",
+        "enable": true,
+        "implementation": "TorrentBlackhole",
+        "fields": [{ "name": "torrentFolder", "value": "/data/blackhole" }]
+    }))
+    .unwrap();
+    let mbh = map_arr_download_client(&bh, ArrSourceKind::Radarr).unwrap();
+    assert!(mbh.enabled);
+    assert_eq!(mbh.base_url, "/data/blackhole");
+
+    let unsupported: ArrDownloadClient = serde_json::from_value(json!({
+        "id": 4, "name": "Synology", "implementation": "DownloadStation"
+    }))
+    .unwrap();
+    assert!(map_arr_download_client(&unsupported, ArrSourceKind::Radarr).is_err());
+}
+
+#[test]
+fn phase2_indexers_connections_and_import_lists_map_and_validate() {
+    let prowlarr_idx: ArrIndexer = serde_json::from_value(json!({
+        "id": 1, "name": "NZBgeek (Prowlarr)", "implementation": "Newznab",
+        "fields": [{ "name": "baseUrl", "value": "http://prowlarr:9696/1/api" }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        map_arr_indexer(&prowlarr_idx),
+        MappedArrIndexerOutcome::SkippedProwlarr { .. }
+    ));
+
+    let torznab: ArrIndexer = serde_json::from_value(json!({
+        "id": 2, "name": "Jacket", "implementation": "Torznab",
+        "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true,
+        "priority": 25, "downloadClientId": 9, "tags": [2],
+        "fields": [
+            { "name": "baseUrl", "value": "http://jackett:9117/api/v2.0/indexers/all/results/torznab/" },
+            { "name": "apiKey", "value": "********" },
+            { "name": "categories", "value": [5000] },
+            { "name": "animeCategories", "value": [5070, 5000] },
+            { "name": "minimumSeeders", "value": 3 },
+            { "name": "seedCriteria", "value": { "seedRatio": 1.5, "seedTime": 1440 } }
+        ]
+    }))
+    .unwrap();
+    match map_arr_indexer(&torznab) {
+        MappedArrIndexerOutcome::Mapped(m) => {
+            assert!(!m.enabled);
+            assert_eq!(m.missing_secret_fields, vec!["api_key"]);
+            assert_eq!(m.categories, vec![5000, 5070]);
+            assert_eq!(m.minimum_seeders, 3);
+            assert_eq!(m.seed_ratio_limit, Some(1.5));
+            assert_eq!(m.seed_time_limit_mins, Some(1440));
+            assert_eq!(m.source_download_client_id, Some(9));
+        }
+        _ => panic!("expected mapped torznab"),
+    }
+
+    let native: ArrIndexer = serde_json::from_value(json!({
+        "id": 3, "name": "PTP", "implementation": "PassThePopcorn"
+    }))
+    .unwrap();
+    assert!(matches!(
+        map_arr_indexer(&native),
+        MappedArrIndexerOutcome::Unsupported { .. }
+    ));
+
+    let plex: ArrNotification = serde_json::from_value(json!({
+        "id": 1, "name": "Plex Main", "implementation": "PlexServer",
+        "onDownload": true, "onUpgrade": true,
+        "fields": [
+            { "name": "host", "value": "plex.local" },
+            { "name": "port", "value": 32400 },
+            { "name": "authToken", "value": "********" }
+        ]
+    }))
+    .unwrap();
+    match map_arr_connection(&plex) {
+        MappedArrConnectionOutcome::MediaServer(ms) => {
+            assert!(!ms.enabled);
+            assert_eq!(ms.base_url, "http://plex.local:32400");
+            assert_eq!(ms.missing_secret_fields, vec!["api_token"]);
+        }
+        _ => panic!("expected media server"),
+    }
+
+    let discord: ArrNotification = serde_json::from_value(json!({
+        "id": 2, "name": "Discord Alerts", "implementation": "Discord",
+        "onGrab": true, "onDownload": true, "onHealthIssue": true,
+        "fields": [
+            { "name": "webHookUrl", "value": "********" },
+            { "name": "username", "value": "Marquee" }
+        ]
+    }))
+    .unwrap();
+    match map_arr_connection(&discord) {
+        MappedArrConnectionOutcome::Notification(n) => {
+            assert!(!n.enabled);
+            assert_eq!(n.missing_secret_fields, vec!["webhook_url"]);
+            assert!(n.on_grab && n.on_import && n.on_health_issue);
+        }
+        _ => panic!("expected notification"),
+    }
+
+    let notifiarr: ArrNotification = serde_json::from_value(json!({
+        "id": 3, "name": "Notifiarr", "implementation": "Notifiarr"
+    }))
+    .unwrap();
+    assert!(matches!(
+        map_arr_connection(&notifiarr),
+        MappedArrConnectionOutcome::Unsupported { .. }
+    ));
+
+    let mdblist: ArrImportList = serde_json::from_value(json!({
+        "id": 1, "name": "Top Movies", "enableAuto": true, "implementation": "MDBListImport",
+        "fields": [{ "name": "url", "value": "https://mdblist.com/lists/user/top" }]
+    }))
+    .unwrap();
+    assert!(map_arr_import_list(&mdblist, ArrSourceKind::Radarr).is_ok());
+
+    let lb: ArrImportList = serde_json::from_value(json!({
+        "id": 2, "name": "LB Feed", "enabled": true, "implementation": "RSSImport",
+        "fields": [{ "name": "url", "value": "https://letterboxd.com/dave/rss/" }]
+    }))
+    .unwrap();
+    let mlb = map_arr_import_list(&lb, ArrSourceKind::Radarr).unwrap();
+    assert_eq!(mlb.provider, marquee_domain::ImportListProviderType::Letterboxd);
+
+    let trakt_user: ArrImportList = serde_json::from_value(json!({
+        "id": 3, "name": "Trakt Watchlist", "enabled": true, "implementation": "TraktUserImport",
+        "fields": [{ "name": "accessToken", "value": "********" }]
+    }))
+    .unwrap();
+    let mtu = map_arr_import_list(&trakt_user, ArrSourceKind::Sonarr).unwrap();
+    assert!(!mtu.enabled);
+    assert_eq!(mtu.missing_secret_fields, vec!["oauth_token"]);
+
+    let imdb: ArrImportList = serde_json::from_value(json!({
+        "id": 4, "name": "IMDb", "implementation": "ImdbListImport"
+    }))
+    .unwrap();
+    assert!(map_arr_import_list(&imdb, ArrSourceKind::Radarr).is_err());
+}
+
+#[test]
+fn phase2_history_event_mapping_and_secret_scrubbing() {
+    let rec: ArrHistoryRecord = serde_json::from_value(json!({
+        "id": 42,
+        "movieId": 7,
+        "sourceTitle": "Dune.2021.1080p",
+        "eventType": 6,
+        "quality": { "quality": { "name": "Bluray-1080p" } },
+        "customFormatScore": 350,
+        "date": "2027-01-01T12:00:00Z",
+        "data": {
+            "protocol": "usenet",
+            "indexer": "NZBgeek",
+            "downloadClientName": "SAB",
+            "apiKey": "must-never-survive"
+        }
+    }))
+    .unwrap();
+    let ev = map_arr_history_record(&rec).unwrap();
+    assert_eq!(ev.event_type, marquee_domain::ActivityEventType::Relocated);
+    assert_eq!(ev.protocol.as_deref(), Some("usenet"));
+    assert_eq!(ev.indexer_name.as_deref(), Some("NZBgeek"));
+    assert_eq!(ev.download_client_name.as_deref(), Some("SAB"));
+    assert_eq!(ev.quality.as_deref(), Some("Bluray-1080p"));
+    assert!(ev.details_json.get("apiKey").is_none());
+    assert_eq!(ev.details_json["arr_event_type"], "6");
+}
+
+#[tokio::test]
+async fn phase2_fetch_history_window_stops_early_and_fetches_infra() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/v3/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Radarr", "instanceName": "Radarr-P2", "version": "5.16.0"
+        }))).mount(&server).await;
+    for p in [
+        "/api/v3/rootfolder", "/api/v3/tag", "/api/v3/qualitydefinition",
+        "/api/v3/customformat", "/api/v3/qualityprofile", "/api/v3/delayprofile",
+        "/api/v3/remotepathmapping", "/api/v3/movie", "/api/v3/collection",
+        "/api/v3/exclusions", "/api/v3/indexer", "/api/v3/notification", "/api/v3/importlist",
+    ] {
+        Mock::given(method("GET")).and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).mount(&server).await;
+    }
+    Mock::given(method("GET")).and(path("/api/v3/config/naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/config/mediamanagement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/blocklist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 1, "pageSize": 250, "totalRecords": 0, "records": []
+        }))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/v3/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "name": "qBit", "implementation": "QBittorrent", "enable": true,
+              "fields": [{ "name": "host", "value": "qbit" }, { "name": "port", "value": 8080 }] }
+        ]))).mount(&server).await;
+
+    let recent = (chrono::Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+    let old = (chrono::Utc::now() - chrono::Duration::days(200)).to_rfc3339();
+    Mock::given(method("GET"))
+        .and(path("/api/v3/history"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 1, "pageSize": 250, "totalRecords": 500,
+            "records": [
+                { "id": 1, "eventType": "grabbed", "sourceTitle": "Recent", "date": recent },
+                { "id": 2, "eventType": "grabbed", "sourceTitle": "Old", "date": old }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ArrImportClient::new(
+        HttpClientFactory::new_default(),
+        server.uri(),
+        SecretString::from("k".to_string()),
+        false,
+    )
+    .unwrap();
+    let opts = ArrFetchOptions {
+        include_download_clients: true,
+        history_window: ArrHistoryWindow::Days90,
+        ..Default::default()
+    };
+    let snap = client
+        .fetch_core_snapshot_with_options(
+            Some(ArrSourceKind::Radarr),
+            &opts,
+            &CancellationToken::new(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap.phase2.download_clients.len(), 1);
+    assert_eq!(snap.phase2.history.len(), 1);
+    assert_eq!(snap.phase2.history[0].source_title, "Recent");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(
+        reqs.iter().filter(|r| r.url.path() == "/api/v3/history").count(),
+        1,
+        "window cutoff must stop pagination before page 2"
     );
 }

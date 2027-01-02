@@ -8,6 +8,7 @@
 
 mod dto;
 mod mapping;
+mod phase2_mapping;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::{self, StreamExt};
 use reqwest::header::HeaderValue;
 use secrecy::{ExposeSecret, SecretString};
@@ -29,10 +31,12 @@ use crate::resilience::HttpResilience;
 
 pub use self::dto::{
     ArrBlocklistPage, ArrBlocklistRecord, ArrCfSpecification, ArrCollection, ArrConnectionSummary,
-    ArrCoreSnapshot, ArrCustomFormat, ArrDelayProfile, ArrEpisode, ArrEpisodeFile, ArrFieldEntry,
-    ArrFileQuality, ArrImportExclusion, ArrIndexerFlags, ArrInspectSnapshot, ArrLanguageRef,
-    ArrMediaInfo, ArrMediaManagementConfig, ArrMovie, ArrMovieCollectionRef, ArrMovieFile,
-    ArrNamingConfig, ArrPreferredTerm, ArrProfileFormatScoreItem, ArrQualityDefinition,
+    ArrCoreSnapshot, ArrCustomFormat, ArrDelayProfile, ArrDownloadClient, ArrEpisode,
+    ArrEpisodeFile, ArrFetchOptions, ArrFieldEntry, ArrFileQuality, ArrHistoryPage,
+    ArrHistoryRecord, ArrHistoryWindow, ArrImportExclusion, ArrImportList, ArrIndexer,
+    ArrIndexerFlags, ArrInspectSnapshot, ArrLanguageRef, ArrMediaInfo, ArrMediaManagementConfig,
+    ArrMovie, ArrMovieCollectionRef, ArrMovieFile, ArrNamingConfig, ArrNotification,
+    ArrPhase2Snapshot, ArrPreferredTerm, ArrProfileFormatScoreItem, ArrQualityDefinition,
     ArrQualityProfile, ArrQualityProfileItem, ArrQualityRef, ArrQualityRevision, ArrReleaseProfile,
     ArrRemotePathMapping, ArrRootFolder, ArrSeason, ArrSeries, ArrSeriesStats, ArrSourceKind,
     ArrSpecFields, ArrSystemStatus, ArrTag, decode_indexer_flags_bitmask,
@@ -44,6 +48,13 @@ pub use self::mapping::{
     map_arr_naming_and_management, map_arr_quality_profile, map_arr_release_profile,
     normalize_arr_minimum_availability, remap_arr_folder_path, validate_arr_naming_template,
     validate_arr_relative_path,
+};
+pub use self::phase2_mapping::{
+    MappedArrConnectionOutcome, MappedArrDownloadClient, MappedArrHistoryEvent,
+    MappedArrImportList, MappedArrIndexer, MappedArrIndexerOutcome, MappedArrMediaServer,
+    MappedArrNotification, is_arr_masked_secret, is_media_server_implementation,
+    is_prowlarr_managed_fields, map_arr_connection, map_arr_download_client,
+    map_arr_history_record, map_arr_import_list, map_arr_indexer,
 };
 
 /// Typed error returned when the connected `*arr` server kind differs from the requested kind.
@@ -58,6 +69,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const BULK_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const BLOCKLIST_PAGE_SIZE: u32 = 250;
 const MAX_BLOCKLIST_PAGES: u32 = 40;
+const HISTORY_PAGE_SIZE: u32 = 250;
+const MAX_HISTORY_PAGES: u32 = 40;
 const SERIES_FETCH_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
@@ -364,24 +377,38 @@ impl ArrImportClient {
             .map(|p| p.total_records)
             .unwrap_or(0);
 
-        // Lightweight Phase-2 connection counts (non-fatal if absent on older versions).
-        let download_clients: Vec<ArrConnectionSummary> = self
+        // Phase-2 full snapshots (non-fatal if absent on older versions; no history fetched on inspect).
+        let download_clients: Vec<ArrDownloadClient> = self
             .get_json_optional("/api/v3/downloadclient", &mut warnings)
             .await
             .unwrap_or_default();
-        let indexers: Vec<ArrConnectionSummary> = self
+        let indexers: Vec<ArrIndexer> = self
             .get_json_optional("/api/v3/indexer", &mut warnings)
             .await
             .unwrap_or_default();
-        let notifications: Vec<ArrConnectionSummary> = self
+        let notifications: Vec<ArrNotification> = self
             .get_json_optional("/api/v3/notification", &mut warnings)
             .await
             .unwrap_or_default();
-        let import_lists: Vec<ArrConnectionSummary> = self
+        let import_lists: Vec<ArrImportList> = self
             .get_json_optional("/api/v3/importlist", &mut warnings)
             .await
             .unwrap_or_default();
-        let prowlarr_indexers_count = count_prowlarr_managed_indexers(&indexers) as u64;
+        let prowlarr_indexers_count = indexers
+            .iter()
+            .filter(|i| {
+                i.name.to_ascii_lowercase().contains("(prowlarr)")
+                    || is_prowlarr_managed_fields(&i.fields)
+            })
+            .count() as u64;
+        let media_servers_count = notifications
+            .iter()
+            .filter(|n| is_media_server_implementation(&n.implementation))
+            .count() as u64;
+        let notifications_count = (notifications.len() as u64).saturating_sub(media_servers_count);
+        let download_clients_count = download_clients.len() as u64;
+        let indexers_count = indexers.len() as u64;
+        let import_lists_count = import_lists.len() as u64;
 
         Ok(ArrInspectSnapshot {
             source_kind,
@@ -403,11 +430,19 @@ impl ArrImportClient {
             collections_count,
             exclusions_count,
             blocklist_total,
-            download_clients_count: download_clients.len() as u64,
-            indexers_count: indexers.len() as u64,
+            download_clients_count,
+            indexers_count,
             prowlarr_indexers_count,
-            notifications_count: notifications.len() as u64,
-            import_lists_count: import_lists.len() as u64,
+            media_servers_count,
+            notifications_count,
+            import_lists_count,
+            phase2: ArrPhase2Snapshot {
+                download_clients,
+                indexers,
+                notifications,
+                import_lists,
+                history: Vec::new(),
+            },
             warnings,
         })
     }
@@ -449,11 +484,98 @@ impl ArrImportClient {
         Ok(all)
     }
 
+    async fn fetch_history_paginated(
+        &self,
+        window: ArrHistoryWindow,
+        cancel: &CancellationToken,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<ArrHistoryRecord>> {
+        if window == ArrHistoryWindow::None {
+            return Ok(Vec::new());
+        }
+        let cutoff = window
+            .max_age_days()
+            .map(|days| Utc::now() - ChronoDuration::days(days));
+        let mut all = Vec::new();
+        let mut fetched_total = 0u64;
+
+        for page in 1..=MAX_HISTORY_PAGES {
+            if cancel.is_cancelled() {
+                bail!("Arr migration cancelled while fetching history");
+            }
+            let path = format!(
+                "/api/v3/history?page={page}&pageSize={HISTORY_PAGE_SIZE}&sortKey=date&sortDirection=descending"
+            );
+            let Some(resp) = self
+                .get_json_optional_cancellable::<ArrHistoryPage>(&path, warnings, Some(cancel))
+                .await
+            else {
+                if cancel.is_cancelled() {
+                    bail!("Arr migration cancelled while fetching history");
+                }
+                break;
+            };
+            let page_len = resp.records.len();
+            fetched_total += page_len as u64;
+            if page_len == 0 {
+                break;
+            }
+
+            let mut page_has_older = false;
+            for rec in resp.records {
+                if let Some(cut) = cutoff
+                    && let Some(ts) = rec
+                        .date
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                        .map(|d| d.with_timezone(&Utc))
+                    && ts < cut
+                {
+                    page_has_older = true;
+                    continue;
+                }
+                all.push(rec);
+            }
+            if page_has_older || fetched_total >= resp.total_records {
+                break;
+            }
+            if page == MAX_HISTORY_PAGES && fetched_total < resp.total_records {
+                warnings.push(format!(
+                    "History truncated at {} of {} records (safety cap: {} pages)",
+                    all.len(),
+                    resp.total_records,
+                    MAX_HISTORY_PAGES
+                ));
+            }
+        }
+        Ok(all)
+    }
+
     /// Fetches the complete Phase-1 snapshot from Radarr or Sonarr with bounded concurrency
     /// and cooperative cancellation.
     pub async fn fetch_core_snapshot<F>(
         &self,
         expected_kind: Option<ArrSourceKind>,
+        cancel: &CancellationToken,
+        on_series_progress: F,
+    ) -> Result<ArrCoreSnapshot>
+    where
+        F: Fn(usize, usize) + Send + Sync,
+    {
+        self.fetch_core_snapshot_with_options(
+            expected_kind,
+            &ArrFetchOptions::default(),
+            cancel,
+            on_series_progress,
+        )
+        .await
+    }
+
+    /// Fetches Phase-1 catalog/rules plus optional Phase-2 infrastructure and windowed history.
+    pub async fn fetch_core_snapshot_with_options<F>(
+        &self,
+        expected_kind: Option<ArrSourceKind>,
+        opts: &ArrFetchOptions,
         cancel: &CancellationToken,
         on_series_progress: F,
     ) -> Result<ArrCoreSnapshot>
@@ -584,6 +706,40 @@ impl ArrImportClient {
 
         let blocklist = self.fetch_blocklist_paginated(cancel, &mut warnings).await?;
 
+        let mut phase2 = ArrPhase2Snapshot::default();
+        if opts.include_download_clients {
+            phase2.download_clients = self
+                .get_json_optional_cancellable("/api/v3/downloadclient", &mut warnings, c)
+                .await
+                .unwrap_or_default();
+        }
+        if opts.include_indexers {
+            phase2.indexers = self
+                .get_json_optional_cancellable("/api/v3/indexer", &mut warnings, c)
+                .await
+                .unwrap_or_default();
+        }
+        if opts.include_notifications {
+            phase2.notifications = self
+                .get_json_optional_cancellable("/api/v3/notification", &mut warnings, c)
+                .await
+                .unwrap_or_default();
+        }
+        if opts.include_import_lists {
+            phase2.import_lists = self
+                .get_json_optional_cancellable("/api/v3/importlist", &mut warnings, c)
+                .await
+                .unwrap_or_default();
+        }
+        if opts.history_window != ArrHistoryWindow::None {
+            phase2.history = self
+                .fetch_history_paginated(opts.history_window, cancel, &mut warnings)
+                .await?;
+        }
+        if cancel.is_cancelled() {
+            bail!("Arr migration cancelled");
+        }
+
         Ok(ArrCoreSnapshot {
             source_kind,
             status,
@@ -604,6 +760,7 @@ impl ArrImportClient {
             series_episode_files,
             exclusions,
             blocklist,
+            phase2,
             warnings,
         })
     }

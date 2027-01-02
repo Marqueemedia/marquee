@@ -128,17 +128,110 @@ impl ArrSpecFields {
     }
 
     pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get_value(key).and_then(Value::as_str)
+    }
+
+    pub fn get_value(&self, key: &str) -> Option<&Value> {
         match self {
             Self::Entries(entries) => entries
                 .iter()
                 .find(|e| e.name.eq_ignore_ascii_case(key))
-                .and_then(|e| e.value.as_str()),
+                .map(|e| &e.value),
             Self::Map(map) => map
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .and_then(|(_, v)| v.as_str()),
+                .map(|(_, v)| v),
             Self::Null => None,
         }
+    }
+
+    pub fn get_str_any(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter()
+            .find_map(|k| self.get_str(k).map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn get_i64_any(&self, keys: &[&str]) -> Option<i64> {
+        keys.iter().find_map(|k| {
+            let v = self.get_value(k)?;
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+    }
+
+    pub fn get_f64_any(&self, keys: &[&str]) -> Option<f64> {
+        keys.iter().find_map(|k| {
+            let v = self.get_value(k)?;
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .filter(|x| x.is_finite())
+        })
+    }
+
+    pub fn get_bool_any(&self, keys: &[&str]) -> Option<bool> {
+        keys.iter().find_map(|k| {
+            let v = self.get_value(k)?;
+            v.as_bool().or_else(|| {
+                v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => Some(true),
+                    "false" | "0" => Some(false),
+                    _ => None,
+                })
+            })
+        })
+    }
+
+    pub fn get_i32_vec_any(&self, keys: &[&str]) -> Vec<i32> {
+        for k in keys {
+            if let Some(Value::Array(items)) = self.get_value(k) {
+                let vals: Vec<i32> = items
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_i64()
+                            .and_then(|i| i32::try_from(i).ok())
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+                    })
+                    .collect();
+                if !vals.is_empty() {
+                    return vals;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn get_str_vec_any(&self, keys: &[&str]) -> Vec<String> {
+        for k in keys {
+            match self.get_value(k) {
+                Some(Value::Array(items)) => {
+                    let vals: Vec<String> = items
+                        .iter()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    if !vals.is_empty() {
+                        return vals;
+                    }
+                }
+                Some(Value::String(s)) => {
+                    let vals: Vec<String> = s
+                        .split([',', '\n'])
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !vals.is_empty() {
+                        return vals;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -561,6 +654,152 @@ pub struct ArrBlocklistPage {
     pub records: Vec<ArrBlocklistRecord>,
 }
 
+/// Configurable lookback window when importing `*arr` `/api/v3/history`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrHistoryWindow {
+    #[default]
+    None,
+    Days90,
+    Days365,
+    All,
+}
+
+impl ArrHistoryWindow {
+    pub fn max_age_days(self) -> Option<i64> {
+        match self {
+            Self::Days90 => Some(90),
+            Self::Days365 => Some(365),
+            Self::None | Self::All => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArrDownloadClient {
+    pub id: i64,
+    pub name: String,
+    pub enable: bool,
+    pub protocol: String,
+    pub priority: i32,
+    pub remove_completed_downloads: bool,
+    pub remove_failed_downloads: bool,
+    pub implementation: String,
+    pub fields: ArrSpecFields,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tags: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArrIndexer {
+    pub id: i64,
+    pub name: String,
+    pub enable_rss: bool,
+    pub enable_automatic_search: bool,
+    pub enable_interactive_search: bool,
+    pub protocol: String,
+    pub priority: i32,
+    pub download_client_id: i64,
+    pub implementation: String,
+    pub fields: ArrSpecFields,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tags: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArrNotification {
+    pub id: i64,
+    pub name: String,
+    pub implementation: String,
+    pub fields: ArrSpecFields,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tags: Vec<i32>,
+    pub on_grab: bool,
+    pub on_download: bool,
+    pub on_upgrade: bool,
+    pub on_rename: bool,
+    pub on_movie_delete: bool,
+    pub on_movie_file_delete: bool,
+    pub on_series_delete: bool,
+    pub on_episode_file_delete: bool,
+    pub on_health_issue: bool,
+    pub on_health_restored: bool,
+    pub on_manual_interaction_required: bool,
+    pub include_health_warnings: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArrImportList {
+    pub id: i64,
+    pub name: String,
+    #[serde(alias = "enable")]
+    pub enabled: bool,
+    pub enable_auto: Option<bool>,
+    pub should_monitor: Option<String>,
+    pub monitor: Option<String>,
+    #[serde(alias = "searchForMissingEpisodes")]
+    pub search_on_add: bool,
+    pub root_folder_path: Option<String>,
+    pub quality_profile_id: i32,
+    pub list_type: Option<String>,
+    pub implementation: String,
+    pub fields: ArrSpecFields,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tags: Vec<i32>,
+    pub min_refresh_interval: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArrHistoryRecord {
+    pub id: i64,
+    pub movie_id: Option<i64>,
+    pub series_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    pub source_title: String,
+    pub quality: ArrFileQuality,
+    pub custom_format_score: Option<i32>,
+    pub date: Option<String>,
+    pub download_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_opt_int_or_string")]
+    pub event_type: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub data: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArrHistoryPage {
+    pub page: u32,
+    pub page_size: u32,
+    pub total_records: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub records: Vec<ArrHistoryRecord>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ArrFetchOptions {
+    pub include_download_clients: bool,
+    pub include_indexers: bool,
+    pub include_notifications: bool,
+    pub include_import_lists: bool,
+    pub history_window: ArrHistoryWindow,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArrPhase2Snapshot {
+    pub download_clients: Vec<ArrDownloadClient>,
+    pub indexers: Vec<ArrIndexer>,
+    pub notifications: Vec<ArrNotification>,
+    pub import_lists: Vec<ArrImportList>,
+    pub history: Vec<ArrHistoryRecord>,
+}
+
 /// Lightweight summary used by `inspect()` to count Phase-2 resources and detect Prowlarr indexers
 /// without transferring or persisting redacted credentials.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -598,8 +837,10 @@ pub struct ArrInspectSnapshot {
     pub download_clients_count: u64,
     pub indexers_count: u64,
     pub prowlarr_indexers_count: u64,
+    pub media_servers_count: u64,
     pub notifications_count: u64,
     pub import_lists_count: u64,
+    pub phase2: ArrPhase2Snapshot,
     pub warnings: Vec<String>,
 }
 
@@ -624,6 +865,7 @@ pub struct ArrCoreSnapshot {
     pub series_episode_files: HashMap<i64, Vec<ArrEpisodeFile>>,
     pub exclusions: Vec<ArrImportExclusion>,
     pub blocklist: Vec<ArrBlocklistRecord>,
+    pub phase2: ArrPhase2Snapshot,
     pub warnings: Vec<String>,
 }
 
